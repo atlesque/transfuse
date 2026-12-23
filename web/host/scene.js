@@ -1,147 +1,138 @@
-// Lights the cells Blood has placed. All motion happens in core/scene.blood; this turns its
-// 48-byte cells into pixels: lamps and reflections per pixel, a soft bloom, then a clean finish.
-export const CELL = 48
+// Draws the drops Blood has placed as one liquid. Every drop adds a soft bump to a height field;
+// where the bumps pile up there is blood, and the field's slope is its surface. Tone comes from a
+// living pattern of cells: dark blood shows them as separate dots, bright blood as solid gloss.
+export const CELL = 32
+
+const SPLAT_VERTEX = `#version 300 es
+layout(location=0) in vec4 place; // centre, radius
+layout(location=1) in vec4 kind;  // tone, light, wet
+uniform vec2 size; uniform vec3 stage; uniform float texel;
+out vec2 at; flat out vec4 give;
+// Keep these in step with studio/liquid.blood.
+const float EYE = 4.2, BODY_REACH = .2, BODY_DEEP = .0125, BODY_FULL = .09;
+void main() {
+  at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.;
+  float scale = stage.z * EYE / (EYE - place.z), wet = kind.z;
+  float reach = mix(place.w * 1.85, BODY_REACH, wet) * scale;
+  // A drop smaller than a texel would flicker, so it fades instead of shrinking further.
+  float wide = max(reach, texel * 1.5);
+  float full = mix(1., BODY_FULL, wet) * min(1., reach / wide);
+  give = vec4(mix(place.w * 2.2, BODY_DEEP, wet), full, full * kind.x, full * wet);
+  vec2 p = vec2(stage.x + place.x * scale, stage.y - place.y * scale) + at * wide;
+  gl_Position = vec4(p.x / size.x * 2. - 1., 1. - p.y / size.y * 2., 0., 1.);
+}`
+
+const SPLAT_FRAGMENT = `#version 300 es
+precision highp float; in vec2 at; flat in vec4 give; out vec4 sum;
+void main() { float k = max(0., 1. - dot(at, at)); sum = give * k * k; }`
 
 const QUAD = `#version 300 es
 out vec2 uv;
 void main() { uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2. - 1., 0., 1.); }`
 
-// A red blood cell is the same all the way round, so its axis is all the turning it needs.
-const CELL_VERTEX = `#version 300 es
-layout(location=0) in vec2 at;    // angle from the pole, angle around the axis
-layout(location=1) in vec4 place; // centre, radius
-layout(location=2) in vec4 axis;  // axis, softness
-layout(location=3) in vec4 ink;   // colour, light
-uniform vec2 size; uniform vec3 stage;
-out vec3 normal; out vec3 spot; flat out vec4 tint; flat out float soft; out float thin;
-const float EYE = 4.2;
-void main() {
-  float s = sin(at.x), c = cos(at.x), s2 = s * s;
-  float q = .15 + 1.2 * s2 - .67 * s2 * s2;
-  float slope = c * c * (2.4 * s - 2.68 * s2 * s) - s * q;
-  vec3 n = axis.xyz, flatwise = vec3(n.z, 0., -n.x);
-  float len = length(flatwise);
-  vec3 u = len > .001 ? flatwise / len : vec3(1., 0., 0.);
-  vec3 across = u * cos(at.y) + cross(n, u) * sin(at.y);
-  vec2 turn = normalize(vec2(-slope, c));
-  normal = across * turn.x + n * turn.y;
-  spot = place.xyz + (across * s + n * (c * q)) * place.w;
-  thin = 1. - smoothstep(.1, .8, s);
-  tint = ink; soft = axis.w;
-  float depth = EYE / (EYE - spot.z) * stage.z;
-  vec2 p = vec2(stage.x + spot.x * depth, stage.y - spot.y * depth);
-  gl_Position = vec4(p.x / size.x * 2. - 1., 1. - p.y / size.y * 2., -(spot.z + 3.) / 7., 1.);
-}`
+const PRINT = `#version 300 es
+precision highp float; in vec2 uv; out vec4 color;
+uniform sampler2D field; uniform vec2 size, texel; uniform vec3 stage; uniform float time, zoom;
+const vec3 PAGE = vec3(.047, .043, .045), BONE = vec3(.965, .94, .895);
+vec2 hash2(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+float hash(vec2 p) { return hash2(p).x; }
 
-// Keep the lamps in step with `shade` in studio/mesh.blood.
-const CELL_FRAGMENT = `#version 300 es
-precision highp float;
-in vec3 normal; in vec3 spot; flat in vec4 tint; flat in float soft; in float thin; out vec4 color;
+// Thickness that ends steeply at the outline.
+float surface(vec2 at, float lod) { vec2 f = textureLod(field, at, lod).xy; return f.y > .5 ? f.x * sqrt(1. - .5 / f.y) : 0.; }
+
 float lamp(vec3 r, vec3 centre, vec3 spread) { vec3 d = (r - centre) / spread; return exp(-dot(d, d)); }
-vec3 lit(vec3 n, vec3 v, vec3 ink, float light) {
-  float front = clamp(dot(n, v), 0., 1.);
-  float key = max(0., dot(n, vec3(-.45, .72, .53)) * .6 + .4);
-  float rim = pow(1. - front, 3.);
-  float tuck = mix(.32, 1., smoothstep(0., .65, front));
-  vec3 r = 2. * dot(n, v) * n - v;
-  // A long window up left, its glow, a strip on the right and a cool-to-warm bounce from below.
-  float gloss = 1.5 * lamp(r, vec3(-.50, .74, .45), vec3(.34, .115, .6))
-              + .12 * lamp(r, vec3(-.50, .72, .50), vec3(.70, .36, .9))
-              + .55 * lamp(r, vec3(-.90, -.10, .05), vec3(.10, .42, .5))
-              + .42 * lamp(r, vec3(.72, -.50, -.30), vec3(.30, .13, .6));
-  // Light that enters a cell comes out redder, most of all where the cell is thin.
-  float pale = min(ink.r, min(ink.g, ink.b)) / max(max(ink.r, max(ink.g, ink.b)), .001);
-  vec3 deep = mix(ink * ink * vec3(1.15, .5, .6), ink * vec3(.66, .55, .54), pale);
-  float through = max(0., dot(n, vec3(.5, -.62, .4)));
-  vec3 body = mix(deep, ink, clamp(key * 1.25, 0., 1.)) * (.05 + 1.0 * key * key) * tuck;
-  body += deep * (through * .34 + thin * .10);
-  body += ink * rim * .35 + vec3(.06, .006, .010) * rim;
-  return light * (body + vec3(1., .93, .88) * gloss * mix(.4, 1., tuck) * (.72 + .7 * rim));
+
+// How red and how white a surface facing n is. Keep in step with \`light\` in studio/liquid.blood.
+vec2 light(vec3 n, float tone) {
+  float edge = 1. - n.z, key = max(0., dot(n, vec3(-.42, .74, .52)));
+  vec3 r = vec3(2. * n.z * n.xy, 2. * n.z * n.z - 1.);
+  float window = 1.5 * lamp(r, vec3(-.42, .78, .46), vec3(.44, .13, .7));
+  float strip = .75 * lamp(r, vec3(.62, -.62, .20), vec3(.34, .10, .6));
+  float crown = edge * max(n.y, 0.) * 1.15;
+  float red = .08 + key * key * .34 + edge * edge * 1.1 + max(-n.y, 0.) * edge * edge * 1.3;
+  return vec2(red, max(window + strip + crown * crown * 1.6, smoothstep(.2, .9, tone) * (.56 + key * .72)));
 }
-void main() {
-  vec3 n = normalize(normal), v = normalize(vec3(0., 0., 4.2) - spot);
-  if (soft > 0.) {
-    // Out of focus nothing is crisp: an even glow that melts away at the outline.
-    float face = clamp(dot(n, v), 0., 1.);
-    color = vec4(tint.rgb * (.55 + .45 * n.y), 1.) * (tint.a * smoothstep(0., soft, face * face));
-    return;
+
+// Distance to the nearest cell of a crowd that keeps jostling, and that cell's own number.
+vec2 crowd(vec2 p) {
+  vec2 home = floor(p), best = vec2(9., 0.);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 c = home + vec2(x, y), h = hash2(c);
+    vec2 d = c + .5 + .34 * sin(h * 6.283 + time * (.5 + h.yx * .9)) - p;
+    float far = dot(d, d);
+    if (far < best.x) best = vec2(far, h.x);
   }
-  // Bright enough to bloom, but tame enough that edges stay smooth.
-  color = vec4(min(lit(n, v, tint.rgb, tint.a), vec3(1.6)), 1.);
-}`
+  return vec2(sqrt(best.x), best.y);
+}
 
-// The same cells once more, small: only which way each one faces.
-const FACING_FRAGMENT = `#version 300 es
-precision highp float; in vec3 normal; out vec4 color;
-void main() { color = vec4(normalize(normal) * .5 + .5, 1.); }`
+// Small square stars on their own grid, drifting slower the farther they are.
+float stars(vec2 p, float cell, float rare, float speed) {
+  p.x += time * speed;
+  vec2 c = floor(p / cell), h = hash2(c + cell);
+  vec2 spot = floor(h * (cell - 4.)), d = floor(p - c * cell) - spot;
+  float on = step(rare, hash(c * 1.7 + 9.)) * step(0., min(d.x, d.y)) * step(max(d.x, d.y), 1.);
+  return on * (.35 + .65 * h.y) * (.75 + .25 * sin(time * (1. + h.x * 2.) + h.y * 40.));
+}
 
-const BACKDROP = `#version 300 es
-precision highp float; in vec2 uv; out vec4 color;
-uniform vec2 size; uniform vec3 stage; uniform float time;
-float hash(vec2 p) { return fract(sin(dot(p, vec2(12.99, 78.23))) * 43758.55); }
 void main() {
-  vec2 p = vec2(uv.x, 1. - uv.y) * size, d = (p - stage.xy) / stage.z;
-  float pool = exp(-dot(d, d * vec2(.55, .85)));
-  // Two slow veils keep the dark from looking flat.
-  float veil = sin(d.x * 1.3 + time * .07 + sin(d.y * 1.7 - time * .05) * 1.2) * sin(d.y * 1.1 - d.x * .5 + time * .04);
-  vec3 c = vec3(.0060, .0018, .0030) + vec3(.052, .0030, .0076) * pool * (1. + .28 * veil);
-  // Alpha marks where cells are, so the backdrop has none.
-  color = vec4(c, 0.);
-}`
+  vec2 p = vec2(uv.x, 1. - uv.y) * size;
+  vec4 f = texture(field, uv);
 
-const BLUR = `#version 300 es
-precision highp float; in vec2 uv; out vec4 color;
-uniform sampler2D from; uniform vec2 way; uniform float cut;
-vec4 take(vec2 o) { vec4 c = texture(from, uv + o); return cut > 0. ? c * smoothstep(cut, cut + .6, max(c.r, max(c.g, c.b))) : c; }
-void main() {
-  color = take(vec2(0.)) * .2270 + (take(way * 1.3846) + take(-way * 1.3846)) * .3162
-        + (take(way * 3.2308) + take(-way * 3.2308)) * .0703;
-}`
-
-const FINISH = `#version 300 es
-precision highp float; in vec2 uv; out vec4 color;
-uniform sampler2D sharp, near, wide, coat;
-float lamp(vec3 r, vec3 centre, vec3 spread) { vec3 d = (r - centre) / spread; return exp(-dot(d, d)); }
-void main() {
-  vec4 plain = texture(sharp, uv);
-  vec3 c = plain.rgb;
-  // The blurred directions of neighbouring cells form one liquid skin over the crowd: it shades the
-  // shape as a whole and carries the long reflections.
-  vec4 skin = texture(coat, uv);
-  float wet = plain.a * smoothstep(.2, .8, skin.a);
-  if (wet > 0.) {
-    vec3 n = skin.xyz / skin.a * 2. - 1.;
-    // Blurring shortens a direction where cells disagree, which is where the surface curves.
-    n = normalize(vec3(n.xy * 1.5, max(n.z, .05)));
-    vec3 r = 2. * n.z * n - vec3(0., 0., 1.);
-    float key = max(0., dot(n, vec3(-.50, .66, .56)) * .65 + .35);
-    float edge = pow(1. - n.z, 2.);
-    c *= mix(1., .16 + 1.02 * key * key + .12 * n.z, wet);
-    float gloss = .62 * lamp(r, vec3(-.52, .70, .45), vec3(.26, .10, .6))
-                + .07 * lamp(r, vec3(-.50, .70, .50), vec3(.75, .45, .9))
-                + .26 * lamp(r, vec3(-.93, -.15, -.05), vec3(.12, .45, .5))
-                + .14 * lamp(r, vec3(.74, -.52, -.30), vec3(.28, .14, .6));
-    c += wet * (vec3(1., .86, .80) * gloss * .6 + vec3(.42, .02, .04) * edge * .35);
+  // ---- The dark, with a halo printed in dots around the blood.
+  vec3 back = PAGE + vec3(.72, .70, .66) * (stars(p, 46., .62, 1.2) + .55 * stars(p + 400., 27., .72, .5));
+  float glow = 0.;
+  for (int i = 0; i < 4; i++) {
+    vec2 o = (vec2(i & 1, i >> 1) - .5) * texel;
+    glow += textureLod(field, uv + o * 48., 5.5).x * .4 + textureLod(field, uv + o * 130., 7.).x * .5;
   }
-  c += texture(near, uv).rgb * .20 + texture(wide, uv).rgb * vec3(.34, .20, .20);
-  // Only the brightest tones bend, so a picture's own colours come through.
-  c = mix(c, .8 + .2 * (1. - exp(-(c - .8) / .2)), step(.8, c));
-  c *= 1. - .45 * smoothstep(.25, .75, length(uv - .5));
-  vec3 s = mix(c * 12.92, 1.055 * pow(max(c, 0.), vec3(1. / 2.4)) - .055, step(.0031308, c));
-  // A pinch of noise keeps the dark from banding.
-  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) - .5;
-  color = vec4(s + n / 255., 1.);
+  vec2 grid = mat2(.8, .6, -.6, .8) * p / 6.5;
+  float ring = length(fract(grid) - .5), reach = sqrt(clamp(glow, 0., 1.)) * .5;
+  back += vec3(.42, .02, .06) * smoothstep(.09, -.09, ring - reach) * smoothstep(.05, .3, reach) * .55;
+
+  float soft = max(fwidth(f.y), .04);
+  float inside = smoothstep(.5 - soft * .5, .5 + soft, f.y);
+  if (inside <= 0.) { color = vec4(back, 1.); return; }
+
+  // ---- The surface.
+  // The body is a crowd of overlapping bumps: looking at it a little blurred makes it one skin.
+  float body = clamp(f.w / max(f.y, .001), 0., 1.);
+  float lod = body * 2.6;
+  vec2 e = texel * mix(1.25, 7., body);
+  vec2 g = vec2(surface(uv + vec2(e.x, 0.), lod) - surface(uv - vec2(e.x, 0.), lod), surface(uv + vec2(0., e.y), lod) - surface(uv - vec2(0., e.y), lod));
+  vec3 n = normalize(vec3(-g * mix(.62, .46, body) * stage.z / (2. * e * size), 1.));
+  float tone = f.z / max(f.y, .001);
+  vec2 lit = light(n, tone);
+  lit.x += min(tone, .2) * 2.6 * (1. - body);
+  // Light creeps around a body's outline, white from above and red from below.
+  float brim = body * smoothstep(3.2, .5, f.y);
+  lit += brim * vec2(.75, .85 * smoothstep(.0, .55, n.y));
+
+  // ---- The cells. They swell towards the light until they touch and turn to gloss.
+  vec2 c = crowd((p + n.xy * vec2(9., -9.)) / 4.4 + vec2(time * .12, 0.));
+  float v = lit.x + (c.y - .5) * .22;
+  float wide = mix(.20, .86, smoothstep(.02, .95, v)), aa = .5 / (4.4 * zoom) + .05;
+  float dot_ = smoothstep(wide + aa, wide - aa, c.x);
+  vec3 red = mix(vec3(.50, .035, .09), vec3(1., .13, .21), smoothstep(.15, .95, v));
+  red = mix(red, vec3(1., .42, .42), smoothstep(.95, 1.5, v));
+  vec3 ink = mix(vec3(.075, .016, .026), red, dot_);
+  // White breaks up into the same cells where it fades out.
+  float white = smoothstep(0., .62, lit.y - .16 - c.x * .75 * (1. - smoothstep(.75, 1.25, lit.y)));
+  vec3 pale = mix(vec3(1., .36, .38), BONE, smoothstep(.35, .85, lit.y));
+  ink = mix(ink, pale, white);
+
+  vec3 all = mix(back, ink, inside);
+  all += (hash(gl_FragCoord.xy + fract(time) * 61.) - .5) * .035;
+  color = vec4(all, 1.);
 }`
 
-const RINGS = 22, SEGMENTS = 36
 // Enough for a sharp picture on any screen, without filling a 5K one four times over.
 const MOST_PIXELS = 3.5e6
 
-/** Returns `paint(cells, count, frame, width, height)`, or a no-op without WebGL2. */
+/** Returns `paint(cells, count, frame, width, height)`, or a no-op where the GPU can't do this. */
 export function scenePainter(canvas) {
   const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false })
   if (!gl) return () => {}
-  let kit, targets
+  let kit, field
 
   const program = (vertex, fragment) => {
     const p = gl.createProgram()
@@ -163,186 +154,78 @@ export function scenePainter(canvas) {
   }
 
   const setup = () => {
-    targets = null
-    // Without half-float targets the scene still works; only the bloom gets weaker.
-    const deep = !!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
-    const format = deep ? gl.RGBA16F : gl.RGBA8
-    const samples = Math.min(4, ...gl.getInternalformatParameter(gl.RENDERBUFFER, format, gl.SAMPLES).slice(0, 1))
-    const cells = program(CELL_VERTEX, CELL_FRAGMENT), facing = program(CELL_VERTEX, FACING_FRAGMENT)
-    const mesh = [], index = []
-    for (let r = 0; r <= RINGS; r++) for (let s = 0; s <= SEGMENTS; s++) mesh.push(r / RINGS * Math.PI, s / SEGMENTS * 2 * Math.PI)
-    const row = SEGMENTS + 1
-    for (let r = 0; r < RINGS; r++) for (let s = 0; s < SEGMENTS; s++) {
-      const a = r * row + s
-      index.push(a, a + row, a + 1, a + 1, a + row, a + row + 1)
-    }
-    const vao = gl.createVertexArray()
+    field = null
+    // The drops add up to more than 1, so this needs a target that holds large numbers.
+    if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) return
+    const splat = program(SPLAT_VERTEX, SPLAT_FRAGMENT), print = program(QUAD, PRINT)
+    const vao = gl.createVertexArray(), buffer = gl.createBuffer()
     gl.bindVertexArray(vao)
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh), gl.STATIC_DRAW)
-    gl.enableVertexAttribArray(0)
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer())
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(index), gl.STATIC_DRAW)
-    const buffer = gl.createBuffer()
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
-    for (let i = 1; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1) }
-    kit = {
-      format, samples, cells, facing, vao, buffer, room: 0, indices: index.length, empty: gl.createVertexArray(),
-      backdrop: program(QUAD, BACKDROP), blur: program(QUAD, BLUR), finish: program(QUAD, FINISH),
+    for (let i = 0; i < 2; i++) {
+      gl.enableVertexAttribArray(i)
+      gl.vertexAttribPointer(i, 4, gl.FLOAT, false, CELL, i * 16)
+      gl.vertexAttribDivisor(i, 1)
     }
-  }
-
-  const texture = (w, h) => {
-    const t = gl.createTexture()
-    gl.bindTexture(gl.TEXTURE_2D, t)
-    gl.texStorage2D(gl.TEXTURE_2D, 1, kit.format, w, h)
-    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR)
-    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE)
-    const frame = gl.createFramebuffer()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, frame)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0)
-    return { t, frame, w, h, free() { gl.deleteTexture(t); gl.deleteFramebuffer(frame) } }
+    kit = { splat, print, vao, buffer, room: 0, empty: gl.createVertexArray() }
   }
 
   const resize = (w, h) => {
-    if (targets?.w === w && targets.h === h) return
-    targets?.free()
-    const frame = gl.createFramebuffer()
+    if (field?.w === w && field.h === h) return
+    if (field) { gl.deleteTexture(field.t); gl.deleteFramebuffer(field.frame) }
+    const t = gl.createTexture(), frame = gl.createFramebuffer()
+    gl.bindTexture(gl.TEXTURE_2D, t)
+    gl.texStorage2D(gl.TEXTURE_2D, Math.floor(Math.log2(Math.max(w, h))) + 1, gl.RGBA16F, w, h)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE)
     gl.bindFramebuffer(gl.FRAMEBUFFER, frame)
-    const keep = [[kit.format, gl.COLOR_ATTACHMENT0], [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]].map(([format, spot]) => {
-      const b = gl.createRenderbuffer()
-      gl.bindRenderbuffer(gl.RENDERBUFFER, b)
-      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, kit.samples, format, w, h)
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, spot, gl.RENDERBUFFER, b)
-      return b
-    })
-    const at = n => [Math.max(1, Math.ceil(w / n)), Math.max(1, Math.ceil(h / n))]
-    const coat = [texture(...at(4)), texture(...at(4))]
-    const depth = gl.createRenderbuffer()
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depth)
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, coat[0].w, coat[0].h)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, coat[0].frame)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth)
-    keep.push(depth)
-    const views = [texture(w, h), texture(...at(4)), texture(...at(4)), texture(...at(8)), texture(...at(8))]
-    targets = {
-      w, h, frame, views, coat,
-      free() { gl.deleteFramebuffer(frame); keep.forEach(b => gl.deleteRenderbuffer(b)); [...views, ...coat].forEach(v => v.free()) },
-    }
-  }
-
-  const pass = (tool, to, from, set) => {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, to?.frame ?? null)
-    gl.viewport(0, 0, to?.w ?? canvas.width, to?.h ?? canvas.height)
-    gl.useProgram(tool.p)
-    from.forEach((v, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, v.t) })
-    set(tool.at)
-    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0)
+    field = { t, frame, w, h }
   }
 
   setup()
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); kit = null })
   canvas.addEventListener('webglcontextrestored', setup)
 
-  return (cells, count, [cx, cy, scale, time, blurred], width, height) => {
+  return (cells, count, [cx, cy, scale, time], width, height) => {
     if (!kit || !width || !height) return
     const zoom = Math.min(devicePixelRatio || 1, 3, Math.sqrt(MOST_PIXELS / (width * height)))
     const w = Math.max(1, Math.round(width * zoom)), h = Math.max(1, Math.round(height * zoom))
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-    resize(w, h)
-    const { cells: tool, facing, backdrop, blur, finish } = kit
-    const [coat, coatB] = targets.coat
-    const [sharp, near, nearB, wide, wideB] = targets.views
+    // The field is smooth, so half the pixels are plenty.
+    resize(Math.max(1, Math.ceil(w / 2)), Math.max(1, Math.ceil(h / 2)))
+    const { splat, print } = kit
 
-    const load = () => {
-      gl.bindBuffer(gl.ARRAY_BUFFER, kit.buffer)
-      if (cells.byteLength > kit.room) gl.bufferData(gl.ARRAY_BUFFER, kit.room = cells.byteLength, gl.DYNAMIC_DRAW)
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, cells)
-      for (const t of [facing, tool]) {
-        gl.useProgram(t.p)
-        gl.uniform2f(t.at.size, width, height)
-        gl.uniform3f(t.at.stage, cx, cy, scale)
-      }
-    }
-    const draw = (first, n) => {
-      for (let i = 0; i < 3; i++) gl.vertexAttribPointer(i + 1, 4, gl.FLOAT, false, CELL, first * CELL + i * 16)
-      if (n > 0) gl.drawElementsInstanced(gl.TRIANGLES, kit.indices, gl.UNSIGNED_SHORT, 0, n)
-    }
-
-    gl.disable(gl.BLEND)
-    gl.disable(gl.DEPTH_TEST)
-    const soften = (to, from, x, y, cut) => pass(blur, to, [from], at => { gl.uniform2f(at.way, x, y); gl.uniform1f(at.cut, cut) })
-    // The cells far behind are drawn small and blurred, like a lens would.
-    gl.bindVertexArray(kit.vao)
-    load()
-    gl.bindFramebuffer(gl.FRAMEBUFFER, coat.frame)
-    gl.viewport(0, 0, coat.w, coat.h)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, field.frame)
+    gl.viewport(0, 0, field.w, field.h)
     gl.clearColor(0, 0, 0, 0)
     gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.enable(gl.CULL_FACE)
-    gl.enable(gl.BLEND)
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-    gl.useProgram(tool.p)
-    draw(0, blurred)
-    gl.disable(gl.BLEND)
-    gl.disable(gl.CULL_FACE)
-    gl.bindVertexArray(kit.empty)
-    for (const reach of [.012, .02]) {
-      const far = reach * scale * coat.w / width
-      soften(coatB, coat, far / coat.w, 0, 0)
-      soften(coat, coatB, 0, far / coat.h, 0)
-    }
-    pass(backdrop, targets, [], at => {
-      gl.uniform2f(at.size, width, height)
-      gl.uniform3f(at.stage, cx, cy, scale)
-      gl.uniform1f(at.time, time)
-    })
-
-    gl.enable(gl.BLEND)
-    gl.colorMask(true, true, true, false)
-    soften(targets, coat, 0, 0, 0)
-    gl.colorMask(true, true, true, true)
-    gl.disable(gl.BLEND)
-
     gl.bindVertexArray(kit.vao)
-    gl.useProgram(tool.p)
-    gl.enable(gl.CULL_FACE)
-    gl.enable(gl.DEPTH_TEST)
-    gl.depthMask(true)
-    gl.clear(gl.DEPTH_BUFFER_BIT)
-    draw(blurred, count - blurred)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, coat.frame)
-    gl.viewport(0, 0, coat.w, coat.h)
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
-    gl.useProgram(facing.p)
-    draw(blurred, count - blurred)
-    gl.disable(gl.CULL_FACE)
-    gl.disable(gl.DEPTH_TEST)
+    gl.bindBuffer(gl.ARRAY_BUFFER, kit.buffer)
+    if (cells.byteLength > kit.room) gl.bufferData(gl.ARRAY_BUFFER, kit.room = cells.byteLength, gl.DYNAMIC_DRAW)
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, cells)
+    gl.useProgram(splat.p)
+    gl.uniform2f(splat.at.size, width, height)
+    gl.uniform3f(splat.at.stage, cx, cy, scale)
+    gl.uniform1f(splat.at.texel, width / field.w)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE)
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count)
+    gl.disable(gl.BLEND)
 
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targets.frame)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, sharp.frame)
-    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST)
-    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT])
-
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, w, h)
     gl.bindVertexArray(kit.empty)
-    soften(nearB, sharp, 1 / near.w, 0, .55)
-    soften(near, nearB, 0, 1 / near.h, 0)
-    let last = near
-    for (const step of [1, 2, 4, 6]) {
-      soften(wideB, last, step / wide.w, 0, 0)
-      soften(wide, wideB, 0, step / wide.h, 0)
-      last = wide
-    }
-    // As wide as a cell and its neighbours, whatever the window's size.
-    for (const reach of [.022, .04, .03]) {
-      const far = reach * scale * coat.w / width
-      soften(coatB, coat, far / coat.w, 0, 0)
-      soften(coat, coatB, 0, far / coat.h, 0)
-    }
-    pass(finish, null, [sharp, near, wide, coat], at => {
-      gl.uniform1i(at.sharp, 0); gl.uniform1i(at.near, 1); gl.uniform1i(at.wide, 2); gl.uniform1i(at.coat, 3)
-    })
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, field.t)
+    gl.generateMipmap(gl.TEXTURE_2D)
+    gl.useProgram(print.p)
+    gl.uniform1i(print.at.field, 0)
+    gl.uniform2f(print.at.size, width, height)
+    gl.uniform2f(print.at.texel, 1 / field.w, 1 / field.h)
+    gl.uniform3f(print.at.stage, cx, cy, scale)
+    gl.uniform1f(print.at.time, time)
+    gl.uniform1f(print.at.zoom, zoom)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 }

@@ -7,7 +7,7 @@ priv fn play(mut m: Motion, mut now: f64, frames: u64) {
     for _ in 0..frames { now += FRAME; m.tick(now) }
 }
 
-/// The farthest any cell of `b` is from the same cell of `a`, in place or in size.
+/// The farthest any drop of `b` is from the same drop of `a`, in place or in size.
 priv fn farthest(a: Vec<Cell>, b: Vec<Cell>) -> f32 {
     let most: f32 = 0.0
     for i in 0..std.num.min<u64>(a.len(), b.len()) {
@@ -19,7 +19,7 @@ priv fn farthest(a: Vec<Cell>, b: Vec<Cell>) -> f32 {
 }
 
 test "the scene moves from its first second" {
-    let m = Motion.open(droplet())
+    let m = Motion.open(pool())
     let at = stage_of(1440.0, 900.0)
     let now: f64 = 1000000.0
     m.tick(now)
@@ -30,36 +30,49 @@ test "the scene moves from its first second" {
     assert farthest(first, later) > 0.01
 }
 
-test "choosing another shape halfway never makes a cell jump" {
-    let m = Motion.open(droplet())
+test "choosing another shape halfway never makes a drop jump" {
+    let m = Motion.open(pool())
     let at = stage_of(1440.0, 900.0)
     let now: f64 = 5.0
     play(mut m, mut now, 70)
     let (before, _) = m.cells(at)
-    m.become(droplet())
+    m.become(pool())
     let (after, _) = m.cells(at)
     assert before.len() == after.len()
-    assert farthest(before, after) < 0.01
+    assert farthest(before, after) < 0.02
 }
 
-test "cells far behind are invisible where they enter and leave" {
-    let m = Motion.open(droplet())
+test "loose drops never pop in or out" {
+    let m = Motion.open(pool())
     let at = stage_of(1440.0, 900.0)
-    m.pace = 1.0
-    for k in 0..400u64 {
-        m.clock = k.to_f32() * 0.5
-        let (cells, blurred) = m.cells(at)
-        for i in 0..blurred {
-            let c = cells[i]
-            let shown = std.f32.abs(c.x) * EYE / (EYE - c.z) * at.scale
-            assert shown < at.w / 2.0 || c.light < 0.25
-            assert c.light >= 0.0 && c.light <= 1.0
-        }
+    let last: Vec<Cell> = []
+    for k in 0..2000u64 {
+        m.clock = k.to_f32() * 0.05
+        let now: Vec<Cell> = []
+        circle(mut now, m.clock, at)
+        if k > 0 { assert farthest(last, now) < 0.05 }
+        last = move now
     }
 }
 
+test "the pointer moves the liquid and lets go again" {
+    let m = Motion.open(pool())
+    let at = stage_of(1440.0, 900.0)
+    let now: f64 = 5.0
+    play(mut m, mut now, 200)
+    let (calm, _) = m.cells(at)
+    m.touch(at.cx, at.cy, true, at)
+    play(mut m, mut now, 1)
+    m.push = 1.0
+    let (pushed, _) = m.cells(at)
+    assert farthest(calm, pushed) > 0.05
+    m.touch(0.0, 0.0, false, at)
+    play(mut m, mut now, 240)
+    assert m.push < 0.001
+}
+
 test "pausing comes to rest and a long absence changes nothing" {
-    let m = Motion.open(droplet())
+    let m = Motion.open(pool())
     let now: f64 = 5.0
     play(mut m, mut now, 200)
     assert m.flow == 1.0

@@ -1,0 +1,12 @@
+namespace transfuse.studio
+
+test "the native liquid is there and stays affordable" {
+    let m = transfuse.Motion.open(transfuse.pool())
+    let at = transfuse.stage_of(1440.0, 900.0)
+    for k in 0..5u64 {
+        m.flow = k.to_f32() / 4.0
+        // Blood's Linux renderer has room for 131,072 (scripts/linux-cc).
+        let tris = paint_scene(m, at).len()
+        assert tris > 2000 && tris < 120000
+    }
+}

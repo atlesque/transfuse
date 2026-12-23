@@ -13,6 +13,7 @@ const FACES = {
   [FACE.mono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
   [FACE.light]: '300 {s}px system-ui,sans-serif',
   [FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
+  16: '400 {s}px Impact,HelveticaNeue-CondensedBlack,Haettenschweiler,"Roboto Condensed","Arial Narrow",sans-serif', // transfuse: the large letters
 }
 
 export const load = async path => {

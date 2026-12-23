@@ -31,8 +31,11 @@ function borrow(room, fill) {
 
 const text = read => decoder.decode(borrow(1024, (at, room) => read(ui.handle, at, room)))
 
+// A file given before the converter is ready waits here.
+let early
 async function load(file) {
-  if (!file || !ui) return
+  if (!file) return
+  if (!ui) { early = file; return }
   try {
     const data = new Uint8Array(await file.arrayBuffer())
     ui.guard(() => lend(encoder.encode(file.name), (n, nl) => lend(data, (d, dl) => ui.exports.file_load(ui.handle, n, nl, d, dl))))
@@ -54,7 +57,7 @@ function save() {
 }
 
 // The scene has its own frames: the labels on top only redraw when they change.
-const MOST_CELLS = 512
+const MOST_CELLS = 2400
 let beat = 0
 function moveScene() {
   beat = 0
@@ -72,6 +75,16 @@ function moveScene() {
     if (frame[5]) nextScene()
   } catch (err) { fail(err) }
 }
+// The liquid parts around the pointer.
+const touch = (e, on) => {
+  if (!ui || ui.dead) return
+  const { clientWidth: w, clientHeight: h } = $('surface')
+  ui.exports.scene_touch(ui.handle, e.clientX, e.clientY, w, h, on)
+}
+addEventListener('pointermove', e => touch(e, 1))
+document.documentElement.addEventListener('pointerleave', e => touch(e, 0))
+addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') touch(e, 0) })
+addEventListener('pointercancel', e => touch(e, 0))
 const nextScene = () => { beat ||= requestAnimationFrame(moveScene) }
 
 picker.addEventListener('change', () => { load(picker.files[0]); picker.value = '' })
@@ -93,7 +106,11 @@ addEventListener('paste', e => { if (e.clipboardData?.files.length) load(e.clipb
 start({
   wasm: 'transfuse.wasm',
   captureScroll: true,
-  onOpen(opened, step) { ui = opened; send = step },
+  onOpen(opened, step) {
+    ui = opened
+    send = step
+    if (early) setTimeout(() => { load(early); early = undefined })
+  },
   onFrame() {
     nextScene()
     // Runs inside the click that caused it, so the browser allows the file dialog.

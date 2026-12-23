@@ -1,0 +1,139 @@
+/// The liquid without a GPU program, for windows that can only fill triangles. It draws what
+/// web/host/scene.js draws, as pixel art: large pixels in five inks, mixed by dithering.
+namespace transfuse.studio
+
+/// The side of one drawn pixel, in points. It grows with the picture, so a large window costs no more.
+priv fn grain_of(at: transfuse.Stage) -> f32 { std.num.max<f32>(3.0, std.f32.ceil(at.scale / 84.0)) }
+
+// Keep these in step with the constants of the same names in scene.js.
+const BODY_REACH: f32 = 0.2
+const BODY_DEEP: f32 = 0.0125
+const BODY_FULL: f32 = 0.09
+
+const INKS: [u32; 6] = [0x0c0a0bu32, 0x3a0811u32, 0xb01228u32, 0xf0243eu32, 0xff8d92u32, 0xf4eee3u32]
+const BAYER: [u8; 16] = [0u8, 8u8, 2u8, 10u8, 12u8, 4u8, 14u8, 6u8, 3u8, 11u8, 1u8, 9u8, 15u8, 7u8, 13u8, 5u8]
+
+pub struct Print { grain: f32, cols: u64, rows: u64, ink: Vec<u8> }
+
+/// Works out the ink of every pixel. Ink 0 is the bare page.
+pub fn print(m: transfuse.Motion, at: transfuse.Stage) -> Print {
+    let side = grain_of(at)
+    let cols = (at.w / side).to_u64() + 1
+    let rows = (at.h / side).to_u64() + 1
+    let n = cols * rows
+    // Per pixel: how deep the liquid is, how full the pixel is, and its tone.
+    let deep: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let full: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let tone: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let (cells, _) = m.cells(at)
+    for c in cells {
+        let scale = at.scale * transfuse.EYE / (transfuse.EYE - c.z) / side
+        let reach = (c.r * 1.85 + (BODY_REACH - c.r * 1.85) * c.wet) * scale
+        // A drop smaller than a pixel would come and go, so it stays one pixel wide.
+        let wide = std.num.max<f32>(reach, 1.1)
+        let amount_h = c.r * 2.2 + (BODY_DEEP - c.r * 2.2) * c.wet
+        let amount_o = (1.0 + (BODY_FULL - 1.0) * c.wet) * std.num.min<f32>(reach / 0.6, 1.0)
+        let (px, py) = ((at.cx + c.x * scale * side) / side, (at.cy - c.y * scale * side) / side)
+        if px + wide < 0.0 || py + wide < 0.0 { continue }
+        let x0 = std.num.max<f32>(px - wide, 0.0).to_u64()
+        let y0 = std.num.max<f32>(py - wide, 0.0).to_u64()
+        let x1 = std.num.min<u64>((px + wide).to_u64() + 1, cols)
+        let y1 = std.num.min<u64>((py + wide).to_u64() + 1, rows)
+        let shrink = 1.0 / (wide * wide)
+        for y in y0..y1 {
+            let dy = y.to_f32() + 0.5 - py
+            for x in x0..x1 {
+                let dx = x.to_f32() + 0.5 - px
+                let k = 1.0 - (dx * dx + dy * dy) * shrink
+                if k <= 0.0 { continue }
+                let i = y * cols + x
+                let o = k * k * amount_o
+                deep[i] += k * k * amount_h
+                full[i] += o
+                tone[i] += o * c.tone
+            }
+        }
+    }
+    // The surface: thickness that ends steeply at the outline.
+    for i in 0..n {
+        let o = full[i]
+        deep[i] = if o > 0.5 { deep[i] * std.f32.sqrt(1.0 - 0.5 / o) } else { 0.0 }
+    }
+    let ink: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let slope = at.scale / side * 0.5 * 0.5
+    for y in 1..rows - 1 {
+        for x in 1..cols - 1 {
+            let i = y * cols + x
+            let grain = (BAYER[(y & 3) * 4 + (x & 3)].to_f32() + 0.5) / 16.0
+            if full[i] <= 0.5 {
+                if star(x, y) > 0.9988 { ink[i] = if grain > 0.5 { 5u8 } else { 1u8 } }
+                continue
+            }
+            let nx = -(deep[i + 1] - deep[i - 1]) * slope
+            let ny = (deep[i + cols] - deep[i - cols]) * slope
+            let len = 1.0 / std.f32.sqrt(nx * nx + ny * ny + 1.0)
+            let (red, white) = light(nx * len, ny * len, len, tone[i] / full[i])
+            ink[i] = if white > grain { 5u8 }
+                else if white > grain * 0.6 { 4u8 }
+                else if red > 0.55 + grain * 0.5 { 3u8 }
+                else if red > 0.06 + grain * 0.6 { 2u8 }
+                else { 1u8 }
+        }
+    }
+    Print { grain: side, cols, rows, ink: move ink }
+}
+
+/// How red and how white the surface facing (x, y, z) is. Keep in step with `light` in scene.js.
+priv fn light(x: f32, y: f32, z: f32, tone: f32) -> (f32, f32) {
+    let edge = 1.0 - z
+    let key = std.num.max<f32>(0.0, x * -0.42 + y * 0.74 + z * 0.52)
+    let (rx, ry, rz) = (2.0 * z * x, 2.0 * z * y, 2.0 * z * z - 1.0)
+    let window = lamp(rx, ry, rz, -0.42, 0.78, 0.46, 0.44, 0.13, 0.7) * 1.5
+    let strip = lamp(rx, ry, rz, 0.62, -0.62, 0.2, 0.34, 0.10, 0.6) * 0.75
+    let crown = edge * std.num.max<f32>(y, 0.0) * 1.15
+    let red = 0.08 + key * key * 0.34 + edge * edge * 1.1 + std.num.max<f32>(-y, 0.0) * edge * edge * 1.3 + std.num.min<f32>(tone, 0.2) * 2.6
+    let bone = transfuse.smooth((tone - 0.2) / 0.7) * (0.56 + key * 0.72)
+    (red, std.num.max<f32>(window + strip + crown * crown * 1.6, bone))
+}
+
+/// A soft lamp: how much of it the direction (x, y, z) sees. `wx`, `wy` and `wz` stretch it.
+priv fn lamp(x: f32, y: f32, z: f32, cx: f32, cy: f32, cz: f32, wx: f32, wy: f32, wz: f32) -> f32 {
+    let (a, b, c) = ((x - cx) / wx, (y - cy) / wy, (z - cz) / wz)
+    let far = a * a + b * b + c * c
+    if far > 6.0 { 0.0 } else { std.f32.exp(-far) }
+}
+
+/// A steady pseudo-random number in 0..1 for every pixel.
+@overflow(wrap)
+priv fn star(x: u64, y: u64) -> f32 {
+    let h = (x * 374761393 + y * 668265263) & 4294967295
+    let k = ((h ^ (h >> 13)) * 1274126177) & 4294967295
+    ((k ^ (k >> 16)) & 65535).to_f32() / 65536.0
+}
+
+/// Shared edges are marked sharp, or a renderer that softens edges would leave seams.
+const JOINED: u32 = 56u32
+
+pub fn paint_scene(m: transfuse.Motion, at: transfuse.Stage) -> Vec<ui.engine.TriInst> {
+    let p = print(m, at)
+    let out: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(40000)
+    block(mut out, 0.0, 0.0, at.w, at.h, INKS[0])
+    for y in 0..p.rows {
+        let x: u64 = 0
+        while x < p.cols {
+            let ink = p.ink[y * p.cols + x]
+            let from = x
+            while x < p.cols && p.ink[y * p.cols + x] == ink { x += 1 }
+            if ink > 0u8 {
+                block(mut out, from.to_f32() * p.grain, y.to_f32() * p.grain, x.to_f32() * p.grain, (y + 1).to_f32() * p.grain, INKS[ink.to_u64()])
+            }
+        }
+    }
+    out
+}
+
+priv fn block(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, ink: u32) {
+    let c = ui.Color.from_rgb(ink, 1.0)
+    out.push(ui.engine.tri_inst(x0, y0, x1, y0, x1, y1, c, c, c, 1.0, ui.engine.NO_CLIP, JOINED))
+    out.push(ui.engine.tri_inst(x0, y0, x1, y1, x0, y1, c, c, c, 1.0, ui.engine.NO_CLIP, JOINED))
+}

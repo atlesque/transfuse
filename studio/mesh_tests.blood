@@ -1,8 +1,0 @@
-namespace transfuse.studio
-
-test "the native mesh stays affordable" {
-    let m = transfuse.Motion.open(transfuse.droplet())
-    m.flow = 1.0
-    let tris = paint_scene(m, transfuse.stage_of(1440.0, 900.0))
-    assert tris.len() > 10000 && tris.len() < 90000
-}

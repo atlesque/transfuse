@@ -1,11 +1,11 @@
-/// The 3D scene. Blood moves every red blood cell here, on every platform. The browser's GPU then
-/// lights them per pixel (`web/host/scene.js`); native windows get a lit mesh (`studio/mesh.blood`).
+/// The scene: one body of blood, a few thousand drops strong. Blood moves every drop here, on every
+/// platform. `web/host/scene.js` draws them as liquid on the GPU, `studio/liquid.blood` without one.
 namespace transfuse
 
-/// Cells of the slow stream behind the portrait.
-const DRIFTERS: u64 = 34u64
+/// Loose drops circling the scene.
+const LOOSE: u64 = 15u64
 /// Seconds one change of shape takes.
-const FLOW_TIME: f32 = 2.8
+const FLOW_TIME: f32 = 2.6
 /// The camera's distance, in scene units.
 pub const EYE: f32 = 4.2
 
@@ -14,49 +14,29 @@ pub const EYE: f32 = 4.2
 pub struct Stage { cx: f32, cy: f32, scale: f32, w: f32, h: f32 }
 
 pub fn stage_of(w: f32, h: f32) -> Stage {
-    if is_wide(w) {
-        Stage { cx: w / 2.0, cy: h / 2.0 + 10.0, scale: std.num.min<f32>((w - 640.0) / 3.1, h / 3.0), w, h }
-    } else {
-        Stage { cx: w / 2.0, cy: 190.0, scale: std.num.min<f32>(w / 3.3, 118.0), w, h }
-    }
+    // Between the name at the top and the controls at the bottom.
+    let (top, bottom) = if is_wide(w) { (52.0f32, 172.0f32) } else { (60.0f32, 318.0f32) }
+    let room = std.num.max<f32>(h - top - bottom, 150.0)
+    Stage { cx: w / 2.0, cy: top + room / 2.0, scale: std.num.min<f32>(w / 3.3, room / 2.0), w, h }
 }
 
 pub fn is_wide(w: f32) -> bool { w >= 940.0 }
 
-/// One cell as the renderers see it, in camera space. The browser reads these 48 bytes as they are.
+/// One drop as the renderers see it, in camera space. The browser reads these 32 bytes as they are.
 @repr(C, nopad) @derive(Copy, abi.C)
 pub struct Cell {
     x: f32, y: f32, z: f32, r: f32
-    /// The disc's axis. A cell is round, so this is its whole orientation.
-    nx: f32, ny: f32, nz: f32
-    /// 0 is in focus; towards 1 the outline melts away.
-    soft: f32
-    /// Linear colour.
-    red: f32, green: f32, blue: f32
-    /// How much light reaches it when in focus, or how solid it is when not.
+    /// Plain blood at 0, red ink at 0.2, bone at 1.
+    tone: f32
     light: f32
+    /// 0 is a bead of its own size; at 1 it is a share of the body.
+    wet: f32
+    spare: f32
 }
 
-/// Linear colour, as light adds up.
+/// A drop between two shapes, before the camera turns.
 @derive(Copy)
-pub struct Light { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0 }
-
-priv fn linear(ink: u32) -> Light {
-    Light { r: unbend(ink >> 16), g: unbend(ink >> 8), b: unbend(ink) }
-}
-
-/// The lowest byte of `v`, from sRGB to linear.
-priv fn unbend(v: u32) -> f32 {
-    let c = (v & 255u32).to_f32() / 255.0
-    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
-}
-
-/// A cell between two shapes, before the camera turns.
-@derive(Copy)
-pub struct Pose {
-    x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, r: f32 = 0.0, yaw: f32 = 0.0, tilt: f32 = 0.0
-    ink: Light = Light {}
-}
+pub struct Pose { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, r: f32 = 0.0, tone: f32 = 0.0, wet: f32 = 0.0 }
 
 /// The scene's own time and the shape it is becoming.
 pub struct Motion {
@@ -70,6 +50,11 @@ pub struct Motion {
     pace: f32 = 0.0
     last: Option<f64> = .None
     still: bool = false
+    /// Where the pointer pushes, in camera space, and how hard: 0 to 1.
+    hand_x: f32 = 0.0
+    hand_y: f32 = 0.0
+    push: f32 = 0.0
+    touched: bool = false
 }
 
 pub fn smooth(t: f32) -> f32 {
@@ -91,21 +76,24 @@ priv fn noise(i: u64, salt: u64) -> f32 {
     v - std.f32.floor(v)
 }
 
-/// Opens with the cells scattered, on their way to `shape`.
+/// Opens with the drops scattered, on their way to `shape`.
 pub fn Motion.open(move shape: Vec<Dot>) -> Motion {
     let before: Vec<Pose> = Vec.with_capacity<Pose>(shape.len())
     for i in 0..shape.len() {
         let a = noise(i, 11) * 6.2831853
-        let far = 1.5 + noise(i, 12) * 1.6
-        before.push(Pose {
-            x: std.f32.cos(a) * far * 1.3 - 0.8, y: std.f32.sin(a) * far * 0.8, z: (noise(i, 13) - 0.7) * 2.4
-            yaw: noise(i, 14) * 5.0 - 2.5, tilt: noise(i, 15) * 3.0 - 1.5, ink: linear(shape[i].ink)
-        })
+        let far = 0.6 + noise(i, 12) * 1.9
+        before.push(Pose { x: std.f32.cos(a) * far * 1.3, y: std.f32.sin(a) * far * 0.8, z: (noise(i, 13) - 0.7) * 2.0, r: 0.012 })
     }
     Motion { before: move before, after: move shape, flow: 0.0 }
 }
 
-/// Sets off for `shape` from wherever the cells are now, so a change halfway never jumps.
+/// The pointer is at (`x`, `y`) in the window, or gone.
+pub fn Motion.touch(mut m: Motion, x: f32, y: f32, on: bool, at: Stage) {
+    m.touched = on
+    if on { m.hand_x = (x - at.cx) / at.scale; m.hand_y = (at.cy - y) / at.scale }
+}
+
+/// Sets off for `shape` from wherever the drops are now, so a change halfway never jumps.
 pub fn Motion.become(mut m: Motion, move shape: Vec<Dot>) {
     let now: Vec<Pose> = Vec.with_capacity<Pose>(m.after.len())
     for i in 0..m.after.len() { now.push(m.pose(i)) }
@@ -129,93 +117,98 @@ pub fn Motion.tick(mut m: Motion, now: f64) {
     m.pace = if m.still { std.num.max<f32>(m.pace - step, 0.0) } else { std.num.min<f32>(m.pace + step, 1.0) }
     m.clock += dt * m.pace
     if m.flow < 1.0 { m.flow = std.num.min<f32>(m.flow + dt / FLOW_TIME, 1.0) }
+    let want: f32 = if m.touched && !m.still { 1.0 } else { 0.0 }
+    m.push += (want - m.push) * std.num.min<f32>(dt * 5.0, 1.0)
     if !m.running() { m.last = .None }
 }
 
-/// Cell `i` now, before the camera turns.
+/// Where a share of the body is now. Slow waves run along it, so it stretches, necks and swells.
+priv fn body(b: Dot, t: f32) -> (f32, f32, f32) {
+    let u = b.x * 1.5
+    let girth = 0.38 * (1.0 + 0.42 * std.f32.sin(u * 2.3 - t * 0.55) + 0.20 * std.f32.sin(u * 4.6 + t * 0.8))
+    let spine_y = 0.27 * std.f32.sin(u * 1.7 + t * 0.45) + 0.11 * std.f32.sin(u * 3.9 - t * 0.7)
+    let spine_z = 0.28 * std.f32.sin(u * 1.9 - t * 0.35)
+    let swirl = u * 0.8 + t * 0.3
+    let (s, c) = (std.f32.sin(swirl), std.f32.cos(swirl))
+    (u + 0.12 * std.f32.sin(t * 0.4), spine_y + (b.y * c - b.z * s) * girth, spine_z + (b.y * s + b.z * c) * girth)
+}
+
+/// Drop `i` now, before the camera turns.
 priv fn Motion.pose(m: Motion, i: u64) -> Pose {
     let b = m.after[i]
-    let ink = linear(b.ink)
-    let beat = 1.0 + std.f32.sin(m.clock * 1.5 + b.x * 2.0 + b.y) * 0.02
-    let a = if i < m.before.len() { m.before[i] } else { Pose { ink, ..Pose {} } }
-    // Cells leave one after another, so the move reads as a stream.
-    let p = glide((m.flow - noise(i, 1) * 0.45) / 0.55)
-    let pull = smooth(5.0 * p * (1.0 - p))
-    let round = noise(i, 16) * 6.2831853 + p * 5.0
-    let ring = 0.1 + noise(i, 2) * 0.26
-    let tube_x = mix(-1.7, 1.7, p)
-    let tube_y = std.f32.sin(p * 6.2831853) * 0.3 + std.f32.cos(round) * ring
-    let tube_z = 0.35 + std.f32.sin(round) * ring
-    let wob = std.f32.sin(m.clock * 0.8 + noise(i, 3) * 6.2831853) * 0.13
-    // One easy tumble on the way over.
-    let roll = pull * (noise(i, 4) * 2.0 - 1.0)
-    // A cell with nothing to stand for in the new shape shrinks away on the way there.
-    let r = mix(mix(a.r, b.r * beat, p), 0.078, pull * (if b.r < 0.004 { 1.0 - p } else { 1.0 }))
+    let (bx, by, bz) = if b.wet > 0.0 { body(b, m.clock) } else {
+        // Printed drops tremble a little, in slow waves across the picture.
+        let ripple = std.f32.sin(m.clock * 1.1 + b.x * 3.0 + b.y * 2.0)
+        (b.x, b.y, b.z + ripple * 0.03)
+    }
+    let br = b.r * (1.0 + std.f32.sin(m.clock * 1.6 + b.x * 2.6 - b.y * 1.7) * 0.06)
+    if m.flow >= 1.0 { return Pose { x: bx, y: by, z: bz, r: br, tone: b.tone, wet: b.wet } }
+    let a = if i < m.before.len() { m.before[i] } else { Pose {} }
+    // Drops leave one after another, so the move reads as a stream.
+    let p = glide((m.flow - noise(i, 1) * 0.5) / 0.5)
+    let pull = smooth(4.0 * p * (1.0 - p))
+    let round = noise(i, 16) * 6.2831853 + p * 4.0
+    let ring = std.f32.sqrt(noise(i, 2)) * (0.16 + 0.14 * std.f32.sin(p * 9.0 + m.clock))
+    let tube_x = mix(-1.75, 1.75, p)
+    let tube_y = std.f32.sin(p * 6.2831853 + m.clock * 0.6) * 0.42 + std.f32.cos(round) * ring
+    let tube_z = 0.2 + std.f32.sin(round) * ring
     Pose {
-        x: mix(mix(a.x, b.x, p), tube_x, pull)
-        y: mix(mix(a.y, b.y, p), tube_y, pull)
-        z: mix(mix(a.z, b.z, p), tube_z, pull)
-        r
-        yaw: mix(a.yaw, b.yaw + wob, p) + roll * 2.2
-        tilt: mix(a.tilt, b.tilt + 0.05 + wob * 0.6, p) + roll * 1.4
-        ink: Light {
-            r: mix(a.ink.r, ink.r, p), g: mix(a.ink.g, ink.g, p), b: mix(a.ink.b, ink.b, p)
-        }
+        x: mix(mix(a.x, bx, p), tube_x, pull)
+        y: mix(mix(a.y, by, p), tube_y, pull)
+        z: mix(mix(a.z, bz, p), tube_z, pull)
+        // A drop with nothing to print in the new shape shrinks away on the way there.
+        r: mix(mix(a.r, br, p), 0.03, pull * (if b.r < 0.002 { 1.0 - p } else { 1.0 }))
+        tone: mix(a.tone, b.tone, p) * (1.0 - pull)
+        wet: std.num.max<f32>(mix(a.wet, b.wet, p), pull * (if b.r < 0.002 { 1.0 - p } else { 1.0 }))
     }
 }
 
-/// Every cell in camera space: first the ones out of focus from back to front, then the portrait.
-/// Returns them with the number out of focus.
+/// Every drop in camera space: first the loose ones, then the body or the print. Returns them with
+/// the number of loose ones.
 pub fn Motion.cells(m: Motion, at: Stage) -> (Vec<Cell>, u64) {
-    let out: Vec<Cell> = Vec.with_capacity<Cell>(m.after.len() + DRIFTERS)
-    drift(mut out, m.clock, at)
-    let blurred = out.len()
-    let turn = std.f32.sin(m.clock * 0.33) * 0.4
-    let nod = -0.12 + std.f32.sin(m.clock * 0.26) * 0.08
+    let out: Vec<Cell> = Vec.with_capacity<Cell>(m.after.len() + LOOSE)
+    circle(mut out, m.clock, at)
+    let loose = out.len()
+    let turn = std.f32.sin(m.clock * 0.33) * 0.32
+    let nod = -0.08 + std.f32.sin(m.clock * 0.26) * 0.08
     let (sy, cy) = (std.f32.sin(turn), std.f32.cos(turn))
     let (sx, cx) = (std.f32.sin(nod), std.f32.cos(nod))
     for i in 0..m.after.len() {
         let c = m.pose(i)
-        if c.r < 0.003 { continue }
-        let x1 = c.x * cy + c.z * sy
+        if c.r < 0.001 && c.wet < 0.01 { continue }
+        let x = c.x * cy + c.z * sy
         let z1 = c.z * cy - c.x * sy
-        let z = z1 * cx + c.y * sx
-        let (ax, ay, az) = axis(c.yaw, c.tilt)
-        let az1 = az * cy - ax * sy
-        out.push(Cell {
-            x: x1, y: c.y * cx - z1 * sx, z, r: c.r
-            nx: ax * cy + az * sy, ny: ay * cx - az1 * sx, nz: az1 * cx + ay * sx, soft: 0.0
-            red: c.ink.r, green: c.ink.g, blue: c.ink.b
-            // Cells deep inside the crowd get less light, and no two are quite alike.
-            light: mix(0.3, 1.0, smooth((z + 0.95) / 1.25)) * (0.86 + noise(i, 17) * 0.14)
-        })
+        out.push(Cell { x, y: c.y * cx - z1 * sx, z: z1 * cx + c.y * sx, r: c.r, tone: c.tone, light: 1.0, wet: c.wet, spare: 0.0 })
     }
-    (move out, blurred)
+    if m.push > 0.001 {
+        // The pointer parts the liquid like a finger.
+        for i in 0..out.len() {
+            let c = out[i]
+            let depth = EYE / (EYE - c.z)
+            let (dx, dy) = (c.x * depth - m.hand_x, c.y * depth - m.hand_y)
+            let near = dx * dx + dy * dy
+            let shove = m.push * std.f32.exp(-near * 9.0) * 0.26 / std.f32.sqrt(near + 0.012)
+            out[i].x = c.x + dx * shove
+            out[i].y = c.y + dy * shove
+        }
+    }
+    (move out, loose)
 }
 
-priv fn axis(yaw: f32, tilt: f32) -> (f32, f32, f32) {
-    let ct = std.f32.cos(tilt)
-    (std.f32.sin(yaw) * ct, -std.f32.sin(tilt), std.f32.cos(yaw) * ct)
-}
-
-/// One slow current far behind. Cells enter and leave beyond the window's edge, and fade as well.
-priv fn drift(mut out: Vec<Cell>, time: f32, at: Stage) {
-    for i in 0..DRIFTERS {
-        // Farthest first.
-        let deep = 1.0 - i.to_f32() / DRIFTERS.to_f32()
-        let z = -1.7 - deep * 3.4
-        let edge = at.w / 2.0 / at.scale * (EYE - z) / EYE + 0.4
-        let along = noise(i, 5) + time * (0.011 + noise(i, 6) * 0.006)
-        let u = along - std.f32.floor(along)
-        let way = (noise(i, 7) - 0.5) * 3.4
-        let (nx, ny, nz) = axis(time * (0.1 + noise(i, 8) * 0.12) + i.to_f32(), 0.5 + std.f32.sin(time * 0.17 + i.to_f32()) * 0.6)
+/// Loose drops on wide, slow orbits around the scene. They swell and shrink but never leave.
+priv fn circle(mut out: Vec<Cell>, time: f32, at: Stage) {
+    let wide = std.num.min<f32>(at.w / 2.0 / at.scale * 0.94, 2.5)
+    for i in 0..LOOSE {
+        let a = noise(i, 5) * 6.2831853 + time * (0.05 + noise(i, 6) * 0.06)
+        let far = 0.86 + noise(i, 7) * 0.14
+        let up = std.f32.sin(a + std.f32.sin(time * 0.13 + i.to_f32()) * 0.3)
         out.push(Cell {
-            x: (u * 2.0 - 1.0) * edge
-            y: way + std.f32.sin(u * 5.0 + way) * 0.45 + std.f32.sin(time * 0.2 + i.to_f32()) * 0.06
-            z, r: 0.13 + noise(i, 9) * 0.12, nx, ny, nz
-            soft: 0.55 + deep * 0.45
-            red: 0.40, green: 0.006, blue: 0.02
-            light: smooth(u * 8.0) * smooth((1.0 - u) * 8.0) * mix(0.6, 0.22, deep)
+            x: std.f32.cos(a) * wide * far
+            // Closer below than above, to stay clear of the controls.
+            y: up * (if up > 0.0 { 1.0 + noise(i, 8) * 0.12 } else { 0.94 })
+            z: std.f32.sin(a * 2.0 + i.to_f32()) * 0.5
+            r: (0.016 + noise(i, 9) * noise(i, 10) * 0.075) * (1.0 + std.f32.sin(time * 0.7 + i.to_f32()) * 0.08)
+            tone: 0.0, light: 1.0, wet: 0.0, spare: 0.0
         })
     }
 }

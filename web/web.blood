@@ -149,27 +149,35 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
     s.surface.copy_surfaces(mut out[0u64..len])
 }
 
-/// Moves the scene on to `now` (seconds) and copies its cells, those out of focus first. `frame`
-/// gets the stage (centre and scale, in points), the seconds of motion so far, the count out of
-/// focus, and 1 while the scene keeps moving. Returns the number of cells.
+/// Moves the scene on to `now` (seconds) and copies its cells, the loose ones first. `frame`
+/// gets the stage (centre and scale, in points), the seconds of motion so far, the count of
+/// loose ones, and 1 while the scene keeps moving. Returns the number of cells.
 @export("scene_cells")
 pub fn scene_cells(handle: u64, now: f64, w: f32, h: f32, mut frame: [f32], mut out: [transfuse.Cell]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
     s.model.motion.tick(now)
     let at = transfuse.stage_of(w, h)
-    let (cells, blurred) = s.model.motion.cells(at)
+    let (cells, loose) = s.model.motion.cells(at)
     if frame.len() >= 6 {
         frame[0] = at.cx
         frame[1] = at.cy
         frame[2] = at.scale
         frame[3] = s.model.motion.clock
-        frame[4] = blurred.to_f32()
+        frame[4] = loose.to_f32()
         frame[5] = if s.model.motion.running() { 1.0 } else { 0.0 }
     }
     let n = std.num.min<u64>(cells.len(), out.len())
     for i in 0..n { out[i] = cells[i] }
     n.to_u32()
+}
+
+/// The pointer is at (`x`, `y`), or gone when `on` is 0.
+@export("scene_touch")
+pub fn scene_touch(handle: u64, x: f32, y: f32, w: f32, h: f32, on: u32) {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.motion.touch(x, y, on != 0u32, transfuse.stage_of(w, h))
 }
 
 /// Hands over a file the page has read. The caller steps the surface next.

@@ -4,9 +4,9 @@ Convert files on your own device. Transfuse runs in the browser without uploadin
 
 **Try it: [transfuse.atlesque.dev](https://transfuse.atlesque.dev)**
 
-![The app halfway through loading a picture: red blood cells stream across to form it](docs/transfuse.jpg)
+![Transfuse waiting for a file: a glossy body of blood, made of thousands of printed dots, writhes in the dark](docs/transfuse.jpg)
 
-The scene in the middle is your file. Transfuse rebuilds a picture, waveform, table or page out of 420 red blood cells, and they flow into the new shape when you convert it.
+The scene in the middle is your file. It starts as one body of liquid, 2,304 drops that move together. Open a picture, sound, table or text and the drops flow apart and print it.
 
 ## What it converts
 
@@ -26,18 +26,18 @@ JPG and GIF lose some quality by design. The other pictures keep every pixel, an
 | Folder | What it does |
 |---|---|
 | `core` | Recognises and converts files. Has no access to files, network or clock. |
-| `studio` | The interface, and the 3D scene as triangles for native windows. |
+| `studio` | The interface, and the liquid as triangles for native windows. |
 | `web` | Exports the studio as WebAssembly. `web/host` holds the page around it. |
 | `desktop` | Opens the studio in a native window with the system's file dialogs. |
 | `cli` | The `transfuse` command. |
 
 The WebAssembly file has no imports, so it can't reach the network by itself. The page's content security policy also blocks requests to any other site.
 
-Blood does all the motion: it places and turns every cell on every platform. In the browser, about 300 lines of WebGL2 light those cells for each pixel and lay a wet sheen over the whole shape. Blood can only fill flat triangles in a native window, so there it also lights a mesh of about 70,000 of them, 60 times a second. Metal draws them on macOS and wgpu on Linux. The browser version looks the smoothest.
+Blood does all the motion: it places every drop on every platform. In the browser, WebGL2 then melts the drops into one surface, lights it, and prints it as a halftone of cells. The liquid also parts around your pointer there. Blood can only fill flat triangles in a native window, so there it does the melting and lighting itself, and prints the result as pixel art in five inks. Metal draws that on macOS and wgpu on Linux.
 
 The same code in a native Linux window, photographed by [the build](.github/workflows/build.yml):
 
-![Transfuse on Linux with a small CSV loaded, one cell per table field](docs/linux.png)
+![Transfuse on Linux with a small CSV loaded, one bar of blood per table field](docs/linux.png)
 
 ## Build it
 
@@ -72,8 +72,9 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 
 ## Design
 
-- **Idea:** a blood bag's label, a donor and a recipient. The file type is set as large as a blood group, and the barcode is a fingerprint of the file's bytes.
-- **Colours:** paper `#f4eee3`, ink `#1d0b0f`, blood `#b5122b`, plasma `#e9b44c`, and a near-black `#12060a` behind it all.
+- **Idea:** a gig poster for a blood bank. The liquid does the talking, so the words are few and large.
+- **Colours:** three inks on near-black `#0c0a0b`: blood `#f0243e`, bone `#f4eee3`, and a pink `#ff8d92` where they meet.
+- **Lettering:** Impact, or the closest heavy condensed face the device has.
 - **Accessible:** every control is a real button with a visible focus ring, news is announced to screen readers, and motion stops with a button or your system's reduced-motion setting.
 
 ## Licence

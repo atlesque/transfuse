@@ -11,7 +11,7 @@ pub enum Msg { Pick, Try, Choose(transfuse.Format), Convert, Save, Still, Tick }
 @derive(Copy, Eq)
 pub enum Ask { Nothing, Open, Save, Say }
 
-pub struct Sample { name: str, data: Vec<u8>, format: transfuse.Format, note: str, bars: [u8; 24] }
+pub struct Sample { name: str, data: Vec<u8>, format: transfuse.Format, note: str }
 
 pub struct State {
     file: Option<Sample> = .None
@@ -24,12 +24,14 @@ pub struct State {
     motion: transfuse.Motion = transfuse.Motion {}
     /// The host lights the cells itself, so `draw` leaves the scene out.
     lit_by_host: bool = false
+    /// The heavy face for the large letters, or the bold one where there is none.
+    heavy: u8 = ui.FACE_USER
     /// Whether a host that ticks through messages has the next one on its way.
     ticking: bool = false
 }
 
 pub fn State.new() -> State {
-    State { motion: transfuse.Motion.open(transfuse.droplet()) }
+    State { motion: transfuse.Motion.open(transfuse.pool()) }
 }
 
 /// Accepts a file the host has read.
@@ -58,7 +60,7 @@ priv fn State.accept(mut s: State, name: str, data: [u8]) {
     }
     let look = transfuse.portrait(data, format)
     s.target = .Some(options[0])
-    s.file = .Some(Sample { name: move short, data: data.to_vec(), format, note: move look.note, bars: bars_of(data) })
+    s.file = .Some(Sample { name: move short, data: data.to_vec(), format, note: move look.note })
     s.motion.become(move look.dots)
 }
 
@@ -89,8 +91,7 @@ priv fn run(mut s: State) {
     if s.file is .Some(file) {
         try {
             let data = transfuse.convert(file.data, file.format, to)?
-            let bars = bars_of(data)
-            made = .Some(Sample { name: transfuse.renamed(file.name, to), data: move data, format: to, note: "", bars })
+            made = .Some(Sample { name: transfuse.renamed(file.name, to), data: move data, format: to, note: "" })
         } catch { transfuse.Error { message } => trouble = move message }
     }
     if made is .Some(m) { s.said = "Converted. ${m.name} is ready to save, ${size_text(m.data.len())}." }
@@ -108,21 +109,6 @@ priv fn basename(path: str) -> str {
     for i in 0..path.len() { let c = path.byte(i); if c == '/' || c == '\\' { from = i + 1 } }
     path[from..path.len()].clone()
 }
-
-/// The barcode is a fingerprint: the same bytes always print the same bars.
-priv fn bars_of(data: [u8]) -> [u8; 24] {
-    let out: [u8; 24] = [1; 24]
-    let h: u64 = 14695981039346656037u64
-    let step = std.num.max<u64>(data.len() / 65536, 1)
-    let i: u64 = 0
-    while i < data.len() { h = mul(h ^ data[i].to_u64()); i += step }
-    h = mul(h ^ (data.len() & 255))
-    for k in 0..24u64 { h = mul(h ^ k); out[k] = (1 + ((h >> 29) & 3)).to_u8() }
-    out
-}
-
-@overflow(wrap)
-priv fn mul(h: u64) -> u64 { h * 1099511628211u64 }
 
 pub fn size_text(n: u64) -> str {
     if n < 1000 { return "${n} B" }
