@@ -11,7 +11,8 @@ pub enum Msg { Pick, Try, Choose(transfuse.Format), Convert, Save, Still, Tick }
 @derive(Copy, Eq)
 pub enum Ask { Nothing, Open, Save, Say }
 
-pub struct Sample { name: str, data: Vec<u8>, format: transfuse.Format, note: str }
+/// A file. `data` may hold the contents in a form that reads faster, `held`; `size` is always the file's own.
+pub struct Sample { name: str, data: Vec<u8>, format: transfuse.Format, held: transfuse.Format, size: u64, note: str }
 
 pub struct State {
     file: Option<Sample> = .None
@@ -63,9 +64,11 @@ priv fn State.accept(mut s: State, name: str, data: [u8]) {
         s.problem = "${format.code()} files can be made here, but not read yet."
         return
     }
-    let look = transfuse.portrait(data, format)
+    let held = format
+    let work = if transfuse.quicken(data, format) is .Some(quick) { held = quick.1; quick.0 } else { data.to_vec() }
+    let look = transfuse.portrait(work, held)
     s.target = .Some(options[0])
-    s.file = .Some(Sample { name: move short, data: data.to_vec(), format, note: move look.note })
+    s.file = .Some(Sample { name: move short, data: move work, format, held, size: data.len(), note: move look.note })
     s.motion.become(move look.dots)
     s.motion.docked = true
     s.taste = .None
@@ -94,8 +97,8 @@ pub fn State.weighing(s: State) -> bool {
 pub fn State.weigh(mut s: State) -> bool {
     if !s.weighing() { return false }
     let .Some(f) = s.file else { return false }
-    if s.taste is .None { s.taste = .Some(transfuse.taste(f.data, f.format)); return true }
-    if s.taste is .Some(t) { s.sizes.push(transfuse.weigh(t, f.data, f.format, transfuse.targets(f.format)[s.sizes.len()])) }
+    if s.taste is .None { s.taste = .Some(transfuse.taste(f.data, f.held)); return true }
+    if s.taste is .Some(t) { s.sizes.push(transfuse.weigh(t, f.data, f.held, transfuse.targets(f.format)[s.sizes.len()])) }
     true
 }
 
@@ -121,8 +124,9 @@ priv fn run(mut s: State) {
     let trouble: str = ""
     if s.file is .Some(file) {
         try {
-            let data = transfuse.convert(file.data, file.format, to)?
-            made = .Some(Sample { name: transfuse.renamed(file.name, to), data: move data, format: to, note: "" })
+            let data = transfuse.convert(file.data, file.held, to)?
+            let size = data.len()
+            made = .Some(Sample { name: transfuse.renamed(file.name, to), data: move data, format: to, held: to, size, note: "" })
         } catch { transfuse.Error { message } => trouble = move message }
     }
     s.said = trouble.clone()

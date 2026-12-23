@@ -33,9 +33,11 @@ priv fn stop(move message: str) -> transfuse.Error { transfuse.Error { message: 
 priv fn list(from: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
     let (data, kind) = open(from)?
     let out = "${from}: ${kind.code()}, ${data.len()} bytes"
-    let t = transfuse.taste(data, kind)
+    let held = kind
+    if transfuse.quicken(data, kind) is .Some(quick) { data = quick.0; held = quick.1 }
+    let t = transfuse.taste(data, held)
     for to in transfuse.targets(kind) {
-        let size = if transfuse.weigh(t, data, kind, to) is .Some(w) { let about = if w.exact { "" } else { "about " }; "${about}${w.bytes} bytes" } else { "not possible" }
+        let size = if transfuse.weigh(t, data, held, to) is .Some(w) { let about = if w.exact { "" } else { "about " }; "${about}${w.bytes} bytes" } else { "not possible" }
         out.push("\n  ${to.extension()}: ${size}")
     }
     out

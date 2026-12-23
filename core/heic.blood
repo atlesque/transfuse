@@ -1,0 +1,428 @@
+/// HEIC: the photos iPhones take. A box of boxes around one or more HEVC pictures, often 48 tiles of 512 pixels.
+namespace transfuse
+
+/// One picture, part of a picture or note in the file.
+struct Item { id: u64, kind: Vec<u8> = [], idat: bool = false, parts: Vec<(u64, u64)> = [], props: Vec<u64> = [] }
+
+/// A property or box: where its contents are.
+@derive(Copy)
+struct Piece { from: u64, to: u64 }
+
+/// `from` points at others: the tiles of a grid, or the picture that this one is the transparency of.
+struct Link { kind: Vec<u8>, from: u64, to: Vec<u64> }
+
+struct Heif { items: Vec<Item>, props: Vec<Piece>, links: Vec<Link>, main: u64, idat: Piece }
+
+const BIG: Ends = Ends { big: true }
+
+fn is_heic(d: [u8]) -> bool {
+    if d.len() < 16 || !starts(d[4..d.len()], b"ftyp") { return false }
+    let end = std.num.min<u64>(BIG.u32(d, 0), std.num.min<u64>(d.len(), 256))
+    let at: u64 = 8
+    while at + 4 <= end {
+        if at != 12 { for brand in [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"] { if starts(d[at..end], brand) { return true } } }
+        at += 4
+    }
+    false
+}
+
+priv fn heic_bad() -> Error { Error { message: "This HEIC is damaged and can't be read." } }
+
+/// The boxes between two places, as their four-letter names and contents.
+priv fn boxes(d: [u8], from: u64, to: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at = from
+    while at + 8 <= to {
+        let size = BIG.u32(d, at)
+        let head: u64 = 8
+        if size == 1 && at + 16 <= to {
+            if BIG.u32(d, at + 8) > 0 { break }
+            size = BIG.u32(d, at + 12)
+            head = 16
+        }
+        if size == 0 { size = to - at }
+        if size < head || at + size > to { break }
+        out.push(Piece { from: at + head, to: at + size })
+        at += size
+    }
+    out
+}
+
+/// The name in front of a box's contents. Boxes over 4 GB, with a longer front, don't occur here.
+priv fn named(d: [u8], p: Piece, name: [u8]) -> bool { p.from >= 8 && starts(d[p.from - 4..p.to], name) }
+
+priv fn heic_number(d: [u8], mut at: u64, size: u64) -> u64 {
+    let v = if size == 8 { (std.num.min<u64>(BIG.u32(d, at), 1) << 32) | BIG.u32(d, at + 4) } else if size == 4 { BIG.u32(d, at) } else if size == 2 { BIG.u16(d, at) } else { 0 }
+    at += size
+    v
+}
+
+priv fn read_heif(d: [u8]) -> Heif fails { Error } {
+    let h = Heif { items: [], props: [], links: [], main: 0, idat: Piece { from: 0, to: 0 } }
+    for top in boxes(d, 0, d.len()) {
+        if !named(d, top, b"meta") { continue }
+        let inside = boxes(d, top.from + 4, top.to)
+        for b in inside {
+            if named(d, b, b"iinf") {
+                let first = b.from + (if BIG.u16(d, b.from) >> 8 == 0 { 6 } else { 8 })
+                for e in boxes(d, std.num.min<u64>(first, b.to), b.to) {
+                    let version = if e.from < e.to { d[e.from] } else { 0 }
+                    if version < 2 || e.to < e.from + 12 { continue }
+                    let at = e.from + 4
+                    let id = heic_number(d, mut at, if version == 2 { 2 } else { 4 })
+                    h.items.push(Item { id, kind: d[at + 2..at + 6].to_vec() })
+                }
+            }
+        }
+        for b in inside {
+            if b.from + 6 > b.to { continue }
+            let version = d[b.from]
+            let at = b.from + 4
+            if named(d, b, b"pitm") { h.main = heic_number(d, mut at, if version == 0 { 2 } else { 4 }) }
+            if named(d, b, b"idat") { h.idat = b }
+            if named(d, b, b"iloc") {
+                let sizes = heic_number(d, mut at, 2)
+                let count = heic_number(d, mut at, if version < 2 { 2 } else { 4 })
+                for _ in 0..std.num.min<u64>(count, 65536) {
+                    if at >= b.to { break }
+                    let id = heic_number(d, mut at, if version < 2 { 2 } else { 4 })
+                    let way = if version > 0 { heic_number(d, mut at, 2) & 15 } else { 0 }
+                    at += 2
+                    let base = heic_number(d, mut at, (sizes >> 4) & 15)
+                    let parts: Vec<(u64, u64)> = []
+                    for _ in 0..heic_number(d, mut at, 2) {
+                        if at >= b.to { break }
+                        if version > 0 { at += sizes & 15 }
+                        let from = base + heic_number(d, mut at, sizes >> 12)
+                        parts.push((from, heic_number(d, mut at, (sizes >> 8) & 15)))
+                    }
+                    for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].parts = parts.clone(); h.items[i].idat = way == 1 } }
+                }
+            }
+            if named(d, b, b"iref") {
+                let wide: u64 = if version == 0 { 2 } else { 4 }
+                for r in boxes(d, at, b.to) {
+                    let p = r.from
+                    let link = Link { kind: d[r.from - 4..r.from].to_vec(), from: heic_number(d, mut p, wide), to: [] }
+                    for _ in 0..heic_number(d, mut p, 2) { if p >= r.to { break }; link.to.push(heic_number(d, mut p, wide)) }
+                    h.links.push(move link)
+                }
+            }
+            if named(d, b, b"iprp") {
+                for c in boxes(d, b.from, b.to) {
+                    if named(d, c, b"ipco") { h.props = boxes(d, c.from, c.to) }
+                    if named(d, c, b"ipma") && c.from + 8 <= c.to {
+                        let p = c.from + 4
+                        let long = (d[c.from + 3] & 1) == 1
+                        for _ in 0..heic_number(d, mut p, 4) {
+                            if p >= c.to { break }
+                            let id = heic_number(d, mut p, if d[c.from] == 0 { 2 } else { 4 })
+                            if p >= c.to { break }
+                            let n = d[p].to_u64()
+                            p += 1
+                            let props: Vec<u64> = []
+                            for _ in 0..n {
+                                if p + (if long { 2 } else { 1 }) > c.to { break }
+                                props.push(if long { BIG.u16(d, p) & 32767 } else { (d[p] & 127).to_u64() })
+                                p += if long { 2 } else { 1 }
+                            }
+                            for i in 0..h.items.len() { if h.items[i].id == id { h.items[i].props = props.clone() } }
+                        }
+                    }
+                }
+            }
+        }
+        return h
+    }
+    fail heic_bad()
+}
+
+priv fn Heif.item(h: Heif, id: u64) -> Option<u64> {
+    for i in 0..h.items.len() { if h.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The first property with this name.
+priv fn Heif.prop(h: Heif, d: [u8], i: u64, name: [u8]) -> Option<Piece> {
+    for p in h.items[i].props { if p > 0 && p <= h.props.len() && named(d, h.props[p - 1], name) { return .Some(h.props[p - 1]) } }
+    .None
+}
+
+priv fn Heif.bytes(h: Heif, d: [u8], i: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    for part in h.items[i].parts {
+        let from = part.0 + (if h.items[i].idat { h.idat.from } else { 0 })
+        let end = if h.items[i].idat { h.idat.to } else { d.len() }
+        let to = if part.1 == 0 { end } else { from + part.1 }
+        if from > to || to > end || out.len() + (to - from) > d.len() { fail heic_bad() }
+        for k in from..to { out.push(d[k]) }
+    }
+    out
+}
+
+/// Decodes one item: a picture, or a grid of them put together.
+priv fn Heif.planes(h: Heif, d: [u8], i: u64, inner: bool) -> Planes fails { Error } {
+    let kind = h.items[i].kind.view_of()
+    if starts(kind, b"hvc1") || starts(kind, b"hev1") {
+        let .Some(c) = h.prop(d, i, b"hvcC") else { fail heic_bad() }
+        if c.to < c.from + 23 { fail heic_bad() }
+        let nals: Vec<(u64, u64)> = []
+        let data = d[c.from..c.to].to_vec()
+        let size = (data[21] & 3).to_u64() + 1
+        let at: u64 = 23
+        for _ in 0..data[22] {
+            let n = BIG.u16(data, at + 1)
+            at += 3
+            for _ in 0..n {
+                let long = BIG.u16(data, at)
+                at += 2
+                if at + long > data.len() { fail heic_bad() }
+                nals.push((at, at + long))
+                at += long
+            }
+        }
+        at = data.len()
+        for v in h.bytes(d, i)? { data.push(v) }
+        while at + size <= data.len() {
+            let long: u64 = 0
+            for k in 0..size { long = long * 256 + data[at + k].to_u64() }
+            at += size
+            if long > data.len() - at { fail heic_bad() }
+            nals.push((at, at + long))
+            at += long
+        }
+        return read_hevc(data, nals)?
+    }
+    if starts(kind, b"av01") { fail Error { message: "AVIF pictures can't be read yet." } }
+    if !starts(kind, b"grid") || inner { fail Error { message: "This kind of HEIC isn't supported yet." } }
+    let g = h.bytes(d, i)?
+    if g.len() < 8 { fail heic_bad() }
+    let (rows, cols) = (g[2].to_u64() + 1, g[3].to_u64() + 1)
+    let wide = (g[1] & 1) == 1
+    let (w, t) = if wide { (BIG.u32(g, 4), BIG.u32(g, 8)) } else { (BIG.u16(g, 4), BIG.u16(g, 6)) }
+    if w == 0 || t == 0 || w > 65535 || t > 65535 { fail heic_bad() }
+    if w * t > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${w} × ${t} pixels)." } }
+    let tiles: Vec<u64> = []
+    for l in h.links { if l.from == h.items[i].id && starts(l.kind, b"dimg") { tiles = l.to.clone() } }
+    if tiles.len() < rows * cols { fail heic_bad() }
+    let whole = Planes { w, h: t, chroma: 0, depth: 8, luma: [], cb: [], cr: [], full: true, matrix: 2, primaries: 2 }
+    let (sx, sy): (u64, u64) = (0, 0)
+    let (tw, tt): (u64, u64) = (0, 0)
+    for k in 0..rows * cols {
+        let .Some(at) = h.item(tiles[k]) else { fail heic_bad() }
+        let p = h.planes(d, at, true)?
+        if k == 0 {
+            tw = p.w
+            tt = p.h
+            if tw * cols < w || tt * rows < t { fail heic_bad() }
+            whole.chroma = p.chroma; whole.depth = p.depth; whole.full = p.full; whole.matrix = p.matrix; whole.primaries = p.primaries
+            sx = if p.chroma == 1 || p.chroma == 2 { 1 } else { 0 }
+            sy = if p.chroma == 1 { 1 } else { 0 }
+            if (tw & sx) != 0 || (tt & sy) != 0 { fail heic_bad() }
+            whole.luma = Vec.filled(w * t, 0u16)
+            if p.chroma > 0 { let n = ((w + sx) >> sx) * ((t + sy) >> sy); whole.cb = Vec.filled(n, 0u16); whole.cr = Vec.filled(n, 0u16) }
+        }
+        if p.w != tw || p.h != tt || p.chroma != whole.chroma || p.depth != whole.depth { fail heic_bad() }
+        let (x, y) = (k % cols * tw, k / cols * tt)
+        lay(mut whole.luma, w, t, p.luma, tw, tt, x, y)
+        if p.chroma > 0 {
+            lay(mut whole.cb, (w + sx) >> sx, (t + sy) >> sy, p.cb, tw >> sx, tt >> sy, x >> sx, y >> sy)
+            lay(mut whole.cr, (w + sx) >> sx, (t + sy) >> sy, p.cr, tw >> sx, tt >> sy, x >> sx, y >> sy)
+        }
+    }
+    whole
+}
+
+/// Copies a tile into place, cutting off what sticks out.
+priv fn lay(mut to: Vec<u16>, w: u64, h: u64, from: [u16], tw: u64, th: u64, x: u64, y: u64) {
+    if x >= w || y >= h { return }
+    for j in 0..std.num.min<u64>(th, h - y) { for i in 0..std.num.min<u64>(tw, w - x) { to[(y + j) * w + x + i] = from[j * tw + i] } }
+}
+
+pub fn decode_heic(d: [u8]) -> image.Image fails { Error } {
+    let h = read_heif(d)?
+    let .Some(i) = h.item(h.main) else { fail heic_bad() }
+    let p = h.planes(d, i, false)?
+    let matrix: Vec<f64> = []
+    let gamma: f64 = 0.0
+    for k in h.items[i].props {
+        if k == 0 || k > h.props.len() || !named(d, h.props[k - 1], b"colr") { continue }
+        let c = h.props[k - 1]
+        if starts(d[c.from..c.to], b"nclx") && c.to >= c.from + 11 {
+            p.primaries = BIG.u16(d, c.from + 4)
+            p.matrix = BIG.u16(d, c.from + 8)
+            p.full = d[c.from + 10] >= 128
+        } else if starts(d[c.from..c.to], b"prof") || starts(d[c.from..c.to], b"rICC") {
+            let (m, g) = icc_matrix(d[c.from + 4..c.to])
+            matrix = m
+            gamma = g
+        }
+    }
+    if matrix.len() == 0 {
+        // Display P3 and Rec. 2020 without a profile.
+        if p.primaries == 12 { matrix = [1.22494, -0.22494, 0.0, -0.042057, 1.042057, 0.0, -0.019638, -0.078636, 1.098274] }
+        if p.primaries == 9 { matrix = [1.660491, -0.587641, -0.07285, -0.12455, 1.1329, -0.008349, -0.018151, -0.100579, 1.11873] }
+    }
+    let out = to_rgba(p)
+    if matrix.len() == 9 { to_srgb(mut out.pixels, matrix, gamma) }
+    for l in h.links {
+        // Transparency is a second picture, in greys.
+        if !starts(l.kind, b"auxl") || !l.to.contains(h.main) { continue }
+        let .Some(a) = h.item(l.from) else { continue }
+        let .Some(c) = h.prop(d, a, b"auxC") else { continue }
+        if !starts(d[c.from + 4..c.to], b"urn:mpeg:hevc:2015:auxid:1") && !starts(d[c.from + 4..c.to], b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha") { continue }
+        let see = h.planes(d, a, false)?
+        if see.w != p.w || see.h != p.h { continue }
+        for k in 0..see.luma.len() { out.pixels[k * 4 + 3] = (see.luma[k].to_u64() * 255 / ((1u64 << see.depth) - 1)).to_u8() }
+    }
+    // Which way is up, and which part to show, in the order the file asks for.
+    for k in h.items[i].props {
+        if k == 0 || k > h.props.len() { continue }
+        let c = h.props[k - 1]
+        if c.from >= c.to { continue }
+        if named(d, c, b"irot") { let turned = upright(move out, [1u64, 8, 3, 6][(d[c.from] & 3).to_u64()]); out = move turned }
+        else if named(d, c, b"imir") { let turned = upright(move out, if (d[c.from] & 1) == 1 { 2 } else { 4 }); out = move turned }
+        else if named(d, c, b"clap") && c.to >= c.from + 32 { let cut = clipped(move out, d[c.from..c.to]); out = move cut }
+    }
+    out
+}
+
+/// Cuts a picture to its clean part: a size, and how far its middle is from the picture's.
+priv fn clipped(move src: image.Image, c: [u8]) -> image.Image {
+    let v: [f64; 4] = [0.0f64; 4]
+    for k in 0..4u64 {
+        let below = BIG.u32(c, k * 8 + 4)
+        if below == 0 { return src }
+        v[k] = BIG.u32(c, k * 8).to_u32().to_i32().to_f64() / below.to_f64()
+    }
+    let (w, h) = (src.w.to_f64(), src.h.to_f64())
+    let (x, y) = ((w - v[0]) / 2.0 + v[2], (h - v[1]) / 2.0 + v[3])
+    if v[0] < 1.0 || v[1] < 1.0 || x < 0.0 || y < 0.0 || x + v[0] > w || y + v[1] > h { return src }
+    let (x0, y0, nw, nh) = ((x + 0.5).to_u64(), (y + 0.5).to_u64(), v[0].to_u64(), v[1].to_u64())
+    let out: Vec<u8> = Vec.with_capacity<u8>(nw * nh * 4)
+    for j in y0..std.num.min<u64>(y0 + nh, src.h.to_u64()) { for i in x0 * 4..(x0 + nw) * 4 { out.push(src.pixels[std.num.min<u64>(j * src.w.to_u64() * 4 + i, src.pixels.len() - 1)]) } }
+    image.Image { w: nw.to_u32(), h: (out.len() / (nw * 4)).to_u32(), pixels: move out }
+}
+
+/// Brightness and two colour differences to red, green and blue.
+@overflow(wrap)
+priv fn to_rgba(p: Planes) -> image.Image {
+    let (w, h) = (p.w, p.h)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let most = ((1u64 << p.depth) - 1).to_f64()
+    let step = (1u64 << (p.depth - 8)).to_f64()
+    let one: f64 = 1048576.0
+    let (floor, light, tint): (f64, f64, f64) = if p.full { (0.0, 255.0 / most * one, 255.0 / most * one) } else { (16.0 * step, 255.0 / (219.0 * step) * one, 255.0 / (224.0 * step) * one) }
+    let cy = light.to_i32()
+    let base = (0.5 * one - floor * light).to_i32()
+    if p.chroma == 0 {
+        for i in 0..w * h { let v = byte_of(p.luma[i].to_i32() * cy + base); out[i * 4] = v; out[i * 4 + 1] = v; out[i * 4 + 2] = v }
+        return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+    }
+    if p.matrix == 0 {
+        // Lossless files store green, blue and red as they are.
+        for i in 0..w * h {
+            if p.chroma == 3 { out[i * 4] = byte_of(p.cr[i].to_i32() * cy + base); out[i * 4 + 1] = byte_of(p.luma[i].to_i32() * cy + base); out[i * 4 + 2] = byte_of(p.cb[i].to_i32() * cy + base) }
+        }
+        return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+    }
+    let (kr, kb): (f64, f64) = if p.matrix == 1 { (0.2126, 0.0722) } else if p.matrix == 9 { (0.2627, 0.0593) } else { (0.299, 0.114) }
+    let kg = 1.0 - kr - kb
+    // Colour values arrive 16 times too large, from blending four of them.
+    let rv = (2.0 * (1.0 - kr) * tint / 16.0).to_i32()
+    let bu = (2.0 * (1.0 - kb) * tint / 16.0).to_i32()
+    let gu = (2.0 * (1.0 - kb) * kb / kg * tint / 16.0).to_i32()
+    let gv = (2.0 * (1.0 - kr) * kr / kg * tint / 16.0).to_i32()
+    let zero = 1i32 << (p.depth + 3).to_i32()
+    let (sx, sy): (u64, u64) = (if p.chroma < 3 { 1 } else { 0 }, if p.chroma == 1 { 1 } else { 0 })
+    let (cw, ch) = ((w + sx) >> sx, (h + sy) >> sy)
+    let us: Vec<i32> = Vec.filled(cw + 1, 0i32)
+    let vs: Vec<i32> = Vec.filled(cw + 1, 0i32)
+    for y in 0..h {
+        // Half-height colour lies between two rows: take three parts of the near one and one of the other.
+        let near = y >> sy
+        let far = if sy == 0 { near } else if y % 2 == 1 { std.num.min<u64>(near + 1, ch - 1) } else if near > 0 { near - 1 } else { 0 }
+        for i in 0..cw {
+            us[i] = 3i32 * p.cb[near * cw + i].to_i32() + p.cb[far * cw + i].to_i32()
+            vs[i] = 3i32 * p.cr[near * cw + i].to_i32() + p.cr[far * cw + i].to_i32()
+        }
+        us[cw] = us[cw - 1]
+        vs[cw] = vs[cw - 1]
+        for x in 0..w {
+            let i = x >> sx
+            let j = if sx == 0 || x % 2 == 0 { i } else { i + 1 }
+            let u = 2i32 * (us[i] + us[j]) - zero
+            let v = 2i32 * (vs[i] + vs[j]) - zero
+            let l = p.luma[y * w + x].to_i32() * cy + base
+            let o = (y * w + x) * 4
+            out[o] = byte_of(l + v * rv)
+            out[o + 1] = byte_of(l - u * gu - v * gv)
+            out[o + 2] = byte_of(l + u * bu)
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+@inline
+priv fn byte_of(v: i32) -> u8 { let b = v >> 20; if b < 0i32 { 0 } else if b > 255i32 { 255 } else { b.to_u8() } }
+
+/// How a colour profile's red, green and blue mix into sRGB's, and its gamma (0 for sRGB's own curve). Empty when there is nothing to do.
+priv fn icc_matrix(d: [u8]) -> (Vec<f64>, f64) {
+    let ink: Vec<f64> = Vec.filled(9, 0.0f64)
+    let found: u64 = 0
+    let gamma: f64 = 0.0
+    if d.len() < 132 { return ([], 0.0) }
+    for i in 0..std.num.min<u64>(BIG.u32(d, 128), 100) {
+        let t = 132 + i * 12
+        if t + 12 > d.len() { break }
+        let from = BIG.u32(d, t + 4)
+        if from + 20 > d.len() { continue }
+        for c in 0..3u64 {
+            if starts(d[t..t + 4], [b"rXYZ", b"gXYZ", b"bXYZ"][c]) {
+                for k in 0..3u64 { ink[k * 3 + c] = BIG.u32(d, from + 8 + k * 4).to_u32().to_i32().to_f64() / 65536.0 }
+                found += 1
+            }
+        }
+        if starts(d[t..t + 4], b"rTRC") {
+            if starts(d[from..d.len()], b"curv") && BIG.u32(d, from + 8) == 1 { gamma = BIG.u16(d, from + 12).to_f64() / 256.0 }
+            if starts(d[from..d.len()], b"para") && BIG.u16(d, from + 8) == 0 { gamma = BIG.u32(d, from + 12).to_f64() / 65536.0 }
+        }
+    }
+    if found != 3 { return ([], 0.0) }
+    // From the profile's common ground, light at 5000 K, to sRGB.
+    let back: [f64; 9] = [3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.033454, 0.0719453, -0.2289914, 1.4052427]
+    let out: Vec<f64> = Vec.filled(9, 0.0f64)
+    let same = gamma == 0.0
+    for r in 0..3u64 { for c in 0..3u64 {
+        for k in 0..3u64 { out[r * 3 + c] = out[r * 3 + c] + back[r * 3 + k] * ink[k * 3 + c] }
+        let off = out[r * 3 + c] - (if r == c { 1.0 } else { 0.0 })
+        if off > 0.004 || off < -0.004 { same = false }
+    } }
+    if same { ([], 0.0) } else { (move out, gamma) }
+}
+
+/// Most files made here carry no profile, so colours have to be sRGB.
+@overflow(wrap)
+priv fn to_srgb(mut px: Vec<u8>, m: [f64], gamma: f64) {
+    let light: Vec<f32> = Vec.with_capacity<f32>(256)
+    for i in 0..256u64 {
+        let v = i.to_f64() / 255.0
+        light.push((if gamma > 0.0 { std.f64.pow(v, gamma) } else if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32())
+    }
+    let shade: Vec<u8> = Vec.with_capacity<u8>(8193)
+    for i in 0..8193u64 {
+        let v = i.to_f64() / 8192.0
+        shade.push(((if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0 + 0.5).to_u8())
+    }
+    let k: [f32; 9] = [0.0f32; 9]
+    for i in 0..9u64 { k[i] = m[i].to_f32() * 8192.0 }
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let (r, g, b) = (light[px[i].to_u64()], light[px[i + 1].to_u64()], light[px[i + 2].to_u64()])
+        for c in 0..3u64 {
+            let v = k[c * 3] * r + k[c * 3 + 1] * g + k[c * 3 + 2] * b + 0.5
+            px[i + c] = shade[(if v < 0.0 { 0.0 } else if v > 8192.0 { 8192.0 } else { v }).to_u64()]
+        }
+        i += 4
+    }
+}

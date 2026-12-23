@@ -1,9 +1,18 @@
 /// One door for every conversion.
 namespace transfuse
 
+/// HEIC and MP3 take long to read. This is the same picture or sound in a form that takes no time, for
+/// who needs it more than once. None for other formats, and for files that can't be read.
+pub fn quicken(data: [u8], from: Format) -> Option<(Vec<u8>, Format)> {
+    let to: Format = if from == .Heic { .Qoi } else if from == .Mp3 { .Wav } else { return .None }
+    let .Ok(made) = try convert(data, from, to) else { return .None }
+    .Some((move made, to))
+}
+
 /// Turns `data` from one format into another.
 pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } {
     if data.len() == 0 { fail Error { message: "This file is empty." } }
+    if from == to { return data.to_vec() }
     if !targets(from).contains(to) {
         fail Error { message: "${from.code()} can't become ${to.code()}." }
     }

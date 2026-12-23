@@ -67,7 +67,7 @@ priv fn of_image(move src: image.Image) -> Portrait {
     let want = std.f32.sqrt(CELLS.to_f32() * ratio)
     let cols = std.num.clamp<u64>(want.to_u64(), 3, 96)
     let rows = std.num.clamp<u64>(CELLS / cols, 1, 72)
-    let small = image.resample(src, cols.to_u32(), rows.to_u32(), .Box) ?? image.Image { w: 0u32, h: 0u32, pixels: [] }
+    let small = smaller(src, cols.to_u32(), rows.to_u32(), .Box) ?? image.Image { w: 0u32, h: 0u32, pixels: [] }
     let dots: Vec<Dot> = []
     if small.w > 0u32 {
         for i in 0..std.num.min<u64>(cols * rows, CELLS) {

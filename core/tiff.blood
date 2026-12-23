@@ -83,7 +83,7 @@ pub fn decode_tiff(d: [u8]) -> image.Image fails { Error } {
     let w = tag_value(d, e, dir, 256, 0)
     let h = tag_value(d, e, dir, 257, 0)
     if w == 0 || h == 0 { fail damaged() }
-    if w > 65535 || h > 65535 || w * h > image.DEFAULT_MAX_PIXELS { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
+    if w > 65535 || h > 65535 || w * h > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
     let bits = tag_value(d, e, dir, 258, 1)
     let packing = tag_value(d, e, dir, 259, 1)
     let ink = tag_value(d, e, dir, 262, 1)

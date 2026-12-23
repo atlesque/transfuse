@@ -6,50 +6,50 @@ pub enum Family { Image, Data, Document, Audio }
 
 @derive(Copy, Eq, Show)
 pub enum Format {
-    Png, Jpeg, WebP, Gif, Tiff, Ico, Bmp, Tga, Qoi, Ppm, Svg,
+    Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Bmp, Tga, Qoi, Ppm, Svg,
     Csv, Tsv, Xlsx, Json, Yaml, Toml,
     Markdown, Html, Docx, Pdf, Text,
-    Wav, Flac, Aiff,
+    Wav, Flac, Aiff, Mp3,
 }
 
 /// What went wrong, in words a person can act on.
 @derive(Eq, Show)
 pub struct Error { message: str }
 
-pub const ALL: [Format; 25] = [
-    .Png, .Jpeg, .WebP, .Gif, .Svg, .Tiff, .Ico, .Bmp, .Tga, .Qoi, .Ppm,
+pub const ALL: [Format; 27] = [
+    .Png, .Jpeg, .Heic, .WebP, .Gif, .Svg, .Tiff, .Ico, .Bmp, .Tga, .Qoi, .Ppm,
     .Csv, .Xlsx, .Json, .Yaml, .Toml, .Tsv,
     .Pdf, .Docx, .Markdown, .Html, .Text,
-    .Wav, .Flac, .Aiff,
+    .Mp3, .Wav, .Flac, .Aiff,
 ]
 
 pub fn Format.family(f: Format) -> Family {
     match f {
-        .Png | .Jpeg | .WebP | .Gif | .Tiff | .Ico | .Bmp | .Tga | .Qoi | .Ppm | .Svg => .Image
+        .Png | .Jpeg | .Heic | .WebP | .Gif | .Tiff | .Ico | .Bmp | .Tga | .Qoi | .Ppm | .Svg => .Image
         .Csv | .Tsv | .Xlsx | .Json | .Yaml | .Toml => .Data
         .Markdown | .Html | .Docx | .Pdf | .Text => .Document
-        .Wav | .Flac | .Aiff => .Audio
+        .Wav | .Flac | .Aiff | .Mp3 => .Audio
     }
 }
 
 /// The short code printed large on a label.
 pub fn Format.code(f: Format) -> str {
     match f {
-        .Png => "PNG", .Jpeg => "JPG", .WebP => "WEBP", .Gif => "GIF", .Bmp => "BMP"
+        .Png => "PNG", .Jpeg => "JPG", .Heic => "HEIC", .WebP => "WEBP", .Gif => "GIF", .Bmp => "BMP"
         .Tiff => "TIFF", .Ico => "ICO", .Tga => "TGA", .Qoi => "QOI", .Ppm => "PPM", .Svg => "SVG"
         .Csv => "CSV", .Tsv => "TSV", .Xlsx => "XLSX", .Json => "JSON", .Yaml => "YAML", .Toml => "TOML"
         .Markdown => "MD", .Html => "HTML", .Docx => "DOCX", .Pdf => "PDF", .Text => "TXT"
-        .Wav => "WAV", .Flac => "FLAC", .Aiff => "AIFF"
+        .Wav => "WAV", .Flac => "FLAC", .Aiff => "AIFF", .Mp3 => "MP3"
     }
 }
 
 pub fn Format.extension(f: Format) -> str {
     match f {
-        .Png => "png", .Jpeg => "jpg", .WebP => "webp", .Gif => "gif", .Bmp => "bmp"
+        .Png => "png", .Jpeg => "jpg", .Heic => "heic", .WebP => "webp", .Gif => "gif", .Bmp => "bmp"
         .Tiff => "tiff", .Ico => "ico", .Tga => "tga", .Qoi => "qoi", .Ppm => "ppm", .Svg => "svg"
         .Csv => "csv", .Tsv => "tsv", .Xlsx => "xlsx", .Json => "json", .Yaml => "yaml", .Toml => "toml"
         .Markdown => "md", .Html => "html", .Docx => "docx", .Pdf => "pdf", .Text => "txt"
-        .Wav => "wav", .Flac => "flac", .Aiff => "aiff"
+        .Wav => "wav", .Flac => "flac", .Aiff => "aiff", .Mp3 => "mp3"
     }
 }
 
@@ -57,6 +57,7 @@ pub fn Format.extension(f: Format) -> str {
 pub fn Format.from_name(name: str) -> Option<Format> {
     let low = lower(name)
     if low == "jpeg" { return .Some(.Jpeg) }
+    if low == "heif" || low == "hif" { return .Some(.Heic) }
     if low == "tif" { return .Some(.Tiff) }
     if low == "aif" || low == "aifc" { return .Some(.Aiff) }
     if low == "htm" { return .Some(.Html) }
@@ -102,11 +103,9 @@ pub fn saves(family: Family) -> Vec<Format> {
 pub fn stranger(name: str, data: [u8]) -> str {
     if data.len() >= 12 && starts(data[4..data.len()], b"ftyp") {
         let brand = data[8..12]
-        if starts(brand, b"hei") || starts(brand, b"hev") || starts(brand, b"mif1") { return "HEIC pictures" }
         if starts(brand, b"avi") { return "AVIF pictures" }
         return if starts(brand, b"M4A") { "M4A sound" } else { "MP4 videos" }
     }
-    if starts(data, b"ID3") || (data.len() > 2 && data[0] == 255 && (data[1] & 0xe6) == 0xe2) { return "MP3 sound" }
     if starts(data, b"OggS") { return "OGG sound" }
     if starts(data, b"8BPS") { return "Photoshop files" }
     if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
@@ -127,6 +126,8 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if starts(data, b"\x00\x00\x01\x00") && data.len() > 22 { return .Some(.Ico) }
     if starts(data, b"FORM") && data.len() >= 12 && starts(data[8..12], b"AIF") { return .Some(.Aiff) }
     if starts(data, b"PK\x03\x04") { return office_kind(data) }
+    if is_heic(data) { return .Some(.Heic) }
+    if is_mp3(data) { return .Some(.Mp3) }
     if starts(data, b"%PDF-") { return .Some(.Pdf) }
     if starts(data, b"RIFF") && data.len() >= 12 {
         if data[8] == 'W' && data[9] == 'E' && data[10] == 'B' { return .Some(.WebP) }

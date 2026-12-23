@@ -1,0 +1,1463 @@
+/// HEVC still pictures (H.265, intra only), which is what a HEIC holds. No film: one picture at a time.
+/// Follows the names of the standard only loosely; section numbers are in comments where they help.
+namespace transfuse
+
+/// How likely each kind of bit is at the start of a picture, as the standard packs it. `AT_` says where each kind begins.
+const HEVC_START: [u8; 135] = [153, 200, 139, 141, 157, 154, 184, 184, 63, 111, 141, 94, 138, 182, 154, 154, 153, 138, 138, 154, 154, 139, 139, 110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63, 110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63, 91, 171, 134, 141, 111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 140, 139, 182, 182, 152, 136, 152, 136, 153, 136, 139, 111, 136, 139, 111, 140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197, 138, 153, 136, 167, 152, 152]
+const AT_MERGE: u64 = 0
+const AT_SAO: u64 = 1
+const AT_SPLIT: u64 = 2
+const AT_BYPASS: u64 = 5
+const AT_PART: u64 = 6
+const AT_LIKELY: u64 = 7
+const AT_CHROMA: u64 = 8
+const AT_LUMA_SET: u64 = 9
+const AT_CHROMA_SET: u64 = 11
+const AT_TREE: u64 = 16
+const AT_DELTA: u64 = 19
+const AT_SKIP: u64 = 21
+const AT_LAST_X: u64 = 23
+const AT_LAST_Y: u64 = 41
+const AT_GROUP: u64 = 59
+const AT_SIG: u64 = 63
+const AT_ONE: u64 = 105
+const AT_TWO: u64 = 129
+/// The share of the less likely bit, by state and range, and the state after one was read.
+const HEVC_LPS: [u8; 256] = [128, 176, 208, 240, 128, 167, 197, 227, 128, 158, 187, 216, 123, 150, 178, 205, 116, 142, 169, 195, 111, 135, 160, 185, 105, 128, 152, 175, 100, 122, 144, 166, 95, 116, 137, 158, 90, 110, 130, 150, 85, 104, 123, 142, 81, 99, 117, 135, 77, 94, 111, 128, 73, 89, 105, 122, 69, 85, 100, 116, 66, 80, 95, 110, 62, 76, 90, 104, 59, 72, 86, 99, 56, 69, 81, 94, 53, 65, 77, 89, 51, 62, 73, 85, 48, 59, 69, 80, 46, 56, 66, 76, 43, 53, 63, 72, 41, 50, 59, 69, 39, 48, 56, 65, 37, 45, 54, 62, 35, 43, 51, 59, 33, 41, 48, 56, 32, 39, 46, 53, 30, 37, 43, 50, 29, 35, 41, 48, 27, 33, 39, 45, 26, 31, 37, 43, 24, 30, 35, 41, 23, 28, 33, 39, 22, 27, 32, 37, 21, 26, 30, 35, 20, 24, 29, 33, 19, 23, 27, 31, 18, 22, 26, 30, 17, 21, 25, 28, 16, 20, 23, 27, 15, 19, 22, 25, 14, 18, 21, 24, 14, 17, 20, 23, 13, 16, 19, 22, 12, 15, 18, 21, 12, 14, 17, 20, 11, 14, 16, 19, 11, 13, 15, 18, 10, 12, 15, 17, 10, 12, 14, 16, 9, 11, 13, 15, 9, 11, 12, 14, 8, 10, 12, 14, 8, 9, 11, 13, 7, 9, 11, 12, 7, 9, 10, 12, 7, 8, 10, 11, 6, 8, 9, 11, 6, 7, 9, 10, 6, 7, 8, 9, 2, 2, 2, 2]
+const HEVC_DOWN: [u8; 64] = [0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63]
+const HEVC_ANGLE: [i32; 33] = [32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32]
+const HEVC_BACK: [i32; 15] = [-4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096]
+/// 4:2:2 colour is half as wide, so its directions lean differently.
+const HEVC_NARROW: [u8; 35] = [0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31]
+const HEVC_TC: [u8; 54] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24]
+const HEVC_BETA: [u8; 52] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64]
+const HEVC_SCALE_8: [u8; 64] = [16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115]
+/// The transform matrix, by angle in 64ths of half a turn. The rest follows from symmetry.
+const HEVC_COS: [i32; 33] = [64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46, 43, 38, 36, 31, 25, 22, 18, 13, 9, 4, 0]
+
+/// A decoded picture: a plane of light and, unless `chroma` is 0, two of colour.
+/// `chroma` is 1 for half-size colour, 2 for half-width and 3 for full size.
+struct Planes { w: u64, h: u64, chroma: u64, depth: u64, luma: Vec<u16>, cb: Vec<u16>, cr: Vec<u16>, full: bool, matrix: u64, primaries: u64 }
+
+// --- Plain bits, for the headers ---
+
+struct Plain { d: Vec<u8>, at: u64 = 0 }
+
+priv fn Plain.u(mut b: Plain, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let p = b.at / 8
+        v = (v << 1) | (if p < b.d.len() { ((b.d[p] >> (7 - b.at % 8).to_u8()) & 1).to_u64() } else { 0 })
+        b.at += 1
+    }
+    v
+}
+priv fn Plain.flag(mut b: Plain) -> bool { b.u(1) == 1 }
+/// Numbers that are short when small.
+priv fn Plain.ue(mut b: Plain) -> u64 {
+    let zeros: u64 = 0
+    while zeros < 32 && b.u(1) == 0 { zeros += 1 }
+    if zeros >= 32 { return 0 }
+    (1u64 << zeros) - 1 + b.u(zeros)
+}
+priv fn Plain.se(mut b: Plain) -> i64 {
+    let v = b.ue().to_i64()
+    if v % 2 == 1 { (v + 1) / 2 } else { -(v / 2) }
+}
+
+/// Drops the byte that keeps start codes from appearing by accident.
+priv fn hevc_payload(nal: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(nal.len() + 8)
+    let zeros: u64 = 0
+    for i in 2..nal.len() {
+        let v = nal[i]
+        if zeros >= 2 && v == 3 { zeros = 0; continue }
+        zeros = if v == 0 { zeros + 1 } else { 0 }
+        out.push(v)
+    }
+    out
+}
+
+// --- What holds for the whole picture ---
+
+/// Weights for coarse and fine detail: 64 per size and channel, and one more for the average.
+struct Weights { by: Vec<u8>, flat: Vec<u8> }
+
+struct Frame {
+    ready: bool = false
+    chroma: u64 = 0, w: u64 = 0, h: u64 = 0
+    crop: [u64; 4] = [0, 0, 0, 0]
+    luma_depth: u64 = 8, chroma_depth: u64 = 8
+    poc_bits: u64 = 4
+    min_cb: u64 = 3, ctb: u64 = 4, min_tb: u64 = 2, max_tb: u64 = 5, deep: u64 = 0
+    weighted: bool = false
+    weights: Weights = Weights { by: [], flat: [] }
+    sao: bool = false
+    pcm: bool = false
+    pcm_luma: u64 = 8, pcm_chroma: u64 = 8, pcm_min: u64 = 3, pcm_max: u64 = 3, pcm_raw: bool = false
+    /// How many earlier pictures each set names; only needed to step over them.
+    sets: Vec<u64> = []
+    far: bool = false, motion: bool = false, strong: bool = false
+    full: bool = false, matrix: u64 = 2, primaries: u64 = 2
+}
+
+struct Rules {
+    ready: bool = false
+    dependent: bool = false, shown: bool = false, extra: u64 = 0, hide: bool = false
+    qp: i64 = 26, skip: bool = false, delta: bool = false, delta_depth: u64 = 0
+    cb: i64 = 0, cr: i64 = 0, slice_chroma: bool = false, bypass: bool = false
+    tiles: bool = false, rows_apart: bool = false
+    cols: Vec<u64> = [], rows: Vec<u64> = [], even: bool = true
+    across_tiles: bool = true, across_slices: bool = false
+    may_override: bool = false, no_deblock: bool = false, beta: i64 = 0, tc: i64 = 0
+    weighted: bool = false
+    weights: Weights = Weights { by: [], flat: [] }
+    longer: bool = false
+}
+
+@derive(Copy)
+struct Slice { addr: u64 = 0, qp: i64 = 0, cb: i64 = 0, cr: i64 = 0, no_deblock: bool = false, beta: i64 = 0, tc: i64 = 0, across: bool = false, sao_luma: bool = false, sao_chroma: bool = false }
+
+priv fn hevc_unusual(what: str) -> Error { Error { message: "This HEIC uses ${what}, which isn't supported yet." } }
+priv fn hevc_damaged() -> Error { Error { message: "This HEIC is damaged and can't be read." } }
+
+priv fn hevc_default_weights() -> Weights {
+    let by: Vec<u8> = []
+    for size in 0..4u64 { for m in 0..6u64 { for i in 0..64u64 { by.push(if size == 0 || m > 2 { 16 } else { HEVC_SCALE_8[i] }) } } }
+    Weights { by: move by, flat: Vec.filled(24, 16u8) }
+}
+
+priv fn hevc_weights(mut b: Plain) -> Weights {
+    let w = hevc_default_weights()
+    for size in 0..4u64 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        let m: u64 = 0
+        while m < 6 {
+            let at = (size * 6 + m) * 64
+            if !b.flag() {
+                let back = b.ue() * step
+                if back > 0 && back <= m {
+                    for i in 0..64u64 { w.by[at + i] = w.by[at - back * 64 + i] }
+                    w.flat[size * 6 + m] = w.flat[size * 6 + m - back]
+                }
+            } else {
+                let next: i64 = 8
+                if size > 1 { next = b.se() + 8; w.flat[size * 6 + m] = (next & 255).to_u8() }
+                for i in 0..(if size == 0 { 16u64 } else { 64u64 }) { next = (next + b.se() + 256) & 255; w.by[at + i] = next.to_u8() }
+            }
+            m += step
+        }
+    }
+    // Full-size colour borrows the 16-point weights for its 32-point blocks.
+    for m in [1u64, 2u64, 4u64, 5u64] {
+        for i in 0..64u64 { w.by[(18 + m) * 64 + i] = w.by[(12 + m) * 64 + i] }
+        w.flat[18 + m] = w.flat[12 + m]
+    }
+    w
+}
+
+/// Steps over a list of earlier pictures, returning how many it names.
+priv fn hevc_set(mut b: Plain, i: u64, known: Vec<u64>, in_slice: bool) -> u64 {
+    if i > 0 && b.flag() {
+        let back: u64 = 1
+        if in_slice { back = b.ue() + 1 }
+        b.u(1); b.ue()
+        let before = if back <= i && i - back < known.len() { known[i - back] } else { 0 }
+        let n: u64 = 0
+        for _ in 0..before + 1 { if b.flag() { n += 1 } else if b.flag() { n += 1 } }
+        return n
+    }
+    let n = std.num.min<u64>(b.ue(), 16) + std.num.min<u64>(b.ue(), 16)
+    for _ in 0..n { b.ue(); b.u(1) }
+    n
+}
+
+priv fn hevc_frame(nal: [u8]) -> Frame fails { Error } {
+    let b = Plain { d: hevc_payload(nal) }
+    let f = Frame {}
+    b.u(4)
+    let layers = b.u(3)
+    b.u(1)
+    b.u(96)
+    let has: [bool; 16] = [false; 16]
+    for i in 0..layers { has[i * 2] = b.flag(); has[i * 2 + 1] = b.flag() }
+    if layers > 0 { for _ in layers..8 { b.u(2) } }
+    for i in 0..layers { if has[i * 2] { b.u(88) }; if has[i * 2 + 1] { b.u(8) } }
+    b.ue()
+    f.chroma = b.ue()
+    if f.chroma > 3 || (f.chroma == 3 && b.flag()) { fail hevc_unusual("separate colour planes") }
+    f.w = b.ue(); f.h = b.ue()
+    if b.flag() { for i in 0..4u64 { f.crop[i] = b.ue() } }
+    f.luma_depth = b.ue() + 8
+    f.chroma_depth = b.ue() + 8
+    if f.luma_depth > 12 || f.chroma_depth > 12 { fail hevc_unusual("more than 12 bits a colour") }
+    f.poc_bits = b.ue() + 4
+    let from = if b.flag() { 0 } else { layers }
+    for _ in from..layers + 1 { b.ue(); b.ue(); b.ue() }
+    f.min_cb = b.ue() + 3
+    f.ctb = f.min_cb + b.ue()
+    f.min_tb = b.ue() + 2
+    f.max_tb = f.min_tb + b.ue()
+    b.ue()
+    f.deep = b.ue()
+    if f.ctb > 6 || f.ctb < 3 || f.max_tb > 5 || f.max_tb > f.ctb || f.min_tb >= f.min_cb || f.deep > 4 { fail hevc_damaged() }
+    let least = 1u64 << f.min_cb
+    if f.w == 0 || f.h == 0 || f.w % least != 0 || f.h % least != 0 || f.w > 32768 || f.h > 32768 { fail hevc_damaged() }
+    if f.w * f.h > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${f.w} × ${f.h} pixels)." } }
+    f.weighted = b.flag()
+    if f.weighted { f.weights = if b.flag() { hevc_weights(mut b) } else { hevc_default_weights() } }
+    b.u(1)
+    f.sao = b.flag()
+    f.pcm = b.flag()
+    if f.pcm {
+        f.pcm_luma = b.u(4) + 1; f.pcm_chroma = b.u(4) + 1
+        f.pcm_min = b.ue() + 3
+        f.pcm_max = f.pcm_min + b.ue()
+        f.pcm_raw = b.flag()
+        if f.pcm_luma > f.luma_depth || f.pcm_chroma > f.chroma_depth || f.pcm_max > 5 { fail hevc_damaged() }
+    }
+    let sets = b.ue()
+    if sets > 64 { fail hevc_damaged() }
+    for i in 0..sets { let n = hevc_set(mut b, i, f.sets, false); f.sets.push(n) }
+    f.far = b.flag()
+    if f.far { for _ in 0..std.num.min<u64>(b.ue(), 33) { b.u(f.poc_bits); b.u(1) } }
+    f.motion = b.flag()
+    f.strong = b.flag()
+    if b.flag() {
+        if b.flag() { if b.u(8) == 255 { b.u(32) } }
+        if b.flag() { b.u(1) }
+        if b.flag() {
+            b.u(3)
+            f.full = b.flag()
+            if b.flag() { f.primaries = b.u(8); b.u(8); f.matrix = b.u(8) }
+        }
+        if b.flag() { b.ue(); b.ue() }
+        b.u(3)
+        if b.flag() { for _ in 0..4u64 { b.ue() } }
+        if b.flag() {
+            b.u(64)
+            if b.flag() { b.ue() }
+            // Buffer sizes for film. Stills don't have them, and nothing after them matters here.
+            if b.flag() { f.ready = true; return f }
+        }
+        if b.flag() { b.u(3); for _ in 0..5u64 { b.ue() } }
+    }
+    if b.flag() { if b.u(1) == 1 { b.u(7); if b.u(9) != 0 { fail hevc_unusual("a rare kind of compression") } } }
+    f.ready = true
+    f
+}
+
+priv fn hevc_rules(nal: [u8]) -> Rules fails { Error } {
+    let b = Plain { d: hevc_payload(nal) }
+    let r = Rules {}
+    b.ue(); b.ue()
+    r.dependent = b.flag(); r.shown = b.flag(); r.extra = b.u(3); r.hide = b.flag()
+    b.u(1); b.ue(); b.ue()
+    r.qp = 26 + b.se()
+    b.u(1)
+    r.skip = b.flag()
+    r.delta = b.flag()
+    if r.delta { r.delta_depth = b.ue() }
+    r.cb = b.se(); r.cr = b.se()
+    r.slice_chroma = b.flag()
+    b.u(2)
+    r.bypass = b.flag(); r.tiles = b.flag(); r.rows_apart = b.flag()
+    if r.delta_depth > 3 || r.cb < -12 || r.cb > 12 || r.cr < -12 || r.cr > 12 || r.qp < -64 || r.qp > 64 { fail hevc_damaged() }
+    if r.tiles {
+        let (cols, rows) = (b.ue() + 1, b.ue() + 1)
+        if cols > 64 || rows > 64 { fail hevc_damaged() }
+        r.even = b.flag()
+        for i in 0..cols { r.cols.push(if !r.even && i + 1 < cols { b.ue() + 1 } else { 0 }) }
+        for i in 0..rows { r.rows.push(if !r.even && i + 1 < rows { b.ue() + 1 } else { 0 }) }
+        r.across_tiles = b.flag()
+    }
+    r.across_slices = b.flag()
+    if b.flag() {
+        r.may_override = b.flag()
+        r.no_deblock = b.flag()
+        if !r.no_deblock { r.beta = b.se() * 2; r.tc = b.se() * 2 }
+    }
+    r.weighted = b.flag()
+    if r.weighted { r.weights = hevc_weights(mut b) }
+    b.u(1); b.ue()
+    r.longer = b.flag()
+    if b.flag() { if b.u(1) == 1 {
+        b.u(7)
+        if r.skip { if b.ue() > 0 { fail hevc_unusual("a rare kind of compression") } }
+        if b.u(2) != 0 { fail hevc_unusual("a rare kind of compression") }
+    } }
+    r.ready = true
+    r
+}
+
+// --- Packed bits, for the picture itself (9.3) ---
+
+struct Bins {
+    d: Vec<u8> = []
+    /// 9 bits in use and `have` more behind them.
+    v: u64 = 0, range: u64 = 510, have: u64 = 0, at: u64 = 0
+    /// Per kind of bit: how sure we are times 2, plus the likely value.
+    odds: Vec<u8> = []
+    /// Where decoding ran past the end.
+    dry: bool = false
+}
+
+priv fn Bins.start(mut b: Bins, at: u64) {
+    b.at = at
+    b.range = 510
+    b.v = 0
+    for k in 0..2u64 { b.v = (b.v << 8) | (if at + k < b.d.len() { b.d[at + k].to_u64() } else { 0 }) }
+    b.at += 2
+    b.have = 7
+}
+
+@inline @overflow(wrap)
+priv fn Bins.fill(mut b: Bins) {
+    let p = b.at
+    if p + 4 <= b.d.len() {
+        b.v = (b.v << 32) | (b.d[p].to_u64() << 24) | (b.d[p + 1].to_u64() << 16) | (b.d[p + 2].to_u64() << 8) | b.d[p + 3].to_u64()
+    } else {
+        for k in 0..4u64 { b.v = (b.v << 8) | (if p + k < b.d.len() { b.d[p + k].to_u64() } else { 0 }) }
+        if p > b.d.len() + 8 { b.dry = true }
+    }
+    b.at = p + 4
+    b.have += 32
+}
+
+/// One bit with odds of its own.
+@inline @overflow(wrap)
+priv fn Bins.bit(mut b: Bins, kind: u64) -> u64 {
+    if b.have < 8 { b.fill() }
+    let o = b.odds[kind]
+    let state = (o >> 1).to_u64()
+    let less = HEVC_LPS[state * 4 + ((b.range >> 6) & 3)].to_u64()
+    let range = b.range - less
+    let line = range << b.have
+    if b.v < line {
+        if o < 124 { b.odds[kind] = o + 2 }
+        if range < 256 { b.range = range << 1; b.have -= 1 } else { b.range = range }
+        return (o & 1).to_u64()
+    }
+    b.v -= line
+    let up = less.leading_zeros() - 55
+    b.range = less << up
+    b.have -= up
+    b.odds[kind] = if state == 0 { o ^ 1 } else { (HEVC_DOWN[state] << 1) | (o & 1) }
+    (o & 1).to_u64() ^ 1
+}
+
+/// `n` bits that are as likely 0 as 1, at most 32.
+@inline @overflow(wrap)
+priv fn Bins.even(mut b: Bins, n: u64) -> u64 {
+    let out: u64 = 0
+    for _ in 0..n {
+        if b.have < 8 { b.fill() }
+        b.have -= 1
+        let line = b.range << b.have
+        out = out << 1
+        if b.v >= line { b.v -= line; out |= 1 }
+    }
+    out
+}
+
+/// The rare bit that ends something.
+priv fn Bins.over(mut b: Bins) -> bool {
+    if b.have < 8 { b.fill() }
+    b.range -= 2
+    let line = b.range << b.have
+    if b.v >= line { return true }
+    if b.range < 256 { b.range = b.range << 1; b.have -= 1 }
+    false
+}
+
+/// The first whole byte after what has been read.
+priv fn Bins.next_byte(b: Bins) -> u64 { (b.at * 8 - b.have + 7) / 8 }
+
+// --- The decoder ---
+
+struct Hevc {
+    f: Frame = Frame {}, r: Rules = Rules {}, s: Slice = Slice {}, b: Bins = Bins {}
+    slices: Vec<Slice> = []
+    /// Planes in use, and the size of one.
+    luma: Vec<u16> = [], cb: Vec<u16> = [], cr: Vec<u16> = []
+    /// In squares of 4 by 4: which slice and tile decoded it (0 is not yet), its direction, depth and quality.
+    wide: u64 = 0, high: u64 = 0
+    done: Vec<u32> = [], way: Vec<u8> = [], depth: Vec<u8> = [], qps: Vec<i8> = []
+    /// 1 where the left edge gets smoothed, 2 the top one, 4 where nothing may change afterwards.
+    edge: Vec<u8> = []
+    /// In blocks: how many across and down, the order they are stored in, their tile and slice.
+    cols: u64 = 0, rows: u64 = 0
+    order: Vec<u64> = [], tile: Vec<u32> = [], of_slice: Vec<u16> = []
+    /// The column where each column's tile starts, and what was learnt at the end of a slice and early in a row.
+    starts: Vec<u64> = [], end_odds: Vec<u8> = [], row_odds: Vec<u8> = []
+    /// 17 numbers a block: for each plane the kind, class or band, and four offsets.
+    sao: Vec<i16> = []
+    key: u32 = 0
+    /// The quality of the last block, the expected one here, and whether its correction was read.
+    qp_last: i64 = 0, qp_want: i64 = 0, qp: i64 = 0, qp_add: i64 = 0, qp_read: bool = false
+    raw: bool = false
+    /// Coefficients, and room for the transform and the edge pixels.
+    c: Vec<i32> = [], g: Vec<i32> = [], turn: Vec<i32> = []
+    near: Vec<i32> = [], soft: Vec<i32> = [], line: Vec<i32> = []
+    /// The order of coefficients in 4 by 4, 2 by 2 and 8 by 8 squares: diagonal, across, down.
+    walk4: Vec<u8> = [], walk2: Vec<u8> = [], walk8: Vec<u8> = []
+    /// The weight of every coefficient, by size and channel.
+    factor: Vec<Vec<u8>> = []
+}
+
+/// Diagonal, across and down through a square, as x + 16 y.
+priv fn hevc_walk(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in 0..n * 2 - 1 { for x in 0..n { if s >= x && s - x < n { out.push((x + (s - x) * 16).to_u8()) } } }
+    for y in 0..n { for x in 0..n { out.push((x + y * 16).to_u8()) } }
+    for x in 0..n { for y in 0..n { out.push((x + y * 16).to_u8()) } }
+    out
+}
+
+/// Decodes one picture. `nals` holds the start and end of each piece in `d`: settings first, then slices.
+fn read_hevc(d: [u8], nals: Vec<(u64, u64)>) -> Planes fails { Error } {
+    let frames: Vec<Frame> = []
+    let rules: Vec<Rules> = []
+    for _ in 0..16u64 { frames.push(Frame {}) }
+    for _ in 0..64u64 { rules.push(Rules {}) }
+    let h = Hevc {}
+    let begun = false
+    for n in nals {
+        if n.1 < n.0 + 3 || n.1 > d.len() { continue }
+        let nal = d[n.0..n.1]
+        let kind = (nal[0] >> 1) & 63
+        // Other layers hold depth and the like.
+        if (nal[0] & 1) == 1 || (nal[1] >> 3) != 0 { continue }
+        if kind == 33 {
+            let p = Plain { d: hevc_payload(nal) }
+            p.u(4); let layers = p.u(3); p.u(97)
+            let has: [bool; 16] = [false; 16]
+            for i in 0..layers { has[i * 2] = p.flag(); has[i * 2 + 1] = p.flag() }
+            if layers > 0 { for _ in layers..8 { p.u(2) } }
+            for i in 0..layers { if has[i * 2] { p.u(88) }; if has[i * 2 + 1] { p.u(8) } }
+            let id = p.ue()
+            if id < 16 { frames[id] = hevc_frame(nal)? }
+        }
+        if kind == 34 {
+            let p = Plain { d: hevc_payload(nal) }
+            let id = p.ue()
+            let of = p.ue()
+            if id < 64 && of < 16 { rules[id] = hevc_rules(nal)?; rules[id].extra += of * 16 }
+        }
+        if kind < 22 {
+            if !begun {
+                let p = Plain { d: hevc_payload(nal[0..std.num.min<u64>(nal.len(), 32)]) }
+                if !p.flag() { fail hevc_damaged() }
+                if kind >= 16 { p.u(1) }
+                let id = p.ue()
+                if id > 63 || !rules[id].ready { fail hevc_damaged() }
+                let r = rules[id].clone()
+                let f = frames[r.extra / 16].clone()
+                r.extra = r.extra % 16
+                if !f.ready { fail hevc_damaged() }
+                h = Hevc.open(move f, move r)?
+                begun = true
+            }
+            h.slice(nal, kind.to_u64())?
+        }
+    }
+    if !begun { fail hevc_damaged() }
+    h.finish()
+}
+
+priv fn Hevc.open(move f: Frame, move r: Rules) -> Hevc fails { Error } {
+    let h = Hevc { f: move f, r: move r }
+    let (w, t, c) = (h.f.w, h.f.h, h.f.chroma)
+    let grey = (1u64 << (h.f.chroma_depth - 1)).to_u16()
+    h.luma = Vec.filled(w * t, (1u64 << (h.f.luma_depth - 1)).to_u16())
+    if c > 0 {
+        let size = (if c < 3 { w / 2 } else { w }) * (if c == 1 { t / 2 } else { t })
+        h.cb = Vec.filled(size, grey)
+        h.cr = Vec.filled(size, grey)
+    }
+    h.wide = (w + 3) / 4
+    h.high = (t + 3) / 4
+    let n = h.wide * h.high
+    h.done = Vec.filled(n, 0u32); h.way = Vec.filled(n, 1u8); h.depth = Vec.filled(n, 0u8); h.qps = Vec.filled(n, 0i8); h.edge = Vec.filled(n, 0u8)
+    let block = 1u64 << h.f.ctb
+    h.cols = (w + block - 1) / block
+    h.rows = (t + block - 1) / block
+    // Tiles are stored one after the other; without them it is simply row by row.
+    let across = hevc_cuts(h.r.cols, h.cols, h.r.even)?
+    let down = hevc_cuts(h.r.rows, h.rows, h.r.even)?
+    h.tile = Vec.filled(h.cols * h.rows, 0u32)
+    h.of_slice = Vec.filled(h.cols * h.rows, 0u16)
+    h.sao = Vec.filled(h.cols * h.rows * 18, 0i16)
+    h.starts = Vec.filled(h.cols, 0u64)
+    let id: u32 = 0
+    for j in 0..down.len() - 1 { for i in 0..across.len() - 1 {
+        for y in down[j]..down[j + 1] { for x in across[i]..across[i + 1] { h.order.push(y * h.cols + x); h.tile[y * h.cols + x] = id; h.starts[x] = across[i] } }
+        id += 1
+    } }
+    h.c = Vec.filled(1024, 0i32); h.g = Vec.filled(1024, 0i32)
+    h.near = Vec.filled(132, 0i32); h.soft = Vec.filled(132, 0i32); h.line = Vec.filled(132, 0i32)
+    h.turn = Vec.with_capacity<i32>(1024)
+    for row in 0..32u64 { for col in 0..32u64 {
+        let a = row * (2 * col + 1) % 128
+        if a > 64 { a = 128 - a }
+        h.turn.push(if a > 32 { -HEVC_COS[64 - a] } else { HEVC_COS[a] })
+    } }
+    h.walk4 = hevc_walk(4); h.walk2 = hevc_walk(2); h.walk8 = hevc_walk(8)
+    if h.f.weighted {
+        let from = if h.r.weighted { h.r.weights.clone() } else { h.f.weights.clone() }
+        for size in 0..4u64 { for m in 0..3u64 {
+            let side = 4u64 << size
+            let part: Vec<u8> = Vec.filled(side * side, 16u8)
+            let shrink = if size > 1 { size - 1 } else { 0 }
+            let small = if size == 0 { h.walk4.view_of() } else { h.walk8.view_of() }
+            for i in 0..(if size == 0 { 16u64 } else { 64u64 }) {
+                let (x, y) = ((small[i] & 15).to_u64(), (small[i] >> 4).to_u64())
+                for v in y << shrink..(y + 1) << shrink { for u in x << shrink..(x + 1) << shrink { part[v * side + u] = from.by[(size * 6 + m) * 64 + i] } }
+            }
+            if size > 1 { part[0] = from.flat[size * 6 + m] }
+            h.factor.push(move part)
+        } }
+    }
+    h
+}
+
+/// Where tiles start along one side, and the end.
+priv fn hevc_cuts(sizes: Vec<u64>, total: u64, even: bool) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = [0]
+    let n = std.num.max<u64>(sizes.len(), 1)
+    let at: u64 = 0
+    for i in 0..n {
+        at = if i + 1 == n { total } else if even { (i + 1) * total / n } else { at + sizes[i] }
+        if at > total || at <= out[i] { fail hevc_damaged() }
+        out.push(at)
+    }
+    out
+}
+
+priv fn hevc_log(n: u64) -> u64 { let k: u64 = 0; while (1u64 << k) < n { k += 1 }; k }
+
+priv fn Hevc.odds(mut h: Hevc) {
+    let qp = std.num.clamp<i64>(h.s.qp, 0, 51)
+    h.b.odds.clear()
+    for v in HEVC_START {
+        let slope = (v >> 4).to_i64() * 5 - 45
+        let base = ((v & 15).to_i64() << 3) - 16
+        let p = std.num.clamp<i64>(((slope * qp) >> 4) + base, 1, 126)
+        h.b.odds.push((if p > 63 { (p - 64) * 2 + 1 } else { (63 - p) * 2 }).to_u8())
+    }
+}
+
+/// One slice: a run of blocks that can be decoded without the others.
+priv fn Hevc.slice(mut h: Hevc, nal: [u8], kind: u64) fails { Error } {
+    let p = Plain { d: hevc_payload(nal) }
+    let first = p.flag()
+    if kind >= 16 { p.u(1) }
+    p.ue()
+    let total = h.cols * h.rows
+    let follows = false
+    let addr: u64 = 0
+    if !first {
+        if h.r.dependent { follows = p.flag() }
+        addr = p.u(hevc_log(total))
+    }
+    if addr >= total || (follows && h.slices.len() == 0) || h.slices.len() > 60000 { fail hevc_damaged() }
+    if !follows {
+        p.u(h.r.extra)
+        if p.ue() != 2 { fail hevc_unusual("a frame from a film") }
+        if h.r.shown { p.u(1) }
+        if kind != 19 && kind != 20 {
+            p.u(h.f.poc_bits)
+            if !p.flag() { hevc_set(mut p, h.f.sets.len(), h.f.sets, true) } else if h.f.sets.len() > 1 { p.u(hevc_log(h.f.sets.len())) }
+            if h.f.far { fail hevc_unusual("a frame from a film") }
+            if h.f.motion { p.u(1) }
+        }
+        let s = Slice { addr, no_deblock: h.r.no_deblock, beta: h.r.beta, tc: h.r.tc, across: h.r.across_slices }
+        if h.f.sao { s.sao_luma = p.flag(); if h.f.chroma > 0 { s.sao_chroma = p.flag() } }
+        s.qp = h.r.qp + p.se()
+        if h.r.slice_chroma { s.cb = p.se(); s.cr = p.se() }
+        if h.r.may_override && p.flag() {
+            s.no_deblock = p.flag()
+            if !s.no_deblock { s.beta = p.se() * 2; s.tc = p.se() * 2 }
+        }
+        if h.r.across_slices && (s.sao_luma || s.sao_chroma || !s.no_deblock) { s.across = p.flag() }
+        if s.qp < -48 || s.qp > 51 || s.cb < -12 || s.cb > 12 || s.cr < -12 || s.cr > 12 || s.beta < -12 || s.beta > 12 || s.tc < -12 || s.tc > 12 { fail hevc_damaged() }
+        h.slices.push(s)
+        h.s = s
+    }
+    if h.r.tiles || h.r.rows_apart {
+        let n = p.ue()
+        if n > 100000 { fail hevc_damaged() }
+        if n > 0 { let size = p.ue() + 1; p.at += n * size }
+    }
+    if h.r.longer { let n = p.ue(); p.at += n * 8 }
+    p.at = (p.at + 8) / 8 * 8
+    let from = p.at / 8
+    if from >= p.d.len() { fail hevc_damaged() }
+    h.b.d = move p.d
+    h.b.dry = false
+    h.b.start(from)
+    let ts: u64 = 0
+    while h.order[ts] != addr { ts += 1 }
+    let opening = true
+    loop {
+        let rs = h.order[ts]
+        let (cx, cy) = (rs % h.cols, rs / h.cols)
+        let tile_start = ts == 0 || h.tile[h.order[ts - 1]] != h.tile[rs]
+        let row_start = h.r.rows_apart && cx == h.starts[cx]
+        h.key = h.slices.len().to_u32() * 4096 + h.tile[rs]
+        h.of_slice[rs] = (h.slices.len() - 1).to_u16()
+        if opening || tile_start || row_start {
+            if !opening {
+                // Every tile, and here every row, starts on a fresh byte.
+                if !h.b.over() { fail hevc_damaged() }
+                let at = h.b.next_byte()
+                h.b.start(at)
+            }
+            let quarter = 1u64 << (h.f.ctb - 2)
+            if tile_start { h.odds() }
+            else if row_start {
+                // A row goes on with what the row above knew after two blocks.
+                let (x, y) = ((cx + 1) * quarter, cy * quarter)
+                if y > 0 && x < h.wide && h.done[(y - 1) * h.wide + x] == h.key && h.row_odds.len() > 0 { h.b.odds = h.row_odds.clone() } else { h.odds() }
+            }
+            else if follows { h.b.odds = h.end_odds.clone() }
+            else { h.odds() }
+            if tile_start || row_start || !follows { h.qp_last = h.s.qp }
+            opening = false
+        }
+        if h.s.sao_luma || h.s.sao_chroma { h.read_sao(rs, cx, cy) }
+        h.quad(cx << h.f.ctb, cy << h.f.ctb, h.f.ctb, 0)
+        if h.r.rows_apart && cx == h.starts[cx] + 1 { h.row_odds = h.b.odds.clone() }
+        ts += 1
+        if h.b.over() || ts >= total { break }
+        if h.b.dry { fail hevc_damaged() }
+    }
+    h.end_odds = h.b.odds.clone()
+}
+
+@inline
+priv fn Hevc.near_key(h: Hevc, x: u64, y: u64) -> bool { h.done[(y >> 2) * h.wide + (x >> 2)] == h.key }
+
+priv fn Hevc.read_sao(mut h: Hevc, rs: u64, cx: u64, cy: u64) {
+    let at = rs * 18
+    let (x, y) = (cx << h.f.ctb, cy << h.f.ctb)
+    let from: u64 = 0
+    if cx > 0 && h.near_key(x - 1, y) && h.b.bit(AT_MERGE) == 1 { from = at - 18 }
+    else if cy > 0 && h.near_key(x, y - 1) && h.b.bit(AT_MERGE) == 1 { from = at - h.cols * 18 }
+    else {
+        for c in 0..(if h.f.chroma > 0 { 3u64 } else { 1u64 }) {
+            let o = at + c * 6
+            if !(if c == 0 { h.s.sao_luma } else { h.s.sao_chroma }) { h.sao[o] = 0; continue }
+            if c < 2 { h.sao[o] = if h.b.bit(AT_SAO) == 0 { 0 } else if h.b.even(1) == 0 { 1 } else { 2 } }
+            else { h.sao[o] = h.sao[o - 6]; h.sao[o + 1] = h.sao[o - 5] }
+            if h.sao[o] == 0 { continue }
+            let most = (1u64 << (std.num.min<u64>(if c == 0 { h.f.luma_depth } else { h.f.chroma_depth }, 10) - 5)) - 1
+            for k in 2..6u64 {
+                let v: u64 = 0
+                while v < most && h.b.even(1) == 1 { v += 1 }
+                h.sao[o + k] = v.to_i16()
+            }
+            if h.sao[o] == 1 {
+                for k in 2..6u64 { if h.sao[o + k] != 0 && h.b.even(1) == 1 { h.sao[o + k] = -h.sao[o + k] } }
+                h.sao[o + 1] = h.b.even(5).to_i16()
+            } else {
+                if c < 2 { h.sao[o + 1] = h.b.even(2).to_i16() }
+                h.sao[o + 4] = -h.sao[o + 4]
+                h.sao[o + 5] = -h.sao[o + 5]
+            }
+        }
+        return
+    }
+    for k in 0..18u64 { h.sao[at + k] = h.sao[from + k] }
+}
+
+/// Splits a block into quarters until each part is described as a whole.
+priv fn Hevc.quad(mut h: Hevc, x: u64, y: u64, log: u64, depth: u64) {
+    let size = 1u64 << log
+    let split = log > h.f.min_cb
+    if split && x + size <= h.f.w && y + size <= h.f.h {
+        let more: u64 = 0
+        if x > 0 && h.near_key(x - 1, y) && h.depth[(y >> 2) * h.wide + ((x - 1) >> 2)].to_u64() > depth { more += 1 }
+        if y > 0 && h.near_key(x, y - 1) && h.depth[((y - 1) >> 2) * h.wide + (x >> 2)].to_u64() > depth { more += 1 }
+        split = h.b.bit(AT_SPLIT + more) == 1
+    }
+    if log + h.r.delta_depth >= h.f.ctb {
+        // The quality to expect here is the average of what is to the left and above.
+        h.qp_read = false
+        h.qp_add = 0
+        let mask = (1u64 << h.f.ctb) - 1
+        let a = if (x & mask) > 0 { h.qps[(y >> 2) * h.wide + ((x - 1) >> 2)].to_i64() } else { h.qp_last }
+        let b = if (y & mask) > 0 { h.qps[((y - 1) >> 2) * h.wide + (x >> 2)].to_i64() } else { h.qp_last }
+        h.qp_want = (a + b + 1) >> 1
+        h.qp = h.qp_want
+    }
+    if !split { h.unit(x, y, log, depth); return }
+    let half = size / 2
+    h.quad(x, y, log - 1, depth + 1)
+    if x + half < h.f.w { h.quad(x + half, y, log - 1, depth + 1) }
+    if y + half < h.f.h { h.quad(x, y + half, log - 1, depth + 1) }
+    if x + half < h.f.w && y + half < h.f.h { h.quad(x + half, y + half, log - 1, depth + 1) }
+}
+
+/// A part that is predicted in one way, or in four ways when `four`.
+@derive(Copy)
+struct Unit { x: u64, y: u64, half: u64, four: bool, ways: [u64; 4], colour: [u64; 4] }
+
+priv fn Hevc.unit(mut h: Hevc, x: u64, y: u64, log: u64, depth: u64) {
+    let size = 1u64 << log
+    h.raw = h.r.bypass && h.b.bit(AT_BYPASS) == 1
+    let four = log == h.f.min_cb && h.b.bit(AT_PART) == 0
+    let (gx, gy, g) = (x >> 2, y >> 2, size >> 2)
+    let still = h.raw
+    let u = Unit { x, y, half: size / 2, four, ways: [1, 1, 1, 1], colour: [1, 1, 1, 1] }
+    if !four && h.f.pcm && log >= h.f.pcm_min && log <= h.f.pcm_max && h.b.over() {
+        h.plain_unit(x, y, size)
+        if h.f.pcm_raw { still = true }
+        for j in gy..gy + g { for i in gx..gx + g { h.way[j * h.wide + i] = 1 } }
+        h.mark(x, y, size)
+    } else {
+        let parts: u64 = if four { 4 } else { 1 }
+        let likely: [bool; 4] = [false; 4]
+        for i in 0..parts { likely[i] = h.b.bit(AT_LIKELY) == 1 }
+        let step = if four { u.half } else { size }
+        for i in 0..parts {
+            let (px, py) = (x + (i & 1) * step, y + (i >> 1) * step)
+            // Three likely directions, from the neighbours' (8.4.2).
+            let a: u64 = 1
+            let b: u64 = 1
+            if px > x || (px > 0 && h.near_key(px - 1, py)) { a = h.way[(py >> 2) * h.wide + ((px - 1) >> 2)].to_u64() }
+            if (py & ((1u64 << h.f.ctb) - 1)) > 0 && (py > y || h.near_key(px, py - 1)) { b = h.way[((py - 1) >> 2) * h.wide + (px >> 2)].to_u64() }
+            let c: u64 = 0
+            if a == b {
+                if a < 2 { a = 0; b = 1; c = 26 } else { b = 2 + (a + 29) % 32; c = 2 + (a - 1) % 32 }
+            } else { c = if a != 0 && b != 0 { 0 } else if a != 1 && b != 1 { 1 } else { 26 } }
+            let way: u64 = 0
+            if likely[i] { way = if h.b.even(1) == 0 { a } else if h.b.even(1) == 0 { b } else { c } }
+            else {
+                way = h.b.even(5)
+                if a > b { let t = a; a = b; b = t }
+                if a > c { let t = a; a = c; c = t }
+                if b > c { let t = b; b = c; c = t }
+                if way >= a { way += 1 }
+                if way >= b { way += 1 }
+                if way >= c { way += 1 }
+            }
+            u.ways[i] = way
+            for j in py >> 2..(py + step) >> 2 { for k in px >> 2..(px + step) >> 2 { h.way[j * h.wide + k] = way.to_u8() } }
+        }
+        if h.f.chroma > 0 {
+            for i in 0..(if h.f.chroma == 3 { parts } else { 1 }) {
+                let way = u.ways[i]
+                if h.b.bit(AT_CHROMA) == 1 {
+                    let v = h.b.even(2)
+                    let pick: u64 = if v == 0 { 0 } else if v == 1 { 26 } else if v == 2 { 10 } else { 1 }
+                    way = if pick == way { 34 } else { pick }
+                }
+                u.colour[i] = if h.f.chroma == 2 { HEVC_NARROW[way].to_u64() } else { way }
+            }
+        }
+        h.tree(u, x, y, x, y, log, 0, 0, 0, 0)
+    }
+    for j in gy..gy + g { for i in gx..gx + g {
+        let k = j * h.wide + i
+        h.qps[k] = h.qp.to_i8()
+        h.depth[k] = depth.to_u8()
+        if still { h.edge[k] |= 4 }
+    } }
+    h.qp_last = h.qp
+}
+
+/// Pixels stored as they are.
+priv fn Hevc.plain_unit(mut h: Hevc, x: u64, y: u64, size: u64) {
+    let from = h.b.next_byte()
+    let p = Plain { d: std.mem.replace(mut h.b.d, []), at: from * 8 }
+    let up = (h.f.luma_depth - h.f.pcm_luma).to_u16()
+    for j in 0..size { for i in 0..size { h.luma[(y + j) * h.f.w + x + i] = p.u(h.f.pcm_luma).to_u16() << up } }
+    if h.f.chroma > 0 {
+        let (sx, sy): (u64, u64) = (if h.f.chroma < 3 { 1 } else { 0 }, if h.f.chroma == 1 { 1 } else { 0 })
+        let stride = h.f.w >> sx
+        let more = (h.f.chroma_depth - h.f.pcm_chroma).to_u16()
+        for c in 0..2u64 { for j in 0..size >> sy { for i in 0..size >> sx {
+            let at = ((y >> sy) + j) * stride + (x >> sx) + i
+            let v = p.u(h.f.pcm_chroma).to_u16() << more
+            if c == 0 { h.cb[at] = v } else { h.cr[at] = v }
+        } } }
+    }
+    let at = (p.at + 7) / 8
+    h.b.d = move p.d
+    h.b.start(at)
+}
+
+/// Notes that a square is decoded, and which of its edges to smooth later.
+priv fn Hevc.mark(mut h: Hevc, x: u64, y: u64, size: u64) {
+    let (gx, gy, g) = (x >> 2, y >> 2, size >> 2)
+    if !h.s.no_deblock {
+        if x > 0 && x % 8 == 0 { for j in gy..gy + g { if h.crosses(h.done[j * h.wide + gx - 1]) { h.edge[j * h.wide + gx] |= 1 } } }
+        if y > 0 && y % 8 == 0 { for i in gx..gx + g { if h.crosses(h.done[(gy - 1) * h.wide + i]) { h.edge[gy * h.wide + i] |= 2 } } }
+    }
+    for j in gy..gy + g { for i in gx..gx + g { h.done[j * h.wide + i] = h.key } }
+}
+
+/// Whether smoothing may cross into a square with this key.
+priv fn Hevc.crosses(h: Hevc, other: u32) -> bool {
+    if other == h.key { return true }
+    if other == 0 { return false }
+    (other / 4096 == h.key / 4096 || h.s.across) && (other % 4096 == h.key % 4096 || h.r.across_tiles)
+}
+
+/// Splits a unit into the squares that are transformed. `cb` and `cr` say which colour squares hold something.
+priv fn Hevc.tree(mut h: Hevc, u: Unit, x: u64, y: u64, bx: u64, by: u64, log: u64, depth: u64, blk: u64, cb: u64, cr: u64) {
+    let deep = h.f.deep + (if u.four { 1 } else { 0 })
+    let split = log > h.f.max_tb || (u.four && depth == 0)
+    if log <= h.f.max_tb && log > h.f.min_tb && depth < deep && !(u.four && depth == 0) { split = h.b.bit(AT_TREE + 5 - log) == 1 }
+    let (ncb, ncr) = (cb, cr)
+    if (log > 2 && h.f.chroma > 0) || h.f.chroma == 3 {
+        let two = h.f.chroma == 2 && (!split || log == 3)
+        ncb = 0
+        ncr = 0
+        let kind = AT_CHROMA_SET + std.num.min<u64>(depth, 4)
+        if depth == 0 || cb > 0 { ncb = h.b.bit(kind); if two { ncb |= h.b.bit(kind) << 1 } }
+        if depth == 0 || cr > 0 { ncr = h.b.bit(kind); if two { ncr |= h.b.bit(kind) << 1 } }
+    }
+    if split {
+        let half = 1u64 << (log - 1)
+        for i in 0..4u64 { h.tree(u, x + (i & 1) * half, y + (i >> 1) * half, x, y, log - 1, depth + 1, i, ncb, ncr) }
+        return
+    }
+    let full = h.b.bit(AT_LUMA_SET + (if depth == 0 { 1 } else { 0 })) == 1
+    if (full || ncb > 0 || ncr > 0) && h.r.delta && !h.qp_read { h.read_quality() }
+    let part = if u.four { (if y >= u.y + u.half { 2 } else { 0 }) + (if x >= u.x + u.half { 1 } else { 0 }) } else { 0 }
+    h.square(0, x, y, log, u.ways[part], full)
+    h.mark(x, y, 1u64 << log)
+    if h.f.chroma == 0 { return }
+    let (sx, sy): (u64, u64) = (if h.f.chroma < 3 { 1 } else { 0 }, if h.f.chroma == 1 { 1 } else { 0 })
+    let (px, py, side) = (x >> sx, y >> sy, log - sx)
+    if log == 2 && h.f.chroma < 3 {
+        // Colour squares can't get smaller than 4 by 4, so four of light share one.
+        if blk != 3 { return }
+        px = bx >> sx; py = by >> sy; side = 2
+    }
+    let way = u.colour[if h.f.chroma == 3 { part } else { 0 }]
+    for c in 1..3u64 {
+        let set = if c == 1 { ncb } else { ncr }
+        for k in 0..(if h.f.chroma == 2 { 2u64 } else { 1u64 }) { h.square(c, px, py + (k << side), side, way, ((set >> k) & 1) == 1) }
+    }
+}
+
+priv fn Hevc.read_quality(mut h: Hevc) {
+    let v = h.b.bit(AT_DELTA)
+    if v == 1 { while v < 5 && h.b.bit(AT_DELTA + 1) == 1 { v += 1 } }
+    if v == 5 {
+        let k: u64 = 0
+        while k < 7 && h.b.even(1) == 1 { v += 1u64 << k; k += 1 }
+        v += h.b.even(k)
+    }
+    h.qp_add = v.to_i64()
+    if v > 0 && h.b.even(1) == 1 { h.qp_add = -h.qp_add }
+    h.qp_read = true
+    let off = 6 * (h.f.luma_depth.to_i64() - 8)
+    h.qp = std.num.clamp<i64>((h.qp_want + h.qp_add + 52 + 2 * off) % (52 + off) - off, -off, 51)
+}
+
+/// Predicts one square of one plane from its neighbours and adds what the file corrects.
+priv fn Hevc.square(mut h: Hevc, c: u64, x: u64, y: u64, log: u64, way: u64, full: bool) {
+    let (sx, sy): (u64, u64) = (if c > 0 && h.f.chroma < 3 { 1 } else { 0 }, if c > 0 && h.f.chroma == 1 { 1 } else { 0 })
+    let t = Square {
+        x, y, n: 1u64 << log, log, stride: h.f.w >> sx, high: h.f.h >> sy, ux: 2 - sx, uy: 2 - sy, wide: h.wide, key: h.key
+        depth: if c == 0 { h.f.luma_depth } else { h.f.chroma_depth }, way
+        light: c == 0, smooth: c == 0 || h.f.chroma == 3, strong: h.f.strong && c == 0
+    }
+    if c == 0 { hevc_predict(mut h.luma, h.done, mut h.near, mut h.soft, mut h.line, t) }
+    else if c == 1 { hevc_predict(mut h.cb, h.done, mut h.near, mut h.soft, mut h.line, t) }
+    else { hevc_predict(mut h.cr, h.done, mut h.near, mut h.soft, mut h.line, t) }
+    if !full { return }
+    h.residual(c, log, way)
+    if c == 0 { hevc_add(mut h.luma, h.c, t) } else if c == 1 { hevc_add(mut h.cb, h.c, t) } else { hevc_add(mut h.cr, h.c, t) }
+    for i in 0..t.n * t.n { h.c[i] = 0 }
+}
+
+/// Where a square is, and how it is predicted. `ux` and `uy` bring its pixels to 4 by 4 squares of light.
+@derive(Copy)
+struct Square { x: u64, y: u64, n: u64, log: u64, stride: u64, high: u64, ux: u64, uy: u64, wide: u64, key: u32, depth: u64, way: u64, light: bool, smooth: bool, strong: bool }
+
+/// Fills a square from the pixels around it (8.4.4.2). `near` runs from the bottom left, up, and then to the right.
+@overflow(wrap)
+priv fn hevc_predict(mut plane: Vec<u16>, done: [u32], mut near: Vec<i32>, mut soft: Vec<i32>, mut line: Vec<i32>, t: Square) {
+    let n = t.n
+    let base = t.y * t.stride + t.x
+    let two = n * 2
+    // Pixels that aren't decoded yet take the value of the one before them.
+    let have: u64 = 0
+    let first: u64 = 0
+    let last: i32 = 0i32
+    let step = 1u64 << t.uy
+    if t.x > 0 {
+        let j = two
+        while j > 0 {
+            j -= step
+            let y = t.y + j
+            if y < t.high && done[(y >> t.uy) * t.wide + ((t.x - 1) >> t.ux)] == t.key {
+                if have == 0 { first = two - j - step }
+                have = 1
+                for k in 0..step { near[two - 1 - j - k] = plane[(y + k) * t.stride + t.x - 1].to_i32() }
+                last = near[two - 1 - j]
+            } else if have == 1 { for k in 0..step { near[two - 1 - j - k] = last } }
+        }
+    }
+    if t.x > 0 && t.y > 0 && done[((t.y - 1) >> t.uy) * t.wide + ((t.x - 1) >> t.ux)] == t.key {
+        if have == 0 { first = two }
+        have = 1
+        last = plane[base - t.stride - 1].to_i32()
+        near[two] = last
+    } else if have == 1 { near[two] = last }
+    let i: u64 = 0
+    let wide = 1u64 << t.ux
+    while i < two {
+        let x = t.x + i
+        if t.y > 0 && x < t.stride && done[((t.y - 1) >> t.uy) * t.wide + (x >> t.ux)] == t.key {
+            if have == 0 { first = two + 1 + i }
+            have = 1
+            for k in 0..wide { near[two + 1 + i + k] = plane[base - t.stride + i + k].to_i32() }
+            last = near[two + i + wide]
+        } else if have == 1 { for k in 0..wide { near[two + 1 + i + k] = last } }
+        i += wide
+    }
+    if have == 0 { for k in 0..two * 2 + 1 { near[k] = 1i32 << (t.depth - 1).to_i32() } }
+    else { let v = near[first]; for k in 0..first { near[k] = v } }
+    // Soften the edge first for large squares and slanted directions.
+    let tilt = if t.way < 2 { 0 } else { std.num.min<u64>(std.num.max<u64>(t.way, 26) - std.num.min<u64>(t.way, 26), std.num.max<u64>(t.way, 10) - std.num.min<u64>(t.way, 10)) }
+    let soften = t.smooth && t.way != 1 && n > 4 && (t.way == 0 || tilt > (if n == 8 { 7u64 } else if n == 16 { 1u64 } else { 0u64 }))
+    let p = near.view_of()
+    if soften {
+        let (a, b, c) = (p[0], p[two], p[two * 2])
+        let flat = 1i32 << (t.depth - 5).to_i32()
+        if t.strong && n == 32 && (a + b - 2i32 * p[n]).abs() < flat && (b + c - 2i32 * p[two + n]).abs() < flat {
+            for k in 0..64u64 {
+                let v = k.to_i32()
+                soft[k] = ((64i32 - v) * a + v * b + 32i32) >> 6
+                soft[64 + k] = ((64i32 - v) * b + v * c + 32i32) >> 6
+            }
+        } else {
+            soft[0] = a
+            for k in 1..two * 2 { soft[k] = (p[k - 1] + 2i32 * p[k] + p[k + 1] + 2i32) >> 2 }
+        }
+        soft[two * 2] = c
+        p = soft.view_of()
+    }
+    let most = (1i32 << t.depth.to_i32()) - 1i32
+    let log = t.log.to_i32()
+    if t.way == 0 {
+        // A slope between the four sides.
+        let (right, below) = (p[two + 1 + n], p[n - 1])
+        for y in 0..n {
+            let side = p[two - 1 - y]
+            for x in 0..n {
+                plane[base + y * t.stride + x] = (((n - 1 - x).to_i32() * side + (x + 1).to_i32() * right + (n - 1 - y).to_i32() * p[two + 1 + x] + (y + 1).to_i32() * below + n.to_i32()) >> (log + 1i32)).to_u16()
+            }
+        }
+        return
+    }
+    if t.way == 1 {
+        let sum = n.to_i32()
+        for k in 0..n { sum += p[two + 1 + k] + p[two - 1 - k] }
+        let v = sum >> (log + 1i32)
+        for y in 0..n { for x in 0..n { plane[base + y * t.stride + x] = v.to_u16() } }
+        if t.light && n < 32 {
+            plane[base] = ((p[two - 1] + 2i32 * v + p[two + 1] + 2i32) >> 2).to_u16()
+            for k in 1..n {
+                plane[base + k] = ((p[two + 1 + k] + 3i32 * v + 2i32) >> 2).to_u16()
+                plane[base + k * t.stride] = ((p[two - 1 - k] + 3i32 * v + 2i32) >> 2).to_u16()
+            }
+        }
+        return
+    }
+    // Copied along a direction. From above for 18 and up, else from the left with x and y swapped.
+    let down = t.way >= 18
+    let angle = HEVC_ANGLE[t.way - 2]
+    // `line[32]` is the corner.
+    for k in 0..n + 1 { line[32 + k] = if down { p[two + k] } else { p[two - k] } }
+    if angle < 0i32 {
+        let far = (n.to_i32() * angle) >> 5
+        if far < -1i32 {
+            let back = HEVC_BACK[t.way - 11]
+            for k in 1..(-far + 1i32).to_u64() {
+                let s = ((-(k.to_i32()) * back + 128i32) >> 8).to_u64()
+                line[32 - k] = if down { p[two - s] } else { p[two + s] }
+            }
+        }
+    } else { for k in n + 1..two + 1 { line[32 + k] = if down { p[two + k] } else { p[two - k] } } }
+    let (along, across): (u64, u64) = if down { (1, t.stride) } else { (t.stride, 1) }
+    for j in 0..n {
+        let pos = (j + 1).to_i32() * angle
+        let from = (33i32 + (pos >> 5)).to_u64()
+        let f = pos & 31i32
+        let at = base + j * across
+        if f == 0i32 { for k in 0..n { plane[at + k * along] = line[from + k].to_u16() } }
+        else { for k in 0..n { plane[at + k * along] = (((32i32 - f) * line[from + k] + f * line[from + k + 1] + 16i32) >> 5).to_u16() } }
+    }
+    if angle == 0i32 && t.light && n < 32 {
+        // Straight down or across: let the other side bleed in a little.
+        for k in 0..n {
+            let v = line[33] + (((if down { p[two - 1 - k] } else { p[two + 1 + k] }) - p[two]) >> 1)
+            plane[base + k * across] = (if v < 0i32 { 0i32 } else if v > most { most } else { v }).to_u16()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hevc_add(mut plane: Vec<u16>, c: [i32], t: Square) {
+    let most = (1i32 << t.depth.to_i32()) - 1i32
+    for y in 0..t.n {
+        let at = (t.y + y) * t.stride + t.x
+        for x in 0..t.n {
+            let v = plane[at + x].to_i32() + c[y * t.n + x]
+            plane[at + x] = (if v < 0i32 { 0i32 } else if v > most { most } else { v }).to_u16()
+        }
+    }
+}
+
+// --- Corrections (7.3.8.11) ---
+
+const HEVC_SMALL: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8]
+const HEVC_STEP: [i64; 6] = [40, 45, 51, 57, 64, 72]
+
+/// Reads the corrections for one square into `c`, as differences in brightness.
+@overflow(wrap)
+priv fn Hevc.residual(mut h: Hevc, c: u64, log: u64, way: u64) {
+    let n = 1u64 << log
+    let light = c == 0
+    let plain = h.r.skip && !h.raw && log == 2 && h.b.bit(AT_SKIP + (if light { 0 } else { 1 })) == 1
+    // The last coefficient that isn't zero.
+    let (off, down): (u64, u64) = if light { (3 * (log - 2) + ((log - 1) >> 2), (log + 1) >> 2) } else { (15, log - 2) }
+    let most = log * 2 - 1
+    let (lx, ly): (u64, u64) = (0, 0)
+    while lx < most && h.b.bit(AT_LAST_X + off + (lx >> down)) == 1 { lx += 1 }
+    while ly < most && h.b.bit(AT_LAST_Y + off + (ly >> down)) == 1 { ly += 1 }
+    if lx > 3 { let k = (lx >> 1) - 1; lx = ((2 + (lx & 1)) << k) + h.b.even(k) }
+    if ly > 3 { let k = (ly >> 1) - 1; ly = ((2 + (ly & 1)) << k) + h.b.even(k) }
+    // Slanted predictions leave corrections along one side, so those are read in another order.
+    let walk: u64 = 0
+    if log == 2 || (log == 3 && (light || h.f.chroma == 3)) { if way >= 6 && way <= 14 { walk = 2 } else if way >= 22 && way <= 30 { walk = 1 } }
+    if walk == 2 { let t = lx; lx = ly; ly = t }
+    let groups = 1u64 << (log - 2)
+    let find = (lx & 3) + (ly & 3) * 16
+    let last_in: u64 = 0
+    while h.walk4[walk * 16 + last_in].to_u64() != find { last_in += 1 }
+    let find_group = (lx >> 2) + (ly >> 2) * 16
+    let g: u64 = 0
+    while hevc_group(h.walk2, h.walk4, h.walk8, log, walk, g) != find_group { g += 1 }
+    let last_group = g
+    // The size of one step.
+    let depth = if light { h.f.luma_depth } else { h.f.chroma_depth }
+    let qp = h.qp + 6 * (depth.to_i64() - 8)
+    if !light { qp = hevc_colour_quality(h.qp + (if c == 1 { h.r.cb + h.s.cb } else { h.r.cr + h.s.cr }), h.f.chroma, depth) }
+    let shift = (depth + log - 5).to_i64()
+    let step = HEVC_STEP[(qp % 6).to_u64()] << (qp / 6)
+    let half = 1i64 << (shift - 1)
+    let weighted = h.f.weighted && !(plain && n > 4)
+    let set: [bool; 64] = [false; 64]
+    let ones: u64 = 1
+    let sig_base = AT_SIG + (if light { 0 } else { 27 })
+    let (mx, my): (u64, u64) = (0, 0)
+    loop {
+        let where = hevc_group(h.walk2, h.walk4, h.walk8, log, walk, g)
+        let (sx, sy) = (where & 15, where >> 4)
+        let right = sx + 1 < groups && set[sy * 8 + sx + 1]
+        let below = sy + 1 < groups && set[sy * 8 + sx + 8]
+        let some = true
+        let infer = false
+        if g < last_group && g > 0 {
+            some = h.b.bit(AT_GROUP + (if right || below { 1 } else { 0 }) + (if light { 0 } else { 2 })) == 1
+            infer = true
+        }
+        set[sy * 8 + sx] = some
+        if some {
+            let spots: [u8; 16] = [0u8; 16]
+            let count: u64 = 0
+            let k: u64 = 16
+            if g == last_group { spots[0] = last_in.to_u8(); count = 1; k = last_in }
+            while k > 0 {
+                k -= 1
+                if k == 0 && infer { spots[count] = 0; count += 1; break }
+                let at = h.walk4[walk * 16 + k].to_u64()
+                let (x, y) = (at & 15, at >> 4)
+                let s: u64 = 0
+                if log == 2 { s = HEVC_SMALL[y * 4 + x].to_u64() }
+                else if x + y + sx + sy == 0 { s = 0 }
+                else {
+                    s = if right { if below { 2 } else if y == 0 { 2 } else if y == 1 { 1 } else { 0 } }
+                        else if below { if x == 0 { 2 } else if x == 1 { 1 } else { 0 } }
+                        else { if x + y == 0 { 2 } else if x + y < 3 { 1 } else { 0 } }
+                    if light {
+                        if sx + sy > 0 { s += 3 }
+                        s += if log == 3 { if walk == 0 { 9 } else { 15 } } else { 21 }
+                    } else { s += if log == 3 { 9 } else { 12 } }
+                }
+                if h.b.bit(sig_base + s) == 1 { spots[count] = k.to_u8(); count += 1; infer = false }
+            }
+            if count > 0 {
+                let size: [i64; 16] = [1i64; 16]
+                let kind: u64 = if g == 0 || !light { 0 } else { 2 }
+                if g != last_group && ones == 0 { kind += 1 }
+                ones = 1
+                let first: u64 = 16
+                let some_ones = std.num.min<u64>(count, 8)
+                for i in 0..some_ones {
+                    if h.b.bit(AT_ONE + kind * 4 + ones + (if light { 0 } else { 16 })) == 1 {
+                        size[i] = 2
+                        ones = 0
+                        if first == 16 { first = i }
+                    } else if ones > 0 && ones < 3 { ones += 1 }
+                }
+                if first < 16 && h.b.bit(AT_TWO + kind + (if light { 0 } else { 4 })) == 1 { size[first] = 3 }
+                // One sign can be told from whether the sum is odd.
+                let hidden = h.r.hide && !h.raw && spots[0] - spots[count - 1] > 3
+                let told = if hidden { count - 1 } else { count }
+                let signs = h.b.even(told) << (16 - told)
+                let rice: u64 = 0
+                let sum: i64 = 0
+                for i in 0..count {
+                    let v = size[i]
+                    let full: i64 = if i >= 8 { 1 } else if i == first { 3 } else { 2 }
+                    if v == full {
+                        let ups: u64 = 0
+                        while ups < 32 && h.b.even(1) == 1 { ups += 1 }
+                        let more: u64 = 0
+                        if ups < 4 { more = (ups << rice) + h.b.even(rice) }
+                        else if ups < 32 { more = (((1u64 << (ups - 3)) + 2) << rice) + h.b.even(std.num.min<u64>(ups - 3 + rice, 32)) }
+                        v += more.to_i64()
+                        if v > (3i64 << rice.to_i64()) && rice < 4 { rice += 1 }
+                    }
+                    sum += v
+                    if ((signs >> (15 - i)) & 1) == 1 { v = -v }
+                    if hidden && i == count - 1 && (sum & 1) == 1 { v = -v }
+                    let at = h.walk4[walk * 16 + spots[i].to_u64()].to_u64()
+                    let (x, y) = (sx * 4 + (at & 15), sy * 4 + (at >> 4))
+                    if x > mx { mx = x }
+                    if y > my { my = y }
+                    if !h.raw {
+                        v = if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
+                        let m: i64 = if weighted { h.factor[(log - 2) * 3 + c][y * n + x].to_i64() } else { 16 }
+                        v = (v * m * step + half) >> shift
+                        v = if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
+                    }
+                    h.c[y * n + x] = v.to_i32()
+                }
+            }
+        }
+        if g == 0 { break }
+        g -= 1
+    }
+    if h.raw { return }
+    let out = 20i32 - depth.to_i32()
+    if plain { for i in 0..16u64 { h.c[i] = ((h.c[i] << 7) + (1i32 << (out - 1i32))) >> out }; return }
+    if log == 2 && light { hevc_sines(mut h.c, out); return }
+    if mx + my == 0 {
+        // Only an average: the same everywhere.
+        let v = (((h.c[0] * 64i32 + 64i32) >> 7) * 64i32 + (1i32 << (out - 1i32))) >> out
+        for i in 0..n * n { h.c[i] = v }
+        return
+    }
+    hevc_cosines(mut h.c, mut h.g, h.turn, n, mx, my, out)
+}
+
+/// The place of the `g`th group of 16, as x + 16 y.
+@inline
+priv fn hevc_group(two: [u8], four: [u8], eight: [u8], log: u64, walk: u64, g: u64) -> u64 {
+    if log == 5 { eight[g & 63].to_u64() } else if log == 4 { four[g & 15].to_u64() } else if log == 3 { two[walk * 4 + (g & 3)].to_u64() } else { 0 }
+}
+
+/// Colour keeps a little more quality than light when quality is low.
+priv fn hevc_colour_quality(want: i64, chroma: u64, depth: u64) -> i64 {
+    let off = 6 * (depth.to_i64() - 8)
+    let q = std.num.clamp<i64>(want, -off, 57)
+    hevc_colour_step(q, chroma) + off
+}
+
+priv fn hevc_colour_step(q: i64, chroma: u64) -> i64 {
+    if chroma != 1 { return std.num.min<i64>(q, 51) }
+    if q < 30 { q } else if q >= 43 { q - 6 } else { [29i64, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37][(q - 30).to_u64()] }
+}
+
+@inline
+priv fn hevc_short(v: i32) -> i32 { if v < -32768i32 { -32768i32 } else if v > 32767i32 { 32767i32 } else { v } }
+
+/// The 4 by 4 transform for light: sines, since errors grow away from the predicted side.
+@overflow(wrap)
+priv fn hevc_sines(mut c: Vec<i32>, out: i32) {
+    for pass in 0..2u64 {
+        let (along, across, shift): (u64, u64, i32) = if pass == 0 { (4, 1, 7i32) } else { (1, 4, out) }
+        let half = 1i32 << (shift - 1i32)
+        for k in 0..4u64 {
+            let at = k * across
+            let (a, b, d, e) = (c[at], c[at + along], c[at + along * 2], c[at + along * 3])
+            c[at] = hevc_short((29i32 * a + 74i32 * b + 84i32 * d + 55i32 * e + half) >> shift)
+            c[at + along] = hevc_short((55i32 * a + 74i32 * b - 29i32 * d - 84i32 * e + half) >> shift)
+            c[at + along * 2] = hevc_short((74i32 * (a - d + e) + half) >> shift)
+            c[at + along * 3] = hevc_short((84i32 * a - 74i32 * b + 55i32 * d - 29i32 * e + half) >> shift)
+        }
+    }
+}
+
+/// The other transforms: first every column, then every row. Only the first `mx` columns and `my` rows hold anything.
+@overflow(wrap)
+priv fn hevc_cosines(mut c: Vec<i32>, mut g: Vec<i32>, turn: [i32], n: u64, mx: u64, my: u64, out: i32) {
+    for x in 0..mx + 1 { hevc_line(c, x, n, my, mut g, x, n, turn, n, 7i32) }
+    for y in 0..n { hevc_line(g, y * n, 1, mx, mut c, y * n, 1, turn, n, out) }
+}
+
+@overflow(wrap)
+priv fn hevc_line(from: [i32], at: u64, step: u64, last: u64, mut to: Vec<i32>, put: u64, by: u64, turn: [i32], n: u64, shift: i32) {
+    let e: [i32; 32] = [0i32; 32]
+    let a = from[at] * 64i32
+    let b = if n / 2 <= last { from[at + n / 2 * step] * 64i32 } else { 0i32 }
+    e[0] = a + b
+    e[1] = a - b
+    let m: u64 = 4
+    while m <= n {
+        // The even half is done; add and subtract the odd half.
+        let stride = n / m
+        let half = m / 2
+        let o: [i32; 16] = [0i32; 16]
+        let k: u64 = 1
+        while k < m && k * stride <= last {
+            let v = from[at + k * stride * step]
+            if v != 0i32 {
+                let row = k * (32 / m) * 32
+                for j in 0..half { o[j] += v * turn[row + j] }
+            }
+            k += 2
+        }
+        for j in 0..half { let (p, q) = (e[j], o[j]); e[j] = p + q; e[m - 1 - j] = p - q }
+        m = m * 2
+    }
+    let round = 1i32 << (shift - 1i32)
+    for j in 0..n { to[put + j * by] = hevc_short((e[j] + round) >> shift) }
+}
+
+// --- After decoding: smooth the seams (8.7.2), then nudge what is still off (8.7.3) ---
+
+priv fn Hevc.finish(move h: Hevc) -> Planes {
+    let some = false
+    for s in h.slices { if !s.no_deblock { some = true } }
+    if some { for pass in 1..3u8 { h.seams(pass) } }
+    if h.f.sao {
+        let (cw, ch) = (if h.f.chroma < 3 { h.f.w / 2 } else { h.f.w }, if h.f.chroma == 1 { h.f.h / 2 } else { h.f.h })
+        let done = hevc_nudge(h, h.luma, 0, h.f.w, h.f.h, h.f.luma_depth)
+        h.luma = move done
+        if h.f.chroma > 0 {
+            let cb = hevc_nudge(h, h.cb, 1, cw, ch, h.f.chroma_depth)
+            h.cb = move cb
+            let cr = hevc_nudge(h, h.cr, 2, cw, ch, h.f.chroma_depth)
+            h.cr = move cr
+        }
+    }
+    let (sx, sy): (u64, u64) = (if h.f.chroma == 1 || h.f.chroma == 2 { 2 } else { 1 }, if h.f.chroma == 1 { 2 } else { 1 })
+    let left = h.f.crop[0] * sx
+    let top = h.f.crop[2] * sy
+    let w = h.f.w - std.num.min<u64>(left + h.f.crop[1] * sx, h.f.w - sx)
+    let t = h.f.h - std.num.min<u64>(top + h.f.crop[3] * sy, h.f.h - sy)
+    let whole = w == h.f.w && t == h.f.h
+    if left + w > h.f.w { left = 0 }
+    if top + t > h.f.h { top = 0 }
+    let out = Planes { w, h: t, chroma: h.f.chroma, depth: h.f.luma_depth, luma: [], cb: [], cr: [], full: h.f.full, matrix: h.f.matrix, primaries: h.f.primaries }
+    if whole { out.luma = move h.luma; out.cb = move h.cb; out.cr = move h.cr }
+    else {
+        out.luma = hevc_crop(h.luma, h.f.w, left, top, w, t)
+        if h.f.chroma > 0 {
+            // An odd size still needs its last half pixel of colour.
+            let (cw, ct) = ((w + sx - 1) / sx, (t + sy - 1) / sy)
+            out.cb = hevc_crop(h.cb, h.f.w / sx, left / sx, top / sy, cw, ct)
+            out.cr = hevc_crop(h.cr, h.f.w / sx, left / sx, top / sy, cw, ct)
+        }
+    }
+    if h.f.chroma > 0 && h.f.chroma_depth != h.f.luma_depth {
+        let (a, b) = (h.f.luma_depth, h.f.chroma_depth)
+        for i in 0..out.cb.len() {
+            out.cb[i] = ((out.cb[i].to_u64() << 8) >> (8 + b - a)).to_u16()
+            out.cr[i] = ((out.cr[i].to_u64() << 8) >> (8 + b - a)).to_u16()
+        }
+    }
+    out
+}
+
+priv fn hevc_crop(p: [u16], stride: u64, x: u64, y: u64, w: u64, h: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(w * h)
+    for j in 0..h { for i in 0..w { out.push(p[(y + j) * stride + x + i]) } }
+    out
+}
+
+/// Pass 1 smooths upright seams, pass 2 level ones.
+@overflow(wrap)
+priv fn Hevc.seams(mut h: Hevc, pass: u8) {
+    let upright = pass == 1
+    let back = if upright { 1 } else { h.wide }
+    let block = h.f.ctb - 2
+    let (sx, sy): (u64, u64) = (if h.f.chroma == 1 || h.f.chroma == 2 { 1 } else { 0 }, if h.f.chroma == 1 { 1 } else { 0 })
+    for gy in 0..h.high {
+        for gx in 0..h.wide {
+            let at = gy * h.wide + gx
+            if (h.edge[at] & pass) == 0 { continue }
+            let s = h.slices[h.of_slice[(gy >> block) * h.cols + (gx >> block)].to_u64()]
+            let qp = (h.qps[at].to_i64() + h.qps[at - back].to_i64() + 1) >> 1
+            let (keep_p, keep_q) = ((h.edge[at - back] & 4) != 0, (h.edge[at] & 4) != 0)
+            let beta = HEVC_BETA[std.num.clamp<i64>(qp + s.beta, 0, 51).to_u64()].to_i32() << (h.f.luma_depth - 8).to_i32()
+            let tc = HEVC_TC[std.num.clamp<i64>(qp + 2 + s.tc, 0, 53).to_u64()].to_i32() << (h.f.luma_depth - 8).to_i32()
+            hevc_seam(mut h.luma, (gy * h.f.w + gx) * 4, if upright { 1 } else { h.f.w }, if upright { h.f.w } else { 1 }, beta, tc, keep_p, keep_q, (1i32 << h.f.luma_depth.to_i32()) - 1i32)
+            if h.f.chroma == 0 { continue }
+            // Colour only at every eighth pixel of its own.
+            let place = if upright { gx * 4 >> sx } else { gy * 4 >> sy }
+            if place % 8 != 0 { continue }
+            let stride = h.f.w >> sx
+            let start = (gy * 4 >> sy) * stride + (gx * 4 >> sx)
+            let long = if upright { 4u64 >> sy } else { 4u64 >> sx }
+            for c in 0..2u64 {
+                let q = hevc_colour_step(std.num.min<i64>(qp + (if c == 0 { h.r.cb } else { h.r.cr }), 57), h.f.chroma)
+                let limit = HEVC_TC[std.num.clamp<i64>(q + 2 + s.tc, 0, 53).to_u64()].to_i32() << (h.f.chroma_depth - 8).to_i32()
+                if limit == 0i32 { continue }
+                let most = (1i32 << h.f.chroma_depth.to_i32()) - 1i32
+                let (over, along): (u64, u64) = if upright { (1, stride) } else { (stride, 1) }
+                if c == 0 { hevc_seam_colour(mut h.cb, start, over, along, long, limit, keep_p, keep_q, most) }
+                else { hevc_seam_colour(mut h.cr, start, over, along, long, limit, keep_p, keep_q, most) }
+            }
+        }
+    }
+}
+
+@inline
+priv fn hevc_limit(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@overflow(wrap)
+priv fn hevc_seam_colour(mut p: Vec<u16>, start: u64, over: u64, along: u64, long: u64, tc: i32, keep_p: bool, keep_q: bool, most: i32) {
+    for k in 0..long {
+        let at = start + k * along
+        let (p1, p0, q0, q1) = (p[at - 2 * over].to_i32(), p[at - over].to_i32(), p[at].to_i32(), p[at + over].to_i32())
+        let d = hevc_limit((((q0 - p0) << 2) + p1 - q1 + 4i32) >> 3, -tc, tc)
+        if !keep_p { p[at - over] = hevc_limit(p0 + d, 0i32, most).to_u16() }
+        if !keep_q { p[at] = hevc_limit(q0 - d, 0i32, most).to_u16() }
+    }
+}
+
+/// Four pixels of a seam in the light. Leaves real edges alone.
+@overflow(wrap)
+priv fn hevc_seam(mut p: Vec<u16>, start: u64, over: u64, along: u64, beta: i32, tc: i32, keep_p: bool, keep_q: bool, most: i32) {
+    let v: [i32; 32] = [0i32; 32]
+    let from = start - 4 * over
+    for k in 0..4u64 { for i in 0..8u64 { v[k * 8 + i] = p[from + k * along + i * over].to_i32() } }
+    // How bent the lines are on either side, at both ends.
+    let p_0 = (v[1] - 2i32 * v[2] + v[3]).abs()
+    let p_3 = (v[25] - 2i32 * v[26] + v[27]).abs()
+    let q_0 = (v[6] - 2i32 * v[5] + v[4]).abs()
+    let q_3 = (v[30] - 2i32 * v[29] + v[28]).abs()
+    let d = p_0 + q_0 + p_3 + q_3
+    if d >= beta { return }
+    let strong = true
+    for k in [0u64, 3u64] {
+        let o = k * 8
+        let bend = if k == 0 { p_0 + q_0 } else { p_3 + q_3 }
+        if !(2i32 * bend < (beta >> 2) && (v[o] - v[o + 3]).abs() + (v[o + 4] - v[o + 7]).abs() < (beta >> 3) && (v[o + 3] - v[o + 4]).abs() < ((5i32 * tc + 1i32) >> 1)) { strong = false }
+    }
+    let side = (beta + (beta >> 1)) >> 3
+    let (deep_p, deep_q) = (p_0 + p_3 < side, q_0 + q_3 < side)
+    for k in 0..4u64 {
+        let o = k * 8
+        let at = start + k * along
+        let (p3, p2, p1, p0, q0, q1, q2, q3) = (v[o], v[o + 1], v[o + 2], v[o + 3], v[o + 4], v[o + 5], v[o + 6], v[o + 7])
+        if strong {
+            let t = 2i32 * tc
+            if !keep_p {
+                p[at - over] = hevc_limit((p2 + 2i32 * p1 + 2i32 * p0 + 2i32 * q0 + q1 + 4i32) >> 3, p0 - t, p0 + t).to_u16()
+                p[at - 2 * over] = hevc_limit((p2 + p1 + p0 + q0 + 2i32) >> 2, p1 - t, p1 + t).to_u16()
+                p[at - 3 * over] = hevc_limit((2i32 * p3 + 3i32 * p2 + p1 + p0 + q0 + 4i32) >> 3, p2 - t, p2 + t).to_u16()
+            }
+            if !keep_q {
+                p[at] = hevc_limit((p1 + 2i32 * p0 + 2i32 * q0 + 2i32 * q1 + q2 + 4i32) >> 3, q0 - t, q0 + t).to_u16()
+                p[at + over] = hevc_limit((p0 + q0 + q1 + q2 + 2i32) >> 2, q1 - t, q1 + t).to_u16()
+                p[at + 2 * over] = hevc_limit((p0 + q0 + q1 + 3i32 * q2 + 2i32 * q3 + 4i32) >> 3, q2 - t, q2 + t).to_u16()
+            }
+            continue
+        }
+        let e = (9i32 * (q0 - p0) - 3i32 * (q1 - p1) + 8i32) >> 4
+        if e.abs() >= tc * 10i32 { continue }
+        e = hevc_limit(e, -tc, tc)
+        let t = tc >> 1
+        if !keep_p {
+            p[at - over] = hevc_limit(p0 + e, 0i32, most).to_u16()
+            if deep_p { p[at - 2 * over] = hevc_limit(p1 + hevc_limit((((p2 + p0 + 1i32) >> 1) - p1 + e) >> 1, -t, t), 0i32, most).to_u16() }
+        }
+        if !keep_q {
+            p[at] = hevc_limit(q0 - e, 0i32, most).to_u16()
+            if deep_q { p[at + over] = hevc_limit(q1 + hevc_limit((((q2 + q0 + 1i32) >> 1) - q1 - e) >> 1, -t, t), 0i32, most).to_u16() }
+        }
+    }
+}
+
+/// Adds small offsets to pixels of a certain brightness, or to those that stick out from their neighbours.
+@overflow(wrap)
+priv fn hevc_nudge(h: Hevc, src: Vec<u16>, c: u64, w: u64, t: u64, depth: u64) -> Vec<u16> {
+    let out = src.clone()
+    let (sx, sy): (u64, u64) = (if c > 0 && h.f.chroma < 3 { 1 } else { 0 }, if c > 0 && h.f.chroma == 1 { 1 } else { 0 })
+    let (bw, bh) = ((1u64 << h.f.ctb) >> sx, (1u64 << h.f.ctb) >> sy)
+    let most = (1i32 << depth.to_i32()) - 1i32
+    let any_kept = h.r.bypass || (h.f.pcm && h.f.pcm_raw)
+    for cy in 0..h.rows {
+        for cx in 0..h.cols {
+            let rs = cy * h.cols + cx
+            let o = rs * 18 + c * 6
+            let kind = h.sao[o]
+            if kind == 0 { continue }
+            let (x0, y0) = (cx * bw, cy * bh)
+            let (x1, y1) = (std.num.min<u64>(x0 + bw, w), std.num.min<u64>(y0 + bh, t))
+            if kind == 1 {
+                let add: [i32; 32] = [0i32; 32]
+                for k in 0..4u64 { add[(h.sao[o + 1].to_u64() + k) & 31] = h.sao[o + 2 + k].to_i32() }
+                for y in y0..y1 { for x in x0..x1 {
+                    let v = src[y * w + x]
+                    out[y * w + x] = hevc_limit(v.to_i32() + add[((v.to_u64()) >> (depth - 5)) & 31], 0i32, most).to_u16()
+                } }
+            } else {
+                let class = h.sao[o + 1]
+                // From the pixel to one of its two neighbours; the other is opposite.
+                let (dx, dy): (i64, i64) = if class == 0 { (-1, 0) } else if class == 1 { (0, -1) } else if class == 2 { (-1, -1) } else { (1, -1) }
+                let step = dy * w.to_i64() + dx
+                let add: [i32; 5] = [h.sao[o + 2].to_i32(), h.sao[o + 3].to_i32(), 0i32, h.sao[o + 4].to_i32(), h.sao[o + 5].to_i32()]
+                // Which neighbouring blocks may be looked at.
+                let open: [bool; 9] = [true; 9]
+                for j in 0..3u64 { for i in 0..3u64 {
+                    if i == 1 && j == 1 { continue }
+                    let (nx, ny) = (cx + i, cy + j)
+                    open[j * 3 + i] = nx > 0 && ny > 0 && nx <= h.cols && ny <= h.rows && h.sees(rs, (ny - 1) * h.cols + nx - 1)
+                } }
+                for y in y0..y1 {
+                    let edge_row = y == y0 || y == y1 - 1
+                    for x in x0..x1 {
+                        if edge_row || x == x0 || x == x1 - 1 {
+                            let (ax, ay) = (x.to_i64() + dx, y.to_i64() + dy)
+                            let (bx, by) = (x.to_i64() - dx, y.to_i64() - dy)
+                            if ax < 0 || ay < 0 || bx < 0 || by < 0 || ax >= w.to_i64() || bx >= w.to_i64() || ay >= t.to_i64() || by >= t.to_i64() { continue }
+                            if !open[((ay.to_u64() / bh + 1 - cy) * 3 + ax.to_u64() / bw + 1 - cx)] || !open[((by.to_u64() / bh + 1 - cy) * 3 + bx.to_u64() / bw + 1 - cx)] { continue }
+                        }
+                        let at = y * w + x
+                        let v = src[at].to_i32()
+                        let a = src[(at.to_i64() + step).to_u64()].to_i32()
+                        let b = src[(at.to_i64() - step).to_u64()].to_i32()
+                        let k = 2i32 + (if v > a { 1i32 } else if v < a { -1i32 } else { 0i32 }) + (if v > b { 1i32 } else if v < b { -1i32 } else { 0i32 })
+                        out[at] = hevc_limit(v + add[k.to_u64()], 0i32, most).to_u16()
+                    }
+                }
+            }
+            if any_kept {
+                for y in y0..y1 { for x in x0..x1 { if (h.edge[((y << sy) >> 2) * h.wide + ((x << sx) >> 2)] & 4) != 0 { out[y * w + x] = src[y * w + x] } } }
+            }
+        }
+    }
+    out
+}
+
+/// Whether block `a` may use pixels of block `b`.
+priv fn Hevc.sees(h: Hevc, a: u64, b: u64) -> bool {
+    if h.tile[a] != h.tile[b] && !h.r.across_tiles { return false }
+    let (p, q) = (h.of_slice[a], h.of_slice[b])
+    // The later of the two slices decides.
+    p == q || h.slices[std.num.max<u64>(p.to_u64(), q.to_u64())].across
+}

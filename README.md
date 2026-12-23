@@ -13,15 +13,20 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | From | To |
 |---|---|
 | PNG, JPG, WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
-| SVG | any of the pictures above, or PDF |
+| HEIC (iPhone photos), SVG | any of the pictures above, or PDF |
 | CSV, XLSX, JSON, YAML, TOML, TSV | any of the others, or a Markdown table |
 | WAV, FLAC, AIFF | any of the others |
+| MP3 | WAV, FLAC or AIFF |
 | Markdown, HTML, DOCX | HTML, Markdown or plain text (not DOCX) |
 | PDF | plain text |
 
-JPG and GIF lose some quality by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
+HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. JPG and GIF lose some quality by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
 Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, WEBP about 12% too high and GIF about 19% too high.
+
+## Its own decoders
+
+Blood has no HEIC or MP3 reader yet, so Transfuse has its own, written in Blood: [`core/hevc.blood`](core/hevc.blood) with [`core/heic.blood`](core/heic.blood), and [`core/mp3.blood`](core/mp3.blood). Pictures from 60 different x265 settings decode to exactly the pixels they should, and MP3 sound is at most 1 step in 32,768 away from ffmpeg's. In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second.
 
 ## How it is put together
 
@@ -67,11 +72,12 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
-- HEIC, AVIF, MP3, OGG, M4A and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
+- AVIF, OGG, M4A and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.
 - Many PDFs, such as those saved by Chrome, number their letters in a way Blood 0.0.19 can't read. Transfuse refuses those instead of saving nonsense.
+- HEIC files that use tiles inside one picture, or uncompressed blocks, should work but are untested: no encoder here makes them. Pictures over 67 megapixels are refused, and a GIF stops at 32.
 - FLAC files hold 16 or 24 bits per sample. 8-bit sound becomes 16-bit, and 32-bit whole-number sound is refused.
 
 ## Design

@@ -69,6 +69,8 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format) -> Option<Weight> {
         .Picture { part, share, w, h, icon } => {
             // A JPEG goes into a PDF as it is.
             if (from == .Jpeg && to == .Pdf) || share == 1.0 { return whole(data, from, to) }
+            // Blood's GIF writer stops here.
+            if to == .Gif && w * h > image.DEFAULT_MAX_PIXELS { return .None }
             if to == .Ppm { return .Some(Weight { bytes: w * h * 3, exact: false }) }
             if to == .Bmp { return .Some(Weight { bytes: w * h * 4, exact: false }) }
             if to == .Ico { return if icon > 0 { .Some(Weight { bytes: icon, exact: true }) } else { .None } }

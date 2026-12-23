@@ -1,4 +1,4 @@
-/// Sound: lossless both ways between WAV and FLAC.
+/// Sound: lossless both ways between WAV, FLAC and AIFF. MP3 can only be read.
 namespace transfuse
 
 const MAX_PCM: u64 = 1073741824u64
@@ -11,6 +11,7 @@ pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
         }
     }
     if from == .Aiff { return read_aiff(data)? }
+    if from == .Mp3 { return read_mp3(data)? }
     read_wav(data)?
 }
 

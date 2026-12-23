@@ -220,7 +220,7 @@ priv fn source(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
     air(mut v, "b", 12.0)
     line(mut v, "name", clip(f.name, w, 8.6), 15.0, s.bold, BONE, .Left)
     air(mut v, "c", 4.0)
-    line(mut v, "size", size_text(f.data.len()), 14.0, s.plain, ASH, .Left)
+    line(mut v, "size", size_text(f.size), 14.0, s.plain, ASH, .Left)
     line(mut v, "note", f.note, 14.0, s.plain, ASH, .Left)
     v.space()
     ghost(s, mut v, "pick", "Choose another", w, 44.0, .Pick)
@@ -231,7 +231,7 @@ priv fn source_strip(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
     v.row("strip", ui.Box { align: .Center }) { mut v =>
         v.col("what", ui.Box { w: .Fixed(w - 92.0), gap: 3.0 }) { mut v =>
             line(mut v, "code", "From ${f.format.code()}", 19.0, s.bold, BONE, .Left)
-            line(mut v, "name", clip("${f.name}, ${size_text(f.data.len())}", w - 100.0, 7.4), 13.0, s.plain, ASH, .Left)
+            line(mut v, "name", clip("${f.name}, ${size_text(f.size)}", w - 100.0, 7.4), 13.0, s.plain, ASH, .Left)
         }
         ghost(s, mut v, "pick", "Change", 92.0, 44.0, .Pick)
     }
@@ -247,7 +247,7 @@ priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room
             v.text_box("code", to.code(), .Fixed(w * 0.54), .Fixed(64.0), v.style(type_style(46.0, s.bold, PINK, .Left)))
             v.col("size", ui.Box { w: .Fixed(w * 0.46), gap: 1.0 }) { mut v =>
                 line(mut v, "now", about(size), 16.0, s.bold, BONE, .Right)
-                line(mut v, "less", change(f.data.len(), size), 13.0, s.plain, ASH, .Right)
+                line(mut v, "less", change(f.size, size), 13.0, s.plain, ASH, .Right)
                 air(mut v, "b", 7.0)
             }
         }
@@ -255,7 +255,7 @@ priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room
     } else {
         v.row("head", ui.Box { align: .Center }) { mut v =>
             v.text_box("code", "To ${to.code()}", .Fixed(w * 0.4), .Fixed(26.0), v.style(type_style(19.0, s.bold, PINK, .Left)))
-            v.text_box("now", "${about(size)}, ${change(f.data.len(), size)}", .Fixed(w * 0.6), .Fixed(20.0), v.style(type_style(13.0, s.plain, ASH, .Right)))
+            v.text_box("now", "${about(size)}, ${change(f.size, size)}", .Fixed(w * 0.6), .Fixed(20.0), v.style(type_style(13.0, s.plain, ASH, .Right)))
         }
         air(mut v, "b", 10.0)
     }

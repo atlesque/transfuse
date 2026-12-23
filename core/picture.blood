@@ -14,8 +14,9 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
     }
     if from == .Tiff { return decode_tiff(data)? }
     if from == .Tga { return decode_tga(data)? }
+    if from == .Heic { return decode_heic(data)? }
     if from == .Ico { return decode_ico(data)? }
-    let got = try { image.decode(data, image.Caps.default())? } catch {
+    let got = try { image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? } catch {
         image.Error.PixelLimit { w, h } => fail Error { message: "This picture is too large (${w} × ${h} pixels)." }
         image.Error.Unsupported => fail Error { message: "This kind of ${from.code()} isn't supported yet." }
         image.Error.Malformed => fail Error { message: "This ${from.code()} is damaged and can't be read." }
@@ -63,7 +64,7 @@ fn jpeg_way(d: [u8]) -> u64 {
 /// Puts a JPEG on a page as it is, without compressing it again. None when it needs work first.
 fn jpeg_page(d: [u8]) -> Option<Vec<u8>> {
     if jpeg_way(d) != 1 { return .None }
-    let .Ok(h) = try image.inspect(d, image.Caps.default()) else { return .None }
+    let .Ok(h) = try image.inspect(d, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) else { return .None }
     if h.channels != 1u8 && h.channels != 3u8 { return .None }
     .Some(picture_pdf(d, h.w.to_u64(), h.h.to_u64(), h.channels == 1u8))
 }

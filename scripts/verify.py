@@ -104,6 +104,56 @@ open("phone.jpg", "wb").write(flat[:2] + exif + flat[2:])
 if make("phone.jpg", "phone.png"):
     turned = ffmpeg("-noautorotate", "-i", "phone.jpg", "-vf", "transpose=clock", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
     check("jpg with a turn -> png", psnr(turned, pixels("phone.png")) > 30, f"{psnr(turned, pixels('phone.png')):.1f} dB")
+# HEIC: ffmpeg makes the HEVC picture, and this wraps it the way phones do.
+def box(name, *parts):
+    body = b"".join(parts)
+    return struct.pack(">I", len(body) + 8) + name + body
+
+
+def heic(name, size, tiles, turn=0, across=1):
+    """`tiles` are HEVC streams that make up one picture, `size` is what remains visible, `turn` counts quarter turns to the left."""
+    nals = [[n.rstrip(b"\0") for n in t.split(b"\0\0\1")[1:]] for t in tiles]
+    kind = lambda n: n[0] >> 1 & 63
+    heads = [n for n in nals[0] if kind(n) in (32, 33, 34)]
+    hvcc = box(b"hvcC", b"\1" + bytes(20) + b"\3", bytes([len(heads)]), *(bytes([kind(n)]) + struct.pack(">HH", 1, len(n)) + n for n in heads))
+    datas = [b"".join(struct.pack(">I", len(n)) + n for n in t if kind(n) < 32) for t in nals]
+    grid = len(tiles) > 1
+    kinds = [b"hvc1"] * len(tiles) + [b"grid"] * grid
+    if grid:
+        datas.append(struct.pack(">4BHH", 0, 0, len(tiles) // across - 1, across - 1, *size))
+    count, main = len(kinds), len(kinds)
+    infe = [box(b"infe", struct.pack(">IHH", 2 << 24, i + 1, 0), k, b"\0") for i, k in enumerate(kinds)]
+    turned = box(b"irot", bytes([turn]))
+    ipma = b"".join(struct.pack(">H", i + 1) + (b"\1\2" if i + 1 == main and grid else b"\2\1\2" if i + 1 == main else b"\1\1") for i in range(count))
+    links = [box(b"iref", bytes(4), box(b"dimg", struct.pack(">HH", main, len(tiles)), *(struct.pack(">H", i + 1) for i in range(len(tiles)))))] if grid else []
+
+    def meta(start):
+        rows, at = b"", start
+        for i, d in enumerate(datas):
+            rows += struct.pack(">HHHII", i + 1, 0, 1, at, len(d))
+            at += len(d)
+        return box(b"meta", bytes(4), box(b"pitm", bytes(4), struct.pack(">H", main)), box(b"iinf", bytes(4), struct.pack(">H", count), *infe),
+                   box(b"iloc", bytes(4), b"\x44\0", struct.pack(">H", count), rows), *links,
+                   box(b"iprp", box(b"ipco", hvcc, turned), box(b"ipma", bytes(4), struct.pack(">I", count), ipma)))
+
+    top = box(b"ftyp", b"heic", bytes(4), b"mif1heic")
+    open(name, "wb").write(top + meta(len(top) + len(meta(0)) + 8) + box(b"mdat", *datas))
+
+
+def hevc(kind, options="qp=12", crop="null"):
+    return ffmpeg("-i", "photo.png", "-vf", crop, "-pix_fmt", kind, "-c:v", "libx265", "-x265-params", "log-level=none:" + options, "-f", "hevc", "-")
+
+
+for kind, options, least in [("yuv420p", "qp=12", 34), ("yuv420p10le", "qp=12:ctu=32:tskip=1", 34), ("yuv422p", "qp=12:rect=1:tu-intra-depth=4", 34),
+                             ("yuv444p", "qp=8:scaling-list=default", 38), ("yuv444p12le", "lossless=1", 45)]:
+    heic(f"{kind}.heic", (320, 200), [hevc(kind, options)])
+    same(f"{kind}.heic", original, least)
+heic("grid.heic", (320, 200), [hevc("yuv420p", crop=f"pad=320:208,crop=160:104:{x}:{y}") for y in (0, 104) for x in (0, 160)], across=2)
+same("grid.heic", original, 34, "four tiles")
+heic("turned.heic", (320, 200), [hevc("yuv420p")], turn=3)
+if make("turned.heic", "turned.png"):
+    want = ffmpeg("-i", "photo.png", "-vf", "transpose=clock", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+    check("heic with a turn -> png", psnr(want, pixels("turned.png")) > 34, f"{psnr(want, pixels('turned.png')):.1f} dB")
 if make("photo.png", "photo.ico"):
     d = open("photo.ico", "rb").read()
     check("png -> ico", [d[6 + 16 * i] for i in range(d[4])] == [16, 32, 48, 0] and pixels("photo.ico") != b"", "16, 32, 48 and 256 pixels")
@@ -127,6 +177,17 @@ if make("tone.wav", "tone.flac"):
     check("wav -> flac", sound("tone.flac") == sound("tone.wav"), "same samples")
 if make("tone.flac", "again.wav"):
     check("flac -> wav", sound("again.wav") == sound("tone.wav"), "same samples")
+
+def furthest(a, b):
+    x, y = memoryview(a).cast("h"), memoryview(b).cast("h")
+    return max(abs(p - q) for p, q in zip(x, y)) if len(x) == len(y) else 1 << 16
+
+
+for name, args in {"cbr": ["-b:a", "128k"], "vbr": ["-q:a", "2"], "joint": ["-b:a", "64k", "-joint_stereo", "1"], "mono": ["-ac", "1", "-b:a", "48k"], "low": ["-ar", "22050", "-b:a", "40k"], "phone": ["-ar", "8000", "-ac", "1", "-b:a", "16k"]}.items():
+    ffmpeg("-i", "tone.wav", *args, f"{name}.mp3")
+    if make(f"{name}.mp3", f"{name}.wav"):
+        off = furthest(sound(f"{name}.wav"), sound(f"{name}.mp3"))
+        check(f"mp3 ({name}) -> wav", off <= 1, f"at most {off} of 32768 off")
 
 if make("tone.wav", "tone.aiff"):
     check("wav -> aiff", sound("tone.aiff") == sound("tone.wav"), "same samples")

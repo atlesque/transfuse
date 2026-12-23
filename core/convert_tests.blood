@@ -212,11 +212,56 @@ test "every estimate is close to what comes out" {
 }
 
 test "unknown files are called by their name" {
-    assert stranger("a.heic", b"\x00\x00\x00\x18ftypheic....") == "HEIC pictures"
-    assert stranger("song.mp3", b"ID3\x04....") == "MP3 sound"
     assert stranger("disc.iso", b"....") == "iso files"
 }
 
 test "web pages become Markdown" {
     assert read_html("<title>x</title><h2>A <b>b</b></h2><p>One<br>two &eacute; <a href=/c>c</a><ol><li>d<li><p>e</p></ol>") == "x\n\n## A b\n\nOne\\\ntwo é [c](/c)\n\n1. d\n1. e\n"
+}
+
+priv fn half(b: u8) -> u8 { if b >= 97 { b - 87 } else { b - 48 } }
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push(half(text.byte(i * 2)) * 16u8 + half(text.byte(i * 2 + 1))) }
+    out
+}
+
+/// 24 by 16, red to blue from top to bottom, with a white square from 2 to 9. Made with libheif and x265.
+const PHOTO: str = "0000001c6674797068656978000000006d696631686569786d6961660000017c6d657461000000000000002168646c720000000000000000706963740000000000000000000000000000000022696c6f63000000004440000100010000000001a0000100000000000000af0000002369696e6600000000000100000015696e6665020000000001000068766331000000000e7069746d000000000001000000fc69707270000000dc6970636f00000075687663430104080000009db8000000001ef000fcfdfafa00000f03600001001740010c01ffff0408000003009db800000300001eba0240610001002a4201010408000003009db800000300001ea0208104d96eaae9ae6e021a0c0800000300c800000300084062000100064401c173c18900000013636f6c726e636c780001000d000680000000146973706500000000000000400000004000000028636c617000000018000000010000001000000001ffffffd800000002ffffffd000000002000000107069786900000000030a0a0a0000001869706d6100000000000000010001058102030584000000b76d646174000000ab2801af09c8220c401a13e85286c4aa49678ccecd94787567bff88ee1ad7eb298fffff1d7ec332932c64c206c6eb9705e1f140c07f60bbdba300496985ba57b473e1c28704095f4e428c108457a963a44f69dfc18c0fe3e594c224a6e7d02a06238c22d612e699314afc8eb26806e406ab97fb78355995c1b32e9d5dec50e028b8b459f270d048df40afedc7e80f63d82d5ffd845f5c5ffc4ee6f2e912be8d1561e59a739b4d289a467dbe0"
+/// A tone of 440 Hz, 22050 samples a second, for 0.08 s. Made with LAME.
+const SONG: str = "fff370c0000000000000000000496e666f0000000f0000000600000329005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9cbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbddededededededededededededededededeffffffffffffffffffffffffffffffff000000004c61766336332e312e00000000000000000000000024045100000000000003296d45987d00000000000000000000000000fff340c400133062843f4f18000bd6dbb60879a6699a669a1ee6c08610710b01dc02300ec15638ceb6778f1e3c78f01004c1f07c1fe7383fe1894f7f29e7f94f3fca7bfa38200f83ef07c1c04030a0c03e0fcb81010e0fbf47bd200920830c0000bcc0203693f726fff342c40e17f1727cd59c6800e2631181829f6d60ca02e280a18aa6c69d06182c18256a540649083920e90574159fc4982f4176fc768c28c293bfc6186189a3d47affe645e248c4ba5d4bfff2f178c4ba5d48bc5e3bfe54240d094240d095fa490092448a7b980d05fff340c40a16184e30539e0000b0a00188c4094d4c08c168c5d818cca976c8c1e41c4d3cd0940c70e6617f866d7c34c6152102731414661de02e687041a60a20c8d5def31a103be8f576629c826d5debffff6fd5ffab57fffffffd0af7af4d9658f5ace30891870cfff342c40c16824a8c019b680090897098455039fddc1abe7302129bcfc1de441e1f94c76129fea1e8502e7fe4a1a0f42e37ffe4a1a49464cd3ffff5a68269d374fffffff4dd34dcdd39bbc2dfffe648141818040a3bffffe1828980092492018d0d5be4c0098f03d4fff340c40e17fa9a94cb9268000f9ebc14e09d0cebf85484a8497f12e2d12524bfccc6152268f5ffd648944c47a9a123fff92a60489a938ba789231ffffd02491322f4c8d922f39917bffffff4cc8d8e99398a4998a4b2ecc51ffff12804254c414d45342e305555fff342c4090000034801c000005555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555"
+
+test "a HEIC photo becomes pixels" {
+    let d = hex(PHOTO)
+    assert detect("x", d) == .Some(Format.Heic)
+    let i = decode_image(d, .Heic)?
+    assert i.w == 24u32 && i.h == 16u32
+    let (top, low, white): (u64, u64, u64) = ((24 + 18) * 4, (14 * 24 + 18) * 4, (5 * 24 + 5) * 4)
+    assert i.pixels[top] > 200 && i.pixels[top + 2] < 60 && i.pixels[top + 3] == 255
+    assert i.pixels[low] < 60 && i.pixels[low + 2] > 200
+    for c in 0..3u64 { assert i.pixels[white + c] > 225 }
+    let .Some(quick) = quicken(d, .Heic) else { fail Error { message: "not quicker" } }
+    assert decode_image(quick.0, quick.1)?.pixels == i.pixels
+}
+
+test "an MP3 becomes samples" {
+    let d = hex(SONG)
+    assert detect("x", d) == .Some(Format.Mp3)
+    let a = read_audio(d, .Mp3)?
+    assert a.format.sample_rate == 22050u32 && a.format.channels == 1u8 && a.pcm_le.len() == 1775 * 2
+    // 440 Hz passes through zero 70 times in 0.08 s.
+    let turns: u64 = 0
+    for i in 1..1775u64 { if (a.pcm_le[i * 2 + 1] >= 128) != (a.pcm_le[i * 2 - 1] >= 128) { turns += 1 } }
+    assert turns > 66 && turns < 84
+}
+
+test "damaged photos and songs fail instead of trapping" {
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let photo = t.pick(2) == 1
+        let d = hex(if photo { PHOTO } else { SONG })
+        for _ in 0..t.pick(6) + 1 { let at = t.pick(d.len()); d[at] = t.pick(256).to_u8() }
+        if photo { let _ = try decode_image(d, .Heic) } else { let _ = try read_audio(d, .Mp3) }
+        true
+    }
 }
