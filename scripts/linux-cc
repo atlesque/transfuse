@@ -1,5 +1,10 @@
 #!/bin/sh
 # Clang for the Linux desktop app. Blood 0.0.19 blocks inline assembly in packages, but its own `ui`
-# package uses some to name libraries that the package already links. Hiding __ELF__ skips that macro
-# and keeps the block in place.
-exec clang -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "$@"
+# package uses some to ask for the window libraries. Hiding __ELF__ skips that macro and keeps the
+# block in place, so the libraries are named here when linking.
+libs="-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwgpu_native -lharfbuzz -lfontconfig -lfreetype -ldbus-1"
+for arg in "$@"; do
+  case "$arg" in -c | -E | -S | -M* | -fsyntax-only | --version | -v | -dump* | -print* | -###) libs= ;; esac
+done
+# shellcheck disable=SC2086
+exec clang -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "$@" $libs
