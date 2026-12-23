@@ -10,6 +10,7 @@ esac
 work=$(mktemp -d)
 name=blood-$version-$build.tar.gz
 curl -fsSL -o "$work/$name" "https://github.com/anomalyco/blood/releases/download/v$version/$name"
-echo "$sum  $work/$name" | shasum -a 256 -c -
+echo "$sum  $name" > "$work/SHA256SUMS.txt"
+(cd "$work" && shasum -a 256 -c SHA256SUMS.txt)
 curl -fsSL -o "$work/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
-sh "$work/install.sh" --version "$version" --archive "$work/$name"
+sh "$work/install.sh" --version "$version" --archive "$work/$name" --checksums "$work/SHA256SUMS.txt"
