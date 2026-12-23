@@ -35,6 +35,10 @@ The WebAssembly file has no imports, so it can't reach the network by itself. Th
 
 Blood does all the 3D work: it moves, lights, sorts and projects every cell, then hands over flat triangles. Metal draws them on macOS, wgpu on Linux, and about 70 lines of WebGL2 in the browser, because Blood's own browser renderer doesn't draw triangles yet.
 
+The same code in a native Linux window, photographed by [the build](.github/workflows/build.yml):
+
+![Transfuse on Linux with a small CSV loaded, one cell per table field](docs/linux.png)
+
 ## Build it
 
 You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-lang.org/). `scripts/install-blood.sh` installs that version. The browser version also needs `wasm-ld` from LLVM 23 (`brew install lld`), and Linux needs the packages listed in [the build workflow](.github/workflows/build.yml).
