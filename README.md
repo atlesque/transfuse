@@ -58,6 +58,7 @@ build/transfuse-studio photo.png
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.
+- Many PDFs, such as those saved by Chrome, number their letters in a way Blood 0.0.19 can't read. Transfuse refuses those instead of saving nonsense.
 - FLAC files hold 16 or 24 bits per sample. 8-bit sound becomes 16-bit, and 32-bit whole-number sound is refused.
 
 ## Design

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Puts Blood 0.0.19 in ~/.blood on Linux x86-64 or an Apple Silicon Mac, after checking its checksum.
+# Puts Blood 0.0.19 and the packages Transfuse uses in ~/.blood on Linux x86-64 or an Apple Silicon Mac, after checking its checksum.
 set -euo pipefail
 version=0.0.19
 case "$(uname -s)-$(uname -m)" in
@@ -14,3 +14,5 @@ echo "$sum  $name" > "$work/SHA256SUMS.txt"
 (cd "$work" && shasum -a 256 -c SHA256SUMS.txt)
 curl -fsSL -o "$work/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
 sh "$work/install.sh" --version "$version" --archive "$work/$name" --checksums "$work/SHA256SUMS.txt"
+cd "$(dirname "$0")/.."
+"$HOME/.blood/bin/blood" pkg fetch

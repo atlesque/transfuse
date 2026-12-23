@@ -113,6 +113,14 @@ test "names, detection and refusals" {
     assert (try convert(b"{", .Json, .Yaml)).is_err()
 }
 
+test "PDF text loses its page padding" {
+    let got = tidy(std.bytes.of_str("  \n\nOne two   \n   \n\n\n  Three\n\n  "))
+    assert std.text.from_utf8_slice(got)? == "One two\n\n  Three\n"
+    assert !garbled(got)
+    assert garbled(b"\x00\x03e\x00W")
+    assert tidy(std.bytes.of_str("  \n ")).len() == 0
+}
+
 test "8-bit sound is widened, not lost" {
     let wav = std.bytes.Bytes.new()
     wav.push_str("RIFF....WAVEfmt ")
