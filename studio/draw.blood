@@ -9,11 +9,6 @@ const BLOOD: u32 = 0xb5122bu32
 const PLASMA: u32 = 0xe9b44cu32
 const PALE: u32 = 0xe9d8d2u32
 
-const FLOW: ui.motion.Token = ui.motion.Token {
-    enter: ui.motion.Spring { duration: 2.1, bounce: 0.0 }
-    exit: ui.motion.Spring { duration: 2.1, bounce: 0.0 }
-}
-
 priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
 priv fn type_style(size: f32, face: u8, ink: u32) -> ui.Style {
@@ -22,21 +17,11 @@ priv fn type_style(size: f32, face: u8, ink: u32) -> ui.Style {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let w = v.width()
-    let h = v.height()
-    let wide = w >= 940.0
-    let time = (v.now_ns / 1000000).to_f64().to_f32() / 1000.0
-    // Chasing the clock keeps frames coming. With reduced motion the spring lands at once and stops.
-    let clock: f32 = if s.still { 0.0 } else { v.spring("clock", time, ui.motion.SETTLE) }
-    let flow = v.spring("flow", s.step.to_f32(), FLOW)
-    let part = if s.step == 0u32 { 1.0f32 } else { std.num.clamp<f32>(flow - (s.step - 1u32).to_f32(), 0.0, 1.0) }
-    let stage = if wide {
-        Stage { cx: w / 2.0, cy: h / 2.0 + 10.0, scale: std.num.min<f32>((w - 640.0) / 3.1, h / 3.0), w, h }
-    } else {
-        Stage { cx: w / 2.0, cy: 190.0, scale: std.num.min<f32>(w / 3.3, 118.0), w, h }
-    }
+    let wide = is_wide(w)
     v.stack("root", ui.Box.fill()) { mut v =>
-        v.col("scene", ui.Box.fill()) { mut v =>
-            v.tris(paint_scene(s.before.view_of(), s.after.view_of(), part, clock, stage))
+        if !s.lit_by_host {
+            let stage = stage_of(w, v.height())
+            v.col("scene", ui.Box.fill()) { mut v => v.tris(paint_scene(s.motion, stage)) }
         }
         if wide { wide_page(s, mut v) } else { tall_page(s, mut v, w) }
     }
@@ -108,7 +93,7 @@ priv fn masthead(s: State, mut v: ui.View<Msg>, wide: bool) {
             bg: .Some(ui.Color.from_rgb(0x12060au32, 0.55)), hover_bg: .Some(rgb(0x3a0c17u32))
             ..type_style(13.0, ui.FACE_MEDIUM, PALE)
         })
-        v.button_styled("still", if s.still { "Play motion" } else { "Pause motion" }, quiet, .Still)
+        v.button_styled("still", if s.motion.still { "Play motion" } else { "Pause motion" }, quiet, .Still)
     }
 }
 

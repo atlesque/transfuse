@@ -7,15 +7,32 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host = ui.desktop.Host.Live } {
         let s = transfuse.studio.State.new()
         if std.sys.Env.arg(0) is .Some(path) { read(mut s, path) }
-        ui.app.run("Transfuse", 1080.0, 720.0, move s, transfuse.studio.draw) { mut s, move msg, mut _cmds =>
+        let window = ui.Window.open(1080.0, 720.0, "Transfuse", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !window.is_open() { return 2u8 }
+        defer window.close()
+        let scene = ui.Scene.new<transfuse.studio.Msg>(1080.0, 720.0)
+        // The first tick; each one asks for the next, so the scene moves from the first frame.
+        scene.later.push(ui.engine.Later<transfuse.studio.Msg> { due_ns: 0u64, msg: .Tick })
+        s.ticking = true
+        window.run_with(mut scene, mut s, 16u64, transfuse.studio.draw) { mut s, move msg, move cmds =>
+            if msg is .Tick {
+                s.motion.tick(std.sys.Clock.now().to_f64() / 1000000000.0)
+                s.ticking = false
+            }
             transfuse.studio.on(mut s, move msg)
+            if !s.ticking && s.motion.running() {
+                cmds.after(std.time.Duration { ns: 1000000i64 }, .Tick)
+                s.ticking = true
+            }
             match s.take_ask() {
                 .Open => open(mut s)
                 .Save => save(mut s)
                 .Nothing => {}
                 .Say => {}
             }
+            move cmds
         }
+        0u8
     }
 }
 

@@ -5,7 +5,7 @@ namespace transfuse.studio
 const SAMPLE: str = "<svg xmlns='http://www.w3.org/2000/svg' width='480' height='480' viewBox='0 0 48 48'><rect width='48' height='48' fill='#f4eee3'/><circle cx='24' cy='24' r='21' fill='#e9b44c'/><path d='M24 6C31 16 37 22 37 30a13 13 0 0 1-26 0C11 22 17 16 24 6Z' fill='#b5122b'/><path d='M17 30a7 7 0 0 0 7 7' fill='none' stroke='#f4eee3' stroke-width='2.5'/></svg>"
 
 @derive(Copy, Eq)
-pub enum Msg { Pick, Try, Choose(transfuse.Format), Convert, Save, Still }
+pub enum Msg { Pick, Try, Choose(transfuse.Format), Convert, Save, Still, Tick }
 
 /// What the host should do next.
 @derive(Copy, Eq)
@@ -21,15 +21,15 @@ pub struct State {
     ask: Ask = .Nothing
     /// The latest news in one sentence, for screen readers.
     said: str = ""
-    /// The scene moves from `before` to `after`; `step` counts how often it has set off.
-    before: Vec<transfuse.Dot> = []
-    after: Vec<transfuse.Dot> = []
-    step: u32 = 0u32
-    still: bool = false
+    motion: Motion = Motion {}
+    /// The host lights the cells itself, so `draw` leaves the scene out.
+    lit_by_host: bool = false
+    /// Whether a host that ticks through messages has the next one on its way.
+    ticking: bool = false
 }
 
 pub fn State.new() -> State {
-    State { before: transfuse.droplet(), after: transfuse.droplet() }
+    State { motion: Motion.open(transfuse.droplet()) }
 }
 
 /// Accepts a file the host has read.
@@ -59,13 +59,7 @@ priv fn State.accept(mut s: State, name: str, data: [u8]) {
     let look = transfuse.portrait(data, format)
     s.target = .Some(options[0])
     s.file = .Some(Sample { name: move short, data: data.to_vec(), format, note: move look.note, bars: bars_of(data) })
-    s.flow_to(move look.dots)
-}
-
-priv fn State.flow_to(mut s: State, move dots: Vec<transfuse.Dot>) {
-    s.before = s.after.clone()
-    s.after = move dots
-    s.step += 1u32
+    s.motion.become(move look.dots)
 }
 
 pub fn on(mut s: State, move msg: Msg) {
@@ -73,7 +67,9 @@ pub fn on(mut s: State, move msg: Msg) {
         .Pick => s.ask = .Open
         .Try => s.load("droplet.svg", std.bytes.of_str(SAMPLE))
         .Save => s.ask = .Save
-        .Still => s.still = !s.still
+        .Still => { let still = !s.motion.still; s.motion.set_still(still) }
+        // Hosts that own the clock move the scene before they get here.
+        .Tick => {}
         .Choose(f) => { s.target = .Some(f); s.result = .None; s.problem = "" }
         .Convert => run(mut s)
     }
@@ -104,7 +100,7 @@ priv fn run(mut s: State) {
     let dots: Vec<transfuse.Dot> = []
     if made is .Some(m) { let look = transfuse.portrait(m.data, to); dots = move look.dots }
     s.result = move made
-    if dots.len() > 0 { s.flow_to(move dots) }
+    if dots.len() > 0 { s.motion.become(move dots) }
 }
 
 priv fn basename(path: str) -> str {

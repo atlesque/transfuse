@@ -35,8 +35,12 @@ jobs:
             build/transfuse-studio people.csv & app=$!
             sleep 12
             import -window root linux.png
+            sleep 1
+            import -window root later.png
             kill -0 $app && kill $app'
           test "$(identify -format %k linux.png)" -gt 100
+          # Nobody touched it, so any difference is the scene moving by itself.
+          ! cmp -s linux.png later.png
       - run: scripts/build-web.sh
       - if: always()
         uses: actions/upload-artifact@v7

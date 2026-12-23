@@ -1,32 +1,72 @@
-/// The 3D scene: a few hundred red blood cells, transformed, lit, sorted and projected here on the
-/// CPU into flat triangles. Any host that can fill a triangle can show it.
+/// The 3D scene. Blood moves every red blood cell here, on every platform. The browser's GPU then
+/// lights them per pixel (`web/host/scene.js`); native windows get a lit mesh (`mesh.blood`).
 namespace transfuse.studio
 
-const SEG: u64 = 12u64
-/// Points per cell: the dimple, then `SEG` on the crest and `SEG` on the rim.
-const POINTS: u64 = 25u64
-/// Cosine and sine at each twelfth of a turn.
-const RIM: [(f32, f32); 12] = [
-    (1.0, 0.0), (0.86602540, 0.5), (0.5, 0.86602540),
-    (0.0, 1.0), (-0.5, 0.86602540), (-0.86602540, 0.5),
-    (-1.0, 0.0), (-0.86602540, -0.5), (-0.5, -0.86602540),
-    (0.0, -1.0), (0.5, -0.86602540), (0.86602540, -0.5),
-]
-const FAR: u64 = 26u64
+/// Cells of the slow stream behind the portrait.
+const DRIFTERS: u64 = 34u64
+/// Seconds one change of shape takes.
+const FLOW_TIME: f32 = 2.8
+/// The camera's distance, in scene units.
+const EYE: f32 = 4.2
 
 /// Where the scene sits in the window, in points.
 @derive(Copy)
 pub struct Stage { cx: f32, cy: f32, scale: f32, w: f32, h: f32 }
 
-@derive(Copy)
-struct Body { x: f32, y: f32, z: f32, r: f32, yaw: f32, tilt: f32, ink: ui.Color, haze: f32 }
+pub fn stage_of(w: f32, h: f32) -> Stage {
+    if is_wide(w) {
+        Stage { cx: w / 2.0, cy: h / 2.0 + 10.0, scale: std.num.min<f32>((w - 640.0) / 3.1, h / 3.0), w, h }
+    } else {
+        Stage { cx: w / 2.0, cy: 190.0, scale: std.num.min<f32>(w / 3.3, 118.0), w, h }
+    }
+}
 
+pub fn is_wide(w: f32) -> bool { w >= 940.0 }
+
+/// One cell as the renderers see it, in camera space. The browser reads these 48 bytes as they are.
+@repr(C, nopad) @derive(Copy, abi.C)
+pub struct Cell {
+    x: f32, y: f32, z: f32, r: f32
+    /// The disc's axis. A cell is round, so this is its whole orientation.
+    nx: f32, ny: f32, nz: f32
+    /// 0 is in focus; towards 1 the outline melts away.
+    soft: f32
+    /// Linear colour.
+    red: f32, green: f32, blue: f32
+    /// How much light reaches it when in focus, or how solid it is when not.
+    light: f32
+}
+
+/// A cell between two shapes, before the camera turns.
 @derive(Copy)
-struct Vert { x: f32 = 0.0, y: f32 = 0.0, ink: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+pub struct Pose {
+    x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, r: f32 = 0.0, yaw: f32 = 0.0, tilt: f32 = 0.0
+    ink: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+}
+
+/// The scene's own time and the shape it is becoming.
+pub struct Motion {
+    before: Vec<Pose> = []
+    after: Vec<transfuse.Dot> = []
+    /// Seconds of motion so far. It slows to a stop and picks up again, so nothing jumps.
+    clock: f32 = 0.0
+    /// 0 at `before`, 1 at `after`.
+    flow: f32 = 1.0
+    /// The speed of `clock`: 0 is still.
+    pace: f32 = 0.0
+    last: Option<f64> = .None
+    still: bool = false
+}
 
 priv fn smooth(t: f32) -> f32 {
     let c = std.num.clamp<f32>(t, 0.0, 1.0)
     c * c * (3.0 - 2.0 * c)
+}
+
+/// As `smooth`, with a gentler start and stop.
+priv fn glide(t: f32) -> f32 {
+    let c = std.num.clamp<f32>(t, 0.0, 1.0)
+    c * c * c * (c * (c * 6.0 - 15.0) + 10.0)
 }
 
 priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
@@ -37,163 +77,131 @@ priv fn noise(i: u64, salt: u64) -> f32 {
     v - std.f32.floor(v)
 }
 
-/// `flow` runs from 0 (all cells in `from`) to 1 (all in `to`). `time` is in seconds.
-pub fn paint_scene(from: [transfuse.Dot], to: [transfuse.Dot], flow: f32, time: f32, at: Stage) -> Vec<ui.engine.TriInst> {
-    let bodies: Vec<Body> = Vec.with_capacity<Body>(from.len() + FAR)
-    let turn = std.f32.sin(time * 0.37) * 0.42
-    let nod = -0.16 + std.f32.sin(time * 0.29) * 0.09
+/// Opens with the cells scattered, on their way to `shape`.
+pub fn Motion.open(move shape: Vec<transfuse.Dot>) -> Motion {
+    let before: Vec<Pose> = Vec.with_capacity<Pose>(shape.len())
+    for i in 0..shape.len() {
+        let a = noise(i, 11) * 6.2831853
+        let far = 1.5 + noise(i, 12) * 1.6
+        before.push(Pose {
+            x: std.f32.cos(a) * far * 1.3 - 0.8, y: std.f32.sin(a) * far * 0.8, z: (noise(i, 13) - 0.7) * 2.4
+            yaw: noise(i, 14) * 5.0 - 2.5, tilt: noise(i, 15) * 3.0 - 1.5, ink: ui.Color.from_rgb(shape[i].ink, 1.0)
+        })
+    }
+    Motion { before: move before, after: move shape, flow: 0.0 }
+}
+
+/// Sets off for `shape` from wherever the cells are now, so a change halfway never jumps.
+pub fn Motion.become(mut m: Motion, move shape: Vec<transfuse.Dot>) {
+    let now: Vec<Pose> = Vec.with_capacity<Pose>(m.after.len())
+    for i in 0..m.after.len() { now.push(m.pose(i)) }
+    m.before = move now
+    m.after = move shape
+    m.flow = if m.still { 1.0 } else { 0.0 }
+}
+
+/// Pausing also finishes a change of shape under way, so the picture is never left half made.
+pub fn Motion.set_still(mut m: Motion, still: bool) { m.still = still }
+
+/// Whether the next frame will differ from this one.
+pub fn Motion.running(m: Motion) -> bool { !m.still || m.pace > 0.0 || m.flow < 1.0 }
+
+/// Moves on to `now`, in seconds on any steady clock.
+pub fn Motion.tick(mut m: Motion, now: f64) {
+    // A window that was hidden for an hour picks up where it left off.
+    let dt: f32 = match m.last { .Some(t) => std.num.clamp<f64>(now - t, 0.0, 0.1).to_f32(), .None => 0.0 }
+    m.last = .Some(now)
+    let step = dt / 0.5
+    m.pace = if m.still { std.num.max<f32>(m.pace - step, 0.0) } else { std.num.min<f32>(m.pace + step, 1.0) }
+    m.clock += dt * m.pace
+    if m.flow < 1.0 { m.flow = std.num.min<f32>(m.flow + dt / FLOW_TIME, 1.0) }
+    if !m.running() { m.last = .None }
+}
+
+/// Cell `i` now, before the camera turns.
+priv fn Motion.pose(m: Motion, i: u64) -> Pose {
+    let b = m.after[i]
+    let ink = ui.Color.from_rgb(b.ink, 1.0)
+    let beat = 1.0 + std.f32.sin(m.clock * 1.5 + b.x * 2.0 + b.y) * 0.02
+    let a = if i < m.before.len() { m.before[i] } else { Pose { ink, ..Pose {} } }
+    // Cells leave one after another, so the move reads as a stream.
+    let p = glide((m.flow - noise(i, 1) * 0.45) / 0.55)
+    let pull = smooth(5.0 * p * (1.0 - p))
+    let round = noise(i, 16) * 6.2831853 + p * 5.0
+    let ring = 0.1 + noise(i, 2) * 0.26
+    let tube_x = mix(-1.7, 1.7, p)
+    let tube_y = std.f32.sin(p * 6.2831853) * 0.3 + std.f32.cos(round) * ring
+    let tube_z = 0.35 + std.f32.sin(round) * ring
+    let wob = std.f32.sin(m.clock * 0.8 + noise(i, 3) * 6.2831853) * 0.13
+    // One easy tumble on the way over.
+    let roll = pull * (noise(i, 4) * 2.0 - 1.0)
+    // A cell with nothing to stand for in the new shape shrinks away on the way there.
+    let r = mix(mix(a.r, b.r * beat, p), 0.078, pull * (if b.r < 0.004 { 1.0 - p } else { 1.0 }))
+    Pose {
+        x: mix(mix(a.x, b.x, p), tube_x, pull)
+        y: mix(mix(a.y, b.y, p), tube_y, pull)
+        z: mix(mix(a.z, b.z, p), tube_z, pull)
+        r
+        yaw: mix(a.yaw, b.yaw + wob, p) + roll * 2.2
+        tilt: mix(a.tilt, b.tilt + 0.05 + wob * 0.6, p) + roll * 1.4
+        ink: ui.Color {
+            r: mix(a.ink.r, ink.r, p), g: mix(a.ink.g, ink.g, p), b: mix(a.ink.b, ink.b, p), a: 1.0
+        }
+    }
+}
+
+/// Every cell in camera space: first the ones out of focus from back to front, then the portrait.
+/// Returns them with the number out of focus.
+pub fn Motion.cells(m: Motion, at: Stage) -> (Vec<Cell>, u64) {
+    let out: Vec<Cell> = Vec.with_capacity<Cell>(m.after.len() + DRIFTERS)
+    drift(mut out, m.clock, at)
+    let blurred = out.len()
+    let turn = std.f32.sin(m.clock * 0.33) * 0.4
+    let nod = -0.12 + std.f32.sin(m.clock * 0.26) * 0.08
     let (sy, cy) = (std.f32.sin(turn), std.f32.cos(turn))
     let (sx, cx) = (std.f32.sin(nod), std.f32.cos(nod))
-    let n = std.num.min<u64>(from.len(), to.len())
-    for i in 0..n {
-        let a = from[i]
-        let b = to[i]
-        // Cells leave one after another, so the move reads as a stream.
-        let late = noise(i, 1) * 0.55
-        let p = smooth((flow - late) / 0.45)
-        let k = 4.0 * p * (1.0 - p)
-        let spin = i.to_f32() * 2.399963 + p * 7.0
-        let ring = 0.16 + noise(i, 2) * 0.24
-        let tube_x = mix(-1.9, 1.9, p)
-        let tube_y = std.f32.sin(p * 6.2831853) * 0.34 + std.f32.cos(spin) * ring
-        let tube_z = 0.5 + std.f32.sin(spin) * ring
-        let pull = smooth(k * 1.25)
-        let beat = 1.0 + std.f32.sin(time * 1.7 + a.x * 2.0 + a.y) * 0.025
-        let x = mix(mix(a.x, b.x, p), tube_x, pull)
-        let y = mix(mix(a.y, b.y, p), tube_y, pull)
-        let z = mix(mix(a.z, b.z, p), tube_z, pull)
-        let r = mix(mix(a.r, b.r, p) * beat, 0.075, pull)
-        if r < 0.004 { continue }
-        let x1 = x * cy + z * sy
-        let z1 = z * cy - x * sy
-        let y1 = y * cx - z1 * sx
-        let z2 = z1 * cx + y * sx
-        let wob = std.f32.sin(time * 0.9 + noise(i, 3) * 6.28) * 0.16
-        bodies.push(Body {
-            x: x1, y: y1, z: z2, r
-            yaw: turn + wob + pull * (spin + time * 2.0)
-            tilt: nod + 0.22 + wob * 0.7 + pull * (noise(i, 4) * 3.0)
-            ink: ui.Color.mix_srgb(ui.Color.from_rgb(a.ink, 1.0), ui.Color.from_rgb(b.ink, 1.0), p)
-            haze: 1.0
+    for i in 0..m.after.len() {
+        let c = m.pose(i)
+        if c.r < 0.003 { continue }
+        let x1 = c.x * cy + c.z * sy
+        let z1 = c.z * cy - c.x * sy
+        let z = z1 * cx + c.y * sx
+        let (ax, ay, az) = axis(c.yaw, c.tilt)
+        let az1 = az * cy - ax * sy
+        out.push(Cell {
+            x: x1, y: c.y * cx - z1 * sx, z, r: c.r
+            nx: ax * cy + az * sy, ny: ay * cx - az1 * sx, nz: az1 * cx + ay * sx, soft: 0.0
+            red: c.ink.r, green: c.ink.g, blue: c.ink.b
+            // Cells deep inside the crowd get less light, and no two are quite alike.
+            light: mix(0.3, 1.0, smooth((z + 0.95) / 1.25)) * (0.86 + noise(i, 17) * 0.14)
         })
     }
-    // Loose cells drifting far behind and close in front give the space its depth.
-    for i in 0..FAR {
-        let near = i % 9 == 0
-        let drift = noise(i, 5) + time * (0.006 + noise(i, 6) * 0.01)
-        let x = (drift - std.f32.floor(drift)) * 9.0 - 4.5
-        let y = (noise(i, 7) - 0.5) * 5.2 + std.f32.sin(time * 0.3 + i.to_f32()) * 0.1
-        bodies.push(Body {
-            x: if near { x * 0.6 } else { x }, y: if near { y * 0.5 } else { y }
-            z: if near { 1.35 } else { -2.0 - noise(i, 8) * 2.2 }
-            r: if near { 0.05 } else { 0.14 + noise(i, 9) * 0.1 }
-            yaw: time * 0.2 + i.to_f32(), tilt: time * 0.13 + i.to_f32() * 2.0
-            ink: ui.Color.from_rgb(0xa50f28u32, 1.0), haze: if near { 0.75 } else { 0.26 }
+    (move out, blurred)
+}
+
+priv fn axis(yaw: f32, tilt: f32) -> (f32, f32, f32) {
+    let ct = std.f32.cos(tilt)
+    (std.f32.sin(yaw) * ct, -std.f32.sin(tilt), std.f32.cos(yaw) * ct)
+}
+
+/// One slow current far behind. Cells enter and leave beyond the window's edge, and fade as well.
+priv fn drift(mut out: Vec<Cell>, time: f32, at: Stage) {
+    for i in 0..DRIFTERS {
+        // Farthest first.
+        let deep = 1.0 - i.to_f32() / DRIFTERS.to_f32()
+        let z = -1.7 - deep * 3.4
+        let edge = at.w / 2.0 / at.scale * (EYE - z) / EYE + 0.4
+        let along = noise(i, 5) + time * (0.011 + noise(i, 6) * 0.006)
+        let u = along - std.f32.floor(along)
+        let way = (noise(i, 7) - 0.5) * 3.4
+        let (nx, ny, nz) = axis(time * (0.1 + noise(i, 8) * 0.12) + i.to_f32(), 0.5 + std.f32.sin(time * 0.17 + i.to_f32()) * 0.6)
+        out.push(Cell {
+            x: (u * 2.0 - 1.0) * edge
+            y: way + std.f32.sin(u * 5.0 + way) * 0.45 + std.f32.sin(time * 0.2 + i.to_f32()) * 0.06
+            z, r: 0.13 + noise(i, 9) * 0.12, nx, ny, nz
+            soft: 0.55 + deep * 0.45
+            red: 0.40, green: 0.006, blue: 0.02
+            light: smooth(u * 8.0) * smooth((1.0 - u) * 8.0) * mix(0.6, 0.22, deep)
         })
     }
-    bodies.sort_by({ (a: Body, b: Body) -> Ordering => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } })
-
-    let out: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(bodies.len() * 28 + 80)
-    paint_glow(mut out, at)
-    for b in bodies { paint_cell(mut out, b, at) }
-    out
-}
-
-/// A pool of light behind the cells, fading to the page colour.
-priv fn paint_glow(mut out: Vec<ui.engine.TriInst>, at: Stage) {
-    let edge = ui.Color.from_rgb(0x12060au32, 1.0)
-    let core = ui.Color.from_rgb(0x4a0d1bu32, 1.0)
-    let (w, h) = (at.w, at.h)
-    out.push(tri(0.0, 0.0, w, 0.0, w, h, edge, edge, edge))
-    out.push(tri(0.0, 0.0, w, h, 0.0, h, edge, edge, edge))
-    let reach = at.scale * 2.7
-    for ring in 0..3u64 {
-        // Three rings approximate a soft falloff better than one straight ramp.
-        let r0 = reach * [0.0f32, 0.33f32, 0.66f32][ring]
-        let r1 = reach * [0.33f32, 0.66f32, 1.0f32][ring]
-        let c0 = ui.Color.mix_srgb(edge, core, [1.0f32, 0.62f32, 0.2f32][ring])
-        let c1 = ui.Color.mix_srgb(edge, core, [0.62f32, 0.2f32, 0.0f32][ring])
-        for s in 0..24u64 {
-            let a0 = s.to_f32() * 0.26179939
-            let a1 = (s + 1).to_f32() * 0.26179939
-            let (x0, y0) = (std.f32.cos(a0), std.f32.sin(a0) * 0.8)
-            let (x1, y1) = (std.f32.cos(a1), std.f32.sin(a1) * 0.8)
-            out.push(tri(at.cx + x0 * r0, at.cy + y0 * r0, at.cx + x0 * r1, at.cy + y0 * r1, at.cx + x1 * r1, at.cy + y1 * r1, c0, c1, c1))
-            if ring > 0 {
-                out.push(tri(at.cx + x0 * r0, at.cy + y0 * r0, at.cx + x1 * r1, at.cy + y1 * r1, at.cx + x1 * r0, at.cy + y1 * r0, c0, c1, c0))
-            }
-        }
-    }
-}
-
-/// Shared edges are marked sharp, or a renderer that softens edges would leave seams in the mesh.
-const JOINED: u32 = 56u32
-/// As `JOINED`, but the edge from b to c is an outline and may be softened.
-const OUTLINE: u32 = 40u32
-
-priv fn tri(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, a: ui.Color, b: ui.Color, c: ui.Color) -> ui.engine.TriInst {
-    ui.engine.tri_inst(ax, ay, bx, by, cx, cy, a, b, c, 1.0, ui.engine.NO_CLIP, JOINED)
-}
-
-/// One biconcave disc: a dimple, a crest and a rim, mirrored.
-priv fn paint_cell(mut out: Vec<ui.engine.TriInst>, b: Body, at: Stage) {
-    let (sa, ca) = (std.f32.sin(b.yaw), std.f32.cos(b.yaw))
-    let (st, ct) = (std.f32.sin(b.tilt), std.f32.cos(b.tilt))
-    // The disc's own axes in camera space.
-    let ux: f32 = ca
-    let uy: f32 = 0.0
-    let uz: f32 = -sa
-    let vx = sa * st
-    let vy = ct
-    let vz = ca * st
-    let nx = sa * ct
-    let ny = -st
-    let nz = ca * ct
-    // Only the half facing the camera is drawn.
-    let face: f32 = if nz >= 0.0 { 1.0 } else { -1.0 }
-    let verts: [Vert; 25] = [Vert {}; 25]
-    for i in 0..POINTS {
-        let ring: u64 = if i == 0 { 0 } else if i <= SEG { 1 } else { 2 }
-        let (c, s) = if i == 0 { (0.0f32, 0.0f32) } else { RIM[(i - 1) % SEG] }
-        let rad: f32 = if ring == 0 { 0.0 } else if ring == 1 { 0.62 } else { 1.0 }
-        let lift: f32 = if ring == 0 { 0.1 } else if ring == 1 { 0.3 } else { 0.0 }
-        let x = b.x + (ux * c * rad + vx * s * rad + nx * face * lift) * b.r
-        let y = b.y + (uy * c * rad + vy * s * rad + ny * face * lift) * b.r
-        let z = b.z + (uz * c * rad + vz * s * rad + nz * face * lift) * b.r
-        // The crest leans outward a little and the rim nearly all the way.
-        let lean: f32 = if ring == 0 { 0.0 } else if ring == 1 { 0.3 } else { 0.92 }
-        let up: f32 = if ring == 2 { 0.39 } else { 0.95 }
-        let mx = (ux * c + vx * s) * lean + nx * face * up
-        let my = (uy * c + vy * s) * lean + ny * face * up
-        let mz = (uz * c + vz * s) * lean + nz * face * up
-        let key = std.num.max<f32>(0.0, mx * -0.42 + my * 0.66 + mz * 0.62)
-        let shine = key * key * key * key
-        let back = std.num.max<f32>(0.0, mx * 0.7 - my * 0.5 + mz * 0.1)
-        let hollow: f32 = if ring == 0 { 0.5 } else { 1.0 }
-        let glow = (0.16 + key * 0.95) * hollow * b.haze
-        let gloss = shine * shine * 0.3 * hollow * b.haze
-        let warm = back * 0.12 * b.haze
-        let depth = 4.2 / (4.2 - z)
-        verts[i] = Vert {
-            x: at.cx + x * depth * at.scale
-            y: at.cy - y * depth * at.scale
-            ink: ui.Color {
-                r: std.num.min<f32>(1.0, b.ink.r * glow + gloss + warm)
-                g: std.num.min<f32>(1.0, b.ink.g * glow + gloss)
-                b: std.num.min<f32>(1.0, b.ink.b * glow + gloss + warm * 0.3)
-                a: 1.0
-            }
-        }
-    }
-    for s in 0..SEG {
-        let i0 = 1 + s
-        let i1 = 1 + (s + 1) % SEG
-        push(mut out, verts[0], verts[i0], verts[i1], JOINED)
-        push(mut out, verts[i0], verts[i0 + SEG], verts[i1 + SEG], OUTLINE)
-        push(mut out, verts[i0], verts[i1 + SEG], verts[i1], JOINED)
-    }
-}
-
-priv fn push(mut out: Vec<ui.engine.TriInst>, a: Vert, b: Vert, c: Vert, edges: u32) {
-    out.push(ui.engine.tri_inst(a.x, a.y, b.x, b.y, c.x, c.y, a.ink, b.ink, c.ink, 1.0, ui.engine.NO_CLIP, edges))
 }

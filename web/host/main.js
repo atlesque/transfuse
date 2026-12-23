@@ -1,6 +1,6 @@
 // The browser's half of the bargain: read a file, save a file. Everything else is Blood.
 import { start, fail } from './vendor/host.js'
-import { scenePainter } from './scene.js'
+import { CELL, scenePainter } from './scene.js'
 
 const OPEN = 1, SAVE = 2, SAY = 3
 const $ = id => document.getElementById(id)
@@ -53,6 +53,27 @@ function save() {
   $('said').textContent = `${name} saved`
 }
 
+// The scene has its own frames: the labels on top only redraw when they change.
+const MOST_CELLS = 512
+let beat = 0
+function moveScene() {
+  beat = 0
+  if (!ui || ui.dead) return
+  try {
+    const { exports: e, alloc } = ui
+    const { clientWidth: w, clientHeight: h } = $('surface')
+    const head = alloc(24), room = MOST_CELLS * CELL, at = alloc(room)
+    let frame
+    try {
+      const n = e.scene_cells(ui.handle, performance.now() / 1000, w, h, head, 6, at, MOST_CELLS) >>> 0
+      frame = new Float32Array(e.memory.buffer, head, 6).slice()
+      paintScene(new Uint8Array(e.memory.buffer, at, n * CELL), n, frame, w, h)
+    } finally { if (!ui.dead) { e.blood_free(at, room); e.blood_free(head, 24) } }
+    if (frame[5]) nextScene()
+  } catch (err) { fail(err) }
+}
+const nextScene = () => { beat ||= requestAnimationFrame(moveScene) }
+
 picker.addEventListener('change', () => { load(picker.files[0]); picker.value = '' })
 
 let depth = 0
@@ -73,8 +94,8 @@ start({
   wasm: 'transfuse.wasm',
   captureScroll: true,
   onOpen(opened, step) { ui = opened; send = step },
-  onFrame(frame, width, height) {
-    paintScene(frame, width, height)
+  onFrame() {
+    nextScene()
     // Runs inside the click that caused it, so the browser allows the file dialog.
     const ask = ui.exports.file_ask(ui.handle)
     if (ask === OPEN) picker.click()

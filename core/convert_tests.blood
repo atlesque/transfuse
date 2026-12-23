@@ -167,3 +167,13 @@ test "every portrait has the same number of cells" {
     assert portrait(b"junk", .Flac).dots.len() == CELLS
     assert droplet().len() == CELLS
 }
+
+test "every cell of the opening drop is somewhere real" {
+    let dots = droplet()
+    assert dots.len() == CELLS
+    for d in dots {
+        assert std.f32.is_finite(d.x) && std.f32.is_finite(d.y) && std.f32.is_finite(d.z)
+        assert std.f32.is_finite(d.yaw) && std.f32.is_finite(d.tilt)
+        assert d.r > 0.05 && d.r < 0.15
+    }
+}

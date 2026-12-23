@@ -33,7 +33,7 @@ JPG and GIF lose some quality by design. The other pictures keep every pixel, an
 
 The WebAssembly file has no imports, so it can't reach the network by itself. The page's content security policy also blocks requests to any other site.
 
-Blood does all the 3D work: it moves, lights, sorts and projects every cell, then hands over flat triangles. Metal draws them on macOS, wgpu on Linux, and about 70 lines of WebGL2 in the browser, because Blood's own browser renderer doesn't draw triangles yet.
+Blood does all the motion: it places and turns every cell on every platform. In the browser, about 300 lines of WebGL2 light those cells for each pixel and lay a wet sheen over the whole shape. Blood can only fill flat triangles in a native window, so there it also lights a mesh of about 70,000 of them, 60 times a second. Metal draws them on macOS and wgpu on Linux. The browser version looks the smoothest.
 
 The same code in a native Linux window, photographed by [the build](.github/workflows/build.yml):
 
