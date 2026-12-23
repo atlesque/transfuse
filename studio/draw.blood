@@ -10,6 +10,8 @@ const BLOOD: u32 = 0xf0243eu32
 priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
 priv fn type_style(size: f32, face: u8, ink: u32, align: ui.TextAlign) -> ui.Style {
+    // Bold stands in where Impact is missing. It is wider, so it is set smaller to fit the same boxes.
+    let size = if face == ui.FACE_BOLD { size * 0.72 } else { size }
     ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(ink)), text_align: .Some(align) }
 }
 
@@ -180,7 +182,7 @@ priv fn formats(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
                         let look = ui.Style { bg: .Some(ui.Color.clear()), hover_color: .Some(rgb(BONE)), ..type_style(15.0, ui.FACE_MONO, if picked { BONE } else { ASH }, .Center) }
                         v.button_box("tab", o.code(), .Fixed(cell), .Fixed(34.0), v.style(look), .Choose(o))
                         v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-                        v.row("under", ui.Box { h: .Fixed(5.0), align: .Start }) { mut v =>
+                        v.row("under", ui.Box { w: .Fixed(cell), h: .Fixed(5.0), align: .Start, justify: .Center }) { mut v =>
                             if picked { for k in 0..6u64 { bar(mut v, k, 7.0, 2.0 + (k * 5 % 4).to_f32() * 0.8, BLOOD) } }
                             else { bar(mut v, 0, 42.0, 1.0, LINE) }
                         }
