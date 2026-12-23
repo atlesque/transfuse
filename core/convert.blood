@@ -1,0 +1,19 @@
+/// One door for every conversion.
+namespace transfuse
+
+/// Turns `data` from one format into another.
+pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } {
+    if data.len() == 0 { fail Error { message: "This file is empty." } }
+    if !targets(from).contains(to) {
+        fail Error { message: "${from.code()} can't become ${to.code()}." }
+    }
+    match from.family() {
+        .Image => encode_image(decode_image(data, from)?, to)?
+        .Data => write_data(read_data(data, from)?, to)?
+        .Audio => write_audio(read_audio(data, from)?, to)?
+        .Document => match from {
+            .Markdown => markdown_page(data)?
+            _ => pdf_text(data)?
+        }
+    }
+}

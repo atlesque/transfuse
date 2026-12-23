@@ -1,0 +1,4 @@
+Workspace {
+    members: ["core", "studio", "web", "desktop", "cli"]
+    toolchain: "0.0.19"
+}

@@ -1,0 +1,75 @@
+name: Build
+on:
+  push: { branches: [main] }
+  pull_request:
+concurrency: { group: "build-${{ github.ref }}", cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM 23, window libraries and ffmpeg
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 ffmpeg xvfb x11-apps imagemagick mesa-vulkan-drivers fonts-inter \
+            libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
+          mkdir -p ~/llvm && for t in clang wasm-ld ld.lld; do ln -sf /usr/bin/$t-23 ~/llvm/$t; done
+          echo "$HOME/llvm" >> "$GITHUB_PATH"
+      - name: Install wgpu-native
+        run: |
+          curl -fsSL -o /tmp/wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  /tmp/wgpu.zip" | sha256sum -c -
+          sudo unzip -qo /tmp/wgpu.zip -d /usr/local && sudo ldconfig
+      - run: scripts/install-blood.sh
+      - run: ~/.blood/bin/blood test
+      - run: scripts/build-native.sh
+      - run: scripts/verify.py build/transfuse
+      - name: Open the desktop app and photograph it
+        run: |
+          printf 'name,age\nAn,41\nLi,35\n' > people.csv
+          export WGPU_BACKEND=vulkan
+          xvfb-run -s "-screen 0 1280x800x24" bash -c '
+            build/transfuse-studio people.csv & app=$!
+            sleep 12
+            import -window root linux.png
+            kill -0 $app && kill $app'
+          test "$(identify -format %k linux.png)" -gt 100
+      - run: scripts/build-web.sh
+      - uses: actions/upload-artifact@v7
+        with: { name: transfuse-linux-x64, path: "build/transfuse\nbuild/transfuse-studio\nlinux.png" }
+      - uses: actions/upload-artifact@v7
+        with: { name: site, path: dist, include-hidden-files: true }
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/install-blood.sh
+      - run: ~/.blood/bin/blood test
+      - run: scripts/build-native.sh
+      - run: brew install --quiet ffmpeg python@3.13
+      - run: python3.13 scripts/verify.py build/transfuse
+      - uses: actions/upload-artifact@v7
+        with: { name: transfuse-macos-arm64, path: "build/transfuse\nbuild/transfuse-studio" }
+  # Cloudflare builds from the `site` branch, so only a tested build goes live.
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: site, path: site/dist }
+      - run: |
+          cp wrangler.jsonc site/
+          cd site
+          echo "Built by GitHub Actions from $GITHUB_SHA. Don't edit this branch." > README.md
+          git init -qb site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "Site for ${GITHUB_SHA:0:12}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY.git" site

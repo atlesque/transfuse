@@ -1,0 +1,44 @@
+/// Documents: Markdown becomes a complete web page, a PDF gives up its text.
+namespace transfuse
+
+const PAGE_HEAD: str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{max-width:42rem;margin:3rem auto;padding:0 1.25rem;font:1.05rem/1.6 system-ui,sans-serif;color:#1b0b0e;background:#fff}
+pre,code{font-family:ui-monospace,monospace;font-size:.92em}pre{overflow:auto;padding:1rem;background:#f4efe6}
+table{border-collapse:collapse}td,th{border:1px solid #cfc4b4;padding:.35rem .7rem}img{max-width:100%}
+blockquote{margin-left:0;padding-left:1rem;border-left:3px solid #b5122b}
+</style>
+"#
+
+pub fn markdown_page(data: [u8]) -> Vec<u8> fails { Error } {
+    let text = utf8(data)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAGE_HEAD)
+    out.push_str(md.to_html(text))
+    out.push_str("\n</html>\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pdf_text(data: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let doc = pdf.parse_doc(data)?
+        let pages = pdf.collect_pages(data, mut doc)?
+        pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)?
+    } catch {
+        pdf.Error.Unsupported { .. } => fail Error { message: "This PDF uses embedded fonts or encryption that can't be read yet." }
+        _ => fail Error { message: "This PDF is damaged and can't be read." }
+    }
+    if out.len() == 0 { fail Error { message: "This PDF has no text in it. It may be a scan." } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn utf8(data: [u8]) -> str fails { Error } {
+    let from: u64 = if starts(data, b"\xef\xbb\xbf") { 3 } else { 0 }
+    try { std.text.from_utf8_slice(data[from..data.len()])? } catch {
+        _ => fail Error { message: "This file isn't UTF-8 text." }
+    }
+}

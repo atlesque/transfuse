@@ -1,0 +1,254 @@
+/// The window: blood-bag labels over the scene.
+namespace transfuse.studio
+
+const PAPER: u32 = 0xf4eee3u32
+const INK: u32 = 0x1d0b0fu32
+const FADED: u32 = 0x6d5a55u32
+const RULE: u32 = 0xcdbfaeu32
+const BLOOD: u32 = 0xb5122bu32
+const PLASMA: u32 = 0xe9b44cu32
+const PALE: u32 = 0xe9d8d2u32
+
+const FLOW: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 2.1, bounce: 0.0 }
+    exit: ui.motion.Spring { duration: 2.1, bounce: 0.0 }
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn type_style(size: f32, face: u8, ink: u32) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(ink)) }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    let wide = w >= 940.0
+    let time = (v.now_ns / 1000000).to_f64().to_f32() / 1000.0
+    // Chasing the clock keeps frames coming. With reduced motion the spring lands at once and stops.
+    let clock: f32 = if s.still { 0.0 } else { v.spring("clock", time, ui.motion.SETTLE) }
+    let flow = v.spring("flow", s.step.to_f32(), FLOW)
+    let part = if s.step == 0u32 { 1.0f32 } else { std.num.clamp<f32>(flow - (s.step - 1u32).to_f32(), 0.0, 1.0) }
+    let stage = if wide {
+        Stage { cx: w / 2.0, cy: h / 2.0 + 10.0, scale: std.num.min<f32>((w - 640.0) / 3.1, h / 3.0), w, h }
+    } else {
+        Stage { cx: w / 2.0, cy: 190.0, scale: std.num.min<f32>(w / 3.3, 118.0), w, h }
+    }
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("scene", ui.Box.fill()) { mut v =>
+            v.tris(paint_scene(s.before.view_of(), s.after.view_of(), part, clock, stage))
+        }
+        if wide { wide_page(s, mut v) } else { tall_page(s, mut v, w) }
+    }
+}
+
+priv fn wide_page(s: State, mut v: ui.View<Msg>) {
+    v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(28.0) }) { mut v =>
+        masthead(s, mut v, true)
+        v.row("bench", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            donor(s, mut v, 292.0, true)
+            v.space()
+            recipient(s, mut v, 292.0, true)
+        }
+        promise(mut v)
+    }
+}
+
+priv fn tall_page(s: State, mut v: ui.View<Msg>, w: f32) {
+    let card = std.num.min<f32>(w - 32.0, 520.0)
+    v.scroll("page", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        masthead(s, mut v, false)
+        v.spacer("air", .Fixed(1.0), .Fixed(272.0))
+        v.col("cards", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            donor(s, mut v, card, false)
+            if s.file is .Some(_) { recipient(s, mut v, card, false) }
+            promise(mut v)
+        }
+    }
+}
+
+priv fn promise(mut v: ui.View<Msg>) {
+    let quiet = v.style(ui.Style { text_align: .Some(.Center), ..type_style(13.0, ui.FACE_REGULAR, PALE) })
+    v.text_box("promise", "Your file never leaves this device.", .Fill, .Fixed(18.0), quiet)
+}
+
+/// One line that keeps its height. Without a text engine the browser build only estimates widths,
+/// and an estimate that is too wide would reserve a second line.
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: u32) {
+    v.text_box(key, text, .Fill, .Fixed(size * 1.3), v.style(type_style(size, face, ink)))
+}
+
+/// Wraps by letter count, so every platform breaks a paragraph in the same places.
+priv fn paragraph(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, face: u8, ink: u32) {
+    let most = (w / (size * 0.53)).to_u64()
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        let from: u64 = 0
+        let row: u64 = 0
+        while from < text.len() {
+            let to = std.num.min<u64>(text.floor_char_boundary(from + most), text.len())
+            if to < text.len() {
+                let gap = to
+                while gap > from && text.byte(gap) != ' ' { gap -= 1 }
+                if gap > from { to = gap }
+            }
+            line(mut v, "l${row}", text[from..to], size, face, ink)
+            row += 1
+            from = if to < text.len() && text.byte(to) == ' ' { to + 1 } else { to }
+        }
+    }
+}
+
+priv fn masthead(s: State, mut v: ui.View<Msg>, wide: bool) {
+    v.row("mast", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.text("name", "Transfuse", v.style(type_style(if wide { 26.0 } else { 22.0 }, ui.FACE_BOLD, PAPER)))
+        v.space()
+        let quiet = v.style(ui.Style {
+            pad: ui.Insets.xy(12.0, 7.0), radius: 3.0, border_w: 1.0
+            border: .Some(ui.Color.from_rgb(PALE, 0.35)), hover_border: .Some(rgb(PALE))
+            bg: .Some(ui.Color.from_rgb(0x12060au32, 0.55)), hover_bg: .Some(rgb(0x3a0c17u32))
+            ..type_style(13.0, ui.FACE_MEDIUM, PALE)
+        })
+        v.button_styled("still", if s.still { "Play motion" } else { "Pause motion" }, quiet, .Still)
+    }
+}
+
+/// The paper every label is printed on.
+priv fn paper(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), radius: 4.0, pad: ui.Insets.all(18.0), clip_children: true
+        shadow_blur: 28.0, shadow_dy: 12.0, shadow_alpha: 0.45
+    })
+}
+
+priv fn heading(mut v: ui.View<Msg>, role: str, side: str) {
+    v.row("head", ui.Box { align: .Center }) { mut v =>
+        v.text("role", role, v.style(type_style(14.0, ui.FACE_BOLD, BLOOD)))
+        v.space()
+        v.text("side", side, v.style(type_style(13.0, ui.FACE_MONO, FADED)))
+    }
+    v.rect("rule", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(rgb(INK)) }) })
+}
+
+priv fn barcode(mut v: ui.View<Msg>, bars: [u8; 24], tall: f32) {
+    let ink = v.style(ui.Style { bg: .Some(rgb(INK)) })
+    v.row("bars", ui.Box { h: .Fixed(tall) }) { mut v =>
+        for i in 0..24u64 {
+            let wide = bars[i].to_f32()
+            v.row_ix(i, ui.Box { w: .Fixed(wide + 1.0), h: .Fill, style: ink }) { mut _v => {} }
+            v.row_ix(100 + i, ui.Box { w: .Fixed(1.5 + bars[23 - i].to_f32() * 0.9), h: .Fill }) { mut _v => {} }
+        }
+    }
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, strong: bool, move msg: Msg) {
+    let base = ui.Style { pad: ui.Insets.xy(16.0, 12.0), radius: 3.0, text_align: .Some(.Center) }
+    let style = if strong {
+        ui.Style { bg: .Some(rgb(BLOOD)), hover_bg: .Some(rgb(0x970c21u32)), pressed_bg: .Some(rgb(0x7c0819u32)), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(rgb(0xffffffu32)), ..base }
+    } else {
+        ui.Style { border_w: 1.5, border: .Some(rgb(INK)), bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(0xe6dccbu32)), pressed_bg: .Some(rgb(0xd9ccb7u32)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(INK)), ..base }
+    }
+    v.button_box(key, label, .Fill, .Fixed(46.0), v.style(style), move msg)
+}
+
+priv fn donor(s: State, mut v: ui.View<Msg>, w: f32, roomy: bool) {
+    v.col("donor", ui.Box { w: .Fixed(w), gap: 12.0, style: paper(mut v) }) { mut v =>
+        let inner = w - 36.0
+        match s.file {
+            .Some(f) => {
+                heading(mut v, "Donor", size_text(f.data.len()))
+                line(mut v, "code", f.format.code(), if roomy { 76.0 } else { 52.0 }, ui.FACE_BOLD, INK)
+                v.col("facts", ui.Box { gap: 3.0 }) { mut v =>
+                    line(mut v, "file", clip(f.name, inner, 8.4), 15.0, ui.FACE_SEMIBOLD, INK)
+                    line(mut v, "note", f.note, 14.0, ui.FACE_REGULAR, FADED)
+                }
+                if roomy { barcode(mut v, f.bars, 44.0) }
+                action(mut v, "pick", "Choose another file", false, .Pick)
+            }
+            .None => {
+                heading(mut v, "Donor", "No file yet")
+                line(mut v, "hello", "Change a file's type", if roomy { 25.0 } else { 23.0 }, ui.FACE_BOLD, INK)
+                v.col("kinds", ui.Box { gap: 5.0 }) { mut v =>
+                    line(mut v, "k1", "Pictures: PNG, JPG, WEBP, GIF, SVG", 14.0, ui.FACE_REGULAR, FADED)
+                    line(mut v, "k2", "Data: CSV, JSON, YAML, TOML", 14.0, ui.FACE_REGULAR, FADED)
+                    line(mut v, "k3", "Sound: WAV, FLAC", 14.0, ui.FACE_REGULAR, FADED)
+                    line(mut v, "k4", "Text: Markdown, PDF", 14.0, ui.FACE_REGULAR, FADED)
+                }
+                action(mut v, "pick", "Choose a file", true, .Pick)
+                action(mut v, "try", "Try a sample", false, .Try)
+            }
+        }
+        if s.problem.len() > 0 && (s.file is .None) { trouble(mut v, s.problem, inner) }
+    }
+}
+
+priv fn recipient(s: State, mut v: ui.View<Msg>, w: f32, roomy: bool) {
+    let inner = w - 36.0
+    let .Some(f) = s.file else {
+        // An outline holds the place, so the two sides read as a pair from the start.
+        let ghost = v.style(ui.Style {
+            radius: 4.0, pad: ui.Insets.all(18.0), border_w: 1.5, border: .Some(ui.Color.from_rgb(PALE, 0.35))
+            bg: .Some(ui.Color.from_rgb(0x12060au32, 0.45))
+        })
+        v.col("ghost", ui.Box { w: .Fixed(w), gap: 8.0, style: ghost }) { mut v =>
+            line(mut v, "role", "Recipient", 14.0, ui.FACE_BOLD, PALE)
+            line(mut v, "wait", "The converted file appears here.", 14.0, ui.FACE_REGULAR, PALE)
+        }
+        return
+    }
+    let to = s.target ?? f.format
+    v.col("recipient", ui.Box { w: .Fixed(w), gap: 12.0, style: paper(mut v) }) { mut v =>
+        match s.result {
+            .Some(r) => heading(mut v, "Recipient", "${size_text(r.data.len())}${change(f.data.len(), r.data.len())}")
+            .None => heading(mut v, "Recipient", "Pick a type")
+        }
+        line(mut v, "code", to.code(), if roomy { 76.0 } else { 52.0 }, ui.FACE_BOLD, if s.result is .Some(_) { BLOOD } else { INK })
+        let cell = (inner - 16.0) / 3.0
+        let options = transfuse.targets(f.format)
+        for r in 0..(options.len() + 2) / 3 {
+            v.row_ix(r, ui.Box { gap: 8.0 }) { mut v =>
+                for c in 0..3u64 {
+                    let i = r * 3 + c
+                    if i >= options.len() { break }
+                    let o = options[i]
+                    let picked = o == to
+                    let style = ui.Style {
+                        radius: 3.0, border_w: 1.5, text_align: .Some(.Center)
+                        border: .Some(rgb(if picked { INK } else { RULE })), hover_border: .Some(rgb(INK))
+                        bg: .Some(rgb(if picked { INK } else { PAPER })), hover_bg: .Some(rgb(if picked { INK } else { 0xe6dccbu32 }))
+                        ..type_style(14.0, ui.FACE_SEMIBOLD, if picked { PAPER } else { INK })
+                    }
+                    v.button_box(o.extension(), o.code(), .Fixed(cell), .Fixed(38.0), v.style(style), .Choose(o))
+                    v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                }
+            }
+        }
+        match s.result {
+            .Some(r) => {
+                if roomy { barcode(mut v, r.bars, 44.0) }
+                action(mut v, "save", "Save ${to.code()}", true, .Save)
+            }
+            .None => action(mut v, "convert", "Convert to ${to.code()}", true, .Convert)
+        }
+        if s.problem.len() > 0 { trouble(mut v, s.problem, inner) }
+    }
+}
+
+priv fn trouble(mut v: ui.View<Msg>, text: str, w: f32) {
+    paragraph(mut v, "problem", text, w, 14.0, ui.FACE_MEDIUM, 0x970c21u32)
+}
+
+/// `, 62% smaller`, or nothing when the size barely moved.
+priv fn change(from: u64, to: u64) -> str {
+    if from == 0 { return "" }
+    let pct = to * 100 / from
+    if pct <= 98 { ", −${100 - pct}%" } else if pct >= 102 && pct < 1000 { ", +${pct - 100}%" } else { "" }
+}
+
+/// Shortens the middle of a long name and keeps its extension.
+priv fn clip(name: str, w: f32, per: f32) -> str {
+    let most = (w / per).to_u64()
+    if name.len() <= most { return name.clone() }
+    let head = name.floor_char_boundary(most - 10)
+    let tail = name.floor_char_boundary(name.len() - 8)
+    "${name[0..head]}…${name[tail..name.len()]}"
+}

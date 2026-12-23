@@ -1,0 +1,434 @@
+/// Structured data: every reader builds a `Node`, every writer prints one.
+namespace transfuse
+
+/// Numbers keep the text they were written with, so `1.10` and long ids survive a round trip.
+@derive(Eq, Show)
+pub enum Node {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    List(Vec<Node>),
+    Map(Vec<Pair>),
+}
+
+@derive(Eq, Show)
+pub struct Pair { key: str, value: Node }
+
+pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
+    match from {
+        .Csv => read_table(data, csv.Options.rfc4180())?
+        .Tsv => read_table(data, csv.Options.tsv())?
+        .Json => read_json(utf8(data)?)?
+        .Toml => {
+            let doc = try { toml.parse(utf8(data)?)? } catch {
+                toml.Error { line, msg, .. } => fail Error { message: "TOML line ${line}: ${msg}" }
+                Error { message } => fail Error { message }
+            }
+            read_json(toml.encode_json(doc, false))?
+        }
+        _ => read_yaml(data)?
+    }
+}
+
+pub fn write_data(n: Node, to: Format) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    match to {
+        .Json => { put_json(mut out, n, 0, true); out.push_byte('\n') }
+        .Yaml => put_yaml(mut out, n, 0, false)
+        .Toml => put_toml(mut out, n)?
+        .Csv => put_table(mut out, n, csv.Options.rfc4180())?
+        .Tsv => put_table(mut out, n, csv.Options.tsv())?
+        _ => put_markdown(mut out, n)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Reading ---
+
+priv fn read_json(text: str) -> Node fails { Error } {
+    let v = try { std.json.Value.parse(text)? } catch {
+        bad => fail Error { message: "This JSON has a mistake: ${bad.format()}" }
+    }
+    from_json(v)
+}
+
+priv fn from_json(v: std.json.Value) -> Node {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { value } => .Num(value.text.clone())
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let out: Vec<Node> = []
+            for i in 0..items.len() { out.push(from_json(items.get(i))) }
+            .List(move out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<Pair> = []
+            for i in 0..keys.len() { out.push(Pair { key: keys.get(i).clone(), value: from_json(values.get(i)) }) }
+            .Map(move out)
+        }
+    }
+}
+
+priv fn read_yaml(data: [u8]) -> Node fails { Error } {
+    let doc = try { yaml.parse_bytes(data)? } catch {
+        _ => fail Error { message: "This YAML has a mistake and can't be read." }
+    }
+    let .Some(root) = doc.root_id() else { return .Null }
+    from_yaml(doc, root, 0)?
+}
+
+priv fn from_yaml(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Node fails { Error } {
+    if depth > 100 { fail Error { message: "This YAML is nested too deeply." } }
+    match doc.kind(id) {
+        .Doc => {
+            let .Some(kid) = doc.first_child(id) else { return .Null }
+            from_yaml(doc, kid, depth + 1)?
+        }
+        .Alias => {
+            let .Some(real) = doc.resolve(id) else { fail Error { message: "This YAML points to an anchor that doesn't exist." } }
+            from_yaml(doc, real, depth + 1)?
+        }
+        .Seq => {
+            let out: Vec<Node> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(kid) {
+                out.push(from_yaml(doc, kid, depth + 1)?)
+                cur = doc.next_child(id, kid)
+            }
+            .List(move out)
+        }
+        .Map => {
+            let out: Vec<Pair> = []
+            let cur = doc.first_child(id)
+            while cur is .Some(k) {
+                let .Some(v) = doc.next_child(id, k) else { break }
+                let key = doc.as_str(k) ?? ""
+                out.push(Pair { key: move key, value: from_yaml(doc, v, depth + 1)? })
+                cur = doc.next_child(id, v)
+            }
+            .Map(move out)
+        }
+        .Scalar => {
+            let text = doc.as_str(id) ?? ""
+            if doc.scalar_style(id) != .Plain { return .Str(move text) }
+            if text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL" { return .Null }
+            if text == "true" || text == "True" || text == "TRUE" { return .Bool(true) }
+            if text == "false" || text == "False" || text == "FALSE" { return .Bool(false) }
+            if is_number(text, true) { .Num(move text) } else { .Str(move text) }
+        }
+    }
+}
+
+/// The first record names the columns; every later one becomes a map.
+priv fn read_table(data: [u8], opts: csv.Options) -> Node fails { Error } {
+    let names: Vec<str> = []
+    let rows: Vec<Node> = []
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    loop {
+        let got = try { cur.next_record(data, opts, mut rec)? } catch {
+            _ => fail Error { message: "Row ${rows.len() + 2} has a quote that never closes." }
+        }
+        if got is .None { break }
+        if rec.len() == 0 || (rec.len() == 1 && rec.field(0).len() == 0) { continue }
+        if names.len() == 0 {
+            for i in 0..rec.len() {
+                let name = utf8(rec.field(i))?
+                names.push(if name.len() == 0 { "column ${i + 1}" } else { move name })
+            }
+            continue
+        }
+        let row: Vec<Pair> = []
+        for i in 0..std.num.max<u64>(rec.len(), names.len()) {
+            let key = if i < names.len() { names[i].clone() } else { "column ${i + 1}" }
+            let value = if i < rec.len() { cell(utf8(rec.field(i))?) } else { Node.Null }
+            row.push(Pair { key: move key, value: move value })
+        }
+        rows.push(.Map(move row))
+    }
+    .List(move rows)
+}
+
+/// Only text that is exactly a JSON number becomes one, so `007`, `+32 50…` and long ids stay text.
+priv fn cell(move text: str) -> Node {
+    if text == "true" { return .Bool(true) }
+    if text == "false" { return .Bool(false) }
+    if text.len() <= 15 && is_number(text, false) { .Num(move text) } else { .Str(move text) }
+}
+
+pub fn is_number(s: str, exponent: bool) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    if i < n && s.byte(i) == '-' { i += 1 }
+    let first = i
+    while i < n && digit(s.byte(i)) { i += 1 }
+    if i == first || (i - first > 1 && s.byte(first) == '0') { return false }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        let frac = i
+        while i < n && digit(s.byte(i)) { i += 1 }
+        if i == frac { return false }
+    }
+    if exponent && i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let exp = i
+        while i < n && digit(s.byte(i)) { i += 1 }
+        if i == exp { return false }
+    }
+    i == n
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// --- Writing ---
+
+priv fn indent(mut out: std.bytes.Bytes, depth: u64) { for _ in 0..depth { out.push_str("  ") } }
+
+priv fn put_json(mut out: std.bytes.Bytes, n: Node, depth: u64, pretty: bool) {
+    match n {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(t) => out.push_str(t)
+        .Str(t) => out.push_str(std.json.encode<str>(t))
+        .List(items) => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(if pretty { "," } else { ", " }) }
+                if pretty { out.push_byte('\n'); indent(mut out, depth + 1) }
+                put_json(mut out, items[i], depth + 1, pretty)
+            }
+            if pretty { out.push_byte('\n'); indent(mut out, depth) }
+            out.push_byte(']')
+        }
+        .Map(pairs) => {
+            if pairs.len() == 0 { out.push_str("{}"); return }
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_str(if pretty { "," } else { ", " }) }
+                if pretty { out.push_byte('\n'); indent(mut out, depth + 1) }
+                out.push_str(std.json.encode<str>(pairs[i].key))
+                out.push_str(": ")
+                put_json(mut out, pairs[i].value, depth + 1, pretty)
+            }
+            if pretty { out.push_byte('\n'); indent(mut out, depth) }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Text that YAML would read as something else gets JSON quotes, which YAML accepts.
+priv fn yaml_text(s: str) -> str {
+    let plain = s.len() > 0 && s.len() < 200 && !is_number(s, true)
+    let low = lower(s)
+    for w in ["null", "~", "true", "false", "yes", "no", "on", "off", "y", "n"] { if low == w { plain = false } }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+        let inner = digit(c) || c == ' ' || c == '-' || c == '.' || c == '/' || c == '(' || c == ')'
+        if !letter && !(inner && i > 0) { plain = false }
+    }
+    if s.len() > 0 && s.byte(s.len() - 1) == ' ' { plain = false }
+    if plain { s.clone() } else { std.json.encode<str>(s) }
+}
+
+priv fn put_yaml(mut out: std.bytes.Bytes, n: Node, depth: u64, inline_first: bool) {
+    match n {
+        .List(items) if items.len() > 0 => {
+            for i in 0..items.len() {
+                if i > 0 || !inline_first { indent(mut out, depth) }
+                out.push_str("- ")
+                put_yaml(mut out, items[i], depth + 1, true)
+            }
+        }
+        .Map(pairs) if pairs.len() > 0 => {
+            for i in 0..pairs.len() {
+                if i > 0 || !inline_first { indent(mut out, depth) }
+                out.push_str(yaml_text(pairs[i].key))
+                out.push_byte(':')
+                if nested(pairs[i].value) {
+                    out.push_byte('\n')
+                    put_yaml(mut out, pairs[i].value, depth + 1, false)
+                } else {
+                    out.push_byte(' ')
+                    put_yaml(mut out, pairs[i].value, depth + 1, true)
+                }
+            }
+        }
+        .Str(t) => { out.push_str(yaml_text(t)); out.push_byte('\n') }
+        _ => { put_json(mut out, n, 0, false); out.push_byte('\n') }
+    }
+}
+
+priv fn nested(n: Node) -> bool {
+    match n {
+        .List(items) => items.len() > 0
+        .Map(pairs) => pairs.len() > 0
+        _ => false
+    }
+}
+
+/// TOML needs names at the top, so a bare list is stored under `rows`.
+priv fn put_toml(mut out: std.bytes.Bytes, n: Node) fails { Error } {
+    match n {
+        .Map(pairs) => put_toml_table(mut out, pairs.view_of(), "")?
+        .List(_) => {
+            let wrapped: Vec<Pair> = [Pair { key: "rows", value: n.clone() }]
+            put_toml_table(mut out, wrapped.view_of(), "")?
+        }
+        _ => fail Error { message: "TOML needs named values, and this file holds a single one." }
+    }
+}
+
+priv fn all_maps(items: [Node]) -> bool {
+    for x in items { if !(x is .Map(_)) { return false } }
+    items.len() > 0
+}
+
+priv fn put_toml_table(mut out: std.bytes.Bytes, pairs: [Pair], path: str) fails { Error } {
+    // Plain values first: anything after a [header] would belong to that table.
+    for p in pairs {
+        let later = match p.value { .Map(_) => true, .List(items) => all_maps(items.view_of()), _ => false }
+        // TOML has no null, so an empty value is left out.
+        if later || p.value is .Null { continue }
+        toml.write_toml_key_seg(mut out, p.key)
+        out.push_str(" = ")
+        put_toml_value(mut out, p.value)?
+        out.push_byte('\n')
+    }
+    for p in pairs {
+        let seg = std.bytes.Bytes.new()
+        toml.write_toml_key_seg(mut seg, p.key)
+        let key = seg.to_str() ?? ""
+        let full = if path.len() == 0 { move key } else { "${path}.${key}" }
+        match p.value {
+            .Map(kids) => {
+                out.push_str("\n[${full}]\n")
+                put_toml_table(mut out, kids.view_of(), full)?
+            }
+            .List(items) => {
+                if all_maps(items.view_of()) {
+                    for x in items {
+                        out.push_str("\n[[${full}]]\n")
+                        if x is .Map(kids) { put_toml_table(mut out, kids.view_of(), full)? }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn put_toml_value(mut out: std.bytes.Bytes, n: Node) fails { Error } {
+    match n {
+        .Null => fail Error { message: "TOML can't hold an empty value inside a list." }
+        .Str(t) => toml.write_toml_basic_str(mut out, t)
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                put_toml_value(mut out, items[i])?
+            }
+            out.push_byte(']')
+        }
+        .Map(pairs) => {
+            out.push_byte('{')
+            let first = true
+            for p in pairs {
+                if p.value is .Null { continue }
+                if !first { out.push_str(", ") }
+                first = false
+                toml.write_toml_key_seg(mut out, p.key)
+                out.push_str(" = ")
+                put_toml_value(mut out, p.value)?
+            }
+            out.push_byte('}')
+        }
+        _ => put_json(mut out, n, 0, false)
+    }
+}
+
+/// Every column any row uses, in the order they first appear.
+pub fn columns(items: [Node]) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for x in items {
+        if x is .Map(pairs) {
+            for p in pairs { if seen.insert(p.key.clone()) { names.push(p.key.clone()) } }
+        }
+    }
+    names
+}
+
+priv fn table_of(n: Node) -> Vec<Vec<str>> fails { Error } {
+    let single: Vec<Node> = []
+    let rows: [Node] = match n {
+        .List(items) => items.view_of()
+        .Map(_) => { single.push(n.clone()); single.view_of() }
+        _ => fail Error { message: "A table needs rows, and this file holds a single value." }
+    }
+    if rows.len() == 0 { fail Error { message: "There are no rows to put in a table." } }
+    let names = columns(rows)
+    let out: Vec<Vec<str>> = []
+    if names.len() == 0 {
+        // A plain list, or a list of lists: no header to write.
+        for r in rows {
+            let line: Vec<str> = []
+            if r is .List(cells) { for c in cells { line.push(cell_text(c)) } } else { line.push(cell_text(r)) }
+            out.push(move line)
+        }
+        return out
+    }
+    out.push(names.clone())
+    for r in rows {
+        let line: Vec<str> = []
+        for name in names {
+            let text: str = ""
+            if r is .Map(pairs) { for p in pairs { if p.key == name { text = cell_text(p.value) } } }
+            line.push(move text)
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// Nested values are kept as JSON inside the cell, so nothing is lost.
+priv fn cell_text(n: Node) -> str {
+    match n {
+        .Null => ""
+        .Str(t) => t.clone()
+        _ => { let b = std.bytes.Bytes.new(); put_json(mut b, n, 0, false); b.to_str() ?? "" }
+    }
+}
+
+priv fn put_table(mut out: std.bytes.Bytes, n: Node, opts: csv.Options) fails { Error } {
+    for line in table_of(n)? {
+        for i in 0..line.len() {
+            if i > 0 { out.push_byte(opts.delimiter) }
+            csv.write_field(mut out, std.bytes.of_str(line[i]), opts)
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn put_markdown(mut out: std.bytes.Bytes, n: Node) fails { Error } {
+    let rows = table_of(n)?
+    for r in 0..rows.len() {
+        out.push_byte('|')
+        for c in rows[r] {
+            out.push_byte(' ')
+            out.push_str(c.replace("|", "\\|").replace("\n", " "))
+            out.push_str(" |")
+        }
+        out.push_byte('\n')
+        if r == 0 {
+            out.push_byte('|')
+            for _ in rows[r] { out.push_str(" --- |") }
+            out.push_byte('\n')
+        }
+    }
+}

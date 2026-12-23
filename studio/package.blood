@@ -1,0 +1,11 @@
+/// `transfuse.studio`: the whole interface, shared by the browser and the desktop app.
+/// It draws and decides; opening and saving files is left to whoever hosts it.
+Package {
+    name: "transfuse.studio"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "transfuse" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

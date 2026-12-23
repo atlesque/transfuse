@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Transfuse: convert files without uploading them</title>
+<meta name="description" content="Convert pictures, data, sound and text in your browser. Nothing is uploaded. Written in Blood.">
+<meta name="theme-color" content="#12060a">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="page.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<h1 class="sr">Transfuse: convert files without uploading them</h1>
+<main id="surface" role="application" aria-label="Transfuse">
+  <canvas id="scene" aria-hidden="true"></canvas>
+  <canvas id="back" aria-hidden="true"></canvas>
+  <canvas id="labels" aria-hidden="true"></canvas>
+  <div id="access"></div>
+</main>
+<div id="drop" hidden><p>Drop to load this file</p></div>
+<input id="file" type="file" hidden tabindex="-1" aria-hidden="true">
+<p id="said" class="sr" role="status"></p>
+<p id="error" role="alert" hidden></p>
+<noscript><p id="noscript">Transfuse needs JavaScript and WebAssembly to run.</p></noscript>
+</body>
+</html>

@@ -1,0 +1,161 @@
+namespace transfuse
+
+priv fn text(v: Vec<u8>) -> str { std.text.from_utf8_slice(v) ?? "not utf-8" }
+
+priv fn via(src: str, from: Format, to: Format) -> str fails { Error } {
+    text(convert(std.bytes.of_str(src), from, to)?)
+}
+
+/// A soft gradient with a hard edge and a transparent corner.
+priv fn picture(w: u32, h: u32) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            px.push((x * 255 / w.to_u64()).to_u8())
+            px.push((y * 255 / h.to_u64()).to_u8())
+            px.push(if x > y { 200u8 } else { 40u8 })
+            px.push(if x < 4 && y < 4 { 0u8 } else { 255u8 })
+        }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+test "lossless picture formats keep every pixel" {
+    let src = picture(61u32, 37u32)
+    let png = image.png_encode(src)?
+    for to in [Format.WebP, Format.Bmp, Format.Qoi] {
+        let there = convert(png, .Png, to)?
+        assert detect("x", there) == .Some(to)
+        let back = decode_image(convert(there, to, .Png)?, .Png)?
+        assert back.w == src.w && back.h == src.h
+        assert back.pixels == src.pixels
+    }
+}
+
+test "lossy and flat formats keep the size and roughly the colours" {
+    let png = image.png_encode(picture(64u32, 48u32))?
+    for to in [Format.Jpeg, Format.Gif, Format.Ppm] {
+        let there = convert(png, .Png, to)?
+        assert detect("x", there) == .Some(to)
+        let back = decode_image(there, to)?
+        assert back.w == 64u32 && back.h == 48u32
+        let o = (24u64 * 64 + 50) * 4
+        let red = back.pixels[o].to_i64() - 199
+        assert red > -14 && red < 14
+    }
+}
+
+test "a GIF palette never exceeds 256 colours" {
+    let q = quantize(picture(200u32, 160u32))
+    let seen = Set.new<u32>()
+    for i in 0..q.pixels.len() / 4 { let _ = seen.insert(std.bytes.load_u32_le(q.pixels, i * 4)) }
+    assert seen.len() <= 256 && seen.len() > 100
+}
+
+test "an SVG becomes pixels" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\" fill=\"#b5122b\"/></svg>"
+    let out = decode_image(convert(std.bytes.of_str(svg), .Svg, .Png)?, .Png)?
+    assert out.w == 20u32 && out.h == 10u32
+    assert out.pixels[0] == 0xb5 && out.pixels[1] == 0x12 && out.pixels[2] == 0x2b
+}
+
+test "CSV keeps text that only looks like a number" {
+    let json = via("id,zip,phone,ok\n7,0071,+32 50 1,true\n8,9000,,false\n", .Csv, .Json)?
+    assert json.contains("\"id\": 7") && json.contains("\"zip\": \"0071\"")
+    assert json.contains("\"phone\": \"+32 50 1\"") && json.contains("\"ok\": true")
+    assert via(json, .Json, .Csv)? == "id,zip,phone,ok\n7,0071,+32 50 1,true\n8,9000,,false\n"
+}
+
+test "nested data survives JSON, YAML and TOML" {
+    let src = "{\"name\":\"O neg\",\"yes\":\"no\",\"units\":[1,2.50,-3],\"ward\":{\"beds\":12,\"open\":true},\"staff\":[{\"n\":\"Ada\"},{\"n\":\"Mo: 2\"}]}"
+    let json = via(via(src, .Json, .Yaml)?, .Yaml, .Json)?
+    assert json == via(via(src, .Json, .Toml)?, .Toml, .Json)?.replace("2.5\n", "2.50\n").replace("2.5,", "2.50,")
+    assert json.contains("\"yes\": \"no\"") && json.contains("2.50") && json.contains("Mo: 2")
+}
+
+test "YAML anchors are followed" {
+    let out = via("a: &x {b: 1}\nc: *x\n", .Yaml, .Json)?
+    assert out.contains("\"c\": {\n    \"b\": 1")
+}
+
+test "a list becomes TOML rows and a Markdown table" {
+    let toml = via("name,qty\nA|B,2\n", .Csv, .Toml)?
+    assert toml.contains("[[rows]]\nname = \"A|B\"\nqty = 2")
+    assert via("name,qty\nA|B,2\n", .Csv, .Markdown)? == "| name | qty |\n| --- | --- |\n| A\\|B | 2 |\n"
+}
+
+test "WAV and FLAC are lossless at every depth" {
+    for bits in [16u8, 24u8] {
+        let pcm: Vec<u8> = []
+        let stride = 2 * (bits / 8).to_u64()
+        for i in 0..5000 * stride { pcm.push(((i * i / 97) & 255).to_u8()) }
+        let a = flac.Audio { format: flac.Format { sample_rate: 44100u32, channels: 2u8, bits_per_sample: bits }, pcm_le: move pcm }
+        let wav = write_audio(move a, .Wav)?
+        let packed = convert(wav, .Wav, .Flac)?
+        assert detect("x", packed) == .Some(.Flac)
+        assert convert(packed, .Flac, .Wav)? == wav
+    }
+}
+
+test "Markdown becomes a page and escapes raw HTML" {
+    let out = via("# Hi\n\n<script>x</script>", .Markdown, .Html)?
+    assert out.starts_with("<!doctype html>") && out.contains("Hi</h1>") && !out.contains("<script>")
+}
+
+test "names, detection and refusals" {
+    assert renamed("a/photo.final.png", .WebP) == "a/photo.final.webp"
+    assert renamed(".env", .Json) == ".env.json"
+    assert detect("rows.CSV", b"a,b") == .Some(.Csv)
+    assert detect("fake.png", b"hello") is .None
+    assert detect("really-a-png.jpg", b"\x89PNG....") == .Some(.Png)
+    assert (try convert(b"nope", .Png, .Jpeg)).is_err()
+    assert (try convert(b"", .Csv, .Json)).is_err()
+    assert (try convert(b"{", .Json, .Yaml)).is_err()
+}
+
+test "8-bit sound is widened, not lost" {
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF....WAVEfmt ")
+    wav.push_u32_le(16u32); wav.push_u16_le(1u16); wav.push_u16_le(1u16)
+    wav.push_u32_le(8000u32); wav.push_u32_le(8000u32); wav.push_u16_le(1u16); wav.push_u16_le(8u16)
+    wav.push_str("data"); wav.push_u32_le(4u32)
+    wav.push_byte(0u8); wav.push_byte(128u8); wav.push_byte(255u8); wav.push_byte(64u8)
+    let a = read_audio(convert(wav, .Wav, .Flac)?, .Flac)?
+    assert a.format.bits_per_sample == 16u8
+    assert a.pcm_le == [0u8, 0x80u8, 0u8, 0u8, 0u8, 0x7fu8, 0u8, 0xc0u8]
+}
+
+test "damaged input fails instead of trapping" {
+    let png = image.png_encode(picture(16u32, 16u32))?
+    let jpg = convert(png, .Png, .Jpeg)?
+    let webp = convert(png, .Png, .WebP)?
+    let kinds = [Format.Png, Format.Jpeg, Format.WebP, Format.Json, Format.Yaml, Format.Csv, Format.Toml, Format.Wav, Format.Svg, Format.Pdf]
+    verify.property(seed: 7, trials: 600) { mut t =>
+        let from = kinds[t.pick(kinds.len())]
+        let bytes: Vec<u8> = match from {
+            .Png => png.clone()
+            .Jpeg => jpg.clone()
+            .WebP => webp.clone()
+            .Csv => std.bytes.of_str("a,b\n\"x\",2\n3")
+            .Svg => std.bytes.of_str("<svg width='9' height='9'><path d='M0 0L9 9z'/></svg>")
+            .Wav => std.bytes.of_str("RIFF....WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00abcd")
+            .Pdf => std.bytes.of_str("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\nstartxref\n9\n%%EOF")
+            _ => std.bytes.of_str("{\"a\": [1, 2.5], \"b\": {\"c\": null}}")
+        }
+        for _ in 0..t.pick(10) { let at = t.pick(bytes.len()); bytes[at] = t.pick(256).to_u8() }
+        let got = try convert(bytes, from, targets(from)[0])
+        got.is_ok() || got.is_err()
+    }
+}
+
+test "every portrait has the same number of cells" {
+    let png = image.png_encode(picture(300u32, 7u32))?
+    let p = portrait(png, .Png)
+    assert p.dots.len() == CELLS && p.note == "300 × 7 pixels"
+    let d = portrait(std.bytes.of_str("a,b\n1,x\n2,y\n"), .Csv)
+    assert d.dots.len() == CELLS && d.note == "2 rows, 2 columns"
+    let t = portrait(std.bytes.of_str("# Title\n\nSome words here"), .Markdown)
+    assert t.dots.len() == CELLS && t.note == "5 words"
+    assert portrait(b"junk", .Flac).dots.len() == CELLS
+    assert droplet().len() == CELLS
+}

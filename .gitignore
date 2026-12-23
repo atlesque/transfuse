@@ -1,0 +1,6 @@
+dist/
+build/
+.blood/
+.DS_Store
+node_modules/
+.wrangler/

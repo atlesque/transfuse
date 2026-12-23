@@ -1,0 +1,58 @@
+/// The native app. `transfuse.studio` decides what to do; this does it.
+namespace transfuse.desktop
+
+const TERMINAL: str = "This system has no file dialog in Blood yet. Start Transfuse with a file: transfuse-studio picture.png"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host = ui.desktop.Host.Live } {
+        let s = transfuse.studio.State.new()
+        if std.sys.Env.arg(0) is .Some(path) { read(mut s, path) }
+        ui.app.run("Transfuse", 1080.0, 720.0, move s, transfuse.studio.draw) { mut s, move msg, mut _cmds =>
+            transfuse.studio.on(mut s, move msg)
+            match s.take_ask() {
+                .Open => open(mut s)
+                .Save => save(mut s)
+                .Nothing => {}
+                .Say => {}
+            }
+        }
+    }
+}
+
+priv fn open(mut s: transfuse.studio.State) needs { std.sys.Fs, ui.desktop.Host } {
+    try {
+        let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a file to convert") })?
+        if picked is .Some(paths) { if paths.len() > 0 { read(mut s, paths[0]) } }
+    } catch {
+        ui.desktop.Error.Unsupported => s.problem = TERMINAL
+        _ => s.problem = "The file dialog didn't open. Try again."
+    }
+}
+
+priv fn read(mut s: transfuse.studio.State, path: str) needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read(path)?
+        s.load(path, data)
+    } catch { _ => s.problem = "Couldn't read ${path}." }
+}
+
+priv fn save(mut s: transfuse.studio.State) needs { std.sys.Fs, ui.desktop.Host } {
+    let .Some(made) = s.result else { return }
+    let trouble: str = ""
+    try {
+        let to = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save the converted file"), default_name: .Some(made.name.clone()) })?
+        if to is .Some(path) { trouble = write(path, made.data) }
+    } catch {
+        // Without a dialog, save into the folder Transfuse was started from, but never over a file.
+        ui.desktop.Error.Unsupported => {
+            trouble = if (try std.sys.Fs.exists(made.name)) is .Ok(false) { write(made.name, made.data) } else { "${made.name} already exists here. Move it, then save again." }
+        }
+        _ => trouble = "The file dialog didn't open. Try again."
+    }
+    s.problem = move trouble
+}
+
+/// Returns what went wrong, or nothing.
+priv fn write(path: str, data: Vec<u8>) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, data)?; "" } catch { _ => "Couldn't save ${path}. Check that you may write there." }
+}

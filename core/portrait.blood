@@ -1,0 +1,221 @@
+/// A portrait of a file: what it holds, as a few hundred points in space.
+/// Pictures become their own pixels, sound its waveform, data its table and text its page.
+namespace transfuse
+
+/// Every portrait has exactly this many cells, so any shape can flow into any other.
+pub const CELLS: u64 = 420u64
+
+const RED: u32 = 0xc8102eu32
+const GOLD: u32 = 0xe9b44cu32
+const BONE: u32 = 0xf3ede2u32
+const DIM: u32 = 0x5a1822u32
+
+/// One cell at rest: centre and radius in scene units (about -1.4..1.4 across), and its sRGB ink.
+@derive(Copy)
+pub struct Dot { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, r: f32 = 0.0, ink: u32 = 0u32 }
+
+pub struct Portrait { dots: Vec<Dot>, note: str }
+
+/// The shape on screen before any file is chosen.
+pub fn droplet() -> Vec<Dot> {
+    let out: Vec<Dot> = []
+    for i in 0..CELLS {
+        let t = (i.to_f32() + 0.5) / CELLS.to_f32()
+        // Even steps down the drop, turning by the golden angle.
+        let y = 1.05 - 2.0 * t
+        let a = i.to_f32() * 2.399963
+        let round = if y < -0.2 {
+            let k = (y + 0.2) / 0.76
+            std.f32.sqrt(std.num.max<f32>(0.0, 1.0 - k * k)) * 0.74
+        } else {
+            let k = (1.05 - y) / 1.25
+            0.74 * k * std.f32.sqrt(k)
+        }
+        let deep: f32 = if i % 3 == 0 { 0.72 } else { 1.0 }
+        out.push(Dot {
+            x: std.f32.cos(a) * round * deep, y, z: std.f32.sin(a) * round * deep
+            r: 0.085, ink: if i % 17 == 0 { GOLD } else { RED }
+        })
+    }
+    out
+}
+
+/// Draws the portrait of `data`. A file that can't be read gets the droplet and an empty note.
+pub fn portrait(data: [u8], f: Format) -> Portrait {
+    try {
+        match f.family() {
+            .Image => of_image(decode_image(data, f)?)
+            .Audio => of_audio(read_audio(data, f)?)
+            .Data => of_data(read_data(data, f)?)
+            .Document => if f == .Pdf { of_text(utf8(pdf_text(data)?)?) } else { of_text(utf8(data)?) }
+        }
+    } catch { Error { .. } => Portrait { dots: droplet(), note: "" } }
+}
+
+priv fn filled(move dots: Vec<Dot>) -> Vec<Dot> {
+    while dots.len() < CELLS { dots.push(Dot {}) }
+    dots
+}
+
+priv fn grid(cols: u64, rows: u64, c: u64, r: u64) -> Dot {
+    let step = std.num.min<f32>(2.7 / cols.to_f32(), 1.9 / rows.to_f32())
+    Dot {
+        x: (c.to_f32() - (cols.to_f32() - 1.0) / 2.0) * step
+        y: ((rows.to_f32() - 1.0) / 2.0 - r.to_f32()) * step
+        r: step * 0.5
+    }
+}
+
+priv fn of_image(move src: image.Image) -> Portrait {
+    let note = "${src.w} × ${src.h} pixels"
+    let ratio = src.w.to_f32() / src.h.to_f32()
+    let want = std.f32.sqrt(CELLS.to_f32() * ratio)
+    let cols = std.num.clamp<u64>(want.to_u64(), 3, 70)
+    let rows = std.num.clamp<u64>(CELLS / cols, 1, 70)
+    let small = image.resample(src, cols.to_u32(), rows.to_u32(), .Box) ?? image.Image { w: 0u32, h: 0u32, pixels: [] }
+    let dots: Vec<Dot> = []
+    if small.w > 0u32 {
+        for i in 0..std.num.min<u64>(cols * rows, CELLS) {
+            let o = i * 4
+            let r = small.pixels[o].to_u32()
+            let g = small.pixels[o + 1].to_u32()
+            let b = small.pixels[o + 2].to_u32()
+            let light = (r * 3u32 + g * 6u32 + b).to_f32() / 2550.0
+            let at = grid(cols, rows, i % cols, i / cols)
+            let solid = small.pixels[o + 3].to_f32() / 255.0
+            dots.push(Dot { z: (light - 0.5) * 0.3, r: at.r * solid, ink: (r << 16) | (g << 8) | b, ..at })
+        }
+    }
+    Portrait { dots: filled(move dots), note }
+}
+
+priv fn of_audio(move a: flac.Audio) -> Portrait {
+    let cols: u64 = 42
+    let rows: u64 = 10
+    let bytes = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let stride = bytes * a.format.channels.to_u64()
+    let frames = a.pcm_le.len() / stride
+    // The top byte of a sample is loud enough to draw with.
+    let peaks: Vec<f32> = []
+    let top: f32 = 1.0
+    for c in 0..cols {
+        let lo = frames * c / cols
+        let hi = std.num.max<u64>(frames * (c + 1) / cols, lo + 1)
+        let step = std.num.max<u64>((hi - lo) / 400, 1)
+        let most: i64 = 0
+        let i = lo
+        while i < hi && i < frames {
+            let b = a.pcm_le[i * stride + bytes - 1].to_i64()
+            let v = if b > 127 { 256 - b } else { b }
+            if v > most { most = v }
+            i += step
+        }
+        let p = most.to_f32()
+        if p > top { top = p }
+        peaks.push(p)
+    }
+    let dots: Vec<Dot> = []
+    for i in 0..CELLS {
+        let c = i % cols
+        let r = i / cols
+        let at = grid(cols, rows, c, r)
+        let off = r.to_f32() - 4.5
+        let level = (if off < 0.0 { -off } else { off }) / 5.0
+        let lit = level <= std.num.max<f32>(peaks[c] / top, 0.12)
+        let bend = (c.to_f32() / 41.0 - 0.5) * 3.0
+        dots.push(Dot {
+            y: at.y * 1.9, z: 0.35 - bend * bend * 0.3
+            r: if lit { at.r * 1.15 } else { at.r * 0.25 }
+            ink: if !lit { DIM } else if level > 0.6 { GOLD } else { RED }
+            ..at
+        })
+    }
+    let secs = frames / a.format.sample_rate.to_u64()
+    let tail = secs % 60
+    let kind = if a.format.channels == 1u8 { "mono" } else if a.format.channels == 2u8 { "stereo" } else { "${a.format.channels} channels" }
+    let pad = if tail < 10 { "0" } else { "" }
+    Portrait { dots, note: "${secs / 60}:${pad}${tail}, ${kind}, ${a.format.bits_per_sample}-bit" }
+}
+
+priv fn ink_of(n: Node) -> u32 {
+    match n { .Null => DIM, .Num(_) => GOLD, .Bool(_) => BONE, _ => RED }
+}
+
+priv fn of_data(n: Node) -> Portrait {
+    let inks: Vec<Vec<u32>> = []
+    let note: str = ""
+    match n {
+        .List(items) => {
+            let names = columns(items.view_of())
+            let wide = std.num.clamp<u64>(names.len(), 1, 24)
+            let head: Vec<u32> = []
+            for _ in 0..wide { head.push(BONE) }
+            inks.push(move head)
+            for x in items {
+                if inks.len() * wide >= CELLS || inks.len() > 34 { break }
+                let line: Vec<u32> = []
+                if x is .Map(pairs) {
+                    for c in 0..wide {
+                        let ink = DIM
+                        for p in pairs { if p.key == names[c] { ink = ink_of(p.value) } }
+                        line.push(ink)
+                    }
+                } else { line.push(ink_of(x)) }
+                inks.push(move line)
+            }
+            let plural = if names.len() == 1 { "" } else { "s" }
+            note = if names.len() == 0 { "${items.len()} values" } else { "${items.len()} rows, ${names.len()} column${plural}" }
+        }
+        .Map(pairs) => {
+            // One line per name: the name, then a run as long as what it holds.
+            for p in pairs {
+                if inks.len() >= 22 { break }
+                let line: Vec<u32> = [BONE]
+                let size: u64 = match p.value { .List(l) => l.len(), .Map(m) => m.len(), .Str(t) => 1 + t.len() / 8, _ => 1 }
+                for _ in 0..std.num.min<u64>(size, 17) { line.push(ink_of(p.value)) }
+                inks.push(move line)
+            }
+            note = "${pairs.len()} names at the top"
+        }
+        _ => { inks.push([ink_of(n)]); note = "1 value" }
+    }
+    let wide: u64 = 1
+    for l in inks { wide = std.num.max<u64>(wide, l.len()) }
+    let dots: Vec<Dot> = []
+    for r in 0..inks.len() {
+        for c in 0..inks[r].len() {
+            if dots.len() >= CELLS { break }
+            let at = grid(std.num.max<u64>(wide, 6), std.num.max<u64>(inks.len(), 6), c, r)
+            let shift = (std.num.max<u64>(wide, 6) - wide).to_f32() * at.r
+            let drop = (std.num.max<u64>(inks.len(), 6) - inks.len()).to_f32() * at.r
+            dots.push(Dot { x: at.x + shift, y: at.y - drop, z: if r == 0 { 0.16 } else { 0.0 }, ink: inks[r][c], ..at })
+        }
+    }
+    Portrait { dots: filled(move dots), note }
+}
+
+priv fn of_text(text: str) -> Portrait {
+    let words: u64 = 0
+    let inside = false
+    for i in 0..text.len() {
+        let gap = text.byte(i) <= 32
+        if !gap && !inside { words += 1 }
+        inside = !gap
+    }
+    // A page 20 cells wide and 21 high. Each cell stands for four characters.
+    let cols: u64 = 20
+    let rows: u64 = 21
+    let dots: Vec<Dot> = []
+    for line in text.lines() {
+        if dots.len() + cols > CELLS { break }
+        let title = line.starts_with("#")
+        let used = std.num.min<u64>((line.len() + 3) / 4, cols)
+        for c in 0..cols {
+            let on = c < used && line.byte(std.num.min<u64>(c * 4 + 1, line.len() - 1)) != ' '
+            let at = grid(cols, rows, c, dots.len() / cols)
+            dots.push(Dot { r: if on { at.r } else { at.r * 0.2 }, ink: if title { GOLD } else if on { BONE } else { DIM }, ..at })
+        }
+    }
+    let plural = if words == 1 { "" } else { "s" }
+    Portrait { dots: filled(move dots), note: "${words} word${plural}" }
+}

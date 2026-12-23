@@ -1,0 +1,18 @@
+/// `transfuse`: every conversion, as pure functions from bytes to bytes. No file, clock or network
+/// access (`caps: []`), so the compiler itself guarantees that a file cannot leave the device here.
+Package {
+    name: "transfuse"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "flac", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

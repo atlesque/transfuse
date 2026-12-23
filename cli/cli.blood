@@ -1,0 +1,48 @@
+namespace transfuse.cli
+
+const HELP: str = "Usage: transfuse INPUT OUTPUT
+
+OUTPUT is a file name, or just a type to save beside the input:
+  transfuse photo.png photo.webp
+  transfuse people.csv json
+
+Transfuse never replaces an existing file."
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let (.Some(from), .Some(to)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else {
+            std.sys.Stdio.eprintln(HELP)
+            return 2u8
+        }
+        try {
+            let done = convert(from, to)?
+            try { std.sys.Stdio.write_out("${done}\n")? } catch { _ => {} }
+            0u8
+        } catch { transfuse.Error { message } => {
+            std.sys.Stdio.eprintln("transfuse: ${message}")
+            1u8
+        } }
+    }
+}
+
+priv fn stop(move message: str) -> transfuse.Error { transfuse.Error { message: move message } }
+
+priv fn convert(from: str, to: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
+    let .Ok(data) = try std.sys.Fs.read(from) else { fail stop("can't read ${from}") }
+    let .Some(kind) = transfuse.detect(from, data) else { fail stop("don't know what kind of file ${from} is") }
+    let named = to.contains(".") || to.contains("/")
+    let .Some(target) = transfuse.Format.from_name(if named { extension(to) } else { to.clone() }) else { fail stop("don't know the type ${to}") }
+    let out = if named { to.clone() } else { transfuse.renamed(from, target) }
+    let made = transfuse.convert(data, kind, target)?
+    let .Ok(taken) = try std.sys.Fs.exists(out) else { fail stop("can't look at ${out}") }
+    if taken { fail stop("${out} already exists") }
+    let size = made.len()
+    let .Ok(_) = try std.sys.Fs.write(out, made) else { fail stop("can't write ${out}") }
+    "${out}: ${size} bytes"
+}
+
+priv fn extension(path: str) -> str {
+    let i = path.len()
+    while i > 0 { i -= 1; if path.byte(i) == '.' { return path[i + 1..path.len()].clone() } }
+    ""
+}

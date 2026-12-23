@@ -1,0 +1,86 @@
+// The browser's half of the bargain: read a file, save a file. Everything else is Blood.
+import { start, fail } from './vendor/host.js'
+import { scenePainter } from './scene.js'
+
+const OPEN = 1, SAVE = 2, SAY = 3
+const $ = id => document.getElementById(id)
+const encoder = new TextEncoder(), decoder = new TextDecoder()
+const picker = $('file'), drop = $('drop')
+const paintScene = scenePainter($('scene'))
+let ui, send
+
+/** Runs `use` with the address of a temporary copy of `bytes` in Blood's memory. */
+function lend(bytes, use) {
+  const { exports: e, alloc } = ui
+  const room = Math.max(bytes.length, 1), at = alloc(room)
+  try {
+    new Uint8Array(e.memory.buffer, at, bytes.length).set(bytes)
+    return use(at, bytes.length)
+  } finally { if (!ui.dead) e.blood_free(at, room) }
+}
+
+/** Copies `room` bytes that `fill` writes into Blood's memory. */
+function borrow(room, fill) {
+  const { exports: e, alloc } = ui
+  const at = alloc(Math.max(room, 1))
+  try {
+    const n = fill(at, room) >>> 0
+    return new Uint8Array(e.memory.buffer, at, Math.min(n, room)).slice()
+  } finally { if (!ui.dead) e.blood_free(at, Math.max(room, 1)) }
+}
+
+const text = read => decoder.decode(borrow(1024, (at, room) => read(ui.handle, at, room)))
+
+async function load(file) {
+  if (!file || !ui) return
+  try {
+    const data = new Uint8Array(await file.arrayBuffer())
+    ui.guard(() => lend(encoder.encode(file.name), (n, nl) => lend(data, (d, dl) => ui.exports.file_load(ui.handle, n, nl, d, dl))))
+    send()
+  } catch (err) { fail(err) }
+}
+
+function save() {
+  const e = ui.exports
+  const size = e.file_result(ui.handle, 0, 0) >>> 0
+  const bytes = borrow(size, (at, room) => e.file_result(ui.handle, at, room))
+  const name = text(e.file_name)
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }))
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000)
+  $('said').textContent = `${name} saved`
+}
+
+picker.addEventListener('change', () => { load(picker.files[0]); picker.value = '' })
+
+let depth = 0
+const holdsFile = e => e.dataTransfer?.types?.includes('Files')
+addEventListener('dragenter', e => { if (holdsFile(e)) { depth++; drop.hidden = false } })
+addEventListener('dragleave', e => { if (holdsFile(e) && --depth <= 0) { depth = 0; drop.hidden = true } })
+addEventListener('dragover', e => { if (holdsFile(e)) e.preventDefault() })
+addEventListener('drop', e => {
+  if (!holdsFile(e)) return
+  e.preventDefault()
+  depth = 0
+  drop.hidden = true
+  load(e.dataTransfer.files[0])
+})
+addEventListener('paste', e => { if (e.clipboardData?.files.length) load(e.clipboardData.files[0]) })
+
+start({
+  wasm: 'transfuse.wasm',
+  captureScroll: true,
+  onOpen(opened, step) { ui = opened; send = step },
+  onFrame(frame, width, height) {
+    paintScene(frame, width, height)
+    // Runs inside the click that caused it, so the browser allows the file dialog.
+    const ask = ui.exports.file_ask(ui.handle)
+    if (ask === OPEN) picker.click()
+    if (ask === SAVE) save()
+    if (ask === SAY) $('said').textContent = text(ui.exports.file_said)
+  },
+}).catch(fail)
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js')

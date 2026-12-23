@@ -1,0 +1,11 @@
+/// `transfuse.desktop`: the studio in a native window, with the system's own file dialogs.
+Package {
+    name: "transfuse.desktop"
+    src: "."
+    deps: [
+        Dep { name: "transfuse.studio" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

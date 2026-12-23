@@ -1,0 +1,153 @@
+/// Pictures: decode to straight RGBA, encode to any raster format.
+namespace transfuse
+
+const JPEG_QUALITY: u32 = 88u32
+
+pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
+    if from == .Svg {
+        let s = try { svg.render(data, 0, 0)? } catch {
+            _ => fail Error { message: "This SVG is damaged, or too large to draw." }
+        }
+        let w = s.width.to_u32()
+        let h = s.height.to_u32()
+        return image.Image { w, h, pixels: move s.pixels }
+    }
+    try { image.decode(data, image.Caps.default())? } catch {
+        image.Error.PixelLimit { w, h } => fail Error { message: "This picture is too large (${w} × ${h} pixels)." }
+        image.Error.Unsupported => fail Error { message: "This kind of ${from.code()} isn't supported yet." }
+        image.Error.Malformed => fail Error { message: "This ${from.code()} is damaged and can't be read." }
+    }
+}
+
+pub fn encode_image(move src: image.Image, to: Format) -> Vec<u8> fails { Error } {
+    try {
+        match to {
+            .Png => image.png_encode(src)?
+            .Jpeg => image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)?
+            .WebP => image.webp_encode(src)?
+            .Gif => image.gif_encode(quantize(src))?
+            .Bmp => image.bmp_encode(src)?
+            .Qoi => image.qoi_encode(src)?
+            _ => image.ppm_encode(image.flatten_rgba(src, 0xffffffu32)?)?
+        }
+    } catch {
+        _ => fail Error { message: "This picture doesn't fit in a ${to.code()} file." }
+    }
+}
+
+@derive(Copy)
+struct Bin { r: u8, g: u8, b: u8, n: u64 }
+
+@derive(Copy)
+struct Span { lo: u64, hi: u64, axis: u8, spread: u64 }
+
+/// Median cut to 255 colours plus one transparent slot, which is what a GIF can hold.
+/// Pictures that already fit come back unchanged.
+pub fn quantize(src: image.Image) -> image.Image {
+    let px = src.pixels.view_of()
+    let count = px.len() / 4
+    let sums: Vec<u64> = Vec.with_capacity<u64>(131072)
+    for _ in 0..131072u64 { sums.push(0) }
+    for i in 0..count {
+        let o = i * 4
+        if px[o + 3] < 128 { continue }
+        let k = bin_of(px[o], px[o + 1], px[o + 2]) * 4
+        sums[k] += px[o].to_u64()
+        sums[k + 1] += px[o + 1].to_u64()
+        sums[k + 2] += px[o + 2].to_u64()
+        sums[k + 3] += 1
+    }
+    let bins: Vec<Bin> = []
+    for k in 0..32768u64 {
+        let n = sums[k * 4 + 3]
+        if n == 0 { continue }
+        bins.push(Bin { r: (sums[k * 4] / n).to_u8(), g: (sums[k * 4 + 1] / n).to_u8(), b: (sums[k * 4 + 2] / n).to_u8(), n })
+    }
+    let boxes: Vec<Span> = []
+    if bins.len() > 0 { boxes.push(measure(bins.view_of(), 0, bins.len())) }
+    while boxes.len() < 255 {
+        let pick: u64 = 0
+        for i in 0..boxes.len() { if boxes[i].spread > boxes[pick].spread { pick = i } }
+        if boxes.len() == 0 || boxes[pick].spread == 0 { break }
+        let b = boxes[pick]
+        let axis = b.axis
+        let part: Vec<Bin> = []
+        for i in b.lo..b.hi { part.push(bins[i]) }
+        part.sort_by({ (x: Bin, y: Bin) -> Ordering => channel(x, axis).cmp(channel(y, axis)) })
+        let total: u64 = 0
+        for p in part { total += p.n }
+        let cut: u64 = 1
+        let seen: u64 = part[0].n
+        while cut < part.len() - 1 && seen < total / 2 { seen += part[cut].n; cut += 1 }
+        for i in 0..part.len() { bins[b.lo + i] = part[i] }
+        boxes[pick] = measure(bins.view_of(), b.lo, b.lo + cut)
+        boxes.push(measure(bins.view_of(), b.lo + cut, b.hi))
+    }
+    // Average each box, then point every occupied bin at its box.
+    let lut: Vec<u32> = Vec.with_capacity<u32>(32768)
+    for _ in 0..32768u64 { lut.push(0u32) }
+    for b in boxes {
+        let r: u64 = 0
+        let g: u64 = 0
+        let bl: u64 = 0
+        let n: u64 = 0
+        for i in b.lo..b.hi {
+            let q = bins[i]
+            r += q.r.to_u64() * q.n
+            g += q.g.to_u64() * q.n
+            bl += q.b.to_u64() * q.n
+            n += q.n
+        }
+        let ink = ((r / n) << 16 | (g / n) << 8 | (bl / n)).to_u32()
+        for i in b.lo..b.hi { let q = bins[i]; lut[bin_of(q.r, q.g, q.b)] = ink }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(px.len())
+    for i in 0..count {
+        let o = i * 4
+        if px[o + 3] < 128 {
+            out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+            continue
+        }
+        let ink = lut[bin_of(px[o], px[o + 1], px[o + 2])]
+        out.push(((ink >> 16) & 255u32).to_u8())
+        out.push(((ink >> 8) & 255u32).to_u8())
+        out.push((ink & 255u32).to_u8())
+        out.push(255u8)
+    }
+    image.Image { w: src.w, h: src.h, pixels: move out }
+}
+
+priv fn bin_of(r: u8, g: u8, b: u8) -> u64 {
+    ((r >> 3).to_u64() << 10) | ((g >> 3).to_u64() << 5) | (b >> 3).to_u64()
+}
+
+priv fn channel(b: Bin, axis: u8) -> u8 {
+    if axis == 0 { b.r } else if axis == 1 { b.g } else { b.b }
+}
+
+priv fn measure(bins: [Bin], lo: u64, hi: u64) -> Span {
+    let best: u64 = 0
+    let axis: u8 = 0
+    let n: u64 = 0
+    for i in lo..hi { n += bins[i].n }
+    for a in 0..3u64 {
+        let least: u8 = 255
+        let most: u8 = 0
+        for i in lo..hi {
+            let c = channel(bins[i], a.to_u8())
+            if c < least { least = c }
+            if c > most { most = c }
+        }
+        let s = (most - least).to_u64()
+        if s > best { best = s; axis = a.to_u8() }
+    }
+    // Weigh by population, so large flat areas get smooth steps.
+    Span { lo, hi, axis, spread: if hi - lo < 2 { 0 } else { best * (64 - std.num.min<u64>(63, leading(n))) } }
+}
+
+priv fn leading(n: u64) -> u64 {
+    let k: u64 = 64
+    let v = n
+    while v > 0 { v = v >> 1; k -= 1 }
+    k
+}

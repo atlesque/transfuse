@@ -1,0 +1,146 @@
+/// The formats Transfuse knows, how to recognise them, and which can become which.
+namespace transfuse
+
+@derive(Copy, Eq, Show)
+pub enum Family { Image, Data, Document, Audio }
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Png, Jpeg, WebP, Gif, Bmp, Qoi, Ppm, Svg,
+    Csv, Tsv, Json, Yaml, Toml,
+    Markdown, Html, Pdf, Text,
+    Wav, Flac,
+}
+
+/// What went wrong, in words a person can act on.
+@derive(Eq, Show)
+pub struct Error { message: str }
+
+pub const ALL: [Format; 19] = [
+    .Png, .Jpeg, .WebP, .Gif, .Bmp, .Qoi, .Ppm, .Svg,
+    .Csv, .Tsv, .Json, .Yaml, .Toml,
+    .Markdown, .Html, .Pdf, .Text,
+    .Wav, .Flac,
+]
+
+pub fn Format.family(f: Format) -> Family {
+    match f {
+        .Png | .Jpeg | .WebP | .Gif | .Bmp | .Qoi | .Ppm | .Svg => .Image
+        .Csv | .Tsv | .Json | .Yaml | .Toml => .Data
+        .Markdown | .Html | .Pdf | .Text => .Document
+        .Wav | .Flac => .Audio
+    }
+}
+
+/// The short code printed large on a label.
+pub fn Format.code(f: Format) -> str {
+    match f {
+        .Png => "PNG", .Jpeg => "JPG", .WebP => "WEBP", .Gif => "GIF", .Bmp => "BMP"
+        .Qoi => "QOI", .Ppm => "PPM", .Svg => "SVG"
+        .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .Yaml => "YAML", .Toml => "TOML"
+        .Markdown => "MD", .Html => "HTML", .Pdf => "PDF", .Text => "TXT"
+        .Wav => "WAV", .Flac => "FLAC"
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Png => "png", .Jpeg => "jpg", .WebP => "webp", .Gif => "gif", .Bmp => "bmp"
+        .Qoi => "qoi", .Ppm => "ppm", .Svg => "svg"
+        .Csv => "csv", .Tsv => "tsv", .Json => "json", .Yaml => "yaml", .Toml => "toml"
+        .Markdown => "md", .Html => "html", .Pdf => "pdf", .Text => "txt"
+        .Wav => "wav", .Flac => "flac"
+    }
+}
+
+/// Reads a format from an extension or name, such as `jpeg` or `yml`. Ignores ASCII case.
+pub fn Format.from_name(name: str) -> Option<Format> {
+    let low = lower(name)
+    if low == "jpeg" { return .Some(.Jpeg) }
+    if low == "yml" { return .Some(.Yaml) }
+    if low == "markdown" { return .Some(.Markdown) }
+    if low == "wave" { return .Some(.Wav) }
+    for f in ALL { if f.extension() == low { return .Some(f) } }
+    .None
+}
+
+/// Everything `f` can become, best first. Empty when `f` can only be written.
+pub fn targets(f: Format) -> Vec<Format> {
+    let all: Vec<Format> = match f.family() {
+        .Image => [.Png, .Jpeg, .WebP, .Gif, .Bmp, .Qoi, .Ppm]
+        .Data => [.Json, .Csv, .Yaml, .Toml, .Tsv, .Markdown]
+        .Audio => [.Flac, .Wav]
+        .Document => match f {
+            .Markdown => [.Html]
+            .Pdf => [.Text]
+            _ => []
+        }
+    }
+    let out: Vec<Format> = []
+    for t in all { if t != f { out.push(t) } }
+    out
+}
+
+/// Recognises a file from its first bytes, falling back to its extension.
+pub fn detect(name: str, data: [u8]) -> Option<Format> {
+    if starts(data, b"\x89PNG") { return .Some(.Png) }
+    if starts(data, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if starts(data, b"GIF8") { return .Some(.Gif) }
+    if starts(data, b"qoif") { return .Some(.Qoi) }
+    if starts(data, b"fLaC") { return .Some(.Flac) }
+    if starts(data, b"%PDF-") { return .Some(.Pdf) }
+    if starts(data, b"RIFF") && data.len() >= 12 {
+        if data[8] == 'W' && data[9] == 'E' && data[10] == 'B' { return .Some(.WebP) }
+        if data[8] == 'W' && data[9] == 'A' && data[10] == 'V' { return .Some(.Wav) }
+    }
+    if starts(data, b"BM") && data.len() >= 26 { return .Some(.Bmp) }
+    if starts(data, b"P6") || starts(data, b"P3") { return .Some(.Ppm) }
+    if extension_of(name) is .Some(ext) {
+        if Format.from_name(ext) is .Some(f) {
+            // Binary formats that got this far carry the wrong extension.
+            match f {
+                .Svg | .Csv | .Tsv | .Json | .Yaml | .Toml | .Markdown | .Html | .Text => return .Some(f)
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+/// `photo.final.png` and `.WebP` give `photo.final.webp`.
+pub fn renamed(name: str, to: Format) -> str {
+    let at = dot_of(name) ?? name.len()
+    let stem = name[0..at].clone()
+    "${stem}.${to.extension()}"
+}
+
+priv fn dot_of(name: str) -> Option<u64> {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        let c = name.byte(i)
+        if c == '/' || c == '\\' { return .None }
+        if c == '.' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn extension_of(name: str) -> Option<str> {
+    let .Some(at) = dot_of(name) else { return .None }
+    .Some(name[at + 1..name.len()].clone())
+}
+
+pub fn starts(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() { return false }
+    for i in 0..magic.len() { if data[i] != magic[i] { return false } }
+    true
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}

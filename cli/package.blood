@@ -1,0 +1,6 @@
+/// `transfuse.cli`: the same conversions from a terminal.
+Package {
+    name: "transfuse.cli"
+    src: "."
+    deps: [Dep { name: "transfuse" }]
+}

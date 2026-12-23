@@ -1,0 +1,108 @@
+/// Sound: lossless both ways between WAV and FLAC.
+namespace transfuse
+
+const MAX_PCM: u64 = 1073741824u64
+
+pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
+    if from == .Flac {
+        return try { flac.decode(data, MAX_PCM)? } catch {
+            flac.Error.OutputTooLarge => fail Error { message: "This FLAC is too long to convert here." }
+            _ => fail Error { message: "This FLAC is damaged and can't be read." }
+        }
+    }
+    read_wav(data)?
+}
+
+pub fn write_audio(move a: flac.Audio, to: Format) -> Vec<u8> fails { Error } {
+    if to == .Flac {
+        if a.format.bits_per_sample == 32u8 { fail Error { message: "32-bit sound can't be stored as FLAC yet. Use 24-bit or lower." } }
+        return try { flac.encode(a.format, a.pcm_le)? } catch {
+            _ => fail Error { message: "This sound can't be stored as FLAC." }
+        }
+    }
+    write_wav(a)
+}
+
+priv fn read_wav(data: [u8]) -> flac.Audio fails { Error } {
+    if data.len() < 12 || !starts(data, b"RIFF") { fail Error { message: "This isn't a WAV file." } }
+    let at: u64 = 12
+    let tag: u32 = 0
+    let channels: u32 = 0
+    let rate: u32 = 0
+    let bits: u32 = 0
+    while at + 8 <= data.len() {
+        let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let body = at + 8
+        let end = std.num.min<u64>(body + size, data.len())
+        if data[at] == 'f' && data[at + 1] == 'm' && data[at + 2] == 't' && end - body >= 16 {
+            tag = load_u16(data, body)
+            channels = load_u16(data, body + 2)
+            rate = std.bytes.load_u32_le(data, body + 4)
+            bits = load_u16(data, body + 14)
+            // WAVE_FORMAT_EXTENSIBLE keeps the real format in its sub-format GUID.
+            if tag == 65534u32 && end - body >= 26 { tag = load_u16(data, body + 24) }
+        }
+        if data[at] == 'd' && data[at + 1] == 'a' && data[at + 2] == 't' && data[at + 3] == 'a' {
+            if channels == 0 || channels > 8 || rate == 0 { fail Error { message: "This WAV has no usable format header." } }
+            return wav_samples(data[body..end], tag, channels, rate, bits)?
+        }
+        at = body + size + (size & 1)
+    }
+    fail Error { message: "This WAV holds no sound." }
+}
+
+priv fn wav_samples(raw: [u8], tag: u32, channels: u32, rate: u32, bits: u32) -> flac.Audio fails { Error } {
+    let float = tag == 3u32 && bits == 32u32
+    let whole = tag == 1u32 && (bits == 8u32 || bits == 16u32 || bits == 24u32 || bits == 32u32)
+    if !float && !whole { fail Error { message: "This WAV uses a compressed or unusual sample format." } }
+    let stride = channels.to_u64() * (bits / 8u32).to_u64()
+    let n = raw.len() - raw.len() % stride
+    if n == 0 { fail Error { message: "This WAV holds no sound." } }
+    let format = flac.Format { sample_rate: rate, channels: channels.to_u8(), bits_per_sample: if float { 24u8 } else { bits.to_u8() } }
+    if float {
+        // Float samples become 24-bit, the most FLAC players accept.
+        let out: Vec<u8> = Vec.with_capacity<u8>(n / 4 * 3)
+        for i in 0..n / 4 {
+            let f = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+            let c: f32 = if f > 1.0 { 1.0 } else if f < -1.0 { -1.0 } else if f == f { f } else { 0.0 }
+            let v = (c * 8388607.0).to_i32()
+            let u = if v < 0i32 { (v + 16777216i32).to_u32() } else { v.to_u32() }
+            out.push((u & 255u32).to_u8())
+            out.push(((u >> 8) & 255u32).to_u8())
+            out.push(((u >> 16) & 255u32).to_u8())
+        }
+        return flac.Audio { format, pcm_le: move out }
+    }
+    if bits == 8u32 {
+        // Unsigned 8-bit becomes signed 16-bit: the same samples, in a depth the encoder takes.
+        let wide: Vec<u8> = Vec.with_capacity<u8>(n * 2)
+        for i in 0..n { wide.push(0u8); wide.push(raw[i] ^ 128u8) }
+        return flac.Audio { format: flac.Format { bits_per_sample: 16u8, ..format }, pcm_le: move wide }
+    }
+    flac.Audio { format, pcm_le: raw[0..n].to_vec() }
+}
+
+priv fn write_wav(a: flac.Audio) -> Vec<u8> {
+    let bytes = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let block = bytes * a.format.channels.to_u64()
+    let n = a.pcm_le.len()
+    let out = std.bytes.Bytes.with_capacity(n + 46)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + n + (n & 1)).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(a.format.channels.to_u16())
+    out.push_u32_le(a.format.sample_rate)
+    out.push_u32_le((a.format.sample_rate.to_u64() * block).to_u32())
+    out.push_u16_le(block.to_u16())
+    out.push_u16_le((bytes * 8).to_u16())
+    out.push_str("data")
+    out.push_u32_le(n.to_u32())
+    // WAV stores 8-bit sound unsigned, FLAC signed.
+    if bytes == 1 { for b in a.pcm_le { out.push_byte(b ^ 128u8) } } else { out.push_bytes(a.pcm_le) }
+    if (n & 1) == 1 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn load_u16(data: [u8], at: u64) -> u32 { data[at].to_u32() | (data[at + 1].to_u32() << 8) }
