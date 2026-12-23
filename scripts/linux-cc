@@ -8,6 +8,7 @@
 set -e
 libs=(-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwgpu_native -lharfbuzz -lfontconfig -lfreetype -ldbus-1)
 args=()
+overlay=() # Before the rest: Blood ends its options with `--`.
 for arg in "$@"; do
   case "$arg" in
     -c | -E | -S | -M* | -fsyntax-only | --version | -v | -dump* | -print* | -###) libs=() ;;
@@ -20,8 +21,8 @@ for arg in "$@"; do
       real=$(cd "$(dirname "$arg")" && pwd)/wgpu_linux.c
       printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' \
         "$real" "$copy/wgpu_linux.c" > "$copy/overlay.json"
-      args+=(-ivfsoverlay "$copy/overlay.json") ;;
+      overlay=(-ivfsoverlay "$copy/overlay.json") ;;
   esac
   args+=("$arg")
 done
-clang -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "${args[@]}" "${libs[@]}"
+clang -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "${overlay[@]}" "${args[@]}" "${libs[@]}"
