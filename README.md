@@ -45,7 +45,7 @@ You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-
 
 ```bash
 blood test                          # unit tests
-scripts/build-native.sh             # build/transfuse and build/transfuse-studio
+scripts/build-native.sh             # build/transfuse, plus Transfuse.app (macOS) or transfuse-studio (Linux)
 scripts/verify.py build/transfuse   # checks the output with ffmpeg and Python
 scripts/build-web.sh                # the site, in dist/
 ```
@@ -53,8 +53,11 @@ scripts/build-web.sh                # the site, in dist/
 ```bash
 build/transfuse photo.png photo.webp
 build/transfuse people.csv json
-build/transfuse-studio photo.png
+open build/Transfuse.app            # macOS
+build/transfuse-studio photo.png    # Linux
 ```
+
+While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every change, in about three seconds. It refreshes <http://localhost:8931> and restarts the app with that file open. If the code doesn't compile, the page shows why and the last working version stays. It needs Node 22 or newer.
 
 ## Limits
 

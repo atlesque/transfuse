@@ -21,7 +21,8 @@ pub fn main() -> u8 {
             }
             transfuse.studio.on(mut s, move msg)
             if !s.ticking && s.motion.running() {
-                cmds.after(std.time.Duration { ns: 1000000i64 }, .Tick)
+                // With the time a frame takes, this comes to 60 a second.
+                cmds.after(std.time.millis(15), .Tick)
                 s.ticking = true
             }
             match s.take_ask() {
