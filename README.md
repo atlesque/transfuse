@@ -4,22 +4,24 @@ Convert files on your own device. Transfuse runs in the browser without uploadin
 
 **Try it: [transfuse.atlesque.dev](https://transfuse.atlesque.dev)**
 
-![Transfuse waiting for a file: a glossy body of blood, made of thousands of printed dots, writhes in the dark](docs/transfuse.jpg)
+![Transfuse with an SVG loaded: the file on the left, its picture printed in blood in the middle, and eleven formats with their sizes on the right](docs/transfuse.jpg)
 
-The scene in the middle is your file. It starts as one body of liquid, 2,304 drops that move together. Open a picture, sound, table or text and the drops flow apart and print it.
+The scene in the middle is your file. It starts as one body of liquid, 2,304 drops that move together. Open a file and the drops flow apart and print it. The file you have is on the left. What it can become is on the right, with the size of each.
 
 ## What it converts
 
 | From | To |
 |---|---|
-| PNG, JPG, WEBP, GIF, BMP, QOI, PPM | any of the others |
-| SVG | any of the pictures above |
-| CSV, TSV, JSON, YAML, TOML | any of the others, or a Markdown table |
-| WAV, FLAC | the other one |
-| Markdown | HTML, with scripts left out |
+| PNG, JPG, WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
+| SVG | any of the pictures above, or PDF |
+| CSV, XLSX, JSON, YAML, TOML, TSV | any of the others, or a Markdown table |
+| WAV, FLAC, AIFF | any of the others |
+| Markdown, HTML, DOCX | HTML, Markdown or plain text (not DOCX) |
 | PDF | plain text |
 
-JPG and GIF lose some quality by design. The other pictures keep every pixel, and WAV and FLAC keep every sample. An animated GIF keeps only its first frame.
+JPG and GIF lose some quality by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
+
+Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, WEBP about 12% too high and GIF about 19% too high.
 
 ## How it is put together
 
@@ -46,11 +48,12 @@ You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-
 ```bash
 blood test                          # unit tests
 scripts/build-native.sh             # build/transfuse, plus Transfuse.app (macOS) or transfuse-studio (Linux)
-scripts/verify.py build/transfuse   # checks the output with ffmpeg and Python
+scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff
 scripts/build-web.sh                # the site, in dist/
 ```
 
 ```bash
+build/transfuse photo.png            # lists what it can become, with sizes
 build/transfuse photo.png photo.webp
 build/transfuse people.csv json
 open build/Transfuse.app            # macOS
@@ -64,6 +67,7 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
+- HEIC, AVIF, MP3, OGG, M4A and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.
@@ -72,11 +76,11 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 
 ## Design
 
-- **Idea:** a gig poster for a blood bank. The liquid does the talking, so the words are few and large.
+- **Idea:** a transfusion. Your file is on the left, the result on the right, and the blood in between. Each format is a vial: the larger the file would be, the fuller the vial.
 - **Colours:** three inks on near-black `#0c0a0b`: blood `#f0243e`, bone `#f4eee3`, and a pink `#ff8d92` where they meet.
-- **Lettering:** Impact, or the closest heavy condensed face the device has.
+- **Lettering:** [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans), included under the Open Font Licence.
 - **Accessible:** every control is a real button with a visible focus ring, news is announced to screen readers, and motion stops with a button or your system's reduced-motion setting.
 
 ## Licence
 
-[MIT](LICENSE). `web/host/vendor` contains Blood's browser host with small changes marked `transfuse`, under [its own MIT licence](web/host/vendor/LICENSE).
+[MIT](LICENSE). `web/host/vendor` contains Blood's browser host with small changes marked `transfuse`, under [its own MIT licence](web/host/vendor/LICENSE). Plus Jakarta Sans is under the [Open Font Licence](web/host/fonts/OFL.txt).

@@ -1,0 +1,90 @@
+/// How large a conversion will come out, before doing it.
+namespace transfuse
+
+@derive(Copy, Eq, Show)
+pub struct Weight { bytes: u64, exact: bool }
+
+/// A piece of a file that is small enough to convert in passing, and how much of the file it is.
+pub enum Taste {
+    Nothing
+    /// Full-width bands from all over the picture.
+    Picture { part: image.Image, share: f64, w: u64, h: u64, icon: u64 }
+    /// A few stretches of the sound. `total` is the size of all samples.
+    Sound { part: flac.Audio, share: f64, total: u64 }
+    /// Small enough to convert whole.
+    Whole
+}
+
+const BANDS: u64 = 5
+const MOST_PIXELS: u64 = 600000
+const MOST_SOUND: u64 = 1500000
+
+/// Reads the file once. After this, `weigh` is quick for every target.
+pub fn taste(data: [u8], f: Format) -> Taste {
+    match f.family() {
+        .Image => {
+            let .Ok(src) = try decode_image(data, f) else { return .Nothing }
+            bands(move src)
+        }
+        .Audio => {
+            let .Ok(a) = try read_audio(data, f) else { return .Nothing }
+            let total = a.pcm_le.len()
+            if total <= MOST_SOUND { return .Sound { part: move a, share: 1.0, total } }
+            let step = (a.format.bits_per_sample.to_u64() + 7) / 8 * a.format.channels.to_u64()
+            let long = MOST_SOUND / BANDS / step * step
+            let some: Vec<u8> = Vec.with_capacity<u8>(MOST_SOUND)
+            for i in 0..BANDS {
+                let from = (total - long) * i / (BANDS - 1) / step * step
+                for k in from..from + long { some.push(a.pcm_le[k]) }
+            }
+            let share = some.len().to_f64() / total.to_f64()
+            .Sound { part: flac.Audio { format: a.format, pcm_le: move some }, share, total }
+        }
+        _ => .Whole
+    }
+}
+
+priv fn bands(move src: image.Image) -> Taste {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    if w * h <= MOST_PIXELS { return .Picture { part: move src, share: 1.0, w, h, icon: 0 } }
+    // Whole steps of 16 rows, so the blocks of a JPEG fall as they do in the full picture.
+    let tall = std.num.max<u64>(MOST_PIXELS / BANDS / w / 16, 1) * 16
+    if tall * BANDS >= h { return .Picture { part: move src, share: 1.0, w, h, icon: 0 } }
+    // An icon is made from the whole picture, but it is small: weigh it right away.
+    let icon: u64 = 0
+    if (try encode_ico(src)) is .Ok(made) { icon = made.len() }
+    let some: Vec<u8> = Vec.with_capacity<u8>(tall * BANDS * w * 4)
+    for i in 0..BANDS {
+        let from = (h - tall) * i / (BANDS - 1) / 16 * 16
+        for k in from * w * 4..(from + tall) * w * 4 { some.push(src.pixels[k]) }
+    }
+    .Picture { part: image.Image { w: src.w, h: (tall * BANDS).to_u32(), pixels: move some }, share: (tall * BANDS).to_f64() / h.to_f64(), w, h, icon }
+}
+
+/// The size of `data` as a `to`, or none when it can't become one.
+pub fn weigh(t: Taste, data: [u8], from: Format, to: Format) -> Option<Weight> {
+    match t {
+        .Nothing => .None
+        .Whole => whole(data, from, to)
+        .Picture { part, share, w, h, icon } => {
+            // A JPEG goes into a PDF as it is.
+            if (from == .Jpeg && to == .Pdf) || share == 1.0 { return whole(data, from, to) }
+            if to == .Ppm { return .Some(Weight { bytes: w * h * 3, exact: false }) }
+            if to == .Bmp { return .Some(Weight { bytes: w * h * 4, exact: false }) }
+            if to == .Ico { return if icon > 0 { .Some(Weight { bytes: icon, exact: true }) } else { .None } }
+            let .Ok(made) = try encode_image(image.Image { w: part.w, h: part.h, pixels: part.pixels.clone() }, to) else { return .None }
+            .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
+        }
+        .Sound { part, share, total } => {
+            if share == 1.0 { return whole(data, from, to) }
+            if to != .Flac { return .Some(Weight { bytes: total + (if to == .Wav { 44 } else { 54 }), exact: true }) }
+            let .Ok(made) = try flac.encode(part.format, part.pcm_le) else { return .None }
+            .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
+        }
+    }
+}
+
+priv fn whole(data: [u8], from: Format, to: Format) -> Option<Weight> {
+    let .Ok(made) = try convert(data, from, to) else { return .None }
+    .Some(Weight { bytes: made.len(), exact: true })
+}

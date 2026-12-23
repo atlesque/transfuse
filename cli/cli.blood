@@ -1,6 +1,7 @@
 namespace transfuse.cli
 
 const HELP: str = "Usage: transfuse INPUT OUTPUT
+       transfuse INPUT        lists what it can become, and how large
 
 OUTPUT is a file name, or just a type to save beside the input:
   transfuse photo.png photo.webp
@@ -10,12 +11,13 @@ Transfuse never replaces an existing file."
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let (.Some(from), .Some(to)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else {
+        let .Some(from) = std.sys.Env.arg(0) else {
             std.sys.Stdio.eprintln(HELP)
             return 2u8
         }
+        let to = std.sys.Env.arg(1)
         try {
-            let done = convert(from, to)?
+            let done = if to is .Some(name) { convert(from, name)? } else { list(from)? }
             try { std.sys.Stdio.write_out("${done}\n")? } catch { _ => {} }
             0u8
         } catch { transfuse.Error { message } => {
@@ -27,9 +29,29 @@ pub fn main() -> u8 {
 
 priv fn stop(move message: str) -> transfuse.Error { transfuse.Error { message: move message } }
 
-priv fn convert(from: str, to: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
+/// One line per type the file can become.
+priv fn list(from: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
+    let (data, kind) = open(from)?
+    let out = "${from}: ${kind.code()}, ${data.len()} bytes"
+    let t = transfuse.taste(data, kind)
+    for to in transfuse.targets(kind) {
+        let size = if transfuse.weigh(t, data, kind, to) is .Some(w) { let about = if w.exact { "" } else { "about " }; "${about}${w.bytes} bytes" } else { "not possible" }
+        out.push("\n  ${to.extension()}: ${size}")
+    }
+    out
+}
+
+priv fn open(from: str) -> (Vec<u8>, transfuse.Format) needs { std.sys.Fs } fails { transfuse.Error } {
     let .Ok(data) = try std.sys.Fs.read(from) else { fail stop("can't read ${from}") }
-    let .Some(kind) = transfuse.detect(from, data) else { fail stop("don't know what kind of file ${from} is") }
+    let .Some(kind) = transfuse.detect(from, data) else {
+        let what = transfuse.stranger(from, data)
+        fail stop(if what.len() > 0 { "${what} can't be read yet" } else { "don't know what kind of file ${from} is" })
+    }
+    (data, kind)
+}
+
+priv fn convert(from: str, to: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
+    let (data, kind) = open(from)?
     let named = to.contains(".") || to.contains("/")
     let .Some(target) = transfuse.Format.from_name(if named { extension(to) } else { to.clone() }) else { fail stop("don't know the type ${to}") }
     let out = if named { to.clone() } else { transfuse.renamed(from, target) }

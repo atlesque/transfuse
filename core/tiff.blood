@@ -1,0 +1,370 @@
+/// TIFF: the first page of what cameras, scanners and Photoshop write, and a lossless writer.
+namespace transfuse
+
+/// Reads numbers in either byte order. Past the end everything is zero, so a cut-off file can't trap.
+@derive(Copy)
+struct Ends { big: bool }
+
+fn Ends.u16(e: Ends, d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    let (a, b) = (d[at].to_u64(), d[at + 1].to_u64())
+    if e.big { (a << 8) | b } else { (b << 8) | a }
+}
+
+fn Ends.u32(e: Ends, d: [u8], at: u64) -> u64 {
+    let (a, b) = (e.u16(d, at), e.u16(d, at + 2))
+    if e.big { (a << 16) | b } else { (b << 16) | a }
+}
+
+/// Every value of one tag in the directory at `dir`, or nothing.
+fn tag_values(d: [u8], e: Ends, dir: u64, tag: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..e.u16(d, dir) {
+        let at = dir + 2 + i * 12
+        if e.u16(d, at) != tag { continue }
+        let size: u64 = match e.u16(d, at + 2) { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 => 4, _ => return out }
+        let count = std.num.min<u64>(e.u32(d, at + 4), d.len() / size)
+        let from = if count * size <= 4 { at + 8 } else { e.u32(d, at + 8) }
+        for k in 0..count {
+            let p = from + k * size
+            if p + size > d.len() { break }
+            out.push(if size == 1 { d[p].to_u64() } else if size == 2 { e.u16(d, p) } else { e.u32(d, p) })
+        }
+        return out
+    }
+    out
+}
+
+fn tag_value(d: [u8], e: Ends, dir: u64, tag: u64, other: u64) -> u64 {
+    let v = tag_values(d, e, dir, tag)
+    if v.len() > 0 { v[0] } else { other }
+}
+
+/// The way up a TIFF or an EXIF block says its picture goes: 1 to 8, 1 being as stored.
+fn orientation_of(d: [u8]) -> u64 {
+    let e = Ends { big: starts(d, b"MM") }
+    if d.len() < 8 { return 1 }
+    let o = tag_value(d, e, e.u32(d, 4), 274, 1)
+    if o >= 1 && o <= 8 { o } else { 1 }
+}
+
+/// Turns or mirrors a picture so that it is stored the way it should be seen.
+fn upright(move src: image.Image, way: u64) -> image.Image {
+    if way < 2 || way > 8 { return src }
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let (nw, nh) = if way >= 5 { (h, w) } else { (w, h) }
+    let px = src.pixels.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(px.len())
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match way {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (y, h - 1 - x)
+                7 => (w - 1 - y, h - 1 - x)
+                _ => (w - 1 - y, x)
+            }
+            let o = (sy * w + sx) * 4
+            out.push(px[o]); out.push(px[o + 1]); out.push(px[o + 2]); out.push(px[o + 3])
+        }
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: move out }
+}
+
+priv fn damaged() -> Error { Error { message: "This TIFF is damaged and can't be read." } }
+priv fn unusual(what: str) -> Error { Error { message: "This TIFF uses ${what}, which isn't supported yet." } }
+
+pub fn decode_tiff(d: [u8]) -> image.Image fails { Error } {
+    let e = Ends { big: starts(d, b"MM") }
+    if e.u16(d, 2) == 43 { fail unusual("the BigTIFF layout for very large files") }
+    let dir = e.u32(d, 4)
+    let w = tag_value(d, e, dir, 256, 0)
+    let h = tag_value(d, e, dir, 257, 0)
+    if w == 0 || h == 0 { fail damaged() }
+    if w > 65535 || h > 65535 || w * h > image.DEFAULT_MAX_PIXELS { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
+    let bits = tag_value(d, e, dir, 258, 1)
+    let packing = tag_value(d, e, dir, 259, 1)
+    let ink = tag_value(d, e, dir, 262, 1)
+    let per = tag_value(d, e, dir, 277, 1)
+    let apart = tag_value(d, e, dir, 284, 1) == 2 && per > 1
+    let guess = tag_value(d, e, dir, 317, 1)
+    let kind = tag_value(d, e, dir, 339, 1)
+    let extra = tag_value(d, e, dir, 338, 0)
+    let float = kind == 3 && bits == 32
+    if per == 0 || per > 16 || bits == 0 { fail damaged() }
+    if !float && bits > 16 { fail unusual("${bits} bits per sample") }
+    if ink > 6 { fail unusual("an unusual colour system") }
+    let needs: u64 = if ink == 2 || ink == 6 { 3 } else if ink == 5 { 4 } else { 1 }
+    if per < needs { fail damaged() }
+    // Colour samples, and one more for transparency when there is one.
+    let keep = if per > needs && extra > 0 { needs + 1 } else { needs }
+
+    let tiled = tag_values(d, e, dir, 322).len() > 0
+    let tw = if tiled { tag_value(d, e, dir, 322, 0) } else { w }
+    let th = if tiled { tag_value(d, e, dir, 323, 0) } else { std.num.min<u64>(tag_value(d, e, dir, 278, h), h) }
+    if tw == 0 || th == 0 || tw > 65536 || th > 65536 { fail damaged() }
+    let offsets = tag_values(d, e, dir, if tiled { 324 } else { 273 })
+    let counts = tag_values(d, e, dir, if tiled { 325 } else { 279 })
+    let across = (w + tw - 1) / tw
+    let down = (h + th - 1) / th
+    let planes: u64 = if apart { per } else { 1 }
+    if offsets.len() < across * down * std.num.min<u64>(planes, keep) { fail damaged() }
+    let tables = tag_values(d, e, dir, 347)
+
+    let mixed: u64 = if apart { 1 } else { per }
+    let stride = (tw * mixed * bits + 7) / 8
+    let raw: Vec<u8> = Vec.filled(w * h * keep, 0u8)
+    for plane in 0..std.num.min<u64>(planes, keep) {
+        for j in 0..down {
+            for i in 0..across {
+                let n = (plane * down + j) * across + i
+                let rows = if tiled { th } else { std.num.min<u64>(th, h - j * th) }
+                let from = std.num.min<u64>(offsets[n], d.len())
+                let size = if n < counts.len() { counts[n] } else { d.len() }
+                let part = d[from..std.num.min<u64>(from + size, d.len())]
+                if packing == 7 {
+                    // Every tile is a small JPEG that shares its tables with the others.
+                    let tile = jpeg_tile(part, tables.view_of(), ink == 2)?
+                    paste(mut raw, tile, i * tw, j * th, w, h, plane, keep, apart)
+                    continue
+                }
+                let bytes = unpack(part, packing, stride * rows, tw, rows, tag_value(d, e, dir, 266, 1) == 2)?
+                if guess == 2 { undo_steps(mut bytes, stride, mixed, bits, e)? }
+                if guess == 3 { undo_float_steps(mut bytes, stride, mixed, e) }
+                let end = std.num.min<u64>(tw, w - i * tw)
+                for y in 0..rows {
+                    if j * th + y >= h { break }
+                    for x in 0..end {
+                        for c in 0..std.num.min<u64>(mixed, keep) {
+                            let v = sample(bytes.view_of(), y * stride, x * mixed + c, bits, float, ink == 3, e)
+                            raw[((j * th + y) * w + i * tw + x) * keep + (if apart { plane } else { c })] = v
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let map = tag_values(d, e, dir, 320)
+    if ink == 3 && map.len() < 3 * (1u64 << std.num.min<u64>(bits, 8)) { fail damaged() }
+    let see = keep > needs
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h {
+        let o = i * keep
+        let a = if see { raw[o + needs].to_u64() } else { 255 }
+        let (r, g, b): (u64, u64, u64) = match ink {
+            0 => { let v = 255 - raw[o].to_u64(); (v, v, v) }
+            1 | 4 => { let v = raw[o].to_u64(); (v, v, v) }
+            3 => {
+                let size = map.len() / 3
+                let k = std.num.min<u64>(raw[o].to_u64(), size - 1)
+                (map[k] >> 8, map[k + size] >> 8, map[k + size * 2] >> 8)
+            }
+            5 => {
+                let k = 255 - raw[o + 3].to_u64()
+                ((255 - raw[o].to_u64()) * k / 255, (255 - raw[o + 1].to_u64()) * k / 255, (255 - raw[o + 2].to_u64()) * k / 255)
+            }
+            // Only JPEG tiles hold this kind of colour here, and they are RGB by now.
+            _ => (raw[o].to_u64(), raw[o + 1].to_u64(), raw[o + 2].to_u64())
+        }
+        for v in [r, g, b] {
+            // Kind 1 stores colours already mixed with black.
+            out.push(if see && extra == 1 && a > 0 { std.num.min<u64>(v * 255 / a, 255).to_u8() } else { std.num.min<u64>(v, 255).to_u8() })
+        }
+        out.push(a.to_u8())
+    }
+    upright(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }, tag_value(d, e, dir, 274, 1))
+}
+
+/// One sample as 0 to 255, or as it is when it points into a palette.
+priv fn sample(b: [u8], row: u64, n: u64, bits: u64, float: bool, index: bool, e: Ends) -> u8 {
+    if bits == 8 { return b[row + n] }
+    if bits == 16 { return if e.big { b[row + n * 2] } else { b[row + n * 2 + 1] } }
+    if float {
+        let f = std.f32.from_bits(e.u32(b, row + n * 4).to_u32())
+        return if f >= 1.0 { 255u8 } else if f > 0.0 { (f * 255.0 + 0.5).to_u8() } else { 0u8 }
+    }
+    let v: u64 = 0
+    for k in n * bits..(n + 1) * bits { v = (v << 1) | ((b[row + k / 8] >> (7 - k % 8).to_u8()) & 1u8).to_u64() }
+    if index { std.num.min<u64>(v, 255).to_u8() } else { (v * 255 / ((1u64 << bits) - 1)).to_u8() }
+}
+
+/// Exactly `size` bytes: short data is filled up with zeros, which shows as an empty strip.
+priv fn unpack(part: [u8], packing: u64, size: u64, w: u64, rows: u64, flipped: bool) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    match packing {
+        1 => for i in 0..std.num.min<u64>(size, part.len()) { out.push(part[i]) }
+        4 => out = fax_rows(part, w, rows, flipped)
+        5 => {
+            if part.len() > 1 && part[0] == 0 && (part[1] & 1) == 1 { fail unusual("an old form of LZW compression") }
+            unlzw(part, size, mut out)
+        }
+        8 | 32946 => {
+            out = try { std.compress.deflate.inflate_zlib(part, std.compress.deflate.Options { max_out: size + 65536 })? } catch { _ => fail damaged() }
+        }
+        32773 => {
+            let i: u64 = 0
+            while i < part.len() && out.len() < size {
+                let n = part[i].to_u64()
+                i += 1
+                if n < 128 {
+                    for k in 0..n + 1 { if i + k < part.len() { out.push(part[i + k]) } }
+                    i += n + 1
+                } else if n > 128 && i < part.len() {
+                    for _ in 0..257 - n { out.push(part[i]) }
+                    i += 1
+                }
+            }
+        }
+        2 | 3 => fail unusual("an old fax compression")
+        6 => fail unusual("an old form of JPEG compression")
+        _ => fail unusual("compression type ${packing}")
+    }
+    if out.len() == 0 { fail damaged() }
+    while out.len() < size { out.push(0u8) }
+    out
+}
+
+priv fn unlzw(part: [u8], size: u64, mut out: Vec<u8>) {
+    // Each code is an earlier piece of the output plus one byte: where it starts and how long it is.
+    let at: Vec<u64> = Vec.filled(4096, 0u64)
+    let len: Vec<u64> = Vec.filled(4096, 0u64)
+    let next: u64 = 258
+    let width: u64 = 9
+    let bit: u64 = 0
+    while bit + width <= part.len() * 8 && out.len() < size {
+        let code: u64 = 0
+        let p = bit / 8
+        for k in 0..3u64 { code = (code << 8) | (if p + k < part.len() { part[p + k].to_u64() } else { 0 }) }
+        code = (code >> (24 - bit % 8 - width).to_u32()) & ((1u64 << width.to_u32()) - 1)
+        bit += width
+        if code == 257 { break }
+        if code == 256 { next = 258; width = 9; continue }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if code < next { for k in 0..len[code] { let b = out[at[code] + k]; out.push(b) } }
+        else { return }
+        // The next code is this piece and the byte that will follow it.
+        if next < 4096 {
+            at[next] = start
+            len[next] = out.len() - start + 1
+            next += 1
+        }
+        if next >= 512 && width < 10 { width = 10 }
+        if next >= 1024 && width < 11 { width = 11 }
+        if next >= 2048 && width < 12 { width = 12 }
+    }
+}
+
+/// Undoes "store the difference with the pixel to the left".
+priv fn undo_steps(mut b: Vec<u8>, stride: u64, per: u64, bits: u64, e: Ends) fails { Error } {
+    if bits != 8 && bits != 16 { fail unusual("${bits}-bit samples stored as differences") }
+    let step = per * bits / 8
+    for y in 0..b.len() / stride {
+        let row = y * stride
+        let x = step
+        while x + bits / 8 <= stride {
+            if bits == 8 { b[row + x] = ((b[row + x].to_u64() + b[row + x - step].to_u64()) & 255).to_u8(); x += 1; continue }
+            let v = (e.u16(b, row + x) + e.u16(b, row + x - step)) & 65535
+            let (hi, lo) = ((v >> 8).to_u8(), (v & 255).to_u8())
+            b[row + x] = if e.big { hi } else { lo }
+            b[row + x + 1] = if e.big { lo } else { hi }
+            x += 2
+        }
+    }
+}
+
+/// The same for 32-bit fractions, whose bytes are also sorted by weight along the row.
+priv fn undo_float_steps(mut b: Vec<u8>, stride: u64, per: u64, e: Ends) {
+    let n = stride / 4
+    for y in 0..b.len() / stride {
+        let row = y * stride
+        for x in per..stride { b[row + x] = ((b[row + x].to_u64() + b[row + x - per].to_u64()) & 255).to_u8() }
+        let line = b.slice(row, row + stride)
+        for i in 0..n { for k in 0..4u64 { b[row + i * 4 + (if e.big { k } else { 3 - k })] = line[k * n + i] } }
+    }
+}
+
+priv fn jpeg_tile(part: [u8], tables: [u64], rgb: bool) -> image.Image fails { Error } {
+    let whole = std.bytes.Bytes.with_capacity(part.len() + tables.len() + 20)
+    whole.push_bytes(b"\xff\xd8")
+    // Says "these are red, green and blue as they are"; a JPEG is taken for luma and chroma otherwise.
+    if rgb { whole.push_bytes(b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00") }
+    if tables.len() > 4 { for i in 2..tables.len() - 2 { whole.push_byte((tables[i] & 255).to_u8()) } }
+    if part.len() > 2 { whole.push_bytes(part[2..part.len()]) }
+    try { image.decode(whole, image.Caps.default())? } catch { _ => fail damaged() }
+}
+
+priv fn paste(mut raw: Vec<u8>, tile: image.Image, left: u64, top: u64, w: u64, h: u64, plane: u64, keep: u64, apart: bool) {
+    for y in 0..tile.h.to_u64() {
+        if top + y >= h { break }
+        for x in 0..tile.w.to_u64() {
+            if left + x >= w { break }
+            let from = (y * tile.w.to_u64() + x) * 4
+            let to = ((top + y) * w + left + x) * keep
+            if apart { raw[to + plane] = tile.pixels[from] } else { for c in 0..std.num.min<u64>(keep, 4) { raw[to + c] = tile.pixels[from + c] } }
+        }
+    }
+}
+
+/// Keeps every pixel, compressed the way PNG does it. Alpha is only stored when something is see-through.
+pub fn encode_tiff(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let px = src.pixels.view_of()
+    let per: u64 = if opaque(src) { 3 } else { 4 }
+    let rows: u64 = std.num.max<u64>(65536 / (w * per), 1)
+    let strips = (h + rows - 1) / rows
+    let out = std.bytes.Bytes.new()
+    out.push_str("II*\x00")
+    out.push_u32_le(0u32)
+    let at: Vec<u64> = []
+    let size: Vec<u64> = []
+    let line: Vec<u8> = Vec.with_capacity<u8>(rows * w * per)
+    for s in 0..strips {
+        line.clear()
+        for y in s * rows..std.num.min<u64>((s + 1) * rows, h) {
+            for x in 0..w {
+                let o = (y * w + x) * 4
+                for c in 0..per {
+                    let left = if x > 0 { px[o + c - 4].to_u64() } else { 0 }
+                    line.push(((px[o + c].to_u64() + 256 - left) & 255).to_u8())
+                }
+            }
+        }
+        let small = std.compress.deflate.deflate_zlib(line)
+        at.push(out.len())
+        size.push(small.len())
+        out.push_bytes(small)
+        if (out.len() & 1) == 1 { out.push_byte(0u8) }
+    }
+    let depth = out.len()
+    for _ in 0..per { out.push_u16_le(8u16) }
+    // 96 pixels per inch, as screens count.
+    let dpi = out.len()
+    out.push_u32_le(96u32); out.push_u32_le(1u32)
+    let where_at = out.len()
+    for v in at { out.push_u32_le(v.to_u32()) }
+    let where_size = out.len()
+    for v in size { out.push_u32_le(v.to_u32()) }
+    let dir = out.len()
+    let tags: Vec<(u64, u64, u64, u64)> = [
+        (256, 4, 1, w), (257, 4, 1, h), (258, 3, per, depth), (259, 3, 1, 8), (262, 3, 1, 2)
+        (273, 4, strips, if strips == 1 { at[0] } else { where_at }), (277, 3, 1, per), (278, 4, 1, rows)
+        (279, 4, strips, if strips == 1 { size[0] } else { where_size }), (282, 5, 1, dpi), (283, 5, 1, dpi), (284, 3, 1, 1), (296, 3, 1, 2), (317, 3, 1, 2)
+    ]
+    if per == 4 { tags.push((338, 3, 1, 2)) }
+    out.push_u16_le(tags.len().to_u16())
+    for t in tags {
+        out.push_u16_le(t.0.to_u16()); out.push_u16_le(t.1.to_u16()); out.push_u32_le(t.2.to_u32()); out.push_u32_le(t.3.to_u32())
+    }
+    out.push_u32_le(0u32)
+    let done = std.bytes.Bytes.into_vec(move out)
+    for k in 0..4u64 { done[4 + k] = ((dir >> (k * 8).to_u32()) & 255).to_u8() }
+    done
+}
+
+pub fn opaque(src: image.Image) -> bool {
+    for i in 0..src.pixels.len() / 4 { if src.pixels[i * 4 + 3] != 255 { return false } }
+    true
+}

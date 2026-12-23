@@ -20,7 +20,7 @@ priv fn farthest(a: Vec<Cell>, b: Vec<Cell>) -> f32 {
 
 test "the scene moves from its first second" {
     let m = Motion.open(pool())
-    let at = stage_of(1440.0, 900.0)
+    let at = stage_of(1440.0, 900.0, 0.0)
     let now: f64 = 1000000.0
     m.tick(now)
     let (first, _) = m.cells(at)
@@ -32,7 +32,7 @@ test "the scene moves from its first second" {
 
 test "choosing another shape halfway never makes a drop jump" {
     let m = Motion.open(pool())
-    let at = stage_of(1440.0, 900.0)
+    let at = stage_of(1440.0, 900.0, 0.0)
     let now: f64 = 5.0
     play(mut m, mut now, 70)
     let (before, _) = m.cells(at)
@@ -44,7 +44,7 @@ test "choosing another shape halfway never makes a drop jump" {
 
 test "loose drops never pop in or out" {
     let m = Motion.open(pool())
-    let at = stage_of(1440.0, 900.0)
+    let at = stage_of(1440.0, 900.0, 0.0)
     let last: Vec<Cell> = []
     for k in 0..2000u64 {
         m.clock = k.to_f32() * 0.05
@@ -57,7 +57,7 @@ test "loose drops never pop in or out" {
 
 test "the pointer moves the liquid and lets go again" {
     let m = Motion.open(pool())
-    let at = stage_of(1440.0, 900.0)
+    let at = stage_of(1440.0, 900.0, 0.0)
     let now: f64 = 5.0
     play(mut m, mut now, 200)
     let (calm, _) = m.cells(at)

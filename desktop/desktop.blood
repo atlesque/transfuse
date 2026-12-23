@@ -10,8 +10,8 @@ pub fn main() -> u8 {
         let window = ui.Window.open(1080.0, 720.0, "Transfuse", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
         if !window.is_open() { return 2u8 }
         defer window.close()
-        // Impact comes with macOS. Elsewhere the bold system face stands in.
-        if !window.font(ui.FACE_USER, "Impact", 0u8) { s.heavy = ui.FACE_BOLD }
+        if !lettering(mut window, s.bold, "Bold") { s.bold = ui.FACE_BOLD }
+        if !lettering(mut window, s.plain, "Medium") { s.plain = ui.FACE_MEDIUM }
         let scene = ui.Scene.new<transfuse.studio.Msg>(1080.0, 720.0)
         // The first tick; each one asks for the next, so the scene moves from the first frame.
         scene.later.push(ui.engine.Later<transfuse.studio.Msg> { due_ns: 0u64, msg: .Tick })
@@ -20,9 +20,10 @@ pub fn main() -> u8 {
             if msg is .Tick {
                 s.motion.tick(std.sys.Clock.now().to_f64() / 1000000000.0)
                 s.ticking = false
+                let _ = s.weigh()
             }
             transfuse.studio.on(mut s, move msg)
-            if !s.ticking && s.motion.running() {
+            if !s.ticking && (s.motion.running() || s.weighing()) {
                 // With the time a frame takes, this comes to 60 a second.
                 cmds.after(std.time.millis(15), .Tick)
                 s.ticking = true
@@ -37,6 +38,14 @@ pub fn main() -> u8 {
         }
         0u8
     }
+}
+
+/// Plus Jakarta Sans. The Mac app registers the copy it carries, so it goes by name there.
+/// On Linux it is in a `fonts` folder beside the program.
+priv fn lettering(mut window: ui.Window, face: u8, weight: str) -> bool needs { ui.WindowHost, std.sys.Env } {
+    if window.font(face, "PlusJakartaSans-${weight}", 0u8) { return true }
+    for home in ["fonts", "build/fonts", "desktop/fonts"] { if window.font(face, "./${home}/PlusJakartaSans-${weight}.ttf", 0u8) { return true } }
+    false
 }
 
 priv fn open(mut s: transfuse.studio.State) needs { std.sys.Fs, ui.desktop.Host } {

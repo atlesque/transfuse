@@ -10,6 +10,7 @@ pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
             _ => fail Error { message: "This FLAC is damaged and can't be read." }
         }
     }
+    if from == .Aiff { return read_aiff(data)? }
     read_wav(data)?
 }
 
@@ -20,6 +21,7 @@ pub fn write_audio(move a: flac.Audio, to: Format) -> Vec<u8> fails { Error } {
             _ => fail Error { message: "This sound can't be stored as FLAC." }
         }
     }
+    if to == .Aiff { return write_aiff(a)? }
     write_wav(a)
 }
 
@@ -101,6 +103,72 @@ priv fn write_wav(a: flac.Audio) -> Vec<u8> {
     out.push_u32_le(n.to_u32())
     // WAV stores 8-bit sound unsigned, FLAC signed.
     if bytes == 1 { for b in a.pcm_le { out.push_byte(b ^ 128u8) } } else { out.push_bytes(a.pcm_le) }
+    if (n & 1) == 1 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Apple's WAV: the same samples with their bytes the other way round.
+priv fn read_aiff(d: [u8]) -> flac.Audio fails { Error } {
+    let e = Ends { big: true }
+    let bad = Error { message: "This AIFF is damaged and can't be read." }
+    let (channels, bits, rate): (u64, u64, u64) = (0, 0, 0)
+    let little = false
+    let at: u64 = 12
+    // The sound may come before its description, so remember where it is.
+    let (from, to): (u64, u64) = (0, 0)
+    while at + 8 <= d.len() {
+        let size = e.u32(d, at + 4)
+        let body = at + 8
+        let end = std.num.min<u64>(body + size, d.len())
+        if starts(d[at..end], b"COMM") && size >= 18 && end == body + size {
+            channels = e.u16(d, body)
+            bits = e.u16(d, body + 6)
+            // The rate is an 80-bit fraction: a power of two, then the number itself.
+            let power = e.u16(d, body + 8)
+            let whole = e.u32(d, body + 10)
+            rate = if power >= 16383 && power <= 16414 { whole >> (16414 - power).to_u32() } else { 0 }
+            if size >= 22 {
+                if starts(d[body + 18..end], b"sowt") { little = true }
+                else if !starts(d[body + 18..end], b"NONE") && !starts(d[body + 18..end], b"twos") { fail Error { message: "This AIFF uses a compressed or unusual sample format." } }
+            }
+        }
+        if starts(d[at..end], b"SSND") && end >= body + 8 { from = std.num.min<u64>(body + 8 + e.u32(d, body), end); to = end }
+        at = body + size + (size & 1)
+    }
+    if channels == 0 || channels > 8 || rate == 0 || (bits != 8 && bits != 16 && bits != 24 && bits != 32) { fail bad }
+    let size = bits / 8
+    let n = (to - from) / (size * channels) * channels
+    if n == 0 { fail Error { message: "This AIFF holds no sound." } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * std.num.max<u64>(size, 2))
+    for i in 0..n {
+        let p = from + i * size
+        // 8 bits become 16, as with WAV.
+        if size == 1 { out.push(0u8) }
+        for k in 0..size { out.push(d[p + (if little { k } else { size - 1 - k })]) }
+    }
+    let kept = if bits == 8 { 16 } else { bits }
+    flac.Audio { format: flac.Format { sample_rate: rate.to_u32(), channels: channels.to_u8(), bits_per_sample: kept.to_u8() }, pcm_le: move out }
+}
+
+priv fn write_aiff(a: flac.Audio) -> Vec<u8> fails { Error } {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let n = a.pcm_le.len()
+    if n > 4294967200u64 { fail Error { message: "This sound is too long for an AIFF file." } }
+    let out = std.bytes.Bytes.with_capacity(n + 60)
+    out.push_str("FORM")
+    out.push_u32_be((46 + n + (n & 1)).to_u32())
+    out.push_str("AIFFCOMM")
+    out.push_u32_be(18u32)
+    out.push_u16_be(a.format.channels.to_u16())
+    out.push_u32_be((n / size / a.format.channels.to_u64()).to_u32())
+    out.push_u16_be((size * 8).to_u16())
+    let power: u64 = 16414
+    let whole = a.format.sample_rate.to_u64()
+    while whole > 0 && whole < 2147483648u64 { whole = whole << 1; power -= 1 }
+    out.push_u16_be(power.to_u16()); out.push_u32_be(whole.to_u32()); out.push_u32_be(0u32)
+    out.push_str("SSND")
+    out.push_u32_be((n + 8).to_u32()); out.push_u32_be(0u32); out.push_u32_be(0u32)
+    for i in 0..n / size { for k in 0..size { out.push_byte(a.pcm_le[i * size + size - 1 - k]) } }
     if (n & 1) == 1 { out.push_byte(0u8) }
     std.bytes.Bytes.into_vec(move out)
 }

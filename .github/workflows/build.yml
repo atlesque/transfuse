@@ -14,7 +14,7 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update -qq
-          sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 ffmpeg xvfb x11-apps imagemagick mesa-vulkan-drivers fonts-inter \
+          sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 ffmpeg libtiff-tools xvfb x11-apps imagemagick mesa-vulkan-drivers fonts-inter \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
           mkdir -p ~/llvm && for t in clang wasm-ld ld.lld; do ln -sf /usr/bin/$t-23 ~/llvm/$t; done
           echo "$HOME/llvm" >> "$GITHUB_PATH"
@@ -45,7 +45,7 @@ jobs:
       - run: scripts/build-web.sh
       - if: always()
         uses: actions/upload-artifact@v7
-        with: { name: transfuse-linux-x64, path: "build/transfuse\nbuild/transfuse-studio\nlinux.png" }
+        with: { name: transfuse-linux-x64, path: "build/transfuse\nbuild/transfuse-studio\nbuild/fonts\nlinux.png" }
       - uses: actions/upload-artifact@v7
         with: { name: site, path: dist, include-hidden-files: true }
   macos:
@@ -55,7 +55,7 @@ jobs:
       - run: scripts/install-blood.sh
       - run: ~/.blood/bin/blood test
       - run: scripts/build-native.sh
-      - run: brew install --quiet ffmpeg python@3.13
+      - run: brew install --quiet ffmpeg libtiff python@3.13
       - run: python3.13 scripts/verify.py build/transfuse
       - run: ditto -c -k --keepParent build/Transfuse.app build/Transfuse.app.zip
       - uses: actions/upload-artifact@v7

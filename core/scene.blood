@@ -13,12 +13,28 @@ pub const EYE: f32 = 4.2
 @derive(Copy)
 pub struct Stage { cx: f32, cy: f32, scale: f32, w: f32, h: f32 }
 
-pub fn stage_of(w: f32, h: f32) -> Stage {
-    // Between the name at the top and the controls at the bottom.
-    let (top, bottom) = if is_wide(w) { (52.0f32, 172.0f32) } else { (60.0f32, 318.0f32) }
-    let room = std.num.max<f32>(h - top - bottom, 150.0)
-    Stage { cx: w / 2.0, cy: top + room / 2.0, scale: std.num.min<f32>(w / 3.3, room / 2.0), w, h }
+pub fn stage_of(w: f32, h: f32, dock: f32) -> Stage {
+    // Before a file is chosen the controls are at the bottom. After that they stand to the left and
+    // right, or on a phone below. `dock` is how far the scene has moved from one to the other.
+    let open = if is_wide(w) { frame(w / 2.0, w / 3.3, 52.0, h - 246.0, w, h) } else { frame(w / 2.0, w / 3.3, 60.0, h - 350.0, w, h) }
+    let held = if is_wide(w) {
+        let room = w - SOURCE_WIDTH - TARGET_WIDTH - EDGE * 2.0
+        frame(EDGE + SOURCE_WIDTH + room / 2.0, room / 3.2, 60.0, h - 40.0, w, h)
+    } else { frame(w / 2.0, w / 3.1, 56.0, h - SHEET_HEIGHT, w, h) }
+    Stage { cx: mix(open.cx, held.cx, dock), cy: mix(open.cy, held.cy, dock), scale: mix(open.scale, held.scale, dock), w, h }
 }
+
+priv fn frame(cx: f32, widest: f32, top: f32, bottom: f32, w: f32, h: f32) -> Stage {
+    let room = std.num.max<f32>(bottom - top, 150.0)
+    Stage { cx, cy: top + room / 2.0, scale: std.num.min<f32>(widest, room / 2.0), w, h }
+}
+
+/// The page margin and the widths of the two panels on a wide window.
+pub const EDGE: f32 = 28.0
+pub const SOURCE_WIDTH: f32 = 272.0
+pub const TARGET_WIDTH: f32 = 344.0
+/// What the panels take at the bottom of a phone.
+pub const SHEET_HEIGHT: f32 = 450.0
 
 pub fn is_wide(w: f32) -> bool { w >= 940.0 }
 
@@ -55,7 +71,13 @@ pub struct Motion {
     hand_y: f32 = 0.0
     push: f32 = 0.0
     touched: bool = false
+    /// Whether the panels are up, and how far the scene has made room for them.
+    docked: bool = false
+    dock: f32 = 0.0
 }
+
+/// Where the scene is now in a window of this size.
+pub fn Motion.stage(m: Motion, w: f32, h: f32) -> Stage { stage_of(w, h, smooth(m.dock)) }
 
 pub fn smooth(t: f32) -> f32 {
     let c = std.num.clamp<f32>(t, 0.0, 1.0)
@@ -106,7 +128,7 @@ pub fn Motion.become(mut m: Motion, move shape: Vec<Dot>) {
 pub fn Motion.set_still(mut m: Motion, still: bool) { m.still = still }
 
 /// Whether the next frame will differ from this one.
-pub fn Motion.running(m: Motion) -> bool { !m.still || m.pace > 0.0 || m.flow < 1.0 }
+pub fn Motion.running(m: Motion) -> bool { !m.still || m.pace > 0.0 || m.flow < 1.0 || m.dock != (if m.docked { 1.0 } else { 0.0 }) }
 
 /// Moves on to `now`, in seconds on any steady clock.
 pub fn Motion.tick(mut m: Motion, now: f64) {
@@ -117,6 +139,9 @@ pub fn Motion.tick(mut m: Motion, now: f64) {
     m.pace = if m.still { std.num.max<f32>(m.pace - step, 0.0) } else { std.num.min<f32>(m.pace + step, 1.0) }
     m.clock += dt * m.pace
     if m.flow < 1.0 { m.flow = std.num.min<f32>(m.flow + dt / FLOW_TIME, 1.0) }
+    // Who asked for stillness gets the new place at once.
+    let place = if m.still { 1.0 } else { dt / 0.9 }
+    m.dock = if m.docked { std.num.min<f32>(m.dock + place, 1.0) } else { std.num.max<f32>(m.dock - place, 0.0) }
     let want: f32 = if m.touched && !m.still { 1.0 } else { 0.0 }
     m.push += (want - m.push) * std.num.min<f32>(dt * 5.0, 1.0)
     if !m.running() { m.last = .None }

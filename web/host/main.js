@@ -103,6 +103,19 @@ addEventListener('drop', e => {
 })
 addEventListener('paste', e => { if (e.clipboardData?.files.length) load(e.clipboardData.files[0]) })
 
+// After each step the converter may still have sizes to work out. One at a time, so the liquid keeps moving.
+let weighing = 0
+function weigh() {
+  weighing = 0
+  if (ui.dead) return
+  try { if (ui.guard(() => ui.exports.file_weigh(ui.handle))) send() } catch (err) { fail(err) }
+}
+
+// The labels are painted once, so their font has to be there first. Without it the system's font does.
+const lettering = Promise.all(['700', '500'].map(w => document.fonts.load(`${w} 16px "Plus Jakarta Sans"`))).catch(() => {})
+const patience = new Promise(done => setTimeout(done, 1500))
+await Promise.race([lettering, patience])
+
 start({
   wasm: 'transfuse.wasm',
   captureScroll: true,
@@ -115,6 +128,7 @@ start({
     nextScene()
     // Runs inside the click that caused it, so the browser allows the file dialog.
     const ask = ui.exports.file_ask(ui.handle)
+    if (!ask || ask === SAY) weighing ||= setTimeout(weigh, 40)
     if (ask === OPEN) picker.click()
     if (ask === SAVE) save()
     if (ask === SAY) $('said').textContent = text(ui.exports.file_said)

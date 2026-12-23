@@ -17,6 +17,7 @@ pub struct Pair { key: str, value: Node }
 
 pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
     match from {
+        .Xlsx => rows_of(read_xlsx(data)?)
         .Csv => read_table(data, csv.Options.rfc4180())?
         .Tsv => read_table(data, csv.Options.tsv())?
         .Json => read_json(utf8(data)?)?
@@ -32,6 +33,7 @@ pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
 }
 
 pub fn write_data(n: Node, to: Format) -> Vec<u8> fails { Error } {
+    if to == .Xlsx { return write_xlsx(table_of(n)?)? }
     let out = std.bytes.Bytes.new()
     match to {
         .Json => { put_json(mut out, n, 0, true); out.push_byte('\n') }
@@ -150,6 +152,32 @@ priv fn read_table(data: [u8], opts: csv.Options) -> Node fails { Error } {
         rows.push(.Map(move row))
     }
     .List(move rows)
+}
+
+/// The first row names the columns, as in a table file.
+priv fn rows_of(rows: Vec<Vec<Node>>) -> Node {
+    let out: Vec<Node> = []
+    let wide: u64 = 0
+    for r in rows { wide = std.num.max<u64>(wide, r.len()) }
+    let names: Vec<str> = []
+    for r in rows {
+        if names.len() == 0 {
+            for i in 0..wide {
+                let name = if i < r.len() { cell_text(r[i]) } else { "" }
+                if name.len() == 0 { name = "column ${i + 1}" }
+                // Two columns with one name would become one.
+                let n: u64 = 2
+                let own = name.clone()
+                while names.contains(own) { own = "${name} ${n}"; n += 1 }
+                names.push(move own)
+            }
+            continue
+        }
+        let row: Vec<Pair> = []
+        for i in 0..wide { row.push(Pair { key: names[i].clone(), value: if i < r.len() { r[i].clone() } else { Node.Null } }) }
+        out.push(.Map(move row))
+    }
+    .List(move out)
 }
 
 /// Only text that is exactly a JSON number becomes one, so `007`, `+32 50…` and long ids stay text.
@@ -364,7 +392,8 @@ pub fn columns(items: [Node]) -> Vec<str> {
     names
 }
 
-priv fn table_of(n: Node) -> Vec<Vec<str>> fails { Error } {
+/// The names of the columns, then a line for every row.
+priv fn table_of(n: Node) -> Vec<Vec<Node>> fails { Error } {
     let single: Vec<Node> = []
     let rows: [Node] = match n {
         .List(items) => items.view_of()
@@ -373,23 +402,25 @@ priv fn table_of(n: Node) -> Vec<Vec<str>> fails { Error } {
     }
     if rows.len() == 0 { fail Error { message: "There are no rows to put in a table." } }
     let names = columns(rows)
-    let out: Vec<Vec<str>> = []
+    let out: Vec<Vec<Node>> = []
     if names.len() == 0 {
         // A plain list, or a list of lists: no header to write.
         for r in rows {
-            let line: Vec<str> = []
-            if r is .List(cells) { for c in cells { line.push(cell_text(c)) } } else { line.push(cell_text(r)) }
+            let line: Vec<Node> = []
+            if r is .List(cells) { for c in cells { line.push(c.clone()) } } else { line.push(r.clone()) }
             out.push(move line)
         }
         return out
     }
-    out.push(names.clone())
+    let head: Vec<Node> = []
+    for name in names { head.push(.Str(name.clone())) }
+    out.push(move head)
     for r in rows {
-        let line: Vec<str> = []
+        let line: Vec<Node> = []
         for name in names {
-            let text: str = ""
-            if r is .Map(pairs) { for p in pairs { if p.key == name { text = cell_text(p.value) } } }
-            line.push(move text)
+            let value: Node = .Null
+            if r is .Map(pairs) { for p in pairs { if p.key == name { value = p.value.clone() } } }
+            line.push(move value)
         }
         out.push(move line)
     }
@@ -397,7 +428,7 @@ priv fn table_of(n: Node) -> Vec<Vec<str>> fails { Error } {
 }
 
 /// Nested values are kept as JSON inside the cell, so nothing is lost.
-priv fn cell_text(n: Node) -> str {
+pub fn cell_text(n: Node) -> str {
     match n {
         .Null => ""
         .Str(t) => t.clone()
@@ -409,7 +440,7 @@ priv fn put_table(mut out: std.bytes.Bytes, n: Node, opts: csv.Options) fails { 
     for line in table_of(n)? {
         for i in 0..line.len() {
             if i > 0 { out.push_byte(opts.delimiter) }
-            csv.write_field(mut out, std.bytes.of_str(line[i]), opts)
+            csv.write_field(mut out, std.bytes.of_str(cell_text(line[i])), opts)
         }
         out.push_byte('\n')
     }
@@ -421,7 +452,7 @@ priv fn put_markdown(mut out: std.bytes.Bytes, n: Node) fails { Error } {
         out.push_byte('|')
         for c in rows[r] {
             out.push_byte(' ')
-            out.push_str(c.replace("|", "\\|").replace("\n", " "))
+            out.push_str(cell_text(c).replace("|", "\\|").replace("\n", " "))
             out.push_str(" |")
         }
         out.push_byte('\n')

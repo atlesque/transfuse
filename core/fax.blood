@@ -1,0 +1,129 @@
+/// Group 4 fax: how scanners store black-and-white pages, inside a TIFF.
+/// Each row is written as its differences with the row above.
+namespace transfuse
+
+// Code words for a run of 0, 1, 2 … 63 pixels, then 64, 128 … 1728, from ITU-T T.4.
+const WHITE: str = "00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100 11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011"
+const BLACK: str = "0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111 0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101"
+/// 1792, 1856 … 2560 pixels of either colour.
+const LONG: str = "00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+
+/// For every 13 bits that can come next: the run length times 16, plus the code's length. 0 is no code.
+priv fn code_table(words: str) -> Vec<u64> {
+    let table: Vec<u64> = Vec.filled(8192, 0u64)
+    let i: u64 = 0
+    for set in [words.clone(), LONG] {
+        for word in set.split(" ") {
+            let run = if i < 64 { i } else { (i - 63) * 64 }
+            let v: u64 = 0
+            for k in 0..word.len() { v = v * 2 + (word.byte(k) - '0').to_u64() }
+            let free = (13 - word.len()).to_u32()
+            for k in 0..1u64 << free { table[(v << free) + k] = run * 16 + word.len() }
+            i += 1
+        }
+    }
+    table
+}
+
+struct FaxBits { data: Vec<u8>, at: u64 }
+
+priv fn FaxBits.peek(b: FaxBits, n: u64) -> u64 {
+    let p = b.at / 8
+    let v: u64 = 0
+    for k in 0..4u64 { v = (v << 8) | (if p + k < b.data.len() { b.data[p + k].to_u64() } else { 0 }) }
+    (v >> (32 - b.at % 8 - n).to_u32()) & ((1u64 << n.to_u32()) - 1)
+}
+
+/// A whole run: any number of long pieces, then one shorter than 64.
+priv fn FaxBits.run(mut b: FaxBits, table: Vec<u64>) -> Option<u64> {
+    let sum: u64 = 0
+    loop {
+        let c = table[b.peek(13)]
+        if c == 0 { return .None }
+        b.at += c % 16
+        sum += c / 16
+        if c / 16 < 64 { return .Some(sum) }
+        if sum > 131072 { return .None }
+    }
+}
+
+/// `rows` rows of `w` one-bit pixels. Rows after a mistake or the end stay white.
+/// A white run is written as zeros, whatever the file then says zeros look like. `flipped` is for files that store bits right to left.
+fn fax_rows(part: [u8], w: u64, rows: u64, flipped: bool) -> Vec<u8> {
+    let stride = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(stride * rows, 0u8)
+    let white = code_table(WHITE)
+    let black = code_table(BLACK)
+    let bits = FaxBits { data: part.to_vec(), at: 0 }
+    if flipped {
+        for i in 0..bits.data.len() {
+            let v: u8 = 0
+            for k in 0..8u8 { if ((bits.data[i] >> k) & 1u8) == 1 { v = v | (1u8 << (7u8 - k)) } }
+            bits.data[i] = v
+        }
+    }
+    // Where the colour changes in the row above and in this one. The odd ones turn back to white.
+    let above: Vec<u64> = []
+    for y in 0..rows {
+        let here: Vec<u64> = []
+        let a: u64 = 0
+        let first = true
+        let dark = false
+        let k: u64 = 0
+        while a < w {
+            if bits.at >= bits.data.len() * 8 { return out }
+            // b1: the first change above, right of here, to the colour we are not in.
+            k = if k > 2 { k - 2 } else { 0 }
+            while k < above.len() && (!(above[k] > a || (first && above[k] == 0)) || (k % 2 == 1) != dark) { k += 1 }
+            let b1 = if k < above.len() { above[k] } else { w }
+            let b2 = if k + 1 < above.len() { above[k + 1] } else { w }
+            let c = bits.peek(7)
+            let to: u64 = 0
+            if c >= 64 { bits.at += 1; to = b1 }
+            else if c >= 48 { bits.at += 3; to = b1 + 1 }
+            else if c >= 32 { bits.at += 3; to = std.num.max<u64>(b1, 1) - 1 }
+            else if c >= 16 {
+                // Horizontal: this run and the next are written out.
+                bits.at += 3
+                for _ in 0..2u64 {
+                    let .Some(n) = (if dark { bits.run(black) } else { bits.run(white) }) else { return out }
+                    let end = std.num.min<u64>(a + n, w)
+                    if dark { ink_run(mut out, y * stride, a, end) }
+                    a = end
+                    here.push(a)
+                    dark = !dark
+                }
+                first = false
+                continue
+            }
+            else if c >= 8 {
+                // Pass: the row above has a run that this one lacks.
+                bits.at += 4
+                if dark { ink_run(mut out, y * stride, a, b2) }
+                a = b2
+                first = false
+                continue
+            }
+            else if c >= 6 { bits.at += 6; to = b1 + 2 }
+            else if c >= 4 { bits.at += 6; to = std.num.max<u64>(b1, 2) - 2 }
+            else if c == 3 { bits.at += 7; to = b1 + 3 }
+            else if c == 2 { bits.at += 7; to = std.num.max<u64>(b1, 3) - 3 }
+            else { return out }
+            to = std.num.min<u64>(std.num.max<u64>(to, a), w)
+            if dark { ink_run(mut out, y * stride, a, to) }
+            here.push(to)
+            a = to
+            dark = !dark
+            first = false
+        }
+        above = move here
+    }
+    out
+}
+
+priv fn ink_run(mut out: Vec<u8>, row: u64, from: u64, to: u64) {
+    for x in from..to {
+        let bit = 128u8 >> (x % 8).to_u8()
+        out[row + x / 8] = out[row + x / 8] | bit
+    }
+}

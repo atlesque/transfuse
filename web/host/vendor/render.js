@@ -13,13 +13,9 @@ const FACES = {
   [FACE.mono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
   [FACE.light]: '300 {s}px system-ui,sans-serif',
   [FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
-  16: '{w} {s}px Impact,HelveticaNeue-CondensedBlack,Haettenschweiler,"Roboto Condensed","Arial Narrow",sans-serif', // transfuse: the large letters
-}
-// transfuse: Impact has one weight. Whatever stands in for it is set as heavy as it goes.
-{
-  const probe = document.createElement('canvas').getContext('2d')
-  const width = font => { probe.font = font; return probe.measureText('TRANSFUSE').width }
-  FACES[16] = FACES[16].replace('{w}', width('99px Impact,monospace') === width('99px monospace') ? '900' : '400')
+  // transfuse: the two weights of its own font
+  16: '700 {s}px "Plus Jakarta Sans",system-ui,sans-serif',
+  17: '500 {s}px "Plus Jakarta Sans",system-ui,sans-serif',
 }
 
 export const load = async path => {

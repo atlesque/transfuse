@@ -1,6 +1,7 @@
 // Keeps the whole app on the device, so it opens without a connection. BUILD is set by build-web.sh.
 const CACHE = 'transfuse-BUILD'
 const FILES = ['./', 'page.css', 'main.js', 'scene.js', 'icon.svg', 'transfuse.wasm',
+  ...['latin', 'latin-ext'].map(set => `fonts/plus-jakarta-sans-${set}-wght-normal.woff2`),
   'vendor/ui.wgsl', ...['abi', 'editor', 'host', 'render', 'trap', 'window'].map(name => `vendor/${name}.js`)]
 
 addEventListener('install', e => {

@@ -42,7 +42,7 @@ pub fn portrait(data: [u8], f: Format) -> Portrait {
             .Image => of_image(decode_image(data, f)?)
             .Audio => of_audio(read_audio(data, f)?)
             .Data => of_data(read_data(data, f)?)
-            .Document => if f == .Pdf { of_text(utf8(pdf_text(data)?)?) } else { of_text(utf8(data)?) }
+            .Document => if f == .Pdf { of_text(utf8(pdf_text(data)?)?) } else { of_text(read_prose(data, f)?) }
         }
     } catch { Error { .. } => Portrait { dots: pool(), note: "" } }
 }

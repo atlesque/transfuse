@@ -23,7 +23,7 @@ priv fn picture(w: u32, h: u32) -> image.Image {
 test "lossless picture formats keep every pixel" {
     let src = picture(61u32, 37u32)
     let png = image.png_encode(src)?
-    for to in [Format.WebP, Format.Bmp, Format.Qoi] {
+    for to in [Format.WebP, Format.Bmp, Format.Qoi, Format.Tiff] {
         let there = convert(png, .Png, to)?
         assert detect("x", there) == .Some(to)
         let back = decode_image(convert(there, to, .Png)?, .Png)?
@@ -137,14 +137,24 @@ test "damaged input fails instead of trapping" {
     let png = image.png_encode(picture(16u32, 16u32))?
     let jpg = convert(png, .Png, .Jpeg)?
     let webp = convert(png, .Png, .WebP)?
-    let kinds = [Format.Png, Format.Jpeg, Format.WebP, Format.Json, Format.Yaml, Format.Csv, Format.Toml, Format.Wav, Format.Svg, Format.Pdf]
-    verify.property(seed: 7, trials: 600) { mut t =>
+    let tiff = convert(png, .Png, .Tiff)?
+    let tga = convert(png, .Png, .Tga)?
+    let ico = convert(png, .Png, .Ico)?
+    let xlsx = convert(std.bytes.of_str("a,b\nx,2\n"), .Csv, .Xlsx)?
+    let kinds = [Format.Png, Format.Jpeg, Format.WebP, Format.Json, Format.Yaml, Format.Csv, Format.Toml, Format.Wav, Format.Svg, Format.Pdf, Format.Tiff, Format.Tiff, Format.Tga, Format.Ico, Format.Xlsx, Format.Html, Format.Aiff]
+    verify.property(seed: 7, trials: 1200) { mut t =>
         let from = kinds[t.pick(kinds.len())]
         let bytes: Vec<u8> = match from {
             .Png => png.clone()
             .Jpeg => jpg.clone()
             .WebP => webp.clone()
             .Csv => std.bytes.of_str("a,b\n\"x\",2\n3")
+            .Tiff => tiff.clone()
+            .Tga => tga.clone()
+            .Ico => ico.clone()
+            .Xlsx => xlsx.clone()
+            .Html => std.bytes.of_str("<h1>a</h1><ul><li>b &amp; <a href='x'>c</a></ul><table><tr><td>d</table><pre>e</pre>")
+            .Aiff => std.bytes.of_str("FORM\x00\x00\x00\x32AIFFCOMM\x00\x00\x00\x12\x00\x01\x00\x00\x00\x02\x00\x10\x40\x0e\x3c\x00\x00\x00\x00\x00\x00\x00SSND\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00abcd")
             .Svg => std.bytes.of_str("<svg width='9' height='9'><path d='M0 0L9 9z'/></svg>")
             .Wav => std.bytes.of_str("RIFF....WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00abcd")
             .Pdf => std.bytes.of_str("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\nstartxref\n9\n%%EOF")
@@ -176,4 +186,37 @@ test "every drop of the opening pool is somewhere real" {
         assert d.wet == 1.0
         assert d.r > 0.01 && d.r < 0.1
     }
+}
+
+test "damaged fax pages and small TIFFs stay within bounds" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let noise: Vec<u8> = []
+        for _ in 0..t.pick(60) { noise.push(t.pick(256).to_u8()) }
+        fax_rows(noise, 37, 9, t.pick(2) == 1).len() == 45
+    }
+}
+
+test "every estimate is close to what comes out" {
+    // Large enough to be weighed by a piece.
+    let src = picture(1200u32, 900u32)
+    for i in 0..src.pixels.len() / 4 { src.pixels[i * 4 + 1] = ((i * 2654435761 >> 20) % 23 + 90).to_u8() }
+    let png = image.png_encode(src)?
+    let t = taste(png, .Png)
+    for to in targets(Format.Png) {
+        let .Some(w) = weigh(t, png, .Png, to) else { fail Error { message: "no estimate" } }
+        let real = convert(png, .Png, to)?.len()
+        assert w.bytes > real * 80 / 100 && w.bytes < real * 125 / 100
+    }
+    let csv = std.bytes.of_str("a,b\n1,2\n")
+    assert weigh(taste(csv, .Csv), csv, .Csv, .Json) == .Some(Weight { bytes: convert(csv, .Csv, .Json)?.len(), exact: true })
+}
+
+test "unknown files are called by their name" {
+    assert stranger("a.heic", b"\x00\x00\x00\x18ftypheic....") == "HEIC pictures"
+    assert stranger("song.mp3", b"ID3\x04....") == "MP3 sound"
+    assert stranger("disc.iso", b"....") == "iso files"
+}
+
+test "web pages become Markdown" {
+    assert read_html("<title>x</title><h2>A <b>b</b></h2><p>One<br>two &eacute; <a href=/c>c</a><ol><li>d<li><p>e</p></ol>") == "x\n\n## A b\n\nOne\\\ntwo é [c](/c)\n\n1. d\n1. e\n"
 }

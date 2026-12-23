@@ -7,13 +7,14 @@ pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } 
     if !targets(from).contains(to) {
         fail Error { message: "${from.code()} can't become ${to.code()}." }
     }
+    if from == .Jpeg && to == .Pdf { if jpeg_page(data) is .Some(page) { return page } }
     match from.family() {
         .Image => encode_image(decode_image(data, from)?, to)?
         .Data => write_data(read_data(data, from)?, to)?
         .Audio => write_audio(read_audio(data, from)?, to)?
         .Document => match from {
-            .Markdown => markdown_page(data)?
-            _ => pdf_text(data)?
+            .Pdf => pdf_text(data)?
+            _ => write_prose(read_prose(data, from)?, to)
         }
     }
 }

@@ -32,7 +32,7 @@ const WASM = 'build/dev/transfuse.wasm'
 const pages = new Set()
 let problem = ''
 const tell = (event, data = '') => { for (const page of pages) page.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`) }
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.wasm': 'application/wasm', '.wgsl': 'text/plain' }
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.wasm': 'application/wasm', '.woff2': 'font/woff2', '.wgsl': 'text/plain' }
 const headers = Object.fromEntries([...readFileSync('web/host/_headers', 'utf8').matchAll(/^\s+([\w-]+):\s*(.+)$/gm)].map(m => [m[1], m[2]]))
 // Added to the page here only: reloads it, or shows why the code didn't compile.
 const CLIENT = `const news = new EventSource('/dev/news')

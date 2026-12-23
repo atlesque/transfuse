@@ -13,8 +13,24 @@ blockquote{margin-left:0;padding-left:1rem;border-left:3px solid #b5122b}
 </style>
 "#
 
-pub fn markdown_page(data: [u8]) -> Vec<u8> fails { Error } {
-    let text = utf8(data)?
+/// Any document but a PDF, as Markdown.
+pub fn read_prose(data: [u8], from: Format) -> str fails { Error } {
+    match from {
+        .Docx => read_docx(data)?
+        .Html => read_html(utf8(data)?)
+        _ => utf8(data)?
+    }
+}
+
+pub fn write_prose(text: str, to: Format) -> Vec<u8> {
+    match to {
+        .Html => markdown_page(text)
+        .Text => std.bytes.of_str(plain(text))
+        _ => std.bytes.of_str(text)
+    }
+}
+
+pub fn markdown_page(text: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str(PAGE_HEAD)
     out.push_str(md.to_html(text))

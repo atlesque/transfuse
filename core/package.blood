@@ -12,7 +12,9 @@ Package {
         Dep { name: "pdf", source: .Blood }
         Dep { name: "svg", source: .Blood }
         Dep { name: "toml", source: .Blood }
+        Dep { name: "xml", source: .Blood }
         Dep { name: "yaml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

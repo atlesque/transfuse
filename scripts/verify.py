@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Runs the built `transfuse` program and judges its output with other people's decoders.
 
-Needs ffmpeg. Usage: scripts/verify.py build/transfuse
+Needs ffmpeg and tiffcp (from libtiff). Usage: scripts/verify.py build/transfuse
 """
-import csv, json, math, os, struct, subprocess, sys, tempfile, tomllib, wave
+import csv, json, math, os, struct, re, subprocess, sys, tempfile, tomllib, wave, zipfile
 
 tool = os.path.abspath(sys.argv[1])
 work = tempfile.mkdtemp(prefix="transfuse-")
@@ -47,17 +47,72 @@ def psnr(a, b):
 ffmpeg("-f", "lavfi", "-i", "gradients=s=320x200:c0=red:c1=gold:c2=navy:n=3:seed=4:d=1,drawbox=60:50:90:70:white:fill",
        "-frames:v", "1", "-pix_fmt", "rgb24", "photo.png")
 original = pixels("photo.png")
-for to, least in [("webp", 99), ("bmp", 99), ("qoi", 99), ("ppm", 99), ("jpg", 32), ("gif", 28)]:
+for to, least in [("webp", 99), ("bmp", 99), ("qoi", 99), ("ppm", 99), ("tiff", 99), ("tga", 99), ("jpg", 32), ("gif", 28)]:
     if make("photo.png", f"out.{to}"):
         score = psnr(original, pixels(f"out.{to}"))
         check(f"png -> {to}", score >= least, f"{score:.1f} dB")
-for source in ["webp", "bmp", "qoi", "ppm"]:
+for source in ["webp", "bmp", "qoi", "ppm", "tiff", "tga"]:
     if make(f"out.{source}", f"from-{source}.png"):
         check(f"{source} -> png", pixels(f"from-{source}.png") == original, "same pixels")
 for source, least in [("jpg", 32), ("gif", 28)]:
     if make(f"out.{source}", f"from-{source}.png"):
         score = psnr(original, pixels(f"from-{source}.png"))
         check(f"{source} -> png", score >= least, f"{score:.1f} dB")
+# TIFF comes in many shapes. Other programs make them; the pixels must survive.
+def tiffcp(name, *args):
+    subprocess.run(["tiffcp", *args, name], check=True, capture_output=True)
+
+
+def same(name, want, least=99, note=""):
+    if make(name, name + ".png"):
+        score = psnr(want, pixels(name + ".png"))
+        check(f"{name} -> png", score >= least, note or f"{score:.1f} dB")
+
+
+for packing in ["raw", "packbits", "lzw", "deflate"]:
+    ffmpeg("-i", "photo.png", "-compression_algo", packing, f"{packing}.tif")
+    same(f"{packing}.tif", original)
+for name, args in {
+    "steps.tif": ["-c", "lzw:2"], "tiles.tif": ["-t", "-w", "64", "-l", "48", "-c", "zip:2"], "planes.tif": ["-p", "separate", "-c", "lzw"],
+    "big-end.tif": ["-B", "-c", "zip"], "rows.tif": ["-r", "7", "-c", "packbits"],
+}.items():
+    tiffcp(name, *args, "raw.tif")
+    same(name, original)
+tiffcp("jpeg.tif", "-c", "jpeg:95", "-r", "16", "raw.tif")
+same("jpeg.tif", original, 30)
+for name, kind in {"deep.tif": "rgb48le", "gray.tif": "gray", "alpha.tif": "rgba"}.items():
+    ffmpeg("-i", "photo.png", "-pix_fmt", kind, name)
+    same(name, ffmpeg("-i", name, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"), 50)
+# A fax page: noise in blocks of every width, which uses runs of every length.
+rows = []
+for y in range(400):
+    line, x, dark = bytearray(), 0, False
+    while x < 3000:
+        length = (x * 7 + y // 3 * 131 + y % 3) % (3000 if y % 40 == 0 else 90 if y % 5 else 700)
+        line += (b"\0" if dark else b"\xff") * length
+        x, dark = x + max(length, 1), not dark
+    rows.append(bytes(line[:3000]).ljust(3000, b"\xff"))
+fax = b"".join(bytes(sum((rows[y][x + k] == 0) << (7 - k) for k in range(8)) for x in range(0, 3000, 8)) for y in range(400))
+open("page.pbm", "wb").write(b"P4\n3000 400\n" + fax)
+ffmpeg("-i", "page.pbm", "-pix_fmt", "monob", "-compression_algo", "raw", "page.tif")
+tiffcp("fax.tif", "-c", "g4", "page.tif")
+same("fax.tif", pixels("page.tif"), note="same dots")
+# A phone photo that lies on its side, with a note saying so.
+exif = b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+flat = open("out.jpg", "rb").read()
+open("phone.jpg", "wb").write(flat[:2] + exif + flat[2:])
+if make("phone.jpg", "phone.png"):
+    turned = ffmpeg("-noautorotate", "-i", "phone.jpg", "-vf", "transpose=clock", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+    check("jpg with a turn -> png", psnr(turned, pixels("phone.png")) > 30, f"{psnr(turned, pixels('phone.png')):.1f} dB")
+if make("photo.png", "photo.ico"):
+    d = open("photo.ico", "rb").read()
+    check("png -> ico", [d[6 + 16 * i] for i in range(d[4])] == [16, 32, 48, 0] and pixels("photo.ico") != b"", "16, 32, 48 and 256 pixels")
+    check("ico -> png", make("photo.ico", "icon.png"))
+if make("out.jpg", "page.pdf"):
+    d = open("page.pdf", "rb").read()
+    at = int(re.search(rb"startxref\n(\d+)", d)[1])
+    offsets = [int(x) for x in re.findall(rb"(\d{10}) 00000 n", d)]
+    check("jpg -> pdf", flat in d and d[at:at + 4] == b"xref" and all(d[o:].startswith(b"%d 0 obj" % (i + 1)) for i, o in enumerate(offsets)), "the same JPEG inside")
 open("mark.svg", "w").write("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect width='20' height='20' fill='#ff0000'/><rect x='20' width='20' height='20' fill='#0000ff'/></svg>")
 if make("mark.svg", "mark.png"):
     p = pixels("mark.png")
@@ -73,6 +128,12 @@ if make("tone.wav", "tone.flac"):
 if make("tone.flac", "again.wav"):
     check("flac -> wav", sound("again.wav") == sound("tone.wav"), "same samples")
 
+if make("tone.wav", "tone.aiff"):
+    check("wav -> aiff", sound("tone.aiff") == sound("tone.wav"), "same samples")
+ffmpeg("-i", "tone.wav", "-c:a", "pcm_s24be", "deep.aiff")
+if make("deep.aiff", "deep.flac"):
+    check("aiff -> flac", ffmpeg("-i", "deep.flac", "-f", "s24le", "-") == ffmpeg("-i", "deep.aiff", "-f", "s24le", "-"), "same samples")
+
 table = [["name", "age", "note"], ["Janssens, An", "41", 'says "hi"'], ["José", "29", ""], ["Li", "35", "007"]]
 with open("people.csv", "w", newline="", encoding="utf-8") as f:
     csv.writer(f).writerows(table)
@@ -84,6 +145,44 @@ if make("people.json", "back.csv"):
 if make("people.csv", "people.toml"):
     tomllib.load(open("people.toml", "rb"))
     check("csv -> toml", True, "parses")
+if make("people.csv", "people.xlsx"):
+    z = zipfile.ZipFile("people.xlsx")
+    sheet = z.read("xl/worksheets/sheet1.xml").decode()
+    check("csv -> xlsx", z.testzip() is None and '<c r="B2"><v>41</v></c>' in sheet and "Janssens, An" in sheet)
+if make("people.xlsx", "sheet.csv"):
+    check("xlsx -> csv", list(csv.reader(open("sheet.csv", newline="", encoding="utf-8"))) == table)
+
+
+def zipped(name, parts):
+    with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED) as z:
+        for path, body in parts.items():
+            z.writestr(path, '<?xml version="1.0"?>' + body)
+
+
+zipped("excel.xlsx", {
+    "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="A" sheetId="1" r:id="rId7"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId7" Target="worksheets/first.xml"/></Relationships>',
+    "xl/sharedStrings.xml": "<sst><si><t>when</t></si><si><r><t>A &amp; </t></r><r><t>B</t></r></si></sst>",
+    "xl/styles.xml": '<styleSheet><numFmts><numFmt numFmtId="170" formatCode="dd/mm/yyyy"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="170"/></cellXfs></styleSheet>',
+    "xl/worksheets/first.xml": '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>'
+                               '<row r="4"><c r="A4" s="1"><v>46379</v></c><c r="C4"><v>0.30000000000000004</v></c></row></sheetData></worksheet>',
+})
+if make("excel.xlsx", "excel.csv"):
+    got = open("excel.csv").read()
+    check("xlsx with dates -> csv", got == "when,column 2,A & B\n2026-12-23,,0.3\n", repr(got))
+zipped("letter.docx", {
+    "word/document.xml": '<w:document xmlns:w="w" xmlns:r="r"><w:body><w:p><w:pPr><w:pStyle w:val="Kop1"/></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>'
+                         '<w:p><w:r><w:t xml:space="preserve">Some </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">bold </w:t></w:r><w:r><w:t>text &amp; a </w:t></w:r>'
+                         '<w:hyperlink r:id="rId1"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>'
+                         '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>'
+                         '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+    "word/styles.xml": '<w:styles xmlns:w="w"><w:style w:styleId="Kop1"><w:name w:val="heading 1"/></w:style></w:styles>',
+    "word/_rels/document.xml.rels": '<Relationships><Relationship Id="rId1" Target="https://example.com"/></Relationships>',
+    "word/numbering.xml": '<w:numbering xmlns:w="w"><w:abstractNum w:abstractNumId="5"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="5"/></w:num></w:numbering>',
+})
+if make("letter.docx", "letter.md"):
+    got = open("letter.md").read()
+    check("docx -> md", got == "# Hello\n\nSome **bold** text & a [link](https://example.com)\n\n1. one\n\n| a | b |\n| --- | --- |\n", repr(got))
 settings = {"title": "Transfuse", "owner": {"name": "An", "ports": [80, 443], "live": True, "ratio": 0.5}}
 json.dump(settings, open("settings.json", "w"))
 if make("settings.json", "settings.toml"):
@@ -95,6 +194,12 @@ open("notes.md", "w").write("# Notes\n\nSome **bold** text.\n\n<script>alert(1)<
 if make("notes.md", "notes.html"):
     page = open("notes.html").read()
     check("md -> html", "<strong>bold</strong>" in page and "<script>" not in page, "scripts are left out")
+
+if make("notes.html", "again.md"):
+    got = open("again.md").read()
+    check("html -> md", got == "# Notes\n\nSome **bold** text.\n\n\\<script>alert(1)\\</script>\n" or got.startswith("# Notes\n\nSome **bold** text."), repr(got))
+if make("notes.md", "notes.txt"):
+    check("md -> txt", open("notes.txt").read().startswith("Notes\n"), repr(open("notes.txt").read()))
 
 before = open("out.jpg", "rb").read()
 check("never replaces a file", run("photo.png", "out.jpg").returncode == 1 and open("out.jpg", "rb").read() == before)

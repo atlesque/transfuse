@@ -6,29 +6,29 @@ pub enum Family { Image, Data, Document, Audio }
 
 @derive(Copy, Eq, Show)
 pub enum Format {
-    Png, Jpeg, WebP, Gif, Bmp, Qoi, Ppm, Svg,
-    Csv, Tsv, Json, Yaml, Toml,
-    Markdown, Html, Pdf, Text,
-    Wav, Flac,
+    Png, Jpeg, WebP, Gif, Tiff, Ico, Bmp, Tga, Qoi, Ppm, Svg,
+    Csv, Tsv, Xlsx, Json, Yaml, Toml,
+    Markdown, Html, Docx, Pdf, Text,
+    Wav, Flac, Aiff,
 }
 
 /// What went wrong, in words a person can act on.
 @derive(Eq, Show)
 pub struct Error { message: str }
 
-pub const ALL: [Format; 19] = [
-    .Png, .Jpeg, .WebP, .Gif, .Bmp, .Qoi, .Ppm, .Svg,
-    .Csv, .Tsv, .Json, .Yaml, .Toml,
-    .Markdown, .Html, .Pdf, .Text,
-    .Wav, .Flac,
+pub const ALL: [Format; 25] = [
+    .Png, .Jpeg, .WebP, .Gif, .Svg, .Tiff, .Ico, .Bmp, .Tga, .Qoi, .Ppm,
+    .Csv, .Xlsx, .Json, .Yaml, .Toml, .Tsv,
+    .Pdf, .Docx, .Markdown, .Html, .Text,
+    .Wav, .Flac, .Aiff,
 ]
 
 pub fn Format.family(f: Format) -> Family {
     match f {
-        .Png | .Jpeg | .WebP | .Gif | .Bmp | .Qoi | .Ppm | .Svg => .Image
-        .Csv | .Tsv | .Json | .Yaml | .Toml => .Data
-        .Markdown | .Html | .Pdf | .Text => .Document
-        .Wav | .Flac => .Audio
+        .Png | .Jpeg | .WebP | .Gif | .Tiff | .Ico | .Bmp | .Tga | .Qoi | .Ppm | .Svg => .Image
+        .Csv | .Tsv | .Xlsx | .Json | .Yaml | .Toml => .Data
+        .Markdown | .Html | .Docx | .Pdf | .Text => .Document
+        .Wav | .Flac | .Aiff => .Audio
     }
 }
 
@@ -36,20 +36,20 @@ pub fn Format.family(f: Format) -> Family {
 pub fn Format.code(f: Format) -> str {
     match f {
         .Png => "PNG", .Jpeg => "JPG", .WebP => "WEBP", .Gif => "GIF", .Bmp => "BMP"
-        .Qoi => "QOI", .Ppm => "PPM", .Svg => "SVG"
-        .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .Yaml => "YAML", .Toml => "TOML"
-        .Markdown => "MD", .Html => "HTML", .Pdf => "PDF", .Text => "TXT"
-        .Wav => "WAV", .Flac => "FLAC"
+        .Tiff => "TIFF", .Ico => "ICO", .Tga => "TGA", .Qoi => "QOI", .Ppm => "PPM", .Svg => "SVG"
+        .Csv => "CSV", .Tsv => "TSV", .Xlsx => "XLSX", .Json => "JSON", .Yaml => "YAML", .Toml => "TOML"
+        .Markdown => "MD", .Html => "HTML", .Docx => "DOCX", .Pdf => "PDF", .Text => "TXT"
+        .Wav => "WAV", .Flac => "FLAC", .Aiff => "AIFF"
     }
 }
 
 pub fn Format.extension(f: Format) -> str {
     match f {
         .Png => "png", .Jpeg => "jpg", .WebP => "webp", .Gif => "gif", .Bmp => "bmp"
-        .Qoi => "qoi", .Ppm => "ppm", .Svg => "svg"
-        .Csv => "csv", .Tsv => "tsv", .Json => "json", .Yaml => "yaml", .Toml => "toml"
-        .Markdown => "md", .Html => "html", .Pdf => "pdf", .Text => "txt"
-        .Wav => "wav", .Flac => "flac"
+        .Tiff => "tiff", .Ico => "ico", .Tga => "tga", .Qoi => "qoi", .Ppm => "ppm", .Svg => "svg"
+        .Csv => "csv", .Tsv => "tsv", .Xlsx => "xlsx", .Json => "json", .Yaml => "yaml", .Toml => "toml"
+        .Markdown => "md", .Html => "html", .Docx => "docx", .Pdf => "pdf", .Text => "txt"
+        .Wav => "wav", .Flac => "flac", .Aiff => "aiff"
     }
 }
 
@@ -57,6 +57,9 @@ pub fn Format.extension(f: Format) -> str {
 pub fn Format.from_name(name: str) -> Option<Format> {
     let low = lower(name)
     if low == "jpeg" { return .Some(.Jpeg) }
+    if low == "tif" { return .Some(.Tiff) }
+    if low == "aif" || low == "aifc" { return .Some(.Aiff) }
+    if low == "htm" { return .Some(.Html) }
     if low == "yml" { return .Some(.Yaml) }
     if low == "markdown" { return .Some(.Markdown) }
     if low == "wave" { return .Some(.Wav) }
@@ -67,11 +70,11 @@ pub fn Format.from_name(name: str) -> Option<Format> {
 /// Everything `f` can become, best first. Empty when `f` can only be written.
 pub fn targets(f: Format) -> Vec<Format> {
     let all: Vec<Format> = match f.family() {
-        .Image => [.Png, .Jpeg, .WebP, .Gif, .Bmp, .Qoi, .Ppm]
-        .Data => [.Json, .Csv, .Yaml, .Toml, .Tsv, .Markdown]
-        .Audio => [.Flac, .Wav]
+        .Image => [.Jpeg, .Png, .WebP, .Pdf, .Tiff, .Gif, .Ico, .Bmp, .Tga, .Qoi, .Ppm]
+        .Data => [.Xlsx, .Csv, .Json, .Yaml, .Toml, .Tsv, .Markdown]
+        .Audio => [.Flac, .Wav, .Aiff]
         .Document => match f {
-            .Markdown => [.Html]
+            .Markdown | .Html | .Docx => [.Html, .Markdown, .Text]
             .Pdf => [.Text]
             _ => []
         }
@@ -81,6 +84,38 @@ pub fn targets(f: Format) -> Vec<Format> {
     out
 }
 
+/// Every format this family can read, the best known first.
+pub fn opens(family: Family) -> Vec<Format> {
+    let out: Vec<Format> = []
+    for f in ALL { if f.family() == family && targets(f).len() > 0 { out.push(f) } }
+    out
+}
+
+/// Every format this family can be saved as.
+pub fn saves(family: Family) -> Vec<Format> {
+    let out: Vec<Format> = []
+    for t in ALL { for f in opens(family) { if targets(f).contains(t) && !out.contains(t) { out.push(t) } } }
+    out
+}
+
+/// The name of a well-known kind of file that can't be read yet, so the refusal can say which.
+pub fn stranger(name: str, data: [u8]) -> str {
+    if data.len() >= 12 && starts(data[4..data.len()], b"ftyp") {
+        let brand = data[8..12]
+        if starts(brand, b"hei") || starts(brand, b"hev") || starts(brand, b"mif1") { return "HEIC pictures" }
+        if starts(brand, b"avi") { return "AVIF pictures" }
+        return if starts(brand, b"M4A") { "M4A sound" } else { "MP4 videos" }
+    }
+    if starts(data, b"ID3") || (data.len() > 2 && data[0] == 255 && (data[1] & 0xe6) == 0xe2) { return "MP3 sound" }
+    if starts(data, b"OggS") { return "OGG sound" }
+    if starts(data, b"8BPS") { return "Photoshop files" }
+    if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
+    if starts(data, b"\xd0\xcf\x11\xe0") { return "Office files from before 2007" }
+    if starts(data, b"PK\x03\x04") { return "ZIP files" }
+    let ext = lower(extension_of(name) ?? "")
+    if ext.len() > 0 && ext.len() < 8 { "${ext.clone()} files" } else { "" }
+}
+
 /// Recognises a file from its first bytes, falling back to its extension.
 pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if starts(data, b"\x89PNG") { return .Some(.Png) }
@@ -88,6 +123,10 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if starts(data, b"GIF8") { return .Some(.Gif) }
     if starts(data, b"qoif") { return .Some(.Qoi) }
     if starts(data, b"fLaC") { return .Some(.Flac) }
+    if starts(data, b"II*\x00") || starts(data, b"MM\x00*") || starts(data, b"MM\x00+") || starts(data, b"II+\x00") { return .Some(.Tiff) }
+    if starts(data, b"\x00\x00\x01\x00") && data.len() > 22 { return .Some(.Ico) }
+    if starts(data, b"FORM") && data.len() >= 12 && starts(data[8..12], b"AIF") { return .Some(.Aiff) }
+    if starts(data, b"PK\x03\x04") { return office_kind(data) }
     if starts(data, b"%PDF-") { return .Some(.Pdf) }
     if starts(data, b"RIFF") && data.len() >= 12 {
         if data[8] == 'W' && data[9] == 'E' && data[10] == 'B' { return .Some(.WebP) }
@@ -99,7 +138,7 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
         if Format.from_name(ext) is .Some(f) {
             // Binary formats that got this far carry the wrong extension.
             match f {
-                .Svg | .Csv | .Tsv | .Json | .Yaml | .Toml | .Markdown | .Html | .Text => return .Some(f)
+                .Svg | .Tga | .Csv | .Tsv | .Json | .Yaml | .Toml | .Markdown | .Html | .Text => return .Some(f)
                 _ => {}
             }
         }

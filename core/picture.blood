@@ -12,16 +12,28 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
         let h = s.height.to_u32()
         return image.Image { w, h, pixels: move s.pixels }
     }
-    try { image.decode(data, image.Caps.default())? } catch {
+    if from == .Tiff { return decode_tiff(data)? }
+    if from == .Tga { return decode_tga(data)? }
+    if from == .Ico { return decode_ico(data)? }
+    let got = try { image.decode(data, image.Caps.default())? } catch {
         image.Error.PixelLimit { w, h } => fail Error { message: "This picture is too large (${w} × ${h} pixels)." }
         image.Error.Unsupported => fail Error { message: "This kind of ${from.code()} isn't supported yet." }
         image.Error.Malformed => fail Error { message: "This ${from.code()} is damaged and can't be read." }
     }
+    // Phones save the picture as the sensor saw it, and note which way is up.
+    if from == .Jpeg { upright(move got, jpeg_way(data)) } else { got }
 }
 
 pub fn encode_image(move src: image.Image, to: Format) -> Vec<u8> fails { Error } {
+    if to == .Tiff { return encode_tiff(src) }
+    if to == .Tga { return encode_tga(src)? }
     try {
         match to {
+            .Ico => encode_ico(src)?
+            .Pdf => {
+                let (w, h) = (src.w.to_u64(), src.h.to_u64())
+                picture_pdf(image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)?, w, h, false)
+            }
             .Png => image.png_encode(src)?
             .Jpeg => image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)?
             .WebP => image.webp_encode(src)?
@@ -33,6 +45,27 @@ pub fn encode_image(move src: image.Image, to: Format) -> Vec<u8> fails { Error 
     } catch {
         _ => fail Error { message: "This picture doesn't fit in a ${to.code()} file." }
     }
+}
+
+/// The orientation in a JPEG's EXIF block, 1 when there is none.
+fn jpeg_way(d: [u8]) -> u64 {
+    let e = Ends { big: true }
+    let at: u64 = 2
+    while at + 4 <= d.len() && d[at] == 255 && d[at + 1] != 0xda {
+        let size = e.u16(d, at + 2)
+        let end = std.num.min<u64>(at + 2 + size, d.len())
+        if d[at + 1] == 0xe1 && end > at + 18 && starts(d[at + 4..end], b"Exif") { return orientation_of(d[at + 10..end]) }
+        at += 2 + std.num.max<u64>(size, 2)
+    }
+    1
+}
+
+/// Puts a JPEG on a page as it is, without compressing it again. None when it needs work first.
+fn jpeg_page(d: [u8]) -> Option<Vec<u8>> {
+    if jpeg_way(d) != 1 { return .None }
+    let .Ok(h) = try image.inspect(d, image.Caps.default()) else { return .None }
+    if h.channels != 1u8 && h.channels != 3u8 { return .None }
+    .Some(picture_pdf(d, h.w.to_u64(), h.h.to_u64(), h.channels == 1u8))
 }
 
 @derive(Copy)

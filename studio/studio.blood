@@ -24,8 +24,12 @@ pub struct State {
     motion: transfuse.Motion = transfuse.Motion {}
     /// The host lights the cells itself, so `draw` leaves the scene out.
     lit_by_host: bool = false
-    /// The heavy face for the large letters, or the bold one where there is none.
-    heavy: u8 = ui.FACE_USER
+    /// The two weights of the lettering, or the system's own where the font is missing.
+    bold: u8 = ui.FACE_USER
+    plain: u8 = 17u8
+    /// What the file weighs in every format it can become, filled in one at a time after loading.
+    taste: Option<transfuse.Taste> = .None
+    sizes: Vec<Option<transfuse.Weight>> = []
     /// Whether a host that ticks through messages has the next one on its way.
     ticking: bool = false
 }
@@ -50,7 +54,8 @@ priv fn State.accept(mut s: State, name: str, data: [u8]) {
     s.result = .None
     let short = basename(name)
     let .Some(format) = transfuse.detect(short, data) else {
-        s.problem = "Transfuse doesn't know this kind of file."
+        let what = transfuse.stranger(short, data)
+        s.problem = if what.len() > 0 { "${what} can't be read yet." } else { "Transfuse doesn't know this kind of file." }
         return
     }
     let options = transfuse.targets(format)
@@ -62,6 +67,9 @@ priv fn State.accept(mut s: State, name: str, data: [u8]) {
     s.target = .Some(options[0])
     s.file = .Some(Sample { name: move short, data: data.to_vec(), format, note: move look.note })
     s.motion.become(move look.dots)
+    s.motion.docked = true
+    s.taste = .None
+    s.sizes = []
 }
 
 pub fn on(mut s: State, move msg: Msg) {
@@ -75,6 +83,29 @@ pub fn on(mut s: State, move msg: Msg) {
         .Choose(f) => { s.target = .Some(f); s.result = .None; s.problem = "" }
         .Convert => run(mut s)
     }
+}
+
+/// Whether some sizes still have to be worked out.
+pub fn State.weighing(s: State) -> bool {
+    if s.file is .Some(f) { s.sizes.len() < transfuse.targets(f.format).len() } else { false }
+}
+
+/// Works out the next size, a short piece of work. Returns whether there was one left to do.
+pub fn State.weigh(mut s: State) -> bool {
+    if !s.weighing() { return false }
+    let .Some(f) = s.file else { return false }
+    if s.taste is .None { s.taste = .Some(transfuse.taste(f.data, f.format)); return true }
+    if s.taste is .Some(t) { s.sizes.push(transfuse.weigh(t, f.data, f.format, transfuse.targets(f.format)[s.sizes.len()])) }
+    true
+}
+
+/// The size for one format: exact once converted, expected before that, none while unknown.
+pub fn State.size_of(s: State, to: transfuse.Format) -> Option<transfuse.Weight> {
+    if s.result is .Some(r) { if r.format == to { return .Some(transfuse.Weight { bytes: r.data.len(), exact: true }) } }
+    let .Some(f) = s.file else { return .None }
+    let options = transfuse.targets(f.format)
+    for i in 0..s.sizes.len() { if options[i] == to { return s.sizes[i] } }
+    .None
 }
 
 /// Returns the pending request once.
@@ -94,9 +125,9 @@ priv fn run(mut s: State) {
             made = .Some(Sample { name: transfuse.renamed(file.name, to), data: move data, format: to, note: "" })
         } catch { transfuse.Error { message } => trouble = move message }
     }
-    if made is .Some(m) { s.said = "Converted. ${m.name} is ready to save, ${size_text(m.data.len())}." }
-    else { s.said = trouble.clone() }
-    s.ask = .Say
+    s.said = trouble.clone()
+    // Converting ends in saving: that is what it was for.
+    s.ask = if made is .Some(_) { .Save } else { .Say }
     s.problem = move trouble
     let dots: Vec<transfuse.Dot> = []
     if made is .Some(m) { let look = transfuse.portrait(m.data, to); dots = move look.dots }

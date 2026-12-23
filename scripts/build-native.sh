@@ -9,6 +9,7 @@ blood build transfuse.cli.main -o build/transfuse
 if [ "$(uname -s)" = Linux ]; then
   export BLOOD_CC="$PWD/scripts/linux-cc"
   blood build transfuse.desktop.main -o build/transfuse-studio
+  mkdir -p build/fonts && cp desktop/fonts/* build/fonts/
   exit
 fi
 
@@ -18,6 +19,7 @@ rm -rf build/Transfuse.app
 mkdir -p "$app/MacOS" "$app/Resources"
 blood build transfuse.desktop.main -o "$app/MacOS/Transfuse"
 cp desktop/mac/Info.plist "$app/"
+cp -R desktop/fonts "$app/Resources/Fonts"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/Transfuse.iconset"

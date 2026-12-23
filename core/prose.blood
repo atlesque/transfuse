@@ -1,0 +1,292 @@
+/// Running text on its way to Markdown, and web pages on their way there.
+namespace transfuse
+
+/// Collects blocks, tables and marks as Markdown.
+pub struct Prose {
+    out: std.bytes.Bytes
+    line: std.bytes.Bytes
+    /// What the end of `line` is set in.
+    bold: bool = false
+    slant: bool = false
+    /// The rows of the table under way, and how deep tables are nested.
+    rows: Vec<Vec<str>> = []
+    depth: u64 = 0
+    cell: std.bytes.Bytes
+    list: bool = false
+}
+
+pub fn Prose.new() -> Prose { Prose { out: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), cell: std.bytes.Bytes.new() } }
+
+pub fn hashes(n: u64) -> str { let s: str = ""; for _ in 0..n { s.push("#") }; s.push(" "); s }
+pub fn spaces(n: u64) -> str { let s: str = ""; for _ in 0..n { s.push(" ") }; s }
+
+/// Adds text, opening and closing marks only where the style changes and never around spaces.
+pub fn Prose.text(mut p: Prose, text: str, bold: bool, slant: bool) {
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) <= 32 { i += 1 }
+    if i == text.len() { p.gap(); return }
+    if i > 0 { p.gap() }
+    p.set(bold, slant)
+    let last = text.len()
+    while text.byte(last - 1) <= 32 { last -= 1 }
+    for k in i..last {
+        let c = text.byte(k)
+        // Characters that would read as Markdown.
+        if c == '*' || c == '_' || c == '`' || c == '[' || c == ']' || c == '<' || c == '\\' { p.line.push_byte('\\') }
+        if c <= 32 { p.gap() } else { p.line.push_byte(c) }
+    }
+    if last < text.len() { p.gap() }
+}
+
+priv fn Prose.gap(mut p: Prose) {
+    let n = p.line.len()
+    if n > 0 && p.line.view_of()[n - 1] != ' ' && p.line.view_of()[n - 1] != '\n' { p.line.push_byte(' ') }
+}
+
+/// Switches bold and italics. A space before the closing marks moves behind them.
+priv fn Prose.set(mut p: Prose, bold: bool, slant: bool) {
+    if bold == p.bold && slant == p.slant { return }
+    let n = p.line.len()
+    let gap = n > 0 && p.line.view_of()[n - 1] == ' ' && (p.bold || p.slant)
+    if gap { let cut = p.line.view_of()[0..n - 1].to_vec(); p.line.clear(); p.line.push_bytes(cut) }
+    if p.slant { p.line.push_byte('*') }
+    if p.bold { p.line.push_str("**") }
+    if gap { p.line.push_byte(' ') }
+    if bold { p.line.push_str("**") }
+    if slant { p.line.push_byte('*') }
+    p.bold = bold
+    p.slant = slant
+}
+
+pub fn Prose.brk(mut p: Prose) { if p.line.len() > 0 { p.set(false, false); p.line.push_str(if p.depth > 0 { " " } else { "\\\n" }) } }
+pub fn Prose.link_open(mut p: Prose) { p.set(false, false); p.line.push_byte('[') }
+pub fn Prose.link_close(mut p: Prose, to: str) { p.set(false, false); p.line.push_str("](${to.replace(" ", "%20").replace(")", "%29")})") }
+/// Text that already is Markdown.
+pub fn Prose.raw(mut p: Prose, text: str) { p.line.push_str(text) }
+
+/// Ends the line as a block that starts with `lead`, or drops it when it is empty.
+pub fn Prose.block(mut p: Prose, lead: str) {
+    p.set(false, false)
+    let text = (p.line.to_str() ?? "").trim()
+    p.line.clear()
+    if text.ends_with("\\") { text = text[0..text.len() - 1].clone() }
+    if text.len() == 0 { return }
+    if p.depth > 0 {
+        if p.cell.len() > 0 { p.cell.push_byte(' ') }
+        p.cell.push_str(text)
+        return
+    }
+    let item = lead.trim() == "-" || lead.trim() == "1."
+    if p.out.len() > 0 { p.out.push_str(if item && p.list { "\n" } else { "\n\n" }) }
+    p.list = item
+    p.out.push_str(lead)
+    p.out.push_str(text)
+}
+
+pub fn Prose.table_open(mut p: Prose) { p.block(""); p.depth += 1; if p.depth == 1 { p.rows = [] } }
+pub fn Prose.row_open(mut p: Prose) { if p.depth == 1 { p.rows.push([]) } }
+pub fn Prose.cell_open(mut p: Prose) { if p.depth == 1 { p.cell.clear() } }
+pub fn Prose.cell_close(mut p: Prose) {
+    p.block("")
+    if p.depth != 1 || p.rows.len() == 0 { return }
+    let text = p.cell.to_str() ?? ""
+    let last = p.rows.len() - 1
+    p.rows[last].push(text.replace("|", "\\|").replace("\n", " "))
+    p.cell.clear()
+}
+pub fn Prose.row_close(mut p: Prose) { p.block("") }
+pub fn Prose.table_close(mut p: Prose) {
+    p.block("")
+    if p.depth == 0 { return }
+    p.depth -= 1
+    if p.depth > 0 { return }
+    let wide: u64 = 0
+    for r in p.rows { wide = std.num.max<u64>(wide, r.len()) }
+    if wide == 0 { return }
+    let rows = move p.rows
+    p.rows = []
+    if p.out.len() > 0 { p.out.push_str("\n\n") }
+    p.list = false
+    let first = true
+    for r in rows {
+        if r.len() == 0 { continue }
+        if !first { p.out.push_byte('\n') }
+        p.out.push_byte('|')
+        for c in 0..wide { let text = if c < r.len() { r[c].clone() } else { "" }; p.out.push_str(" ${text} |") }
+        if first { p.out.push_str("\n|"); for _ in 0..wide { p.out.push_str(" --- |") } }
+        first = false
+    }
+}
+
+pub fn Prose.finish(mut p: Prose) -> str {
+    while p.depth > 0 { p.table_close() }
+    p.block("")
+    if p.out.len() > 0 { p.out.push_byte('\n') }
+    p.out.to_str() ?? ""
+}
+
+// --- Web pages ---
+
+/// The readable part of a page. Forgiving: whatever isn't understood is skipped.
+pub fn read_html(text: str) -> str {
+    let d = std.bytes.of_str(text)
+    let p = Prose.new()
+    let (bold, slant, title, quote, code, pre): (u64, u64, u64, u64, u64, bool) = (0, 0, 0, 0, 0, false)
+    let lists: Vec<bool> = []
+    let links: Vec<str> = []
+    let item = false
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '<' || i + 1 >= d.len() || !(d[i + 1] == '/' || d[i + 1] == '!' || d[i + 1] == '?' || letter(d[i + 1])) {
+            let from = i
+            i += 1
+            while i < d.len() && d[i] != '<' { i += 1 }
+            let words = entities(d[from..i])
+            if pre || code > 0 { p.raw(words) } else { p.text(words, bold > 0 && title == 0, slant > 0) }
+            continue
+        }
+        if starts(d[i..d.len()], b"<!--") { i = after(d, i, b"-->"); continue }
+        // The end of the tag, skipping any `>` inside quotes.
+        let end = i + 1
+        let mark: u8 = 0
+        while end < d.len() && (mark != 0 || d[end] != '>') {
+            if mark != 0 { if d[end] == mark { mark = 0 } } else if d[end] == '"' || d[end] == '\'' { mark = d[end] }
+            end += 1
+        }
+        let close = d[i + 1] == '/'
+        let from = i + (if close { 2 } else { 1 })
+        let to = from
+        while to < end && (letter(d[to]) || (d[to] >= '0' && d[to] <= '9')) { to += 1 }
+        let name = lower(std.text.from_utf8_slice(d[from..to]) ?? "")
+        let tag = d[to..end]
+        i = std.num.min<u64>(end + 1, d.len())
+        if !close && (name == "script" || name == "style" || name == "head" || name == "template" || name == "svg" || name == "noscript") {
+            i = after_close(d, i, name)
+            continue
+        }
+        let lead: str = ""
+        if title > 0 { lead = hashes(title) }
+        else if item && lists.len() > 0 { let mark = if lists[lists.len() - 1] { "1. " } else { "- " }; lead = "${spaces((lists.len() - 1) * 3)}${mark}" }
+        else { for _ in 0..quote { lead.push("> ") } }
+        if name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6' {
+            p.block(lead)
+            item = false
+            title = if close { 0 } else { (name.byte(1) - '0').to_u64() }
+        }
+        else if name == "b" || name == "strong" { if close { bold = std.num.max<u64>(bold, 1) - 1 } else { bold += 1 } }
+        else if name == "i" || name == "em" { if close { slant = std.num.max<u64>(slant, 1) - 1 } else { slant += 1 } }
+        else if name == "code" && !pre { if close { if code > 0 { code -= 1; p.raw("`") } } else { p.text("", false, false); p.raw("`"); code += 1 } }
+        else if name == "br" { p.brk() }
+        else if name == "hr" { p.block(lead); p.raw("---"); p.block("") }
+        else if name == "pre" {
+            if !close { p.block(lead); p.raw("```\n"); pre = true }
+            else if pre { p.raw("\n```"); p.block(""); pre = false }
+        }
+        else if name == "a" {
+            if close { if links.len() > 0 { let to = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to.len() > 0 { p.link_close(to) } } }
+            else { let to = html_attr(tag, "href"); if to.len() > 0 { p.link_open() }; links.push(move to) }
+        }
+        else if name == "img" { let alt = html_attr(tag, "alt"); if alt.len() > 0 { p.text(alt, false, false) } }
+        else if name == "ul" || name == "ol" {
+            p.block(lead)
+            item = false
+            if close { if lists.len() > 0 { lists.truncate(lists.len() - 1) } } else { lists.push(name == "ol") }
+        }
+        else if name == "li" { p.block(lead); item = !close }
+        else if name == "blockquote" { p.block(lead); quote = if close { std.num.max<u64>(quote, 1) - 1 } else { quote + 1 } }
+        else if name == "table" { if close { p.table_close() } else { p.block(lead); p.table_open() } }
+        else if name == "tr" { if close { p.row_close() } else { p.row_open() } }
+        else if name == "td" || name == "th" { if close { p.cell_close() } else { p.cell_open() } }
+        else if name == "p" && item && !close {}
+        else if name == "p" || name == "div" || name == "section" || name == "article" || name == "header" || name == "footer" || name == "main" || name == "nav" || name == "aside" || name == "figure" || name == "dt" || name == "dd" || name == "form" || name == "body" || name == "title" || name == "address" || name == "figcaption" {
+            // A list item's first paragraph carries the bullet; the rest of the item goes without.
+            p.block(lead)
+            if item && close { item = false }
+        }
+    }
+    p.finish()
+}
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn after(d: [u8], at: u64, mark: [u8]) -> u64 {
+    let i = at
+    while i + mark.len() <= d.len() { if starts(d[i..d.len()], mark) { return i + mark.len() }; i += 1 }
+    d.len()
+}
+
+priv fn after_close(d: [u8], at: u64, name: str) -> u64 {
+    let i = at
+    while i + name.len() + 2 <= d.len() {
+        if d[i] == '<' && d[i + 1] == '/' && lower(std.text.from_utf8_lossy(d[i + 2..i + 2 + name.len()])) == name { return after(d, i, b">") }
+        i += 1
+    }
+    d.len()
+}
+
+priv fn html_attr(tag: [u8], name: str) -> str {
+    let i: u64 = 0
+    while i < tag.len() {
+        while i < tag.len() && !letter(tag[i]) { i += 1 }
+        let from = i
+        while i < tag.len() && (letter(tag[i]) || tag[i] == '-') { i += 1 }
+        let key = lower(std.text.from_utf8_lossy(tag[from..i]))
+        while i < tag.len() && tag[i] <= 32 { i += 1 }
+        if i >= tag.len() || tag[i] != '=' { if i < tag.len() && !letter(tag[i]) { i += 1 }; continue }
+        i += 1
+        while i < tag.len() && tag[i] <= 32 { i += 1 }
+        if i >= tag.len() { break }
+        let mark = tag[i]
+        let start = i
+        if mark == '"' || mark == '\'' { i += 1; start = i; while i < tag.len() && tag[i] != mark { i += 1 } }
+        else { while i < tag.len() && tag[i] > 32 { i += 1 } }
+        if key == name { return entities(tag[start..i]) }
+        i += 1
+    }
+    ""
+}
+
+/// The names people use most; numbers and the rest of XML's own come from the library.
+priv fn entities(raw: [u8]) -> str {
+    let t = std.text.from_utf8_lossy(raw)
+    if !t.contains("&") { return t }
+    let names: Vec<(str, str)> = [
+        ("&nbsp;", " "), ("&ndash;", "–"), ("&mdash;", "—"), ("&hellip;", "…"), ("&rsquo;", "’"), ("&lsquo;", "‘"), ("&rdquo;", "”"), ("&ldquo;", "“")
+        ("&euro;", "€"), ("&copy;", "©"), ("&eacute;", "é"), ("&egrave;", "è"), ("&euml;", "ë"), ("&iuml;", "ï"), ("&ouml;", "ö"), ("&uuml;", "ü"), ("&agrave;", "à"), ("&ccedil;", "ç"), ("&middot;", "·"), ("&times;", "×"), ("&bull;", "•"), ("&rarr;", "→")
+    ]
+    for n in names { t = t.replace(n.0, n.1) }
+    xml.decode(std.bytes.of_str(t))
+}
+
+/// Text without any Markdown marks: what a page says, not how.
+pub fn plain(markdown: str) -> str {
+    let page = std.bytes.of_str(md.to_html(markdown))
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let first_cell = true
+    while i < page.len() {
+        if page[i] == '<' {
+            let end = i
+            while end < page.len() && page[end] != '>' { end += 1 }
+            let tag = page[i..end]
+            if starts(tag, b"<td") || starts(tag, b"<th") && !starts(tag, b"<thead") { if !first_cell { out.push_byte('\t') }; first_cell = false }
+            if starts(tag, b"<tr") { first_cell = true }
+            if starts(tag, b"<li") { out.push_str("- ") }
+            if starts(tag, b"</p") || starts(tag, b"</h") || starts(tag, b"</pre") || starts(tag, b"</ul") || starts(tag, b"</ol") || starts(tag, b"</table") { out.push_byte('\n') }
+            i = end + 1
+            continue
+        }
+        let from = i
+        while i < page.len() && page[i] != '<' { i += 1 }
+        out.push_str(entities(page[from..i]))
+    }
+    // At most one empty line in a row.
+    let clean = std.bytes.Bytes.new()
+    let empty: u64 = 1
+    for line in (out.to_str() ?? "").lines() {
+        let bare = line.trim().len() == 0
+        empty = if bare { empty + 1 } else { 0 }
+        if empty < 2 { clean.push_str(if bare { "" } else { line }); clean.push_byte('\n') }
+    }
+    clean.to_str() ?? ""
+}

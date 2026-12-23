@@ -157,7 +157,7 @@ pub fn scene_cells(handle: u64, now: f64, w: f32, h: f32, mut frame: [f32], mut 
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
     s.model.motion.tick(now)
-    let at = transfuse.stage_of(w, h)
+    let at = s.model.motion.stage(w, h)
     let (cells, loose) = s.model.motion.cells(at)
     if frame.len() >= 6 {
         frame[0] = at.cx
@@ -177,7 +177,7 @@ pub fn scene_cells(handle: u64, now: f64, w: f32, h: f32, mut frame: [f32], mut 
 pub fn scene_touch(handle: u64, x: f32, y: f32, w: f32, h: f32, on: u32) {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
     defer { std.hot.box_put<State>(handle, move s) }
-    s.model.motion.touch(x, y, on != 0u32, transfuse.stage_of(w, h))
+    s.model.motion.touch(x, y, on != 0u32, s.model.motion.stage(w, h))
 }
 
 /// Hands over a file the page has read. The caller steps the surface next.
@@ -188,6 +188,16 @@ pub fn file_load(handle: u64, name: [u8], data: [u8]) -> bool {
     s.model.load(std.text.from_utf8_slice(name) ?? "file", data)
     s.surface.win.invalidate()
     s.model.problem.len() == 0
+}
+
+/// Works out one more size for the list of formats. False when they are all there.
+@export("file_weigh")
+pub fn file_weigh(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if !s.model.weigh() { return false }
+    s.surface.win.invalidate()
+    true
 }
 
 /// What the last step asked the page to do: 0 nothing, 1 open a file, 2 save the result, 3 announce the news.

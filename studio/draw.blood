@@ -1,17 +1,21 @@
-/// The window: a few large letters and one button around the scene.
+/// The window. What goes in stands on the left, what comes out on the right, and the liquid flows
+/// between them. On a phone the two are one above the other.
 namespace transfuse.studio
 
 const PAGE: u32 = 0x0c0a0bu32
 const BONE: u32 = 0xf4eee3u32
-const ASH: u32 = 0xa39a96u32
-const LINE: u32 = 0x4b4544u32
+const ASH: u32 = 0xb3a8a4u32
+const PINK: u32 = 0xff9ba0u32
 const BLOOD: u32 = 0xf0243eu32
+const PANEL: u32 = 0x171012u32
+
+/// A panel as high as its rows of formats need.
+priv fn panel_height(rows: u64) -> f32 { 214.0 + rows.to_f32() * 64.0 }
 
 priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn film(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
 
 priv fn type_style(size: f32, face: u8, ink: u32, align: ui.TextAlign) -> ui.Style {
-    // Bold stands in where Impact is missing. It is wider, so it is set smaller to fit the same boxes.
-    let size = if face == ui.FACE_BOLD { size * 0.72 } else { size }
     ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(ink)), text_align: .Some(align) }
 }
 
@@ -19,190 +23,301 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let (w, h) = (v.width(), v.height())
     v.stack("root", ui.Box.fill()) { mut v =>
         if !s.lit_by_host {
-            let stage = transfuse.stage_of(w, h)
-            v.col("scene", ui.Box.fill()) { mut v => v.tris(paint_scene(s.motion, stage)) }
+            v.col("scene", ui.Box.fill()) { mut v => v.tris(paint_scene(s.motion, s.motion.stage(w, h))) }
         }
         if transfuse.is_wide(w) { wide_page(s, mut v, w) } else { tall_page(s, mut v, w, h) }
     }
 }
 
 priv fn wide_page(s: State, mut v: ui.View<Msg>, w: f32) {
-    v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(28.0) }) { mut v =>
-        masthead(s, mut v)
+    v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(transfuse.EDGE) }) { mut v =>
+        masthead(s, mut v, true)
         v.space()
-        let .Some(f) = s.file else { welcome(s, mut v, 260.0); return }
-        let side = 270.0
-        v.row("dock", ui.Box { align: .End }) { mut v =>
-            v.col("from", ui.Box { w: .Fixed(side) }) { mut v => source(s, f, mut v, side, 112.0) }
-            v.col("middle", ui.Box { w: .Fill, gap: 18.0, align: .Center }) { mut v =>
-                trouble(s, mut v, w - side * 2.0 - 80.0)
-                formats(s, f, mut v, w - side * 2.0 - 80.0)
-                deed(s, mut v, 240.0)
+        let .Some(f) = s.file else { welcome(s, mut v, std.num.min<f32>(w - transfuse.EDGE * 2.0, 1080.0), 4); return }
+        let tall = std.num.max<f32>(panel_height((transfuse.targets(f.format).len() + 2) / 3), 310.0)
+        v.row("panels", ui.Box { align: .Center }) { mut v =>
+            panel(mut v, "from", transfuse.SOURCE_WIDTH, 310.0, 24.0) { mut v => source(s, f, mut v, transfuse.SOURCE_WIDTH - 48.0) }
+            v.col("middle", ui.Box { w: .Fill, h: .Fixed(tall), justify: .End, align: .Center }) { mut v =>
+                trouble(s, mut v, w - transfuse.SOURCE_WIDTH - transfuse.TARGET_WIDTH - transfuse.EDGE * 2.0 - 32.0)
             }
-            v.col("to", ui.Box { w: .Fixed(side) }) { mut v => outcome(s, f, mut v, 112.0, .Right) }
+            panel(mut v, "to", transfuse.TARGET_WIDTH, tall, 24.0) { mut v => outcome(s, f, mut v, transfuse.TARGET_WIDTH - 48.0, 3, true) }
         }
+        v.space()
     }
 }
 
 priv fn tall_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
-    let inner = std.num.min<f32>(w - 40.0, 520.0)
-    v.scroll("page", ui.Box { h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
-        masthead(s, mut v)
+    let inner = std.num.min<f32>(w - 32.0, 520.0)
+    v.scroll("page", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        masthead(s, mut v, false)
         // The scene shows through here.
-        let dock: f32 = if s.file is .Some(_) { 298.0 } else { 236.0 }
-        v.spacer("air", .Fixed(1.0), .Fixed(std.num.max<f32>(h - dock - 78.0, 150.0)))
+        let dock = if s.file is .Some(_) { transfuse.SHEET_HEIGHT } else { 350.0 }
+        v.spacer("air", .Fixed(1.0), .Fixed(std.num.max<f32>(h - dock - 56.0, 150.0)))
         v.col("dock", ui.Box { align: .Center }) { mut v =>
-            v.col("fit", ui.Box { w: .Fixed(inner), gap: 16.0, align: .Center }) { mut v =>
-                let .Some(f) = s.file else { welcome(s, mut v, inner); return }
-                v.row("codes", ui.Box { align: .End }) { mut v =>
-                    v.col("from", ui.Box { w: .Fixed(inner / 2.0) }) { mut v => source(s, f, mut v, inner / 2.0, 68.0) }
-                    v.col("to", ui.Box { w: .Fixed(inner / 2.0) }) { mut v => outcome(s, f, mut v, 68.0, .Right) }
-                }
+            v.col("fit", ui.Box { w: .Fixed(inner), gap: 10.0, align: .Center }) { mut v =>
+                let .Some(f) = s.file else { welcome(s, mut v, inner, 1); return }
                 trouble(s, mut v, inner)
-                formats(s, f, mut v, inner)
-                deed(s, mut v, inner)
+                panel(mut v, "from", inner, 78.0, 16.0) { mut v => source_strip(s, f, mut v, inner - 32.0) }
+                let per = std.num.clamp<u64>(((inner - 32.0) / 76.0).to_u64(), 3, 6)
+                let rows = (transfuse.targets(f.format).len() + per - 1) / per
+                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0, 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, false) }
             }
         }
     }
+}
+
+/// Dark glass with a thin rim, so the liquid stays visible behind it.
+priv fn panel(mut v: ui.View<Msg>, key: str, w: f32, h: f32, pad: f32, body: (mut ui.View<Msg>) -> ()) {
+    let glass = ui.Style { bg: .Some(film(PANEL, 0.82)), border_w: 1.0, border: .Some(film(BONE, 0.10)), radius: 24.0 }
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(pad), style: v.style(glass) }) { mut v => body(mut v) }
 }
 
 /// One line that keeps its height. Without a text engine the browser build only estimates widths,
 /// and an estimate that is too wide would reserve a second line.
 priv fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: u32, align: ui.TextAlign) {
-    v.text_box(key, text, .Fill, .Fixed(size * 1.3), v.style(type_style(size, face, ink, align)))
+    v.text_box(key, text, .Fill, .Fixed(size * 1.4), v.style(type_style(size, face, ink, align)))
 }
 
-priv fn bar(mut v: ui.View<Msg>, i: u64, w: f32, h: f32, ink: u32) {
-    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(rgb(ink)) }) }) { mut _v => {} }
+priv fn air(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fixed(1.0), .Fixed(h)) }
+
+priv fn shape(mut v: ui.View<Msg>, i: u64, w: f32, h: f32, look: ui.Style) {
+    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(look) }) { mut _v => {} }
 }
 
-priv fn masthead(s: State, mut v: ui.View<Msg>) {
-    v.row("mast", ui.Box { align: .Center }) { mut v =>
-        v.text_box("name", "TRANSFUSE", .Fixed(200.0), .Fixed(38.0), v.style(type_style(32.0, s.heavy, BLOOD, .Left)))
+/// A drop: round but for one corner.
+priv fn drop(mut v: ui.View<Msg>, i: u64, size: f32, ink: u32) {
+    let r = size / 2.0
+    shape(mut v, i, size, size, ui.Style { bg: .Some(rgb(ink)), radii: .Some(ui.CornerRadii { tl: r, tr: 1.0, br: r, bl: r }) })
+}
+
+priv fn masthead(s: State, mut v: ui.View<Msg>, roomy: bool) {
+    v.row("mast", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        drop(mut v, 0, 15.0, BLOOD)
+        v.text_box("name", "Transfuse", .Fixed(130.0), .Fixed(40.0), v.style(type_style(21.0, s.bold, BONE, .Left)))
         v.space()
+        if roomy { v.text_box("promise", "Your files stay on this device", .Fixed(240.0), .Fixed(24.0), v.style(type_style(13.0, s.plain, ASH, .Right))) }
         // Two bars, or a triangle made of them. The words are there for screen readers.
-        v.stack("still-box", ui.Box { w: .Fixed(44.0), h: .Fixed(38.0) }) { mut v =>
-            let hush = v.style(ui.Style {
-                radius: 2.0, border_w: 1.0, border: .Some(rgb(LINE)), hover_border: .Some(rgb(BONE)), bg: .Some(rgb(PAGE)), hover_bg: .Some(rgb(0x241a1cu32))
-                ..type_style(1.0, ui.FACE_REGULAR, PAGE, .Center)
-            })
-            v.button_box("still", if s.motion.still { "Play motion" } else { "Pause motion" }, .Fixed(44.0), .Fixed(38.0), hush, .Still)
-            v.row("sign", ui.Box { w: .Fixed(44.0), h: .Fixed(38.0), align: .Center, justify: .Center, gap: if s.motion.still { 0.0 } else { 4.0 } }) { mut v =>
-                if s.motion.still {
-                    for i in 0..6u64 { bar(mut v, i, 2.0, 14.0 - i.to_f32() * 2.4, BONE) }
-                } else {
-                    for i in 0..2u64 { bar(mut v, i, 4.0, 14.0, BONE) }
+        v.stack("still-box", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0) }) { mut v =>
+            let look = ui.Style {
+                radius: 20.0, border_w: 1.0, border: .Some(film(BONE, 0.14)), hover_border: .Some(film(BONE, 0.5)), bg: .Some(rgb(PANEL)), hover_bg: .Some(rgb(0x2a1a1eu32))
+                ..type_style(1.0, s.plain, PANEL, .Center)
+            }
+            v.button_box("still", if s.motion.still { "Play motion" } else { "Pause motion" }, .Fixed(40.0), .Fixed(40.0), v.style(look), .Still)
+            v.row("sign", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, gap: if s.motion.still { 0.0 } else { 4.0 } }) { mut v =>
+                if s.motion.still { for i in 0..6u64 { shape(mut v, i, 2.0, 12.0 - i.to_f32() * 2.0, ui.Style { bg: .Some(rgb(BONE)) }) } }
+                else { for i in 0..2u64 { shape(mut v, i, 3.0, 12.0, ui.Style { bg: .Some(rgb(BONE)), radius: 1.5 }) } }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// The one thing to do next: a red pill, lit from above.
+priv fn pill(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, move msg: Msg) {
+    let look = ui.Style {
+        gradient: .Some(ui.Gradient { from: rgb(0xd81e38u32), to: rgb(0xa10f24u32), vertical: true, rim_alpha: 0.35 })
+        bg: .Some(rgb(0xc4172eu32)), hover_bg: .Some(rgb(0xdb1f39u32)), pressed_bg: .Some(rgb(0x8f0d1fu32)), radius: 25.0
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.35
+        ..type_style(16.0, s.bold, 0xffffffu32, .Center)
+    }
+    v.button_box(key, label, .Fixed(w), .Fixed(50.0), v.style(look), move msg)
+}
+
+priv fn ghost(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, move msg: Msg) {
+    let look = ui.Style {
+        bg: .Some(rgb(0x21181bu32)), hover_bg: .Some(rgb(0x35252au32)), radius: h / 2.0, border_w: 1.0, border: .Some(film(BONE, 0.12)), hover_border: .Some(film(BONE, 0.5))
+        ..type_style(if h > 44.0 { 16.0 } else { 14.0 }, s.plain, BONE, .Center)
+    }
+    v.button_box(key, label, .Fixed(w), .Fixed(h), v.style(look), move msg)
+}
+
+// --- Before a file is chosen ---
+
+priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, across: u64) {
+    v.col("welcome", ui.Box { gap: 26.0, align: .Center }) { mut v =>
+        trouble(s, mut v, std.num.min<f32>(w, 520.0))
+        v.row("start", ui.Box { justify: .Center, gap: 10.0 }) { mut v =>
+            pill(s, mut v, "pick", "Choose a file", 180.0, .Pick)
+            ghost(s, mut v, "try", "Try a sample", 140.0, 50.0, .Try)
+        }
+        v.col("kinds", ui.Box { w: .Fixed(w), gap: 22.0 }) { mut v =>
+            let each = (w - 28.0 * (across - 1).to_f32()) / across.to_f32()
+            for r in 0..4 / across {
+                v.row_ix(r, ui.Box { gap: 28.0 }) { mut v =>
+                    for c in 0..across { kind(s, mut v, r * across + c, each) }
                 }
             }
-            v.decorative()
         }
     }
 }
 
-/// A slab of red with torn edges.
-priv fn slab(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, strong: bool, move msg: Msg) {
-    // Native windows set text as a paragraph, top left, once its box is over 2.2 times its size.
-    let tall = if s.heavy == ui.FACE_BOLD { 42.0 } else { 56.0 }
-    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
-        let look = if strong {
-            ui.Style { bg: .Some(rgb(BLOOD)), hover_bg: .Some(rgb(BONE)), pressed_bg: .Some(rgb(0xff8d92u32)), ..type_style(27.0, s.heavy, PAGE, .Center) }
-        } else {
-            ui.Style { bg: .Some(ui.Color.clear()), hover_color: .Some(rgb(BLOOD)), ..type_style(27.0, s.heavy, BONE, .Center) }
-        }
-        v.button_box("press", label, .Fixed(w), .Fixed(tall), v.style(look), move msg)
-        if strong {
-            v.col("torn", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
-                torn(mut v, "top", w, 0)
-                v.space()
-                torn(mut v, "end", w, 5)
+/// What one family of files can come from, and what it can become.
+priv fn kind(s: State, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let (family, name): (transfuse.Family, str) = match i {
+        0 => (.Image, "Pictures")
+        1 => (.Data, "Tables and data")
+        2 => (.Document, "Documents")
+        _ => (.Audio, "Sound")
+    }
+    v.col_ix(i, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v =>
+        line(mut v, "name", name, 15.0, s.bold, BONE, .Left)
+        air(mut v, "a", 2.0)
+        codes(s, mut v, "opens", "Opens", transfuse.opens(family), w)
+        air(mut v, "b", 3.0)
+        codes(s, mut v, "saves", "Saves as", transfuse.saves(family), w)
+    }
+}
+
+/// A label and a list of formats that wraps beside it.
+priv fn codes(s: State, mut v: ui.View<Msg>, key: str, label: str, list: Vec<transfuse.Format>, w: f32) {
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("label", label, .Fixed(58.0), .Fixed(18.0), v.style(type_style(12.5, s.plain, ASH, .Left)))
+        v.col("list", ui.Box { w: .Fixed(w - 66.0) }) { mut v =>
+            let text: str = ""
+            let n: u64 = 0
+            let most = ((w - 66.0) / 7.6).to_u64()
+            for f in list {
+                if text.len() > 0 && text.len() + 2 + f.code().len() > most {
+                    v.text_box("l${n}", text, .Fill, .Fixed(18.0), v.style(type_style(12.5, s.plain, BONE, .Left)))
+                    text = ""
+                    n += 1
+                }
+                if text.len() > 0 { text.push("  ") }
+                text.push(f.code())
             }
-            v.decorative()
+            v.text_box("l${n}", text, .Fill, .Fixed(18.0), v.style(type_style(12.5, s.plain, BONE, .Left)))
         }
     }
 }
 
-/// Small bites out of an edge.
-priv fn torn(mut v: ui.View<Msg>, key: str, w: f32, from: u64) {
-    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(3.0), align: if from == 0 { .Start } else { .End } }) { mut v =>
-        let x: f32 = 0.0
-        let i = from
-        while x < w - 34.0 {
-            let gap = 9.0 + (i * 37 % 23).to_f32()
-            let bite = 4.0 + (i * 53 % 17).to_f32()
-            v.row_ix(1000 + i, ui.Box { w: .Fixed(gap), h: .Fixed(1.0) }) { mut _v => {} }
-            bar(mut v, i, bite, 1.0 + (i * 7 % 3).to_f32(), PAGE)
-            x += gap + bite
-            i += 1
+// --- With a file ---
+
+priv fn source(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
+    line(mut v, "label", "From", 14.0, s.plain, ASH, .Left)
+    air(mut v, "a", 4.0)
+    line(mut v, "code", f.format.code(), 46.0, s.bold, BONE, .Left)
+    air(mut v, "b", 12.0)
+    line(mut v, "name", clip(f.name, w, 8.6), 15.0, s.bold, BONE, .Left)
+    air(mut v, "c", 4.0)
+    line(mut v, "size", size_text(f.data.len()), 14.0, s.plain, ASH, .Left)
+    line(mut v, "note", f.note, 14.0, s.plain, ASH, .Left)
+    v.space()
+    ghost(s, mut v, "pick", "Choose another", w, 44.0, .Pick)
+}
+
+/// The same for a phone, on two lines.
+priv fn source_strip(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
+    v.row("strip", ui.Box { align: .Center }) { mut v =>
+        v.col("what", ui.Box { w: .Fixed(w - 92.0), gap: 3.0 }) { mut v =>
+            line(mut v, "code", "From ${f.format.code()}", 19.0, s.bold, BONE, .Left)
+            line(mut v, "name", clip("${f.name}, ${size_text(f.data.len())}", w - 100.0, 7.4), 13.0, s.plain, ASH, .Left)
         }
+        ghost(s, mut v, "pick", "Change", 92.0, 44.0, .Pick)
     }
 }
 
-priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32) {
-    v.col("welcome", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        trouble(s, mut v, 520.0)
-        v.row("start", ui.Box { justify: .Center, gap: 8.0 }) { mut v =>
-            let open = std.num.min<f32>(w * 0.62, 190.0)
-            slab(s, mut v, "pick", "OPEN FILE", open, true, .Pick)
-            slab(s, mut v, "try", "SAMPLE", 112.0, false, .Try)
+priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, roomy: bool) {
+    let to = s.target ?? f.format
+    let size = s.size_of(to)
+    if roomy {
+        line(mut v, "label", "To", 14.0, s.plain, ASH, .Left)
+        air(mut v, "a", 4.0)
+        v.row("head", ui.Box { align: .End }) { mut v =>
+            v.text_box("code", to.code(), .Fixed(w * 0.54), .Fixed(64.0), v.style(type_style(46.0, s.bold, PINK, .Left)))
+            v.col("size", ui.Box { w: .Fixed(w * 0.46), gap: 1.0 }) { mut v =>
+                line(mut v, "now", about(size), 16.0, s.bold, BONE, .Right)
+                line(mut v, "less", change(f.data.len(), size), 13.0, s.plain, ASH, .Right)
+                air(mut v, "b", 7.0)
+            }
         }
-        line(mut v, "promise", "pictures, tables, sound, text · stays on this device", 13.0, ui.FACE_MONO, ASH, .Center)
+        air(mut v, "b", 12.0)
+    } else {
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text_box("code", "To ${to.code()}", .Fixed(w * 0.4), .Fixed(26.0), v.style(type_style(19.0, s.bold, PINK, .Left)))
+            v.text_box("now", "${about(size)}, ${change(f.data.len(), size)}", .Fixed(w * 0.6), .Fixed(20.0), v.style(type_style(13.0, s.plain, ASH, .Right)))
+        }
+        air(mut v, "b", 10.0)
     }
+    vials(s, f, mut v, w, per, 56.0)
+    v.space()
+    if s.result is .Some(_) { pill(s, mut v, "save", "Save again", w, .Save) } else { pill(s, mut v, "convert", "Convert to ${to.code()}", w, .Convert) }
 }
 
-priv fn source(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, size: f32) {
-    line(mut v, "code", f.format.code(), size, s.heavy, BONE, .Left)
-    let quiet = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_color: .Some(rgb(BLOOD)), ..type_style(13.0, ui.FACE_MONO, ASH, .Left) })
-    v.button_box("pick", "↺ ${clip(f.name, w - 20.0, 8.0)}", .Fill, .Fixed(28.0), quiet, .Pick)
-    v.describe(0u8, "Choose another file")
-}
-
-priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, size: f32, align: ui.TextAlign) {
-    line(mut v, "code", (s.target ?? f.format).code(), size, s.heavy, BLOOD, align)
-    let news = match s.result {
-        .Some(r) => "${size_text(f.data.len())} → ${size_text(r.data.len())}"
-        .None => size_text(f.data.len())
-    }
-    v.text_box("size", news, .Fill, .Fixed(28.0), v.style(type_style(13.0, ui.FACE_MONO, ASH, align)))
-}
-
-/// The types this file can become, as tabs with a brushed line under the chosen one.
-priv fn formats(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
+/// Every format the file can become, as a vial that is fuller the larger it would be.
+/// The level follows the square root, or one bulky format would leave the others looking empty.
+priv fn vials(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, h: f32) {
     let options = transfuse.targets(f.format)
     let to = s.target ?? f.format
-    let cell: f32 = 58.0
-    let per = std.num.clamp<u64>((w / cell).to_u64(), 3, 8)
-    v.col("tabs", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+    let gap: f32 = 8.0
+    let each = (w - gap * (per - 1).to_f32()) / per.to_f32()
+    let most: u64 = 1
+    for o in options { if s.size_of(o) is .Some(x) { most = std.num.max<u64>(most, x.bytes) } }
+    v.col("vials", ui.Box { gap }) { mut v =>
         for r in 0..(options.len() + per - 1) / per {
-            v.row_ix(r, ui.Box { justify: .Center }) { mut v =>
+            v.row_ix(r, ui.Box { gap }) { mut v =>
                 for c in 0..per {
                     let i = r * per + c
                     if i >= options.len() { break }
                     let o = options[i]
-                    let picked = o == to
-                    v.col(o.extension(), ui.Box { w: .Fixed(cell), align: .Center }) { mut v =>
-                        let look = ui.Style { bg: .Some(ui.Color.clear()), hover_color: .Some(rgb(BONE)), ..type_style(15.0, ui.FACE_MONO, if picked { BONE } else { ASH }, .Center) }
-                        v.button_box("tab", o.code(), .Fixed(cell), .Fixed(32.0), v.style(look), .Choose(o))
-                        v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-                        v.row("under", ui.Box { w: .Fixed(cell), h: .Fixed(5.0), align: .Start, justify: .Center }) { mut v =>
-                            if picked { for k in 0..6u64 { bar(mut v, k, 7.0, 2.0 + (k * 5 % 4).to_f32() * 0.8, BLOOD) } }
-                            else { bar(mut v, 0, 42.0, 1.0, LINE) }
-                        }
-                    }
+                    let size = s.size_of(o)
+                    let full: f32 = match size { .Some(x) => std.f32.sqrt((x.bytes.to_f64() / most.to_f64()).to_f32()), .None => 0.0 }
+                    vial(s, mut v, o, size, full, o == to, each, h)
                 }
             }
         }
     }
 }
 
-priv fn deed(s: State, mut v: ui.View<Msg>, w: f32) {
-    if s.result is .Some(_) { slab(s, mut v, "save", "SAVE", w, true, .Save) } else { slab(s, mut v, "convert", "CONVERT", w, true, .Convert) }
+priv fn vial(s: State, mut v: ui.View<Msg>, o: transfuse.Format, size: Option<transfuse.Weight>, full: f32, picked: bool, w: f32, h: f32) {
+    v.stack(o.extension(), ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let look = ui.Style {
+            radius: 14.0, bg: .Some(rgb(if picked { 0x3a0d17u32 } else { 0x20171au32 })), hover_bg: .Some(rgb(0x33191fu32))
+            border_w: if picked { 2.0 } else { 1.0 }, border: .Some(if picked { rgb(BONE) } else { film(BONE, 0.12) }), hover_border: .Some(film(BONE, if picked { 1.0 } else { 0.5 }))
+            // The words on top are drawn separately; this keeps the button's own out of sight.
+            ..type_style(1.0, s.plain, 0x20171au32, .Center)
+        }
+        v.button_box("tab", o.code(), .Fixed(w), .Fixed(h), v.style(look), .Choose(o))
+        v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, about(size))
+        v.col("fill", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(3.0) }) { mut v =>
+            v.space()
+            let deep = std.num.max<f32>((h - 6.0) * full, if size is .Some(_) { 3.0 } else { 0.0 })
+            // A flat surface, rounding off only near the brim.
+            let top = std.num.max<f32>(deep - (h - 17.0), 1.0)
+            let round = std.num.min<f32>(11.0, deep)
+            if deep > 0.0 { shape(mut v, 0, w - 6.0, deep, ui.Style { bg: .Some(rgb(if picked { 0xb5142cu32 } else { 0x5a1220u32 })), radii: .Some(ui.CornerRadii { tl: top, tr: top, br: round, bl: round }) }) }
+        }
+        v.decorative()
+        v.col("words", ui.Box { w: .Fixed(w), h: .Fixed(h), justify: .Center, gap: 1.0 }) { mut v =>
+            line(mut v, "code", o.code(), 15.0, s.bold, BONE, .Center)
+            line(mut v, "size", match size { .Some(x) => size_text(x.bytes), .None => "…" }, 12.0, s.plain, if picked { BONE } else { 0xd6cbc4u32 }, .Center)
+        }
+        v.decorative()
+    }
+}
+
+priv fn about(size: Option<transfuse.Weight>) -> str {
+    match size {
+        .Some(x) => if x.exact { size_text(x.bytes) } else { "about ${size_text(x.bytes)}" }
+        .None => "…"
+    }
+}
+
+/// How the size compares with the original's.
+priv fn change(was: u64, size: Option<transfuse.Weight>) -> str {
+    let .Some(x) = size else { return "" }
+    if was == 0 { return "" }
+    let part = (x.bytes.to_f64() / was.to_f64() * 100.0 + 0.5).to_u64()
+    if part < 98 { "${100 - part}% smaller" }
+    else if part <= 102 { "same size" }
+    else if part < 200 { "${part - 100}% larger" }
+    else { "${(part + 50) / 100}× larger" }
 }
 
 /// Wraps by letter count, so every platform breaks a sentence in the same places.
 priv fn trouble(s: State, mut v: ui.View<Msg>, w: f32) {
     let text = s.problem
     if text.len() == 0 { return }
-    let most = std.num.min<u64>((w / 8.3).to_u64(), 60)
+    let most = std.num.min<u64>((w / 7.4).to_u64(), 60)
     v.col("problem", ui.Box { gap: 2.0, align: .Center }) { mut v =>
         let from: u64 = 0
         let row: u64 = 0
@@ -213,7 +328,7 @@ priv fn trouble(s: State, mut v: ui.View<Msg>, w: f32) {
                 while gap > from && text.byte(gap) != ' ' { gap -= 1 }
                 if gap > from { to = gap }
             }
-            v.text_box("l${row}", text[from..to], .Fixed(w), .Fixed(20.0), v.style(type_style(14.0, ui.FACE_MONO, 0xff8d92u32, .Center)))
+            v.text_box("l${row}", text[from..to], .Fixed(w), .Fixed(20.0), v.style(type_style(14.0, s.plain, PINK, .Center)))
             row += 1
             from = if to < text.len() && text.byte(to) == ' ' { to + 1 } else { to }
         }
