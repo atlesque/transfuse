@@ -118,17 +118,38 @@ priv fn pill(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, move m
         gradient: .Some(ui.Gradient { from: rgb(0xd81e38u32), to: rgb(0xa10f24u32), vertical: true, rim_alpha: 0.35 })
         bg: .Some(rgb(0xc4172eu32)), hover_bg: .Some(rgb(0xdb1f39u32)), pressed_bg: .Some(rgb(0x8f0d1fu32)), radius: 25.0
         shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.35
-        ..type_style(16.0, s.bold, 0xffffffu32, .Center)
+        ..silent(s)
     }
-    v.button_box(key, label, .Fixed(w), .Fixed(50.0), v.style(look), move msg)
+    labelled(mut v, key, label, w, 50.0, look, type_style(16.0, s.bold, 0xffffffu32, .Center), move msg)
+}
+
+/// Native windows treat text in a tall box as a paragraph and start it at the top left. So a tall
+/// button keeps its own label out of sight, for screen readers, and shows it as one line on top.
+priv fn labelled(mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, look: ui.Style, ink: ui.Style, move msg: Msg) {
+    let size = ink.font.size_pt
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.button_box("press", label, .Fixed(w), .Fixed(h), v.style(look), move msg)
+        v.col("words", ui.Box { w: .Fixed(w), h: .Fixed(h), justify: .Center }) { mut v =>
+            v.text_box("label", label, .Fill, .Fixed(size * 1.4), v.style(ink))
+        }
+        v.decorative()
+    }
+}
+
+/// For a button whose words are drawn on top of it.
+priv fn silent(s: State) -> ui.Style {
+    ui.Style {
+        color: .Some(film(BONE, 0.0))
+        ..type_style(1.0, s.plain, BONE, .Center)
+    }
 }
 
 priv fn ghost(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f32, move msg: Msg) {
     let look = ui.Style {
         bg: .Some(rgb(0x21181bu32)), hover_bg: .Some(rgb(0x35252au32)), radius: h / 2.0, border_w: 1.0, border: .Some(film(BONE, 0.12)), hover_border: .Some(film(BONE, 0.5))
-        ..type_style(if h > 44.0 { 16.0 } else { 14.0 }, s.plain, BONE, .Center)
+        ..silent(s)
     }
-    v.button_box(key, label, .Fixed(w), .Fixed(h), v.style(look), move msg)
+    labelled(mut v, key, label, w, h, look, type_style(if h > 44.0 { 16.0 } else { 14.0 }, s.plain, BONE, .Center), move msg)
 }
 
 // --- Before a file is chosen ---
