@@ -30,11 +30,11 @@ jobs:
       - run: scripts/verify.py build/transfuse
       - name: Open the desktop app and photograph it
         run: |
-          printf 'name,age\nAn,41\nLi,35\n' > people.csv
+          build/transfuse web/host/icon.svg icon.png
           export WGPU_BACKEND=vulkan
           xvfb-run -s "-screen 0 1280x800x24" bash -c '
-            build/transfuse-studio people.csv & app=$!
-            sleep 12
+            build/transfuse-studio icon.png & app=$!
+            sleep 25
             import -window root linux.png
             sleep 1
             import -window root later.png

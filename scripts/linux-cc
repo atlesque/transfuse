@@ -1,10 +1,24 @@
-#!/bin/sh
-# Clang for the Linux desktop app. Blood 0.0.19 blocks inline assembly in packages, but its own `ui`
-# package uses some to ask for the window libraries. Hiding __ELF__ skips that macro and keeps the
-# block in place, so the libraries are named here when linking.
-libs="-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwgpu_native -lharfbuzz -lfontconfig -lfreetype -ldbus-1"
+#!/bin/bash
+# Clang for the Linux desktop app, around two limits of Blood 0.0.19:
+# 1. It blocks inline assembly in packages, but its own `ui` package uses some to ask for the window
+#    libraries. Hiding __ELF__ skips that macro and keeps the block in place, so the libraries are
+#    named here when linking.
+# 2. Its Linux renderer drops every triangle after the 4,096th (macOS has no such limit). The scene
+#    needs about 70,000, so that one constant is raised in a copy of the file.
+set -e
+libs=(-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwgpu_native -lharfbuzz -lfontconfig -lfreetype -ldbus-1)
+args=()
 for arg in "$@"; do
-  case "$arg" in -c | -E | -S | -M* | -fsyntax-only | --version | -v | -dump* | -print* | -###) libs= ;; esac
+  case "$arg" in
+    -c | -E | -S | -M* | -fsyntax-only | --version | -v | -dump* | -print* | -###) libs=() ;;
+    */wgpu_linux.c)
+      copy=$(mktemp -d)
+      trap 'rm -rf "$copy"' EXIT
+      sed 's/^#define MAX_TRIS .*/#define MAX_TRIS 131072u/' "$arg" > "$copy/wgpu_linux.c"
+      grep -q 'MAX_TRIS 131072u' "$copy/wgpu_linux.c" || { echo "linux-cc: no MAX_TRIS in $arg" >&2; exit 1; }
+      args+=("-I$(dirname "$arg")")
+      arg="$copy/wgpu_linux.c" ;;
+  esac
+  args+=("$arg")
 done
-# shellcheck disable=SC2086
-exec clang -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "$@" $libs
+clang -U__ELF__ -DUI_LINUX_HAS_WGPU=1 "${args[@]}" "${libs[@]}"
