@@ -4,7 +4,7 @@
 #    libraries. Hiding __ELF__ skips that macro and keeps the block in place, so the libraries are
 #    named here when linking.
 # 2. Its Linux renderer drops every triangle after the 4,096th (macOS has no such limit). The scene
-#    needs about 70,000, so that one constant is raised in a copy of the file.
+#    needs about 70,000, so that one constant is raised as the file is read.
 set -e
 libs=(-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwgpu_native -lharfbuzz -lfontconfig -lfreetype -ldbus-1)
 args=()
@@ -16,8 +16,11 @@ for arg in "$@"; do
       trap 'rm -rf "$copy"' EXIT
       sed 's/^#define MAX_TRIS .*/#define MAX_TRIS 131072u/' "$arg" > "$copy/wgpu_linux.c"
       grep -q 'MAX_TRIS 131072u' "$copy/wgpu_linux.c" || { echo "linux-cc: no MAX_TRIS in $arg" >&2; exit 1; }
-      args+=("-I$(dirname "$arg")")
-      arg="$copy/wgpu_linux.c" ;;
+      # An overlay, not another path: Blood checks which files the compiler says it read.
+      real=$(cd "$(dirname "$arg")" && pwd)/wgpu_linux.c
+      printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' \
+        "$real" "$copy/wgpu_linux.c" > "$copy/overlay.json"
+      args+=(-ivfsoverlay "$copy/overlay.json") ;;
   esac
   args+=("$arg")
 done
