@@ -101,7 +101,8 @@ priv fn masthead(s: State, mut v: ui.View<Msg>) {
 
 /// A slab of red with torn edges.
 priv fn slab(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, strong: bool, move msg: Msg) {
-    let tall = 56.0
+    // Native windows set text as a paragraph, top left, once its box is over 2.2 times its size.
+    let tall = if s.heavy == ui.FACE_BOLD { 42.0 } else { 56.0 }
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
         let look = if strong {
             ui.Style { bg: .Some(rgb(BLOOD)), hover_bg: .Some(rgb(BONE)), pressed_bg: .Some(rgb(0xff8d92u32)), ..type_style(27.0, s.heavy, PAGE, .Center) }
@@ -180,7 +181,7 @@ priv fn formats(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
                     let picked = o == to
                     v.col(o.extension(), ui.Box { w: .Fixed(cell), align: .Center }) { mut v =>
                         let look = ui.Style { bg: .Some(ui.Color.clear()), hover_color: .Some(rgb(BONE)), ..type_style(15.0, ui.FACE_MONO, if picked { BONE } else { ASH }, .Center) }
-                        v.button_box("tab", o.code(), .Fixed(cell), .Fixed(34.0), v.style(look), .Choose(o))
+                        v.button_box("tab", o.code(), .Fixed(cell), .Fixed(32.0), v.style(look), .Choose(o))
                         v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                         v.row("under", ui.Box { w: .Fixed(cell), h: .Fixed(5.0), align: .Start, justify: .Center }) { mut v =>
                             if picked { for k in 0..6u64 { bar(mut v, k, 7.0, 2.0 + (k * 5 % 4).to_f32() * 0.8, BLOOD) } }
