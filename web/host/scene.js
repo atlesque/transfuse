@@ -1,4 +1,4 @@
-// Lights the cells Blood has placed. All motion happens in studio/scene.blood; this turns its
+// Lights the cells Blood has placed. All motion happens in core/scene.blood; this turns its
 // 48-byte cells into pixels: lamps and reflections per pixel, a soft bloom, then a clean finish.
 export const CELL = 48
 

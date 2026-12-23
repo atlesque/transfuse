@@ -21,7 +21,7 @@ pub struct State {
     ask: Ask = .Nothing
     /// The latest news in one sentence, for screen readers.
     said: str = ""
-    motion: Motion = Motion {}
+    motion: transfuse.Motion = transfuse.Motion {}
     /// The host lights the cells itself, so `draw` leaves the scene out.
     lit_by_host: bool = false
     /// Whether a host that ticks through messages has the next one on its way.
@@ -29,7 +29,7 @@ pub struct State {
 }
 
 pub fn State.new() -> State {
-    State { motion: Motion.open(transfuse.droplet()) }
+    State { motion: transfuse.Motion.open(transfuse.droplet()) }
 }
 
 /// Accepts a file the host has read.

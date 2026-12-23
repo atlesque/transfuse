@@ -1,13 +1,13 @@
 /// The 3D scene. Blood moves every red blood cell here, on every platform. The browser's GPU then
-/// lights them per pixel (`web/host/scene.js`); native windows get a lit mesh (`mesh.blood`).
-namespace transfuse.studio
+/// lights them per pixel (`web/host/scene.js`); native windows get a lit mesh (`studio/mesh.blood`).
+namespace transfuse
 
 /// Cells of the slow stream behind the portrait.
 const DRIFTERS: u64 = 34u64
 /// Seconds one change of shape takes.
 const FLOW_TIME: f32 = 2.8
 /// The camera's distance, in scene units.
-const EYE: f32 = 4.2
+pub const EYE: f32 = 4.2
 
 /// Where the scene sits in the window, in points.
 @derive(Copy)
@@ -37,17 +37,31 @@ pub struct Cell {
     light: f32
 }
 
+/// Linear colour, as light adds up.
+@derive(Copy)
+pub struct Light { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0 }
+
+priv fn linear(ink: u32) -> Light {
+    Light { r: unbend(ink >> 16), g: unbend(ink >> 8), b: unbend(ink) }
+}
+
+/// The lowest byte of `v`, from sRGB to linear.
+priv fn unbend(v: u32) -> f32 {
+    let c = (v & 255u32).to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
 /// A cell between two shapes, before the camera turns.
 @derive(Copy)
 pub struct Pose {
     x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, r: f32 = 0.0, yaw: f32 = 0.0, tilt: f32 = 0.0
-    ink: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    ink: Light = Light {}
 }
 
 /// The scene's own time and the shape it is becoming.
 pub struct Motion {
     before: Vec<Pose> = []
-    after: Vec<transfuse.Dot> = []
+    after: Vec<Dot> = []
     /// Seconds of motion so far. It slows to a stop and picks up again, so nothing jumps.
     clock: f32 = 0.0
     /// 0 at `before`, 1 at `after`.
@@ -58,7 +72,7 @@ pub struct Motion {
     still: bool = false
 }
 
-priv fn smooth(t: f32) -> f32 {
+pub fn smooth(t: f32) -> f32 {
     let c = std.num.clamp<f32>(t, 0.0, 1.0)
     c * c * (3.0 - 2.0 * c)
 }
@@ -78,21 +92,21 @@ priv fn noise(i: u64, salt: u64) -> f32 {
 }
 
 /// Opens with the cells scattered, on their way to `shape`.
-pub fn Motion.open(move shape: Vec<transfuse.Dot>) -> Motion {
+pub fn Motion.open(move shape: Vec<Dot>) -> Motion {
     let before: Vec<Pose> = Vec.with_capacity<Pose>(shape.len())
     for i in 0..shape.len() {
         let a = noise(i, 11) * 6.2831853
         let far = 1.5 + noise(i, 12) * 1.6
         before.push(Pose {
             x: std.f32.cos(a) * far * 1.3 - 0.8, y: std.f32.sin(a) * far * 0.8, z: (noise(i, 13) - 0.7) * 2.4
-            yaw: noise(i, 14) * 5.0 - 2.5, tilt: noise(i, 15) * 3.0 - 1.5, ink: ui.Color.from_rgb(shape[i].ink, 1.0)
+            yaw: noise(i, 14) * 5.0 - 2.5, tilt: noise(i, 15) * 3.0 - 1.5, ink: linear(shape[i].ink)
         })
     }
     Motion { before: move before, after: move shape, flow: 0.0 }
 }
 
 /// Sets off for `shape` from wherever the cells are now, so a change halfway never jumps.
-pub fn Motion.become(mut m: Motion, move shape: Vec<transfuse.Dot>) {
+pub fn Motion.become(mut m: Motion, move shape: Vec<Dot>) {
     let now: Vec<Pose> = Vec.with_capacity<Pose>(m.after.len())
     for i in 0..m.after.len() { now.push(m.pose(i)) }
     m.before = move now
@@ -121,7 +135,7 @@ pub fn Motion.tick(mut m: Motion, now: f64) {
 /// Cell `i` now, before the camera turns.
 priv fn Motion.pose(m: Motion, i: u64) -> Pose {
     let b = m.after[i]
-    let ink = ui.Color.from_rgb(b.ink, 1.0)
+    let ink = linear(b.ink)
     let beat = 1.0 + std.f32.sin(m.clock * 1.5 + b.x * 2.0 + b.y) * 0.02
     let a = if i < m.before.len() { m.before[i] } else { Pose { ink, ..Pose {} } }
     // Cells leave one after another, so the move reads as a stream.
@@ -144,8 +158,8 @@ priv fn Motion.pose(m: Motion, i: u64) -> Pose {
         r
         yaw: mix(a.yaw, b.yaw + wob, p) + roll * 2.2
         tilt: mix(a.tilt, b.tilt + 0.05 + wob * 0.6, p) + roll * 1.4
-        ink: ui.Color {
-            r: mix(a.ink.r, ink.r, p), g: mix(a.ink.g, ink.g, p), b: mix(a.ink.b, ink.b, p), a: 1.0
+        ink: Light {
+            r: mix(a.ink.r, ink.r, p), g: mix(a.ink.g, ink.g, p), b: mix(a.ink.b, ink.b, p)
         }
     }
 }

@@ -17,10 +17,10 @@ priv fn type_style(size: f32, face: u8, ink: u32) -> ui.Style {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let w = v.width()
-    let wide = is_wide(w)
+    let wide = transfuse.is_wide(w)
     v.stack("root", ui.Box.fill()) { mut v =>
         if !s.lit_by_host {
-            let stage = stage_of(w, v.height())
+            let stage = transfuse.stage_of(w, v.height())
             v.col("scene", ui.Box.fill()) { mut v => v.tris(paint_scene(s.motion, stage)) }
         }
         if wide { wide_page(s, mut v) } else { tall_page(s, mut v, w) }

@@ -9,9 +9,9 @@ struct Vert { x: f32 = 0.0, y: f32 = 0.0, ink: ui.Color = ui.Color { r: 0.0, g: 
 
 const NIGHT: u32 = 0x12060au32
 
-pub fn paint_scene(m: Motion, at: Stage) -> Vec<ui.engine.TriInst> {
+pub fn paint_scene(m: transfuse.Motion, at: transfuse.Stage) -> Vec<ui.engine.TriInst> {
     let (cells, _) = m.cells(at)
-    cells.sort_by({ (a: Cell, b: Cell) -> Ordering => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } })
+    cells.sort_by({ (a: transfuse.Cell, b: transfuse.Cell) -> Ordering => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } })
     let out: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(cells.len() * 120 + 800)
     paint_glow(mut out, at)
     for c in cells { paint_cell(mut out, c, at) }
@@ -19,7 +19,7 @@ pub fn paint_scene(m: Motion, at: Stage) -> Vec<ui.engine.TriInst> {
 }
 
 /// A pool of light behind the cells, fading to the page colour.
-priv fn paint_glow(mut out: Vec<ui.engine.TriInst>, at: Stage) {
+priv fn paint_glow(mut out: Vec<ui.engine.TriInst>, at: transfuse.Stage) {
     let edge = ui.Color.from_rgb(NIGHT, 1.0)
     let core = ui.Color.from_rgb(0x4a0d1bu32, 1.0)
     let (w, h) = (at.w, at.h)
@@ -29,8 +29,8 @@ priv fn paint_glow(mut out: Vec<ui.engine.TriInst>, at: Stage) {
     for ring in 0..8u64 {
         let t0 = ring.to_f32() / 8.0
         let t1 = (ring + 1).to_f32() / 8.0
-        let c0 = ui.Color.mix_srgb(edge, core, 1.0 - smooth(t0))
-        let c1 = ui.Color.mix_srgb(edge, core, 1.0 - smooth(t1))
+        let c0 = ui.Color.mix_srgb(edge, core, 1.0 - transfuse.smooth(t0))
+        let c1 = ui.Color.mix_srgb(edge, core, 1.0 - transfuse.smooth(t1))
         for s in 0..40u64 {
             let a0 = s.to_f32() / 40.0 * TAU
             let a1 = (s + 1).to_f32() / 40.0 * TAU
@@ -53,8 +53,8 @@ priv fn tri(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, a: ui.Color, b
 
 /// Turns the outline of a real red blood cell around its axis, pole to pole. The triangles facing
 /// away are skipped one by one, so a cell turning edge-on never flips.
-priv fn paint_cell(mut out: Vec<ui.engine.TriInst>, c: Cell, at: Stage) {
-    let size = c.r * at.scale * EYE / (EYE - c.z)
+priv fn paint_cell(mut out: Vec<ui.engine.TriInst>, c: transfuse.Cell, at: transfuse.Stage) {
+    let size = c.r * at.scale * transfuse.EYE / (transfuse.EYE - c.z)
     let segs: u64 = if size < 14.0 || c.soft > 0.0 { 12 } else if size < 32.0 { 14 } else { 36 }
     let rings: u64 = if size < 14.0 || c.soft > 0.0 { 9 } else if size < 32.0 { 12 } else { 24 }
     // Two directions across the disc.
@@ -83,7 +83,7 @@ priv fn paint_cell(mut out: Vec<ui.engine.TriInst>, c: Cell, at: Stage) {
             let (sa, ca) = (std.f32.sin(a), std.f32.cos(a))
             let (dx, dy, dz) = (ux * ca + vx * sa, vy * sa, uz * ca + vz * sa)
             let z = c.z + (dz * s + c.nz * lift) * c.r
-            let depth = EYE / (EYE - z) * at.scale
+            let depth = transfuse.EYE / (transfuse.EYE - z) * at.scale
             row[i] = Vert {
                 x: at.cx + (c.x + (dx * s + c.nx * lift) * c.r) * depth
                 y: at.cy - (c.y + (dy * s + c.ny * lift) * c.r) * depth
@@ -113,12 +113,12 @@ priv fn lamp(x: f32, y: f32, z: f32, cx: f32, cy: f32, cz: f32, wx: f32, wy: f32
 }
 
 /// The light one point sends to the camera. Keep the lamps in step with `lit` in web/host/scene.js.
-priv fn shade(c: Cell, x: f32, y: f32, z: f32) -> ui.Color {
+priv fn shade(c: transfuse.Cell, x: f32, y: f32, z: f32) -> ui.Color {
     let front = std.num.max<f32>(z, 0.0)
     let key = std.num.max<f32>(0.0, (x * -0.45 + y * 0.72 + z * 0.53) * 0.6 + 0.4)
     let body = 0.05 + key * key * 0.98
     let rim = (1.0 - front) * (1.0 - front) * (1.0 - front)
-    let tuck = 0.4 + 0.6 * smooth(z / 0.65)
+    let tuck = 0.4 + 0.6 * transfuse.smooth(z / 0.65)
     // The mirror direction, seen from straight ahead.
     let (rx, ry, rz) = (2.0 * z * x, 2.0 * z * y, 2.0 * z * z - 1.0)
     let gloss = lamp(rx, ry, rz, -0.5, 0.74, 0.45, 0.34, 0.16, 0.6) * 0.9
@@ -135,5 +135,5 @@ priv fn shade(c: Cell, x: f32, y: f32, z: f32) -> ui.Color {
     }
     // Out of focus: see-through, and thinner towards the outline.
     let calm = ui.Color { r: c.red * (0.25 + key * 0.75), g: c.green, b: c.blue, a: 1.0 }
-    ui.Color { a: c.light * smooth(front / std.num.max<f32>(c.soft, 0.2)), ..calm }
+    ui.Color { a: c.light * transfuse.smooth(front / std.num.max<f32>(c.soft, 0.2)), ..calm }
 }

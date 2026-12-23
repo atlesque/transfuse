@@ -153,11 +153,11 @@ pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 
 /// gets the stage (centre and scale, in points), the seconds of motion so far, the count out of
 /// focus, and 1 while the scene keeps moving. Returns the number of cells.
 @export("scene_cells")
-pub fn scene_cells(handle: u64, now: f64, w: f32, h: f32, mut frame: [f32], mut out: [transfuse.studio.Cell]) -> u32 {
+pub fn scene_cells(handle: u64, now: f64, w: f32, h: f32, mut frame: [f32], mut out: [transfuse.Cell]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
     s.model.motion.tick(now)
-    let at = transfuse.studio.stage_of(w, h)
+    let at = transfuse.stage_of(w, h)
     let (cells, blurred) = s.model.motion.cells(at)
     if frame.len() >= 6 {
         frame[0] = at.cx

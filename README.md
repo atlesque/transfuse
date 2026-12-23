@@ -26,7 +26,7 @@ JPG and GIF lose some quality by design. The other pictures keep every pixel, an
 | Folder | What it does |
 |---|---|
 | `core` | Recognises and converts files. Has no access to files, network or clock. |
-| `studio` | The interface and the 3D scene, for every platform. |
+| `studio` | The interface, and the 3D scene as triangles for native windows. |
 | `web` | Exports the studio as WebAssembly. `web/host` holds the page around it. |
 | `desktop` | Opens the studio in a native window with the system's file dialogs. |
 | `cli` | The `transfuse` command. |

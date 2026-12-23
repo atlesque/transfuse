@@ -24,7 +24,8 @@ jobs:
           echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  /tmp/wgpu.zip" | sha256sum -c -
           sudo unzip -qo /tmp/wgpu.zip -d /usr/local && sudo ldconfig
       - run: scripts/install-blood.sh
-      - run: BLOOD_CC="$PWD/scripts/linux-cc" ~/.blood/bin/blood test
+      # Blood 0.0.19 can't link tests against its own `ui` package here; macOS runs those as well.
+      - run: ~/.blood/bin/blood test core
       - run: scripts/build-native.sh
       - run: scripts/verify.py build/transfuse
       - name: Open the desktop app and photograph it
