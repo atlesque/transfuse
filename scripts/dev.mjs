@@ -66,7 +66,10 @@ function serve(request, response) {
 }
 
 // ---- App ----
-const BUNDLE = 'build/dev/Transfuse.app'
+// Its own name and id, or macOS may open this one when you ask for Transfuse.
+const BUNDLE = 'build/dev/Transfuse Dev.app'
+// Kept up to date once `build-native.sh --install` has put it there.
+const INSTALLED = '/Applications/Transfuse.app'
 const BINARY = resolve(mac ? `${BUNDLE}/Contents/MacOS/Transfuse` : 'build/dev/transfuse-studio')
 let app, opening
 async function stopApp() {
@@ -77,6 +80,12 @@ async function stopApp() {
 function startApp() {
   if (mac) {
     spawnSync('codesign', ['--force', '--sign', '-', BUNDLE])
+    if (existsSync(INSTALLED)) {
+      rmSync(INSTALLED, { recursive: true })
+      spawnSync('ditto', ['build/Transfuse.app', INSTALLED])
+      cpSync('build/dev/last', `${INSTALLED}/Contents/MacOS/Transfuse`)
+      spawnSync('codesign', ['--force', '--sign', '-', INSTALLED])
+    }
     // -g leaves the keyboard with whatever you are typing in.
     opening = run('open', ['-g', '-n', BUNDLE, '--args', ...opened])
   } else app = spawn(BINARY, opened, { stdio: 'inherit' })
@@ -86,6 +95,9 @@ if (doApp && mac) {
   await stopApp()
   rmSync(BUNDLE, { recursive: true, force: true })
   cpSync('build/Transfuse.app', BUNDLE, { recursive: true })
+  const plist = `${BUNDLE}/Contents/Info.plist`
+  spawnSync('plutil', ['-replace', 'CFBundleName', '-string', 'Transfuse Dev', plist])
+  spawnSync('plutil', ['-replace', 'CFBundleIdentifier', '-string', 'dev.atlesque.transfuse.dev', plist])
 }
 
 // ---- Build ----

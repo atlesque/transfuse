@@ -57,6 +57,8 @@ open build/Transfuse.app            # macOS
 build/transfuse-studio photo.png    # Linux
 ```
 
+On macOS, `scripts/build-native.sh --install` also puts the app in Applications. After that, every build refreshes it there.
+
 While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every change, in about three seconds. It refreshes <http://localhost:8931> and restarts the app with that file open. If the code doesn't compile, the page shows why and the last working version stays. It needs Node 22 or newer.
 
 ## Limits

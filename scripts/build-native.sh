@@ -31,3 +31,12 @@ done
 iconutil -c icns "$work/Transfuse.iconset" -o "$app/Resources/Transfuse.icns"
 codesign --force --sign - build/Transfuse.app
 echo "ok: build/Transfuse.app"
+
+# Install it once with --install; from then on every build refreshes that copy.
+# A copy, because Spotlight and launchers often skip links to apps.
+installed=/Applications/Transfuse.app
+if [ "${1:-}" = --install ] || [ -d "$installed" ]; then
+  rm -rf "$installed"
+  ditto build/Transfuse.app "$installed"
+  echo "ok: $installed"
+fi
