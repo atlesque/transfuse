@@ -1,4 +1,4 @@
-/// Sound: lossless both ways between WAV, FLAC and AIFF. MP3 can only be read.
+/// Sound: lossless both ways between WAV, FLAC and AIFF, and MP3.
 namespace transfuse
 
 const MAX_PCM: u64 = 1073741824u64
@@ -15,7 +15,7 @@ pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
     read_wav(data)?
 }
 
-pub fn write_audio(move a: flac.Audio, to: Format) -> Vec<u8> fails { Error } {
+pub fn write_audio(move a: flac.Audio, to: Format, quality: Quality) -> Vec<u8> fails { Error } {
     if to == .Flac {
         if a.format.bits_per_sample == 32u8 { fail Error { message: "32-bit sound can't be stored as FLAC yet. Use 24-bit or lower." } }
         return try { flac.encode(a.format, a.pcm_le)? } catch {
@@ -23,6 +23,7 @@ pub fn write_audio(move a: flac.Audio, to: Format) -> Vec<u8> fails { Error } {
         }
     }
     if to == .Aiff { return write_aiff(a)? }
+    if to == .Mp3 { return write_mp3(a, quality)? }
     write_wav(a)
 }
 

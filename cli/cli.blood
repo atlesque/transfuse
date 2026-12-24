@@ -1,11 +1,14 @@
 namespace transfuse.cli
 
-const HELP: str = "Usage: transfuse INPUT OUTPUT
+const HELP: str = "Usage: transfuse INPUT OUTPUT [small|good|best]
        transfuse INPUT        lists what it can become, and how large
 
 OUTPUT is a file name, or just a type to save beside the input:
   transfuse photo.png photo.webp
   transfuse people.csv json
+  transfuse song.flac mp3 best
+
+The last word says how much detail an MP3 or HEIC keeps. It is good unless you say otherwise.
 
 Transfuse never replaces an existing file."
 
@@ -16,8 +19,9 @@ pub fn main() -> u8 {
             return 2u8
         }
         let to = std.sys.Env.arg(1)
+        let detail = std.sys.Env.arg(2) ?? "good"
         try {
-            let done = if to is .Some(name) { convert(from, name)? } else { list(from)? }
+            let done = if to is .Some(name) { convert(from, name, detail)? } else { list(from)? }
             try { std.sys.Stdio.write_out("${done}\n")? } catch { _ => {} }
             0u8
         } catch { transfuse.Error { message } => {
@@ -37,7 +41,7 @@ priv fn list(from: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
     if transfuse.quicken(data, kind) is .Some(quick) { data = quick.0; held = quick.1 }
     let t = transfuse.taste(data, held)
     for to in transfuse.targets(kind) {
-        let size = if transfuse.weigh(t, data, held, to) is .Some(w) { let about = if w.exact { "" } else { "about " }; "${about}${w.bytes} bytes" } else { "not possible" }
+        let size = if transfuse.weigh(t, data, held, to, .Good) is .Some(w) { let about = if w.exact { "" } else { "about " }; "${about}${w.bytes} bytes" } else { "not possible" }
         out.push("\n  ${to.extension()}: ${size}")
     }
     out
@@ -52,12 +56,13 @@ priv fn open(from: str) -> (Vec<u8>, transfuse.Format) needs { std.sys.Fs } fail
     (data, kind)
 }
 
-priv fn convert(from: str, to: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
+priv fn convert(from: str, to: str, detail: str) -> str needs { std.sys.Fs } fails { transfuse.Error } {
+    let quality: transfuse.Quality = match detail { "small" => .Small, "good" => .Good, "best" => .Best, _ => fail stop("don't know ${detail}; say small, good or best") }
     let (data, kind) = open(from)?
     let named = to.contains(".") || to.contains("/")
     let .Some(target) = transfuse.Format.from_name(if named { extension(to) } else { to.clone() }) else { fail stop("don't know the type ${to}") }
     let out = if named { to.clone() } else { transfuse.renamed(from, target) }
-    let made = transfuse.convert(data, kind, target)?
+    let made = transfuse.convert_as(data, kind, target, quality)?
     let .Ok(taken) = try std.sys.Fs.exists(out) else { fail stop("can't look at ${out}") }
     if taken { fail stop("${out} already exists") }
     let size = made.len()

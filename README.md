@@ -4,7 +4,7 @@ Convert files on your own device. Transfuse runs in the browser without uploadin
 
 **Try it: [transfuse.atlesque.dev](https://transfuse.atlesque.dev)**
 
-![Transfuse with an SVG loaded: the file on the left, its picture printed in blood in the middle, and eleven formats with their sizes on the right](docs/transfuse.jpg)
+![Transfuse with an SVG loaded: the file on the left, its picture printed in blood in the middle, and twelve formats with their sizes and a choice of quality on the right](docs/transfuse.jpg)
 
 The scene in the middle is your file. It starts as one body of liquid, 2,304 drops that move together. Open a file and the drops flow apart and print it. The file you have is on the left. What it can become is on the right, with the size of each.
 
@@ -12,21 +12,26 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 
 | From | To |
 |---|---|
-| PNG, JPG, WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
-| HEIC (iPhone photos), SVG | any of the pictures above, or PDF |
+| PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
+| SVG | any of the pictures above, or PDF |
 | CSV, XLSX, JSON, YAML, TOML, TSV | any of the others, or a Markdown table |
-| WAV, FLAC, AIFF | any of the others |
-| MP3 | WAV, FLAC or AIFF |
+| MP3, WAV, FLAC, AIFF | any of the others |
 | Markdown, HTML, DOCX | HTML, Markdown or plain text (not DOCX) |
 | PDF | plain text |
 
-HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. JPG and GIF lose some quality by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
+HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3 and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. JPG, HEIC, MP3 and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Song titles and cover pictures aren't carried over. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
-Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, WEBP about 12% too high and GIF about 19% too high.
+Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, HEIC about 10% too high, WEBP about 12% and GIF about 19%. The size of an MP3 is always exact.
 
-## Its own decoders
+## Its own HEIC and MP3
 
-Blood has no HEIC or MP3 reader yet, so Transfuse has its own, written in Blood: [`core/hevc.blood`](core/hevc.blood) with [`core/heic.blood`](core/heic.blood), and [`core/mp3.blood`](core/mp3.blood). Pictures from 60 different x265 settings decode to exactly the pixels they should, and MP3 sound is at most 1 step in 32,768 away from ffmpeg's. In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second.
+Blood can't read or write HEIC and MP3 yet, so Transfuse does both itself, in Blood.
+
+- **Reading** ([`hevc.blood`](core/hevc.blood), [`heic.blood`](core/heic.blood), [`mp3.blood`](core/mp3.blood)): pictures from 60 different x265 settings decode to exactly the pixels they should, and MP3 sound is at most 1 step in 32,768 away from ffmpeg's.
+- **Writing HEIC** ([`hevc_write.blood`](core/hevc_write.blood), [`heic_write.blood`](core/heic_write.blood)): on seven test pictures the files were 28 to 87% smaller than JPGs with the same measured error, and close to those of Apple's own encoder. x265 still makes them up to about 18% smaller. Apple's software, libheif and ffmpeg all open them.
+- **Writing MP3** ([`mp3_write.blood`](core/mp3_write.blood)): on 16 test clips the average noise compared with what the ear can hear was a little lower than LAME's at the same size. That is a calculation, not a listening test. ffmpeg, Apple's software and LAME all play the files, without a gap at the start or end.
+
+In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
 
 ## How it is put together
 

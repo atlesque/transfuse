@@ -190,7 +190,7 @@ priv fn mp3_tree(words: str) -> (Vec<u32>, Vec<u32>) {
     (move kids, move fast)
 }
 
-priv fn Mp3.open() -> Mp3 {
+fn Mp3.open() -> Mp3 {
     let m = Mp3 {}
     for words in PAIRS.split(" ") {
         let (kids, fast) = mp3_tree(words)

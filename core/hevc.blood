@@ -406,7 +406,7 @@ struct Hevc {
 }
 
 /// Diagonal, across and down through a square, as x + 16 y.
-priv fn hevc_walk(n: u64) -> Vec<u8> {
+fn hevc_walk(n: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     for s in 0..n * 2 - 1 { for x in 0..n { if s >= x && s - x < n { out.push((x + (s - x) * 16).to_u8()) } } }
     for y in 0..n { for x in 0..n { out.push((x + y * 16).to_u8()) } }
@@ -880,9 +880,17 @@ priv fn Hevc.square(mut h: Hevc, c: u64, x: u64, y: u64, log: u64, way: u64, ful
 @derive(Copy)
 struct Square { x: u64, y: u64, n: u64, log: u64, stride: u64, high: u64, ux: u64, uy: u64, wide: u64, key: u32, depth: u64, way: u64, light: bool, smooth: bool, strong: bool }
 
+/// One row between two others: `f` 32nds of the way to the next one.
+@inline @overflow(wrap)
+priv fn hevc_blend(line: [i32], f: i32, mut to: [u16]) {
+    let n = to.len()
+    let (a, b) = (line[0..n], line[1..n + 1])
+    for k in 0..n { to[k] = (((32i32 - f) * a[k] + f * b[k] + 16i32) >> 5).to_u16() }
+}
+
 /// Fills a square from the pixels around it (8.4.4.2). `near` runs from the bottom left, up, and then to the right.
 @overflow(wrap)
-priv fn hevc_predict(mut plane: Vec<u16>, done: [u32], mut near: Vec<i32>, mut soft: Vec<i32>, mut line: Vec<i32>, t: Square) {
+fn hevc_predict(mut plane: Vec<u16>, done: [u32], mut near: Vec<i32>, mut soft: Vec<i32>, mut line: Vec<i32>, t: Square) {
     let n = t.n
     let base = t.y * t.stride + t.x
     let two = n * 2
@@ -951,8 +959,9 @@ priv fn hevc_predict(mut plane: Vec<u16>, done: [u32], mut near: Vec<i32>, mut s
         let (right, below) = (p[two + 1 + n], p[n - 1])
         for y in 0..n {
             let side = p[two - 1 - y]
+            let above = p[two + 1..two + 1 + n]
             for x in 0..n {
-                plane[base + y * t.stride + x] = (((n - 1 - x).to_i32() * side + (x + 1).to_i32() * right + (n - 1 - y).to_i32() * p[two + 1 + x] + (y + 1).to_i32() * below + n.to_i32()) >> (log + 1i32)).to_u16()
+                plane[base + y * t.stride + x] = (((n - 1 - x).to_i32() * side + (x + 1).to_i32() * right + (n - 1 - y).to_i32() * above[x] + (y + 1).to_i32() * below + n.to_i32()) >> (log + 1i32)).to_u16()
             }
         }
         return
@@ -986,14 +995,17 @@ priv fn hevc_predict(mut plane: Vec<u16>, done: [u32], mut near: Vec<i32>, mut s
             }
         }
     } else { for k in n + 1..two + 1 { line[32 + k] = if down { p[two + k] } else { p[two - k] } } }
-    let (along, across): (u64, u64) = if down { (1, t.stride) } else { (t.stride, 1) }
+    let across: u64 = if down { t.stride } else { 1 }
+    let row: [u16; 32] = [0u16; 32]
     for j in 0..n {
         let pos = (j + 1).to_i32() * angle
         let from = (33i32 + (pos >> 5)).to_u64()
-        let f = pos & 31i32
         let at = base + j * across
-        if f == 0i32 { for k in 0..n { plane[at + k * along] = line[from + k].to_u16() } }
-        else { for k in 0..n { plane[at + k * along] = (((32i32 - f) * line[from + k] + f * line[from + k + 1] + 16i32) >> 5).to_u16() } }
+        if down { hevc_blend(line[from..from + n + 1], pos & 31i32, mut plane[at..at + n]) }
+        else {
+            hevc_blend(line[from..from + n + 1], pos & 31i32, mut row[0..n])
+            for k in 0..n { plane[at + k * t.stride] = row[k] }
+        }
     }
     if angle == 0i32 && t.light && n < 32 {
         // Straight down or across: let the other side bleed in a little.
@@ -1163,7 +1175,7 @@ priv fn Hevc.residual(mut h: Hevc, c: u64, log: u64, way: u64) {
 
 /// The place of the `g`th group of 16, as x + 16 y.
 @inline
-priv fn hevc_group(two: [u8], four: [u8], eight: [u8], log: u64, walk: u64, g: u64) -> u64 {
+fn hevc_group(two: [u8], four: [u8], eight: [u8], log: u64, walk: u64, g: u64) -> u64 {
     if log == 5 { eight[g & 63].to_u64() } else if log == 4 { four[g & 15].to_u64() } else if log == 3 { two[walk * 4 + (g & 3)].to_u64() } else { 0 }
 }
 
@@ -1174,7 +1186,7 @@ priv fn hevc_colour_quality(want: i64, chroma: u64, depth: u64) -> i64 {
     hevc_colour_step(q, chroma) + off
 }
 
-priv fn hevc_colour_step(q: i64, chroma: u64) -> i64 {
+fn hevc_colour_step(q: i64, chroma: u64) -> i64 {
     if chroma != 1 { return std.num.min<i64>(q, 51) }
     if q < 30 { q } else if q >= 43 { q - 6 } else { [29i64, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37][(q - 30).to_u64()] }
 }
@@ -1184,7 +1196,7 @@ priv fn hevc_short(v: i32) -> i32 { if v < -32768i32 { -32768i32 } else if v > 3
 
 /// The 4 by 4 transform for light: sines, since errors grow away from the predicted side.
 @overflow(wrap)
-priv fn hevc_sines(mut c: Vec<i32>, out: i32) {
+fn hevc_sines(mut c: Vec<i32>, out: i32) {
     for pass in 0..2u64 {
         let (along, across, shift): (u64, u64, i32) = if pass == 0 { (4, 1, 7i32) } else { (1, 4, out) }
         let half = 1i32 << (shift - 1i32)
@@ -1201,7 +1213,7 @@ priv fn hevc_sines(mut c: Vec<i32>, out: i32) {
 
 /// The other transforms: first every column, then every row. Only the first `mx` columns and `my` rows hold anything.
 @overflow(wrap)
-priv fn hevc_cosines(mut c: Vec<i32>, mut g: Vec<i32>, turn: [i32], n: u64, mx: u64, my: u64, out: i32) {
+fn hevc_cosines(mut c: Vec<i32>, mut g: Vec<i32>, turn: [i32], n: u64, mx: u64, my: u64, out: i32) {
     for x in 0..mx + 1 { hevc_line(c, x, n, my, mut g, x, n, turn, n, 7i32) }
     for y in 0..n { hevc_line(g, y * n, 1, mx, mut c, y * n, 1, turn, n, out) }
 }

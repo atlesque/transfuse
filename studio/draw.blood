@@ -9,8 +9,16 @@ const PINK: u32 = 0xff9ba0u32
 const BLOOD: u32 = 0xf0243eu32
 const PANEL: u32 = 0x171012u32
 
-/// A panel as high as its rows of formats need.
-priv fn panel_height(rows: u64) -> f32 { 214.0 + rows.to_f32() * 64.0 }
+/// A panel as high as its rows of formats need, and the choice of quality below them.
+priv fn panel_height(rows: u64, grades: bool) -> f32 { 214.0 + rows.to_f32() * 64.0 + (if grades { GRADES } else { 0.0 }) }
+
+/// The room for the choice of quality. It stays reserved, so nothing jumps when another format is picked.
+const GRADES: f32 = 46.0
+
+priv fn graded(f: transfuse.Format) -> bool {
+    for o in transfuse.targets(f) { if o.has_quality() { return true } }
+    false
+}
 
 priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 priv fn film(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
@@ -34,7 +42,7 @@ priv fn wide_page(s: State, mut v: ui.View<Msg>, w: f32) {
         masthead(s, mut v, true)
         v.space()
         let .Some(f) = s.file else { welcome(s, mut v, std.num.min<f32>(w - transfuse.EDGE * 2.0, 1080.0), 4); return }
-        let tall = std.num.max<f32>(panel_height((transfuse.targets(f.format).len() + 2) / 3), 310.0)
+        let tall = std.num.max<f32>(panel_height((transfuse.targets(f.format).len() + 2) / 3, graded(f.format)), 310.0)
         v.row("panels", ui.Box { align: .Center }) { mut v =>
             panel(mut v, "from", transfuse.SOURCE_WIDTH, 310.0, 24.0) { mut v => source(s, f, mut v, transfuse.SOURCE_WIDTH - 48.0) }
             v.col("middle", ui.Box { w: .Fill, h: .Fixed(tall), justify: .End, align: .Center }) { mut v =>
@@ -60,7 +68,7 @@ priv fn tall_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
                 panel(mut v, "from", inner, 78.0, 16.0) { mut v => source_strip(s, f, mut v, inner - 32.0) }
                 let per = std.num.clamp<u64>(((inner - 32.0) / 76.0).to_u64(), 3, 6)
                 let rows = (transfuse.targets(f.format).len() + per - 1) / per
-                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0, 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, false) }
+                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0 + (if graded(f.format) { GRADES } else { 0.0 }), 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, false) }
             }
         }
     }
@@ -260,6 +268,7 @@ priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room
         air(mut v, "b", 10.0)
     }
     vials(s, f, mut v, w, per, 56.0)
+    if to.has_quality() { air(mut v, "d", 10.0); grades(s, mut v, w) }
     v.space()
     if s.result is .Some(_) { pill(s, mut v, "save", "Save again", w, .Save) } else { pill(s, mut v, "convert", "Convert to ${to.code()}", w, .Convert) }
 }
@@ -272,7 +281,7 @@ priv fn vials(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, h: f32
     let gap: f32 = 8.0
     let each = (w - gap * (per - 1).to_f32()) / per.to_f32()
     let most: u64 = 1
-    for o in options { if s.size_of(o) is .Some(x) { most = std.num.max<u64>(most, x.bytes) } }
+    for o in options { if s.level_of(o) is .Some(x) { most = std.num.max<u64>(most, x.bytes) } }
     v.col("vials", ui.Box { gap }) { mut v =>
         for r in 0..(options.len() + per - 1) / per {
             v.row_ix(r, ui.Box { gap }) { mut v =>
@@ -281,9 +290,34 @@ priv fn vials(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, h: f32
                     if i >= options.len() { break }
                     let o = options[i]
                     let size = s.size_of(o)
-                    let full: f32 = match size { .Some(x) => std.f32.sqrt((x.bytes.to_f64() / most.to_f64()).to_f32()), .None => 0.0 }
+                    let full: f32 = match s.level_of(o) { .Some(x) => std.f32.sqrt((x.bytes.to_f64() / most.to_f64()).to_f32()), .None => 0.0 }
                     vial(s, mut v, o, size, full, o == to, each, h)
                 }
+            }
+        }
+    }
+}
+
+/// Three steps of quality in one rail. Dots of growing size say which way is better.
+priv fn grades(s: State, mut v: ui.View<Msg>, w: f32) {
+    let each = (w - 6.0) / 3.0
+    v.row("grades", ui.Box { w: .Fixed(w), h: .Fixed(38.0), pad: ui.Insets.all(3.0), style: v.style(ui.Style { bg: .Some(rgb(0x20171au32)), radius: 19.0 }) }) { mut v =>
+        for i in 0..3u64 {
+            let q = transfuse.QUALITIES[i]
+            let picked = q == s.quality
+            let name = match q { .Small => "Small", .Good => "Good", .Best => "Best" }
+            v.stack(name, ui.Box { w: .Fixed(each), h: .Fixed(32.0) }) { mut v =>
+                let look = ui.Style {
+                    radius: 16.0, bg: .Some(rgb(if picked { 0x4a1420u32 } else { 0x20171au32 })), hover_bg: .Some(rgb(if picked { 0x4a1420u32 } else { 0x33191fu32 }))
+                    ..type_style(1.0, s.plain, 0x20171au32, .Center)
+                }
+                v.button_box("press", "${name} quality", .Fixed(each), .Fixed(32.0), v.style(look), .Grade(q))
+                v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                v.row("words", ui.Box { w: .Fixed(each), h: .Fixed(32.0), align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+                    drop(mut v, 0, 5.0 + i.to_f32() * 2.5, if picked { BLOOD } else { 0x7d3a45u32 })
+                    v.text_box("label", name, .Fixed(38.0), .Fixed(18.0), v.style(type_style(13.0, if picked { s.bold } else { s.plain }, if picked { BONE } else { ASH }, .Left)))
+                }
+                v.decorative()
             }
         }
     }
@@ -301,7 +335,7 @@ priv fn vial(s: State, mut v: ui.View<Msg>, o: transfuse.Format, size: Option<tr
         v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, about(size))
         v.col("fill", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(3.0) }) { mut v =>
             v.space()
-            let deep = std.num.max<f32>((h - 6.0) * full, if size is .Some(_) { 3.0 } else { 0.0 })
+            let deep = std.num.max<f32>((h - 6.0) * full, if full > 0.0 { 3.0 } else { 0.0 })
             // A flat surface, rounding off only near the brim.
             let top = std.num.max<f32>(deep - (h - 17.0), 1.0)
             let round = std.num.min<f32>(11.0, deep)

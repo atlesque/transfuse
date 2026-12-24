@@ -34,7 +34,7 @@ pub const EDGE: f32 = 28.0
 pub const SOURCE_WIDTH: f32 = 272.0
 pub const TARGET_WIDTH: f32 = 344.0
 /// What the panels take at the bottom of a phone.
-pub const SHEET_HEIGHT: f32 = 450.0
+pub const SHEET_HEIGHT: f32 = 496.0
 
 pub fn is_wide(w: f32) -> bool { w >= 940.0 }
 

@@ -154,6 +154,46 @@ heic("turned.heic", (320, 200), [hevc("yuv420p")], turn=3)
 if make("turned.heic", "turned.png"):
     want = ffmpeg("-i", "photo.png", "-vf", "transpose=clock", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
     check("heic with a turn -> png", psnr(want, pixels("turned.png")) > 34, f"{psnr(want, pixels('turned.png')):.1f} dB")
+# Our own HEIC. ffmpeg judges a picture of one tile; larger ones are cut up, so there it judges each tile.
+def pieces(path):
+    """The pictures inside a HEIC, each as a plain HEVC stream."""
+    d = open(path, "rb").read()
+    at = d.index(b"hvcC") + 4 + 22
+    heads = b""
+    for _ in range(d[at]):
+        n = struct.unpack(">H", d[at + 4:at + 6])[0]
+        heads += b"\0\0\0\1" + d[at + 6:at + 6 + n]
+        at += 5 + n
+    at, out = d.index(b"mdat") + 4, []
+    while at < len(d):
+        n = struct.unpack(">I", d[at:at + 4])[0]
+        out.append(heads + b"\0\0\0\1" + d[at + 4:at + 4 + n])
+        at += 4 + n
+    return out
+
+
+def tile(stream):
+    open("tile.hevc", "wb").write(stream)
+    return ffmpeg("-f", "hevc", "-i", "tile.hevc", "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-")
+
+
+sizes = []
+for word, least in [("small", 33), ("good", 36), ("best", 40)]:
+    r = run("photo.png", f"{word}.heic", word)
+    if r.returncode:
+        check(f"png -> heic ({word})", False, r.stderr.strip())
+        continue
+    sizes.append(os.path.getsize(f"{word}.heic"))
+    [stream] = pieces(f"{word}.heic")
+    luma = tile(stream)
+    want = ffmpeg("-i", "photo.png", "-vf", "pad=320:256,format=yuvj420p", "-f", "rawvideo", "-")
+    score = psnr(want[:320 * 200], luma[:320 * 200])
+    check(f"png -> heic ({word})", score >= least, f"{score:.1f} dB, {sizes[-1]} bytes")
+check("heic grows with quality", sizes == sorted(set(sizes)) and len(sizes) == 3)
+ffmpeg("-i", "photo.png", "-vf", "scale=1100:600", "-frames:v", "1", "wide.png")
+if make("wide.png", "wide.heic"):
+    check("a large heic", len(pieces("wide.heic")) == 6 and all(len(tile(t)) == 512 * 512 * 3 // 2 for t in pieces("wide.heic")), "six tiles")
+    same("wide.heic", pixels("wide.png"), 33)
 if make("photo.png", "photo.ico"):
     d = open("photo.ico", "rb").read()
     check("png -> ico", [d[6 + 16 * i] for i in range(d[4])] == [16, 32, 48, 0] and pixels("photo.ico") != b"", "16, 32, 48 and 256 pixels")
@@ -189,6 +229,23 @@ for name, args in {"cbr": ["-b:a", "128k"], "vbr": ["-q:a", "2"], "joint": ["-b:
         off = furthest(sound(f"{name}.wav"), sound(f"{name}.mp3"))
         check(f"mp3 ({name}) -> wav", off <= 1, f"at most {off} of 32768 off")
 
+def closeness(a, b):
+    """How far the noise lies below the sound, in dB."""
+    x, y = memoryview(a).cast("h"), memoryview(b).cast("h")
+    if len(x) != len(y):
+        return 0.0
+    return 10 * math.log10(sum(p * p for p in x) / max(sum((p - q) ** 2 for p, q in zip(x, y)), 1))
+
+
+for word, speed in [("small", 128), ("good", 192), ("best", 320)]:
+    r = run("tone.wav", f"our-{word}.mp3", word)
+    if r.returncode:
+        check(f"wav -> mp3 ({word})", False, r.stderr.strip())
+        continue
+    near = closeness(sound("tone.wav"), sound(f"our-{word}.mp3"))
+    kbps = os.path.getsize(f"our-{word}.mp3") * 8 / 1000
+    check(f"wav -> mp3 ({word})", near > 30 and speed <= kbps < speed * 1.12, f"noise {near:.0f} dB down, same length, {kbps:.0f} kbit/s")
+check("refuses an unknown quality", run("tone.wav", "odd.mp3", "great").returncode == 1)
 if make("tone.wav", "tone.aiff"):
     check("wav -> aiff", sound("tone.aiff") == sound("tone.wav"), "same samples")
 ffmpeg("-i", "tone.wav", "-c:a", "pcm_s24be", "deep.aiff")

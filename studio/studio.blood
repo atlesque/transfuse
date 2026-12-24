@@ -5,7 +5,7 @@ namespace transfuse.studio
 const SAMPLE: str = "<svg xmlns='http://www.w3.org/2000/svg' width='480' height='480' viewBox='0 0 48 48'><rect width='48' height='48' fill='#f4eee3'/><circle cx='24' cy='24' r='21' fill='#e9b44c'/><path d='M24 6C31 16 37 22 37 30a13 13 0 0 1-26 0C11 22 17 16 24 6Z' fill='#b5122b'/><path d='M17 30a7 7 0 0 0 7 7' fill='none' stroke='#f4eee3' stroke-width='2.5'/></svg>"
 
 @derive(Copy, Eq)
-pub enum Msg { Pick, Try, Choose(transfuse.Format), Convert, Save, Still, Tick }
+pub enum Msg { Pick, Try, Choose(transfuse.Format), Grade(transfuse.Quality), Convert, Save, Still, Tick }
 
 /// What the host should do next.
 @derive(Copy, Eq)
@@ -31,6 +31,10 @@ pub struct State {
     /// What the file weighs in every format it can become, filled in one at a time after loading.
     taste: Option<transfuse.Taste> = .None
     sizes: Vec<Option<transfuse.Weight>> = []
+    /// For the formats that come in more than one. Stays as it is from file to file.
+    quality: transfuse.Quality = .Good
+    /// The sizes at the quality before this one, to show how full a vial is until the new size is there.
+    former: Vec<Option<transfuse.Weight>> = []
     /// Whether a host that ticks through messages has the next one on its way.
     ticking: bool = false
 }
@@ -73,6 +77,7 @@ priv fn State.accept(mut s: State, name: str, data: [u8]) {
     s.motion.docked = true
     s.taste = .None
     s.sizes = []
+    s.former = []
 }
 
 pub fn on(mut s: State, move msg: Msg) {
@@ -84,6 +89,12 @@ pub fn on(mut s: State, move msg: Msg) {
         // Hosts that own the clock move the scene before they get here.
         .Tick => {}
         .Choose(f) => { s.target = .Some(f); s.result = .None; s.problem = "" }
+        .Grade(q) => if q != s.quality {
+            s.quality = q
+            s.result = .None
+            s.problem = ""
+            if !s.weighing() { s.former = std.mem.replace(mut s.sizes, []) } else { s.sizes = [] }
+        }
         .Convert => run(mut s)
     }
 }
@@ -98,7 +109,10 @@ pub fn State.weigh(mut s: State) -> bool {
     if !s.weighing() { return false }
     let .Some(f) = s.file else { return false }
     if s.taste is .None { s.taste = .Some(transfuse.taste(f.data, f.held)); return true }
-    if s.taste is .Some(t) { s.sizes.push(transfuse.weigh(t, f.data, f.held, transfuse.targets(f.format)[s.sizes.len()])) }
+    let options = transfuse.targets(f.format)
+    // Most formats don't care about quality, so their size is still right.
+    while s.sizes.len() < s.former.len() && !options[s.sizes.len()].has_quality() { s.sizes.push(s.former[s.sizes.len()]) }
+    if s.sizes.len() < options.len() { if s.taste is .Some(t) { s.sizes.push(transfuse.weigh(t, f.data, f.held, options[s.sizes.len()], s.quality)) } }
     true
 }
 
@@ -108,6 +122,15 @@ pub fn State.size_of(s: State, to: transfuse.Format) -> Option<transfuse.Weight>
     let .Some(f) = s.file else { return .None }
     let options = transfuse.targets(f.format)
     for i in 0..s.sizes.len() { if options[i] == to { return s.sizes[i] } }
+    .None
+}
+
+/// How large to draw a format: its size, or while that is unknown the one it had before.
+pub fn State.level_of(s: State, to: transfuse.Format) -> Option<transfuse.Weight> {
+    if s.size_of(to) is .Some(w) { return .Some(w) }
+    let .Some(f) = s.file else { return .None }
+    let options = transfuse.targets(f.format)
+    for i in 0..s.former.len() { if options[i] == to { return s.former[i] } }
     .None
 }
 
@@ -124,7 +147,7 @@ priv fn run(mut s: State) {
     let trouble: str = ""
     if s.file is .Some(file) {
         try {
-            let data = transfuse.convert(file.data, file.held, to)?
+            let data = transfuse.convert_as(file.data, file.held, to, s.quality)?
             let size = data.len()
             made = .Some(Sample { name: transfuse.renamed(file.name, to), data: move data, format: to, held: to, size, note: "" })
         } catch { transfuse.Error { message } => trouble = move message }

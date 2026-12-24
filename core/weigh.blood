@@ -62,23 +62,27 @@ priv fn bands(move src: image.Image) -> Taste {
 }
 
 /// The size of `data` as a `to`, or none when it can't become one.
-pub fn weigh(t: Taste, data: [u8], from: Format, to: Format) -> Option<Weight> {
+pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -> Option<Weight> {
     match t {
         .Nothing => .None
-        .Whole => whole(data, from, to)
+        .Whole => whole(data, from, to, quality)
         .Picture { part, share, w, h, icon } => {
             // A JPEG goes into a PDF as it is.
-            if (from == .Jpeg && to == .Pdf) || share == 1.0 { return whole(data, from, to) }
+            if (from == .Jpeg && to == .Pdf) || share == 1.0 { return whole(data, from, to, quality) }
             // Blood's GIF writer stops here.
             if to == .Gif && w * h > image.DEFAULT_MAX_PIXELS { return .None }
             if to == .Ppm { return .Some(Weight { bytes: w * h * 3, exact: false }) }
             if to == .Bmp { return .Some(Weight { bytes: w * h * 4, exact: false }) }
             if to == .Ico { return if icon > 0 { .Some(Weight { bytes: icon, exact: true }) } else { .None } }
-            let .Ok(made) = try encode_image(image.Image { w: part.w, h: part.h, pixels: part.pixels.clone() }, to) else { return .None }
+            let .Ok(made) = try encode_image(image.Image { w: part.w, h: part.h, pixels: part.pixels.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
         }
         .Sound { part, share, total } => {
-            if share == 1.0 { return whole(data, from, to) }
+            if to == .Mp3 {
+                let step = (part.format.bits_per_sample.to_u64() + 7) / 8 * part.format.channels.to_u64()
+                return .Some(Weight { bytes: mp3_size(part.format, total / step, quality), exact: true })
+            }
+            if share == 1.0 { return whole(data, from, to, quality) }
             if to != .Flac { return .Some(Weight { bytes: total + (if to == .Wav { 44 } else { 54 }), exact: true }) }
             let .Ok(made) = try flac.encode(part.format, part.pcm_le) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
@@ -86,7 +90,7 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format) -> Option<Weight> {
     }
 }
 
-priv fn whole(data: [u8], from: Format, to: Format) -> Option<Weight> {
-    let .Ok(made) = try convert(data, from, to) else { return .None }
+priv fn whole(data: [u8], from: Format, to: Format, quality: Quality) -> Option<Weight> {
+    let .Ok(made) = try convert_as(data, from, to, quality) else { return .None }
     .Some(Weight { bytes: made.len(), exact: true })
 }

@@ -34,7 +34,7 @@ test "lossless picture formats keep every pixel" {
 
 test "lossy and flat formats keep the size and roughly the colours" {
     let png = image.png_encode(picture(64u32, 48u32))?
-    for to in [Format.Jpeg, Format.Gif, Format.Ppm] {
+    for to in [Format.Jpeg, Format.Heic, Format.Gif, Format.Ppm] {
         let there = convert(png, .Png, to)?
         assert detect("x", there) == .Some(to)
         let back = decode_image(there, to)?
@@ -90,7 +90,7 @@ test "WAV and FLAC are lossless at every depth" {
         let stride = 2 * (bits / 8).to_u64()
         for i in 0..5000 * stride { pcm.push(((i * i / 97) & 255).to_u8()) }
         let a = flac.Audio { format: flac.Format { sample_rate: 44100u32, channels: 2u8, bits_per_sample: bits }, pcm_le: move pcm }
-        let wav = write_audio(move a, .Wav)?
+        let wav = write_audio(move a, .Wav, .Good)?
         let packed = convert(wav, .Wav, .Flac)?
         assert detect("x", packed) == .Some(.Flac)
         assert convert(packed, .Flac, .Wav)? == wav
@@ -203,12 +203,12 @@ test "every estimate is close to what comes out" {
     let png = image.png_encode(src)?
     let t = taste(png, .Png)
     for to in targets(Format.Png) {
-        let .Some(w) = weigh(t, png, .Png, to) else { fail Error { message: "no estimate" } }
+        let .Some(w) = weigh(t, png, .Png, to, .Good) else { fail Error { message: "no estimate" } }
         let real = convert(png, .Png, to)?.len()
         assert w.bytes > real * 80 / 100 && w.bytes < real * 125 / 100
     }
     let csv = std.bytes.of_str("a,b\n1,2\n")
-    assert weigh(taste(csv, .Csv), csv, .Csv, .Json) == .Some(Weight { bytes: convert(csv, .Csv, .Json)?.len(), exact: true })
+    assert weigh(taste(csv, .Csv), csv, .Csv, .Json, .Good) == .Some(Weight { bytes: convert(csv, .Csv, .Json)?.len(), exact: true })
 }
 
 test "unknown files are called by their name" {
@@ -254,6 +254,74 @@ test "an MP3 becomes samples" {
     let turns: u64 = 0
     for i in 1..1775u64 { if (a.pcm_le[i * 2 + 1] >= 128) != (a.pcm_le[i * 2 - 1] >= 128) { turns += 1 } }
     assert turns > 66 && turns < 84
+}
+
+test "a HEIC keeps its size, its see-through parts and more detail when asked" {
+    // One pixel, odd sides, exactly one tile, and just over it.
+    for side in [(1u32, 1u32), (3, 2), (65, 63), (512, 40), (513, 70)] {
+        let src = picture(side.0, side.1)
+        let last: i64 = 0
+        for q in QUALITIES {
+            let made = encode_heic(src, q)?
+            assert detect("x", made) == .Some(Format.Heic)
+            let back = decode_image(made, .Heic)?
+            assert back.w == src.w && back.h == src.h
+            let miss: i64 = 0
+            for i in 0..src.pixels.len() / 4 {
+                let o = i * 4
+                let d = light(src.pixels, o) - light(back.pixels, o)
+                miss += d * d / 100
+                let a = src.pixels[o + 3].to_i64() - back.pixels[o + 3].to_i64()
+                assert a > -40 && a < 40
+            }
+            // Better means closer, give or take a little on the smallest pictures.
+            let mean = miss * 100 / (src.pixels.len() / 4).to_i64()
+            if side.0 > 60 { assert mean < 1500 }
+            if side.0 > 60 && q != .Small { assert mean <= last }
+            last = mean
+        }
+    }
+}
+
+/// Ten times the brightness.
+priv fn light(p: [u8], o: u64) -> i64 { p[o].to_i64() * 3 + p[o + 1].to_i64() * 6 + p[o + 2].to_i64() }
+
+/// Two seconds of two tones, one on each side.
+priv fn chord(rate: u32, channels: u8) -> flac.Audio {
+    let pcm: Vec<u8> = []
+    for i in 0..rate.to_u64() * 2 { for c in 0..channels.to_u64() {
+        let v = (std.f64.sin(i.to_f64() / rate.to_f64() * 6.283185 * (if c == 0 { 440.0 } else { 660.0 })) * 9000.0).to_i64()
+        pcm.push((v & 255).to_u8())
+        pcm.push(((v >> 8) & 255).to_u8())
+    } }
+    flac.Audio { format: flac.Format { sample_rate: rate, channels, bits_per_sample: 16u8 }, pcm_le: move pcm }
+}
+
+test "an MP3 sounds like the original, and its size is known beforehand" {
+    for kind in [(44100u32, 2u8), (48000, 1), (22050, 2)] {
+        for q in QUALITIES {
+            let a = chord(kind.0, kind.1)
+            let size = mp3_size(a.format, kind.0.to_u64() * 2, q)
+            let made = write_mp3(a, q)?
+            assert made.len() == size
+            assert detect("x", made) == .Some(Format.Mp3)
+            let back = read_audio(made, .Mp3)?
+            assert back.format.sample_rate == kind.0 && back.format.channels == kind.1
+            assert back.pcm_le.len() == a.pcm_le.len()
+            let (miss, all): (f64, f64) = (0.0, 0.0)
+            for i in 0..a.pcm_le.len() / 2 {
+                let (x, y) = (wave_at(a.pcm_le, i), wave_at(back.pcm_le, i))
+                miss += (x - y) * (x - y)
+                all += x * x
+            }
+            assert miss < all / 1000.0
+        }
+    }
+}
+
+priv fn wave_at(d: [u8], i: u64) -> f64 {
+    let v = d[i * 2].to_i64() + d[i * 2 + 1].to_i64() * 256
+    (if v > 32767 { v - 65536 } else { v }).to_f64()
 }
 
 test "damaged photos and songs fail instead of trapping" {

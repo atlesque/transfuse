@@ -25,7 +25,8 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
     if from == .Jpeg { upright(move got, jpeg_way(data)) } else { got }
 }
 
-pub fn encode_image(move src: image.Image, to: Format) -> Vec<u8> fails { Error } {
+pub fn encode_image(move src: image.Image, to: Format, quality: Quality) -> Vec<u8> fails { Error } {
+    if to == .Heic { return encode_heic(src, quality)? }
     if to == .Tiff { return encode_tiff(src) }
     if to == .Tga { return encode_tga(src)? }
     try {

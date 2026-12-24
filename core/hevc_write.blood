@@ -1,0 +1,942 @@
+/// Writing HEVC stills: 8 bits, one slice, colour at half size or none. Predictions and transforms are the
+/// decoder's own, from `hevc.blood`, so what this expects to come out is what comes out.
+///
+/// Every block of 32 by 32 is tried whole and in ever smaller squares. The mix that costs least wins, where
+/// cost is the error plus the bits, weighed by how much quality was asked for.
+namespace transfuse
+
+/// Steps for making coefficients smaller, the counterpart of `HEVC_STEP`.
+const HEVC_SHRINK: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564]
+const HEVC_SINES: [i32; 16] = [29, 55, 74, 84, 74, 74, 0, -74, 84, -29, -74, 55, 55, -84, 74, -29]
+const NEVER: f32 = 1.0e30
+
+/// Bits, packed by how likely they are (9.3.4). With `free` it only counts what they would cost.
+struct Pen {
+    out: Vec<u8> = []
+    low: u64 = 0, range: u64 = 510, room: u64 = 23, held: u64 = 0, last: u64 = 255
+    odds: Vec<u8> = []
+    free: bool = false
+    cost: f32 = 0.0
+    /// What a bit costs, by its odds and value.
+    price: Vec<f32> = []
+}
+
+@inline @overflow(wrap)
+priv fn Pen.bit(mut p: Pen, kind: u64, v: u64) {
+    let o = p.odds[kind]
+    if p.free { p.cost += p.price[o.to_u64() * 2 + v]; return }
+    let state = (o >> 1).to_u64()
+    let less = HEVC_LPS[state * 4 + ((p.range >> 6) & 3)].to_u64()
+    p.range -= less
+    if v == (o & 1).to_u64() {
+        if o < 124 { p.odds[kind] = o + 2 }
+        if p.range >= 256 { return }
+        p.low = p.low << 1
+        p.range = p.range << 1
+        p.room -= 1
+    } else {
+        let up = less.leading_zeros() - 55
+        p.low = (p.low + p.range) << up
+        p.range = less << up
+        p.room -= up
+        p.odds[kind] = if state == 0 { o ^ 1 } else { (HEVC_DOWN[state] << 1) | (o & 1) }
+    }
+    if p.room < 12 { p.spill() }
+}
+
+/// `n` bits that are as likely 0 as 1, at most 32.
+@inline @overflow(wrap)
+priv fn Pen.even(mut p: Pen, v: u64, n: u64) {
+    if p.free { p.cost += n.to_f32(); return }
+    let k = n
+    while k > 0 {
+        k -= 1
+        p.low = p.low << 1
+        if ((v >> k) & 1) == 1 { p.low += p.range }
+        p.room -= 1
+        if p.room < 12 { p.spill() }
+    }
+}
+
+/// Whether this is the end.
+@overflow(wrap)
+priv fn Pen.over(mut p: Pen, v: bool) {
+    p.range -= 2
+    if v { p.low = (p.low + p.range) << 7; p.range = 256; p.room -= 7 }
+    else if p.range < 256 { p.low = p.low << 1; p.range = p.range << 1; p.room -= 1 }
+    else { return }
+    if p.room < 12 { p.spill() }
+}
+
+/// Moves a finished byte out. A later carry may still change it, so the last one waits, with any 255s behind it.
+@overflow(wrap)
+priv fn Pen.spill(mut p: Pen) {
+    let lead = p.low >> (24 - p.room)
+    p.room += 8
+    p.low = p.low & ((1u64 << (32 - p.room)) - 1)
+    if lead == 255 { p.held += 1; return }
+    if p.held > 0 {
+        let carry = lead >> 8
+        p.out.push((p.last + carry).to_u8())
+        while p.held > 1 { p.out.push(((255 + carry) & 255).to_u8()); p.held -= 1 }
+    }
+    p.held = 1
+    p.last = lead & 255
+}
+
+@overflow(wrap)
+priv fn Pen.finish(mut p: Pen) -> Vec<u8> {
+    if (p.low >> (32 - p.room)) > 0 {
+        p.out.push((p.last + 1).to_u8())
+        while p.held > 1 { p.out.push(0); p.held -= 1 }
+        p.low -= 1u64 << (32 - p.room)
+    } else {
+        if p.held > 0 { p.out.push(p.last.to_u8()) }
+        while p.held > 1 { p.out.push(255); p.held -= 1 }
+    }
+    // What is left, a 1, and zeros up to a whole byte.
+    let bits = 24 - p.room
+    let v = (((p.low >> 8) << 1) | 1) << 7
+    let n = bits + 8
+    while n >= 8 { p.out.push(((v >> (n - 8)) & 255).to_u8()); n -= 8 }
+    std.mem.replace(mut p.out, [])
+}
+
+/// Plain bits for the settings.
+struct Script { out: Vec<u8> = [], hold: u64 = 0, held: u64 = 0 }
+
+priv fn Script.u(mut s: Script, v: u64, n: u64) {
+    let k = n
+    while k > 0 {
+        k -= 1
+        s.hold = s.hold * 2 + ((v >> k) & 1)
+        s.held += 1
+        if s.held == 8 { s.out.push(s.hold.to_u8()); s.hold = 0; s.held = 0 }
+    }
+}
+
+priv fn Script.ue(mut s: Script, v: u64) {
+    let n = 63 - (v + 1).leading_zeros()
+    s.u(0, n)
+    s.u(v + 1, n + 1)
+}
+
+priv fn Script.se(mut s: Script, v: i64) { s.ue(if v > 0 { (2 * v - 1).to_u64() } else { (-2 * v).to_u64() }) }
+
+/// Ends the settings and makes sure nothing in them looks like the start of a new piece.
+priv fn Script.close(mut s: Script, kind: u64) -> Vec<u8> {
+    s.u(1, 1)
+    while s.held > 0 { s.u(0, 1) }
+    hevc_nal(kind, s.out)
+}
+
+priv fn hevc_nal(kind: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(body.len() + body.len() / 64 + 8)
+    out.push((kind * 2).to_u8())
+    out.push(1)
+    let zeros: u64 = 0
+    for b in body {
+        if zeros == 2 && b < 4 { out.push(3); zeros = 0 }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+/// What was chosen for a square of 4 by 4 or more, noted at its corner.
+@derive(Copy)
+struct Choice { way: u8 = 1, four: bool = false, light: bool = false, cb: bool = false, cr: bool = false }
+
+struct Press {
+    w: u64 = 0, h: u64 = 0, wide: u64 = 0, grey: bool = false
+    /// The picture, and what the decoder will see of it so far.
+    src: Vec<Vec<u16>> = []
+    got: Vec<Vec<u16>> = []
+    done: Vec<u32> = [], way: Vec<u8> = [], depth: Vec<u8> = [], pick: Vec<Choice> = []
+    /// Which way edges run and how strong they are, for every other pixel of every other row.
+    lean: Vec<u8> = [], pull: Vec<u16> = []
+    /// Coefficients of the current block of 32, square after square, in the order they are written.
+    light: Vec<i32> = [], cb: Vec<i32> = [], cr: Vec<i32> = []
+    /// Per size: a copy of the best so far.
+    kept: Vec<Vec<u16>> = [], kept_c: Vec<Vec<i32>> = []
+    c: Vec<i32> = [], g: Vec<i32> = [], v: Vec<i32> = [], turn: Vec<i32> = []
+    near: Vec<i32> = [], soft: Vec<i32> = [], line: Vec<i32> = []
+    walk4: Vec<u8> = [], walk2: Vec<u8> = [], walk8: Vec<u8> = []
+    /// The place of a square of 4 by 4 within its block of 32, in the order they are written.
+    zed: Vec<u64> = []
+    base: i64 = 0, qp: i64 = 0, qp_last: i64 = 0, qp_told: bool = false
+    busy: f32 = 0.0, lambda: f32 = 0.0, root: f32 = 0.0, colour: f32 = 1.0
+    pen: Pen = Pen {}
+}
+
+/// What a decoder must be able to do: still pictures, or for greys the profile that has them.
+priv fn hevc_profile(mut s: Script, grey: bool, level: u64) {
+    if grey { s.u(4, 8); s.u(0x08000000, 32); s.u(0xbfc8, 16); s.u(0, 32) }
+    else { s.u(3, 8); s.u(0x70000000, 32); s.u(0xb000, 16); s.u(0, 32) }
+    s.u(level, 8)
+}
+
+/// The settings that every tile of a picture shares.
+fn hevc_heads(w: u64, h: u64, grey: bool, qp: i64) -> Vec<Vec<u8>> {
+    let area = w * h
+    let level: u64 = if area <= 122880 { 60 } else if area <= 552960 { 90 } else if area <= 2228224 { 120 } else { 180 }
+    let v = Script {}
+    v.u(0, 4); v.u(3, 2); v.u(0, 6); v.u(0, 3); v.u(1, 1); v.u(0xffff, 16)
+    hevc_profile(mut v, grey, level)
+    v.u(1, 1); v.ue(0); v.ue(0); v.ue(0)
+    v.u(0, 6); v.ue(0); v.u(0, 1); v.u(0, 1)
+    let s = Script {}
+    s.u(0, 4); s.u(0, 3); s.u(1, 1)
+    hevc_profile(mut s, grey, level)
+    s.ue(0); s.ue(if grey { 0 } else { 1 })
+    s.ue(w); s.ue(h); s.u(0, 1)
+    s.ue(0); s.ue(0); s.ue(4)
+    s.u(1, 1); s.ue(0); s.ue(0); s.ue(0)
+    // Squares from 8 to 32, transforms from 4 to 32, one transform a square.
+    s.ue(0); s.ue(2); s.ue(0); s.ue(3); s.ue(0); s.ue(0)
+    s.u(0, 1); s.u(0, 1); s.u(0, 1); s.u(0, 1)
+    s.ue(0); s.u(0, 1); s.u(0, 1)
+    s.u(1, 1)
+    // Colours: every value in use, sRGB.
+    s.u(1, 1); s.u(0, 2); s.u(1, 1); s.u(5, 3); s.u(1, 1); s.u(1, 1); s.u(1, 8); s.u(13, 8); s.u(6, 8)
+    s.u(0, 1); s.u(0, 3); s.u(0, 1); s.u(0, 1); s.u(0, 1); s.u(0, 1)
+    let p = Script {}
+    p.ue(0); p.ue(0); p.u(0, 1); p.u(0, 1); p.u(0, 3); p.u(0, 1); p.u(0, 1); p.ue(0); p.ue(0)
+    p.se(qp - 26)
+    p.u(0, 1); p.u(0, 1); p.u(1, 1); p.ue(0)
+    p.se(0); p.se(0); p.u(0, 1); p.u(0, 2); p.u(0, 1); p.u(0, 1); p.u(0, 1); p.u(0, 1)
+    p.u(0, 1); p.u(0, 1); p.u(0, 1); p.ue(0); p.u(0, 1); p.u(0, 1)
+    [v.close(32), s.close(33), p.close(34)]
+}
+
+fn Press.open(w: u64, h: u64, grey: bool, qp: i64) -> Press {
+    let p = Press { w, h, wide: w / 4, grey, base: qp }
+    let n = w * h / 16
+    let small = if grey { 0 } else { w * h / 4 }
+    p.src = [Vec.filled(w * h, 0u16), Vec.filled(small, 0u16), Vec.filled(small, 0u16)]
+    p.got = [Vec.filled(w * h, 0u16), Vec.filled(small, 0u16), Vec.filled(small, 0u16)]
+    p.done = Vec.filled(n, 0u32); p.way = Vec.filled(n, 1u8); p.depth = Vec.filled(n, 0u8); p.pick = Vec.filled(n, Choice {})
+    p.lean = Vec.filled(w * h / 4, 0u8); p.pull = Vec.filled(w * h / 4, 0u16)
+    p.light = Vec.filled(1024, 0i32); p.cb = Vec.filled(256, 0i32); p.cr = Vec.filled(256, 0i32)
+    for _ in 0..3u64 { p.kept.push(Vec.filled(1536, 0u16)); p.kept_c.push(Vec.filled(1536, 0i32)) }
+    p.c = Vec.filled(1024, 0i32); p.g = Vec.filled(1024, 0i32); p.v = Vec.filled(1024, 0i32)
+    p.near = Vec.filled(132, 0i32); p.soft = Vec.filled(132, 0i32); p.line = Vec.filled(132, 0i32)
+    for row in 0..32u64 { for col in 0..32u64 {
+        let a = row * (2 * col + 1) % 128
+        if a > 64 { a = 128 - a }
+        p.turn.push(if a > 32 { -HEVC_COS[64 - a] } else { HEVC_COS[a] })
+    } }
+    p.walk4 = hevc_walk(4); p.walk2 = hevc_walk(2); p.walk8 = hevc_walk(8)
+    for y in 0..8u64 { for x in 0..8u64 { p.zed.push((x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3)) } }
+    for o in 0..128u64 {
+        // The less likely value of state s has a chance of 0.5 × 0.949^s.
+        let rare = 0.5 * std.f64.pow(0.01875 / 0.5, (o >> 1).to_f64() / 63.0)
+        let (often, seldom) = (-std.f64.log2(1.0 - rare).to_f32(), -std.f64.log2(rare).to_f32())
+        p.pen.price.push(if (o & 1) == 0 { often } else { seldom })
+        p.pen.price.push(if (o & 1) == 1 { often } else { seldom })
+    }
+    p
+}
+
+/// Compresses the picture in `src` and returns its one slice.
+fn Press.run(mut p: Press) -> Vec<u8> {
+    for i in 0..p.done.len() { p.done[i] = 0 }
+    p.pen.odds.clear()
+    for v in HEVC_START {
+        let slope = (v >> 4).to_i64() * 5 - 45
+        let start = ((v & 15).to_i64() << 3) - 16
+        let q = std.num.clamp<i64>(((slope * p.base) >> 4) + start, 1, 126)
+        p.pen.odds.push((if q > 63 { (q - 64) * 2 + 1 } else { (63 - q) * 2 }).to_u8())
+    }
+    p.pen.low = 0; p.pen.range = 510; p.pen.room = 23; p.pen.held = 0; p.pen.last = 255
+    p.pen.out.clear()
+    // The start of a picture, its settings, and that it stands on its own.
+    let head = Script {}
+    head.u(1, 1); head.u(0, 1); head.ue(0); head.ue(2); head.se(0); head.u(1, 1)
+    while head.held > 0 { head.u(0, 1) }
+    for b in head.out { p.pen.out.push(b) }
+    p.edges()
+    p.qp_last = p.base
+    let y: u64 = 0
+    while y < p.h {
+        let x: u64 = 0
+        while x < p.w {
+            p.tune(x, y)
+            p.pen.free = true
+            p.best(x, y, 5, 0, NEVER)
+            p.pen.free = false
+            p.qp_told = false
+            p.write(x, y, 5, 0)
+            // Without corrections nobody hears about this block's quality.
+            if p.qp_told { p.qp_last = p.qp }
+            x += 32
+            p.pen.over(x >= p.w && y + 32 >= p.h)
+        }
+        y += 32
+    }
+    let body = p.pen.finish()
+    hevc_nal(20, body)
+}
+
+/// Finds the direction of the edges in the picture.
+@overflow(wrap)
+priv fn Press.edges(mut p: Press) {
+    // From the slope of an edge, in 32nds, to the nearest direction there is.
+    let near: [u8; 65] = [0u8; 65]
+    for a in 0..65u64 {
+        let best: i32 = 1000
+        for i in 0..17u64 { let d = (HEVC_ANGLE[16 + i] - (a.to_i32() - 32i32)).abs(); if d < best { best = d; near[a] = i.to_u8() } }
+    }
+    let w = p.w
+    let s = p.src[0].view_of()
+    for y in 0..p.h / 2 {
+        for x in 0..w / 2 {
+            let (cx, cy) = (std.num.clamp<u64>(x * 2, 1, w - 2), std.num.clamp<u64>(y * 2, 1, p.h - 2))
+            let (a, b, c) = ((cy - 1) * w + cx, cy * w + cx, (cy + 1) * w + cx)
+            let (nw, ne, sw, se) = (s[a - 1].to_i32(), s[a + 1].to_i32(), s[c - 1].to_i32(), s[c + 1].to_i32())
+            let gx = ne + 2i32 * s[b + 1].to_i32() + se - nw - 2i32 * s[b - 1].to_i32() - sw
+            let gy = sw + 2i32 * s[c].to_i32() + se - nw - 2i32 * s[a].to_i32() - ne
+            let (ax, ay) = (gx.abs(), gy.abs())
+            let k = y * (w / 2) + x
+            p.pull[k] = (ax + ay).to_u16()
+            p.lean[k] = if ax + ay < 8i32 { 0 }
+                else if ax >= ay { near[(32i32 + 32i32 * gy / gx).to_u64()] + 18 }
+                else { 18 - near[(32i32 + 32i32 * gx / gy).to_u64()] }
+        }
+    }
+}
+
+/// The quality for a block of 32: smooth parts get more, since errors show there; busy parts get less.
+@overflow(wrap)
+priv fn Press.tune(mut p: Press, x: u64, y: u64) {
+    let (sum, n): (f32, f32) = (0.0, 0.0)
+    let s = p.src[0].view_of()
+    for j in 0..4u64 { for i in 0..4u64 {
+        let (bx, by) = (x + i * 8, y + j * 8)
+        if bx + 8 > p.w || by + 8 > p.h { continue }
+        let (all, squares): (i32, i32) = (0, 0)
+        for r in 0..8u64 { for q in 0..8u64 { let v = s[(by + r) * p.w + bx + q].to_i32(); all += v; squares += v * v } }
+        sum += std.f32.log2((squares - ((all * all) >> 6)).to_f32() / 64.0 + 1.0)
+        n += 1.0
+    } }
+    let busy = sum / n
+    p.busy = busy
+    let off = if p.grey { 0.0 } else { (busy - 4.5) * 0.6 }
+    let step = std.f32.floor((if off > 3.0 { 3.0 } else if off < -3.0 { -3.0 } else { off }) + 0.5).to_i64()
+    p.qp = std.num.clamp<i64>(p.base + step, 0, 51)
+    p.lambda = 0.57 * std.f32.exp2((p.qp - 12).to_f32() / 3.0)
+    p.root = std.f32.sqrt(p.lambda)
+    p.colour = std.f32.exp2((p.qp - hevc_colour_step(p.qp, 1)).to_f32() / 3.0)
+}
+
+/// Finds the best way to store a square, and leaves it as the decoder will see it. Returns its cost.
+priv fn Press.best(mut p: Press, x: u64, y: u64, log: u64, depth: u64, most: f32) -> f32 {
+    let size = 1u64 << log
+    let fits = x + size <= p.w && y + size <= p.h
+    let whole = NEVER
+    let level = log - 3
+    let kept = Choice {}
+    // A large square never wins where a lot goes on.
+    let tries = fits && (log < 5 || p.busy < 7.0)
+    if tries {
+        whole = p.whole(x, y, log, depth)
+        kept = p.pick[(y >> 2) * p.wide + (x >> 2)]
+        // Nothing left to correct: smaller squares can't do better.
+        if !kept.light && !kept.cb && !kept.cr { return whole }
+        if whole < p.lambda * (if log == 5 { 24.0 } else if log == 4 { 16.0 } else { 14.0 }) { return whole }
+        p.keep(x, y, log)
+        p.forget(x, y, size)
+    }
+    let sum: f32 = 0.0
+    if log == 3 { sum = p.quarters(x, y, depth, std.num.min<f32>(whole, most)) }
+    else {
+        p.pen.cost = 0.0
+        if fits { p.pen.bit(AT_SPLIT + p.around(x, y, depth), 1) }
+        sum = p.pen.cost * p.lambda
+        for i in 0..4u64 {
+            let (cx, cy) = (x + (i & 1) * size / 2, y + (i >> 1) * size / 2)
+            if cx >= p.w || cy >= p.h { continue }
+            sum += p.best(cx, cy, log - 1, depth + 1, whole - sum)
+            if sum >= whole { break }
+        }
+    }
+    if sum < whole { return sum }
+    p.recall(x, y, log, depth, kept)
+    whole
+}
+
+/// How many neighbours are split further than this.
+priv fn Press.around(p: Press, x: u64, y: u64, depth: u64) -> u64 {
+    let more: u64 = 0
+    if x > 0 && p.depth[(y >> 2) * p.wide + ((x - 1) >> 2)].to_u64() > depth { more += 1 }
+    if y > 0 && p.depth[((y - 1) >> 2) * p.wide + (x >> 2)].to_u64() > depth { more += 1 }
+    more
+}
+
+priv fn Press.forget(mut p: Press, x: u64, y: u64, size: u64) {
+    for j in y >> 2..(y + size) >> 2 { for i in x >> 2..(x + size) >> 2 { p.done[j * p.wide + i] = 0 } }
+}
+
+priv fn Press.note(mut p: Press, x: u64, y: u64, size: u64, depth: u64, c: Choice) {
+    for j in y >> 2..(y + size) >> 2 { for i in x >> 2..(x + size) >> 2 {
+        let k = j * p.wide + i
+        p.done[k] = 1
+        p.way[k] = c.way
+        p.depth[k] = depth.to_u8()
+        p.pick[k] = c
+    } }
+}
+
+priv fn Press.place(p: Press, x: u64, y: u64) -> u64 { p.zed[((y & 31) >> 2) * 8 + ((x & 31) >> 2)] * 16 }
+
+@overflow(wrap)
+priv fn Press.keep(mut p: Press, x: u64, y: u64, log: u64) {
+    let n = 1u64 << log
+    let l = log - 3
+    let at = p.place(x, y)
+    for i in 0..n * n { p.kept_c[l][i] = p.light[at + i] }
+    for j in 0..n { for i in 0..n { p.kept[l][j * n + i] = p.got[0][(y + j) * p.w + x + i] } }
+    if p.grey { return }
+    let (half, area) = (n / 2, n * n / 4)
+    for i in 0..area { p.kept_c[l][n * n + i] = p.cb[at / 4 + i]; p.kept_c[l][n * n + area + i] = p.cr[at / 4 + i] }
+    for j in 0..half { for i in 0..half {
+        let k = (y / 2 + j) * (p.w / 2) + x / 2 + i
+        p.kept[l][n * n + j * half + i] = p.got[1][k]
+        p.kept[l][n * n + area + j * half + i] = p.got[2][k]
+    } }
+}
+
+@overflow(wrap)
+priv fn Press.recall(mut p: Press, x: u64, y: u64, log: u64, depth: u64, c: Choice) {
+    let n = 1u64 << log
+    let l = log - 3
+    let at = p.place(x, y)
+    for i in 0..n * n { p.light[at + i] = p.kept_c[l][i] }
+    for j in 0..n { for i in 0..n { p.got[0][(y + j) * p.w + x + i] = p.kept[l][j * n + i] } }
+    p.note(x, y, n, depth, c)
+    if p.grey { return }
+    let (half, area) = (n / 2, n * n / 4)
+    for i in 0..area { p.cb[at / 4 + i] = p.kept_c[l][n * n + i]; p.cr[at / 4 + i] = p.kept_c[l][n * n + area + i] }
+    for j in 0..half { for i in 0..half {
+        let k = (y / 2 + j) * (p.w / 2) + x / 2 + i
+        p.got[1][k] = p.kept[l][n * n + j * half + i]
+        p.got[2][k] = p.kept[l][n * n + area + j * half + i]
+    } }
+}
+
+/// The three likeliest directions, from the neighbours' (8.4.2). `x` and `y` lie in a square that starts at `ux`, `uy`.
+priv fn Press.likely(p: Press, x: u64, y: u64) -> [u64; 3] {
+    let a: u64 = if x > 0 { p.way[(y >> 2) * p.wide + ((x - 1) >> 2)].to_u64() } else { 1 }
+    let b: u64 = if (y & 31) > 0 { p.way[((y - 1) >> 2) * p.wide + (x >> 2)].to_u64() } else { 1 }
+    if a == b { return if a < 2 { [0, 1, 26] } else { [a, 2 + (a + 29) % 32, 2 + (a - 1) % 32] } }
+    [a, b, if a != 0 && b != 0 { 0 } else if a != 1 && b != 1 { 1 } else { 26 }]
+}
+
+priv fn way_cost(m: [u64; 3], way: u64) -> f32 { if way == m[0] { 2.0 } else if way == m[1] || way == m[2] { 3.0 } else { 6.0 } }
+
+priv fn Press.square(p: Press, c: u64, x: u64, y: u64, log: u64, way: u64) -> Square {
+    let s: u64 = if c > 0 { 1 } else { 0 }
+    Square { x, y, n: 1u64 << log, log, stride: p.w >> s, high: p.h >> s, ux: 2 - s, uy: 2 - s, wide: p.wide, key: 1, depth: 8, way, light: c == 0, smooth: c == 0, strong: c == 0 }
+}
+
+/// Finds the direction that predicts a square of light best.
+@overflow(wrap)
+priv fn Press.aim(mut p: Press, x: u64, y: u64, log: u64) -> u64 {
+    let n = 1u64 << log
+    let votes: [u32; 36] = [0u32; 36]
+    for j in y / 2..(y + n) / 2 { for i in x / 2..(x + n) / 2 {
+        let k = j * (p.w / 2) + i
+        let l = p.lean[k].to_u64()
+        votes[l] = votes[l] + p.pull[k].to_u32()
+    } }
+    let (one, two): (u64, u64) = (0, 0)
+    votes[0] = 0
+    // Directions share votes with those beside them.
+    for l in 2..35u64 { if votes[l] * 2 + votes[l - 1] + votes[l + 1] > votes[one] * 2 + (if one > 0 { votes[one - 1] + votes[one + 1] } else { 0 }) { one = l } }
+    for l in 2..35u64 { if (l + 2 < one || l > one + 2) && votes[l] > votes[two] { two = l } }
+    let m = p.likely(x, y)
+    let tried: u64 = 0
+    let best: (f32, u64) = (NEVER, 0)
+    let list: [u64; 7] = [0, 1, one, two, m[0], m[1], m[2]]
+    let last: u64 = 99
+    for w in list {
+        if ((tried >> w) & 1) == 1 { continue }
+        tried = tried | (1u64 << w)
+        let cost = p.miss(x, y, log, w) + p.root * way_cost(m, w)
+        last = w
+        if cost < best.0 { best = (cost, w) }
+    }
+    // Then the directions right beside the best one.
+    if best.1 > 1 {
+        let reach: u64 = if log > 3 { 2 } else { 1 }
+        while reach > 0 {
+            let middle = best.1
+            for w in [middle - reach, middle + reach] {
+                if w < 2 || w > 34 || ((tried >> w) & 1) == 1 { continue }
+                tried = tried | (1u64 << w)
+                let cost = p.miss(x, y, log, w) + p.root * way_cost(m, w)
+                last = w
+                if cost < best.0 { best = (cost, w) }
+            }
+            reach -= 1
+        }
+    }
+    if last != best.1 { let t = p.square(0, x, y, log, best.1); hevc_predict(mut p.got[0], p.done, mut p.near, mut p.soft, mut p.line, t) }
+    best.1
+}
+
+/// Predicts a square and says how much is left to correct: the sum of a simple transform of the difference.
+priv fn Press.miss(mut p: Press, x: u64, y: u64, log: u64, way: u64) -> f32 {
+    let t = p.square(0, x, y, log, way)
+    hevc_predict(mut p.got[0], p.done, mut p.near, mut p.soft, mut p.line, t)
+    let (s, g) = (p.src[0].view_of(), p.got[0].view_of())
+    if log == 2 { return hevc_rough4(s, g, y * p.w + x, p.w).to_f32() }
+    let sum: i32 = 0
+    let n = 1u64 << log
+    let j: u64 = 0
+    while j < n { let i: u64 = 0; while i < n { sum += hevc_rough8(s, g, (y + j) * p.w + x + i, p.w); i += 8 }; j += 8 }
+    sum.to_f32()
+}
+
+/// Without a sign. Unlike `abs` it has no check inside, so loops can do several at once.
+@inline @overflow(wrap)
+priv fn unsigned(v: i32) -> i32 { let s = v >> 31; (v ^ s) - s }
+
+@overflow(wrap)
+priv fn hevc_rough4(s: [u16], g: [u16], at: u64, stride: u64) -> i32 {
+    let m: [i32; 16] = [0i32; 16]
+    for j in 0..4u64 {
+        let o = at + j * stride
+        let (a, b, c, d) = (s[o].to_i32() - g[o].to_i32(), s[o + 1].to_i32() - g[o + 1].to_i32(), s[o + 2].to_i32() - g[o + 2].to_i32(), s[o + 3].to_i32() - g[o + 3].to_i32())
+        let (e, f, h, k) = (a + c, b + d, a - c, b - d)
+        m[j] = e + f; m[4 + j] = e - f; m[8 + j] = h + k; m[12 + j] = h - k
+    }
+    let sum: i32 = 0
+    for j in 0..4u64 {
+        let (a, b, c, d) = (m[j * 4], m[j * 4 + 1], m[j * 4 + 2], m[j * 4 + 3])
+        let (e, f, h, k) = (a + c, b + d, a - c, b - d)
+        sum += unsigned(e + f) + unsigned(e - f) + unsigned(h + k) + unsigned(h - k)
+    }
+    (sum + 1i32) >> 1
+}
+
+@overflow(wrap)
+priv fn hevc_rough8(s: [u16], g: [u16], at: u64, stride: u64) -> i32 {
+    let m: [i32; 64] = [0i32; 64]
+    for j in 0..8u64 {
+        let (r, q) = (s[at + j * stride..at + j * stride + 8], g[at + j * stride..at + j * stride + 8])
+        for i in 0..8u64 { m[j * 8 + i] = r[i].to_i32() - q[i].to_i32() }
+    }
+    // Down first, eight columns side by side, then across.
+    for pass in 0..2u64 {
+        let k: [i32; 64] = [0i32; 64]
+        for i in 0..8u64 {
+            let (a0, a1, a2, a3) = (m[i] + m[32 + i], m[8 + i] + m[40 + i], m[16 + i] + m[48 + i], m[24 + i] + m[56 + i])
+            let (b0, b1, b2, b3) = (m[i] - m[32 + i], m[8 + i] - m[40 + i], m[16 + i] - m[48 + i], m[24 + i] - m[56 + i])
+            let (c0, c1, c2, c3) = (a0 + a2, a1 + a3, a0 - a2, a1 - a3)
+            let (d0, d1, d2, d3) = (b0 + b2, b1 + b3, b0 - b2, b1 - b3)
+            k[i * 8] = c0 + c1; k[i * 8 + 1] = c0 - c1; k[i * 8 + 2] = c2 + c3; k[i * 8 + 3] = c2 - c3
+            k[i * 8 + 4] = d0 + d1; k[i * 8 + 5] = d0 - d1; k[i * 8 + 6] = d2 + d3; k[i * 8 + 7] = d2 - d3
+        }
+        m = k
+    }
+    let sum: i32 = 0
+    for i in 0..64u64 { sum += unsigned(m[i]) }
+    (sum + 2i32) >> 2
+}
+
+/// Stores a square in one piece.
+priv fn Press.whole(mut p: Press, x: u64, y: u64, log: u64, depth: u64) -> f32 {
+    let m = p.likely(x, y)
+    let way = p.aim(x, y, log)
+    let c = Choice { way: way.to_u8() }
+    p.pen.cost = way_cost(m, way) - 1.0
+    if log > 3 { p.pen.bit(AT_SPLIT + p.around(x, y, depth), 0) } else { p.pen.bit(AT_PART, 1) }
+    let at = p.place(x, y)
+    let miss = p.correct(0, x, y, log, way, at)
+    c.light = miss.1
+    p.pen.bit(AT_LUMA_SET + 1, if c.light { 1 } else { 0 })
+    if !p.grey {
+        p.note(x, y, 1u64 << log, depth, c)
+        let (one, two) = p.tint(x, y, log, way, at)
+        miss.0 += one.0 + two.0
+        c.cb = one.1; c.cr = two.1
+    }
+    p.note(x, y, 1u64 << log, depth, c)
+    miss.0 + p.pen.cost * p.lambda
+}
+
+/// Both colours of a square of light.
+priv fn Press.tint(mut p: Press, x: u64, y: u64, log: u64, way: u64, at: u64) -> ((f32, bool), (f32, bool)) {
+    p.pen.bit(AT_CHROMA, 0)
+    // The square itself isn't there yet as far as its own prediction goes.
+    p.forget(x, y, 1u64 << log)
+    let one = p.correct(1, x / 2, y / 2, log - 1, way, at / 4)
+    let two = p.correct(2, x / 2, y / 2, log - 1, way, at / 4)
+    p.pen.bit(AT_CHROMA_SET, if one.1 { 1 } else { 0 })
+    p.pen.bit(AT_CHROMA_SET, if two.1 { 1 } else { 0 })
+    (one, two)
+}
+
+/// Stores a square of 8 by 8 as four, each with a direction of its own.
+priv fn Press.quarters(mut p: Press, x: u64, y: u64, depth: u64, most: f32) -> f32 {
+    p.pen.cost = 0.0
+    p.pen.bit(AT_PART, 0)
+    let sum: f32 = p.pen.cost * p.lambda
+    let picks: [Choice; 4] = [Choice {}; 4]
+    for i in 0..4u64 {
+        let (cx, cy) = (x + (i & 1) * 4, y + (i >> 1) * 4)
+        let m = p.likely(cx, cy)
+        let way = p.aim(cx, cy, 2)
+        p.pen.cost = way_cost(m, way)
+        let at = p.place(cx, cy)
+        let miss = p.correct(0, cx, cy, 2, way, at)
+        p.pen.bit(AT_LUMA_SET, if miss.1 { 1 } else { 0 })
+        picks[i] = Choice { way: way.to_u8(), four: true, light: miss.1 }
+        p.note(cx, cy, 4, depth, picks[i])
+        sum += miss.0 + p.pen.cost * p.lambda
+        if sum >= most { return sum }
+    }
+    if p.grey { return sum }
+    p.pen.cost = 0.0
+    let at = p.place(x, y)
+    let (one, two) = p.tint(x, y, 3, picks[0].way.to_u64(), at)
+    for i in 0..4u64 {
+        picks[i].cb = one.1; picks[i].cr = two.1
+        p.note(x + (i & 1) * 4, y + (i >> 1) * 4, 4, depth, picks[i])
+    }
+    sum + one.0 + two.0 + p.pen.cost * p.lambda
+}
+
+/// Adds the correction to the prediction, and says how far the result is from the original.
+@overflow(wrap)
+priv fn hevc_settle(want: [u16], guess: [u16], fix: [i32], mut to: [i32]) -> i32 {
+    let n = to.len()
+    let (a, b, c) = (want[0..n], guess[0..n], fix[0..n])
+    let sum: i32 = 0
+    for i in 0..n {
+        let v = std.num.min<i32>(std.num.max<i32>(b[i].to_i32() + c[i], 0i32), 255i32)
+        to[i] = v
+        let d = a[i].to_i32() - v
+        sum += d * d
+    }
+    sum
+}
+
+/// Divides a row. The first `near` round up sooner than the others. Returns 0 when nothing is left of it.
+@overflow(wrap)
+priv fn hevc_shrink(c: [i32], mut v: [i32], scale: i32, half: i32, half_far: i32, near: u64, shift: i32) -> i32 {
+    let n = v.len()
+    let row = c[0..n]
+    let any: i32 = 0
+    for i in 0..n {
+        let s = row[i] >> 31
+        let q = ((((row[i] ^ s) - s) * scale + (if i < near { half } else { half_far })) >> shift)
+        any = any | q
+        v[i] = (q ^ s) - s
+    }
+    any
+}
+
+/// Corrects what the prediction of a square misses. Returns the error that stays and whether anything is stored.
+@overflow(wrap)
+priv fn Press.correct(mut p: Press, c: u64, x: u64, y: u64, log: u64, way: u64, at: u64) -> (f32, bool) {
+    let n = 1u64 << log
+    let t = p.square(c, x, y, log, way)
+    if c > 0 { hevc_predict(mut p.got[c], p.done, mut p.near, mut p.soft, mut p.line, t) }
+    let base = y * t.stride + x
+    let plain: i64 = 0
+    {
+        let (s, g) = (p.src[c].view_of(), p.got[c].view_of())
+        for j in 0..n {
+            let (r, q) = (s[base + j * t.stride..base + j * t.stride + n], g[base + j * t.stride..base + j * t.stride + n])
+            let sum: i32 = 0
+            for i in 0..n { let d = r[i].to_i32() - q[i].to_i32(); p.c[j * n + i] = d; sum += d * d }
+            plain += sum.to_i64()
+        }
+    }
+    let weigh: f32 = if c == 0 { 1.0 } else { p.colour }
+    if log == 2 && c == 0 { hevc_sines_there(mut p.c) } else { hevc_cosines_there(mut p.c, mut p.g, p.turn, n, log) }
+    let qp = if c == 0 { p.qp } else { hevc_colour_step(p.qp, 1) }
+    let shift = 14 + qp / 6 + 7 - log.to_i64()
+    let (scale, half) = (HEVC_SHRINK[(qp % 6).to_u64()].to_i32(), ((1i64 << shift) * 2 / 5).to_i32())
+    let half_far = 1i32 << (shift.to_i32() - 2i32)
+    let (mx, my, count): (u64, u64, u64) = (0, 0, 0)
+    for j in 0..n {
+        // Fine detail that barely counts isn't worth its bits.
+        let near = if j < n / 2 + 1 { n / 2 + 1 - j } else { 0 }
+        let any = hevc_shrink(p.c[j * n..j * n + n], mut p.v[j * n..j * n + n], scale, half, half_far, near, shift.to_i32())
+        if any == 0i32 { continue }
+        my = j
+        for i in 0..n { if p.v[j * n + i] != 0i32 { count += 1; if i > mx { mx = i } } }
+    }
+    if count == 0 { return (plain.to_f32() * weigh, false) }
+    let back = log.to_i64() + 3
+    let step = HEVC_STEP[(qp % 6).to_u64()] << (qp / 6)
+    for i in 0..n * n {
+        let q = p.v[i]
+        p.c[i] = if q == 0i32 { 0i32 } else { std.num.clamp<i64>((q.to_i64() * 16 * step + (1i64 << (back - 1))) >> back, -32768, 32767).to_i32() }
+    }
+    if log == 2 && c == 0 { hevc_sines(mut p.c, 12i32) } else { hevc_cosines(mut p.c, mut p.g, p.turn, n, mx, my, 12i32) }
+    let left: i64 = 0
+    {
+        let s = p.src[c].view_of()
+        for j in 0..n {
+            let from = base + j * t.stride
+            left += hevc_settle(s[from..from + n], p.got[c][from..from + n], p.c[j * n..j * n + n], mut p.g[j * n..j * n + n]).to_i64()
+        }
+    }
+    // Storing nothing may be the better deal.
+    let before = p.pen.cost
+    hevc_store(mut p.pen, p.v, p.walk2, p.walk4, p.walk8, log, way, c == 0)
+    if left.to_f32() * weigh + (p.pen.cost - before) * p.lambda >= plain.to_f32() * weigh { p.pen.cost = before; return (plain.to_f32() * weigh, false) }
+    for j in 0..n { for i in 0..n { p.got[c][base + j * t.stride + i] = p.g[j * n + i].to_u16() } }
+    for i in 0..n * n { let v = p.v[i]; if c == 0 { p.light[at + i] = v } else if c == 1 { p.cb[at + i] = v } else { p.cr[at + i] = v } }
+    (left.to_f32() * weigh, true)
+}
+
+/// Writes the coefficients of one square, last one first (7.3.8.11).
+@overflow(wrap)
+priv fn hevc_store(mut p: Pen, v: [i32], two: [u8], four: [u8], eight: [u8], log: u64, way: u64, light: bool) {
+    let n = 1u64 << log
+    let walk: u64 = 0
+    if log == 2 || (log == 3 && light) { if way >= 6 && way <= 14 { walk = 2 } else if way >= 22 && way <= 30 { walk = 1 } }
+    let groups = 1u64 << (log - 2)
+    let count_groups = groups * groups
+    // Which groups of 16 hold something.
+    let set: [bool; 64] = [false; 64]
+    let last_group: u64 = 0
+    for g in 0..count_groups {
+        let where = hevc_group(two, four, eight, log, walk, g)
+        let (sx, sy) = (where & 15, where >> 4)
+        let some = false
+        for j in 0..4u64 { let o = (sy * 4 + j) * n + sx * 4; if (v[o] | v[o + 1] | v[o + 2] | v[o + 3]) != 0i32 { some = true; break } }
+        set[sy * 8 + sx] = some
+        if some { last_group = g }
+    }
+    let where = hevc_group(two, four, eight, log, walk, last_group)
+    let (gx, gy) = (where & 15, where >> 4)
+    let last_in: u64 = 15
+    loop {
+        let at = four[walk * 16 + last_in].to_u64()
+        if v[(gy * 4 + (at >> 4)) * n + gx * 4 + (at & 15)] != 0i32 { break }
+        last_in -= 1
+    }
+    let at = four[walk * 16 + last_in].to_u64()
+    let (lx, ly) = (gx * 4 + (at & 15), gy * 4 + (at >> 4))
+    if walk == 2 { let t = lx; lx = ly; ly = t }
+    let (off, down): (u64, u64) = if light { (3 * (log - 2) + ((log - 1) >> 2), (log + 1) >> 2) } else { (15, log - 2) }
+    let most = log * 2 - 1
+    let (px, py) = (hevc_prefix(lx), hevc_prefix(ly))
+    for k in 0..px { p.bit(AT_LAST_X + off + (k >> down), 1) }
+    if px < most { p.bit(AT_LAST_X + off + (px >> down), 0) }
+    for k in 0..py { p.bit(AT_LAST_Y + off + (k >> down), 1) }
+    if py < most { p.bit(AT_LAST_Y + off + (py >> down), 0) }
+    if px > 3 { let k = (px >> 1) - 1; p.even(lx - ((2 + (px & 1)) << k), k) }
+    if py > 3 { let k = (py >> 1) - 1; p.even(ly - ((2 + (py & 1)) << k), k) }
+    let ones: u64 = 1
+    let sig_base = AT_SIG + (if light { 0 } else { 27 })
+    let g = last_group
+    loop {
+        let where = hevc_group(two, four, eight, log, walk, g)
+        let (sx, sy) = (where & 15, where >> 4)
+        let right = sx + 1 < groups && set[sy * 8 + sx + 1]
+        let below = sy + 1 < groups && set[sy * 8 + sx + 8]
+        let some = set[sy * 8 + sx]
+        let infer = false
+        if g < last_group && g > 0 {
+            p.bit(AT_GROUP + (if right || below { 1 } else { 0 }) + (if light { 0 } else { 2 }), if some { 1 } else { 0 })
+            infer = true
+        } else { some = true }
+        // A decoder takes the first and last group to hold something.
+        set[sy * 8 + sx] = some
+        if some {
+            let sizes: [i32; 16] = [0i32; 16]
+            let count: u64 = 0
+            let signs: u64 = 0
+            let k: u64 = 16
+            if g == last_group { let q = v[(sy * 4 + (at >> 4)) * n + sx * 4 + (at & 15)]; sizes[0] = q.abs(); signs = if q < 0i32 { 1 } else { 0 }; count = 1; k = last_in }
+            while k > 0 {
+                k -= 1
+                let spot = four[walk * 16 + k].to_u64()
+                let (x, y) = (spot & 15, spot >> 4)
+                let q = v[(sy * 4 + y) * n + sx * 4 + x]
+                if k > 0 || !infer {
+                    let s: u64 = 0
+                    if log == 2 { s = HEVC_SMALL[y * 4 + x].to_u64() }
+                    else if x + y + sx + sy == 0 { s = 0 }
+                    else {
+                        s = if right { if below { 2 } else if y == 0 { 2 } else if y == 1 { 1 } else { 0 } }
+                            else if below { if x == 0 { 2 } else if x == 1 { 1 } else { 0 } }
+                            else { if x + y == 0 { 2 } else if x + y < 3 { 1 } else { 0 } }
+                        if light {
+                            if sx + sy > 0 { s += 3 }
+                            s += if log == 3 { if walk == 0 { 9 } else { 15 } } else { 21 }
+                        } else { s += if log == 3 { 9 } else { 12 } }
+                    }
+                    p.bit(sig_base + s, if q != 0i32 { 1 } else { 0 })
+                }
+                if q != 0i32 { sizes[count] = q.abs(); count += 1; signs = signs * 2 + (if q < 0i32 { 1 } else { 0 }); infer = false }
+            }
+            if count > 0 {
+                let kind: u64 = if g == 0 || !light { 0 } else { 2 }
+                if g != last_group && ones == 0 { kind += 1 }
+                ones = 1
+                let first: u64 = 16
+                for i in 0..std.num.min<u64>(count, 8) {
+                    let more = sizes[i] > 1i32
+                    p.bit(AT_ONE + kind * 4 + ones + (if light { 0 } else { 16 }), if more { 1 } else { 0 })
+                    if more { ones = 0; if first == 16 { first = i } } else if ones > 0 && ones < 3 { ones += 1 }
+                }
+                if first < 16 { p.bit(AT_TWO + kind + (if light { 0 } else { 4 }), if sizes[first] > 2i32 { 1 } else { 0 }) }
+                p.even(signs, count)
+                let rice: u64 = 0
+                for i in 0..count {
+                    let full: i32 = if i >= 8 { 1 } else if i == first { 3 } else { 2 }
+                    if sizes[i] < full { continue }
+                    let more = (sizes[i] - full).to_u64()
+                    if more < (4u64 << rice) {
+                        let ups = more >> rice
+                        p.even((1u64 << (ups + 1)) - 2, ups + 1)
+                        p.even(more & ((1u64 << rice) - 1), rice)
+                    } else {
+                        // Longer and longer steps for large values.
+                        let rest = (more >> rice) - 2
+                        let ups = 63 - rest.leading_zeros()
+                        p.even((1u64 << (ups + 4)) - 2, ups + 4)
+                        p.even(more - (((1u64 << ups) + 2) << rice), ups + rice)
+                    }
+                    if sizes[i] > (3i32 << rice.to_i32()) && rice < 4 { rice += 1 }
+                }
+            }
+        }
+        if g == 0 { break }
+        g -= 1
+    }
+}
+
+/// The group a position falls in, by which its distance is written.
+priv fn hevc_prefix(at: u64) -> u64 {
+    if at < 4 { return at }
+    let k = 63 - at.leading_zeros()
+    k * 2 + ((at >> (k - 1)) & 1)
+}
+
+/// Writes what `best` chose.
+priv fn Press.write(mut p: Press, x: u64, y: u64, log: u64, depth: u64) {
+    let size = 1u64 << log
+    let split = log > 3
+    if split && x + size <= p.w && y + size <= p.h {
+        split = p.depth[(y >> 2) * p.wide + (x >> 2)].to_u64() > depth
+        p.pen.bit(AT_SPLIT + p.around(x, y, depth), if split { 1 } else { 0 })
+    }
+    if split {
+        for i in 0..4u64 {
+            let (cx, cy) = (x + (i & 1) * size / 2, y + (i >> 1) * size / 2)
+            if cx < p.w && cy < p.h { p.write(cx, cy, log - 1, depth + 1) }
+        }
+        return
+    }
+    let c = p.pick[(y >> 2) * p.wide + (x >> 2)]
+    if log == 3 { p.pen.bit(AT_PART, if c.four { 0 } else { 1 }) }
+    let parts: u64 = if c.four { 4 } else { 1 }
+    let half = size / 2
+    let (ranks, ways): ([[u64; 3]; 4], [u64; 4]) = ([[0; 3]; 4], [0; 4])
+    for i in 0..parts {
+        let (cx, cy) = (x + (i & 1) * half, y + (i >> 1) * half)
+        ways[i] = p.pick[(cy >> 2) * p.wide + (cx >> 2)].way.to_u64()
+        ranks[i] = p.likely(cx, cy)
+        p.pen.bit(AT_LIKELY, if ways[i] == ranks[i][0] || ways[i] == ranks[i][1] || ways[i] == ranks[i][2] { 1 } else { 0 })
+    }
+    for i in 0..parts {
+        let (m, w) = (ranks[i], ways[i])
+        if w == m[0] { p.pen.even(0, 1) } else if w == m[1] { p.pen.even(2, 2) } else if w == m[2] { p.pen.even(3, 2) }
+        else { let less: u64 = 0; for k in 0..3u64 { if m[k] < w { less += 1 } }; p.pen.even(w - less, 5) }
+    }
+    if !p.grey {
+        p.pen.bit(AT_CHROMA, 0)
+        p.pen.bit(AT_CHROMA_SET, if c.cb { 1 } else { 0 })
+        p.pen.bit(AT_CHROMA_SET, if c.cr { 1 } else { 0 })
+    }
+    for i in 0..parts {
+        let (cx, cy) = (x + (i & 1) * half, y + (i >> 1) * half)
+        let light = p.pick[(cy >> 2) * p.wide + (cx >> 2)].light
+        p.pen.bit(AT_LUMA_SET + (if c.four { 0 } else { 1 }), if light { 1 } else { 0 })
+        if (light || c.cb || c.cr) && !p.qp_told { p.tell_quality() }
+        let l = if c.four { 2 } else { log }
+        let at = p.place(cx, cy)
+        if light { hevc_store(mut p.pen, p.light[at..at + (1u64 << (l * 2))], p.walk2, p.walk4, p.walk8, l, ways[i], true) }
+    }
+    let at = p.place(x, y) / 4
+    let area = size * size / 4
+    if c.cb { hevc_store(mut p.pen, p.cb[at..at + area], p.walk2, p.walk4, p.walk8, log - 1, ways[0], false) }
+    if c.cr { hevc_store(mut p.pen, p.cr[at..at + area], p.walk2, p.walk4, p.walk8, log - 1, ways[0], false) }
+}
+
+/// How far the quality of this block is from the last one's.
+priv fn Press.tell_quality(mut p: Press) {
+    let d = p.qp - p.qp_last
+    let v = (if d < 0 { -d } else { d }).to_u64()
+    p.pen.bit(AT_DELTA, if v > 0 { 1 } else { 0 })
+    if v > 0 {
+        for k in 1..std.num.min<u64>(v, 5) { p.pen.bit(AT_DELTA + 1, 1) }
+        if v < 5 { p.pen.bit(AT_DELTA + 1, 0) }
+        else {
+            let (rest, k): (u64, u64) = (v - 5, 0)
+            while rest >= (1u64 << k) { p.pen.even(1, 1); rest -= 1u64 << k; k += 1 }
+            p.pen.even(0, 1)
+            p.pen.even(rest, k)
+        }
+        p.pen.even(if d < 0 { 1 } else { 0 }, 1)
+    }
+    p.qp_told = true
+}
+
+@overflow(wrap)
+priv fn hevc_sines_there(mut c: Vec<i32>) {
+    let m: [i32; 16] = [0i32; 16]
+    for j in 0..4u64 { for k in 0..4u64 {
+        let sum: i32 = 0
+        for i in 0..4u64 { sum += c[j * 4 + i] * HEVC_SINES[k * 4 + i] }
+        m[k * 4 + j] = (sum + 1i32) >> 1
+    } }
+    for j in 0..4u64 { for k in 0..4u64 {
+        let sum: i32 = 0
+        for i in 0..4u64 { sum += m[j * 4 + i] * HEVC_SINES[k * 4 + i] }
+        c[k * 4 + j] = (sum + 128i32) >> 8
+    } }
+}
+
+/// The decoder's cosine transform, turned around: rows first, then columns.
+@overflow(wrap)
+priv fn hevc_cosines_there(mut c: Vec<i32>, mut g: Vec<i32>, turn: [i32], n: u64, log: u64) {
+    for j in 0..n { hevc_line_there(c, j * n, mut g, j, n, turn, n, log.to_i32() - 1i32) }
+    for j in 0..n { hevc_line_there(g, j * n, mut c, j, n, turn, n, log.to_i32() + 6i32) }
+}
+
+/// One line of `n`, written `by` places apart, so that two passes put everything back in order.
+@overflow(wrap)
+priv fn hevc_line_there(from: [i32], at: u64, mut to: Vec<i32>, put: u64, by: u64, turn: [i32], n: u64, shift: i32) {
+    let e: [i32; 32] = [0i32; 32]
+    let row = from[at..at + n]
+    for i in 0..n { e[i] = row[i] }
+    let round = 1i32 << (shift - 1i32)
+    let m = n
+    while m > 2 {
+        // Sums go on to the next round; differences make the odd outputs.
+        let half = m / 2
+        let o: [i32; 16] = [0i32; 16]
+        for i in 0..half { let (a, b) = (e[i], e[m - 1 - i]); e[i] = a + b; o[i] = a - b }
+        let k: u64 = 1
+        while k < m {
+            let t = turn[k * (32 / m) * 32..k * (32 / m) * 32 + half]
+            let sum: i32 = 0
+            for i in 0..half { sum += o[i] * t[i] }
+            to[put + k * (n / m) * by] = (sum + round) >> shift
+            k += 2
+        }
+        m = half
+    }
+    to[put] = (64i32 * (e[0] + e[1]) + round) >> shift
+    to[put + n / 2 * by] = (64i32 * (e[0] - e[1]) + round) >> shift
+}

@@ -10,7 +10,10 @@ pub fn quicken(data: [u8], from: Format) -> Option<(Vec<u8>, Format)> {
 }
 
 /// Turns `data` from one format into another.
-pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } {
+pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } { convert_as(data, from, to, .Good)? }
+
+/// The same with a say in how much detail stays. Only formats that `has_quality` listen.
+pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec<u8> fails { Error } {
     if data.len() == 0 { fail Error { message: "This file is empty." } }
     if from == to { return data.to_vec() }
     if !targets(from).contains(to) {
@@ -18,9 +21,9 @@ pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } 
     }
     if from == .Jpeg && to == .Pdf { if jpeg_page(data) is .Some(page) { return page } }
     match from.family() {
-        .Image => encode_image(decode_image(data, from)?, to)?
+        .Image => encode_image(decode_image(data, from)?, to, quality)?
         .Data => write_data(read_data(data, from)?, to)?
-        .Audio => write_audio(read_audio(data, from)?, to)?
+        .Audio => write_audio(read_audio(data, from)?, to, quality)?
         .Document => match from {
             .Pdf => pdf_text(data)?
             _ => write_prose(read_prose(data, from)?, to)

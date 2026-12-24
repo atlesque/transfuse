@@ -12,6 +12,12 @@ pub enum Format {
     Wav, Flac, Aiff, Mp3,
 }
 
+/// How much detail to keep, for formats that leave some out.
+@derive(Copy, Eq, Show)
+pub enum Quality { Small, Good, Best }
+
+pub const QUALITIES: [Quality; 3] = [.Small, .Good, .Best]
+
 /// What went wrong, in words a person can act on.
 @derive(Eq, Show)
 pub struct Error { message: str }
@@ -68,12 +74,15 @@ pub fn Format.from_name(name: str) -> Option<Format> {
     .None
 }
 
+/// Whether this format comes in more than one quality here.
+pub fn Format.has_quality(f: Format) -> bool { f == .Mp3 || f == .Heic }
+
 /// Everything `f` can become, best first. Empty when `f` can only be written.
 pub fn targets(f: Format) -> Vec<Format> {
     let all: Vec<Format> = match f.family() {
-        .Image => [.Jpeg, .Png, .WebP, .Pdf, .Tiff, .Gif, .Ico, .Bmp, .Tga, .Qoi, .Ppm]
+        .Image => [.Jpeg, .Png, .Heic, .WebP, .Pdf, .Tiff, .Gif, .Ico, .Bmp, .Tga, .Qoi, .Ppm]
         .Data => [.Xlsx, .Csv, .Json, .Yaml, .Toml, .Tsv, .Markdown]
-        .Audio => [.Flac, .Wav, .Aiff]
+        .Audio => [.Mp3, .Flac, .Wav, .Aiff]
         .Document => match f {
             .Markdown | .Html | .Docx => [.Html, .Markdown, .Text]
             .Pdf => [.Text]
