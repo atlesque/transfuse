@@ -32,7 +32,7 @@ Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 - **Writing MP3** ([`mp3_write.blood`](core/mp3_write.blood)): on 16 test clips the average noise compared with what the ear can hear was a little lower than LAME's at the same size. That is a calculation, not a listening test. ffmpeg, Apple's software and LAME all play the files, without a gap at the start or end.
 - **Reading M4A and OGG** ([`aac.blood`](core/aac.blood), [`alac.blood`](core/alac.blood), [`m4a.blood`](core/m4a.blood), [`ogg.blood`](core/ogg.blood)): 213 test files from ffmpeg's and Apple's encoders, of which 211 match ffmpeg: Apple Lossless exactly, AAC and Vorbis to within about 1 step in 32,768. Of the other two, one has a speaker layout that is refused and one only has its surround speakers in another order.
 - **Writing M4A and OGG** ([`hearing.blood`](core/hearing.blood), [`aac_write.blood`](core/aac_write.blood), [`ogg_write.blood`](core/ogg_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with Apple's AAC encoder at a similar size. That too is a calculation, not a listening test. The files keep the exact length of the original.
-- **Reading HE-AAC** ([`sbr.blood`](core/sbr.blood), [`ps.blood`](core/ps.blood)): files from Apple's encoder, in both versions, differ from Apple's own decoder by a remainder about 90 dB or more below the sound, from the first sample to the last.
+- **Reading HE-AAC** ([`sbr.blood`](core/sbr.blood), [`ps.blood`](core/ps.blood)): files from Apple's encoder, in both versions, differ from Apple's own decoder by a remainder 87 dB or more below the sound, from the first sample to the last.
 - **Reading OPUS** ([`opus.blood`](core/opus.blood), [`opus_music.blood`](core/opus_music.blood), [`opus_speech.blood`](core/opus_speech.blood)): speech, music and both together, up to eight channels, within 1 step in 32,768 of the official decoder. The exceptions are peaks above full scale, which the official one rounds off, and frames that were lost or change kind without a bridge, for which the format prescribes no sound.
 - **Writing OPUS** ([`opus_write.blood`](core/opus_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with the official encoder at the same size. A calculation again, not a listening test.
 
@@ -82,7 +82,7 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
-- AVIF, HE-AAC (M4A files at very low bit rates), Opus, copy-protected songs and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
+- AVIF, copy-protected songs and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.
