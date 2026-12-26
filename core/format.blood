@@ -9,7 +9,7 @@ pub enum Format {
     Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Bmp, Tga, Qoi, Ppm, Svg,
     Csv, Tsv, Xlsx, Json, Yaml, Toml,
     Markdown, Html, Docx, Pdf, Text,
-    Wav, Flac, Aiff, Mp3,
+    Wav, Flac, Aiff, Mp3, M4a, Ogg,
 }
 
 /// How much detail to keep, for formats that leave some out.
@@ -22,11 +22,11 @@ pub const QUALITIES: [Quality; 3] = [.Small, .Good, .Best]
 @derive(Eq, Show)
 pub struct Error { message: str }
 
-pub const ALL: [Format; 27] = [
+pub const ALL: [Format; 29] = [
     .Png, .Jpeg, .Heic, .WebP, .Gif, .Svg, .Tiff, .Ico, .Bmp, .Tga, .Qoi, .Ppm,
     .Csv, .Xlsx, .Json, .Yaml, .Toml, .Tsv,
     .Pdf, .Docx, .Markdown, .Html, .Text,
-    .Mp3, .Wav, .Flac, .Aiff,
+    .Mp3, .M4a, .Ogg, .Wav, .Flac, .Aiff,
 ]
 
 pub fn Format.family(f: Format) -> Family {
@@ -34,7 +34,7 @@ pub fn Format.family(f: Format) -> Family {
         .Png | .Jpeg | .Heic | .WebP | .Gif | .Tiff | .Ico | .Bmp | .Tga | .Qoi | .Ppm | .Svg => .Image
         .Csv | .Tsv | .Xlsx | .Json | .Yaml | .Toml => .Data
         .Markdown | .Html | .Docx | .Pdf | .Text => .Document
-        .Wav | .Flac | .Aiff | .Mp3 => .Audio
+        .Wav | .Flac | .Aiff | .Mp3 | .M4a | .Ogg => .Audio
     }
 }
 
@@ -45,7 +45,7 @@ pub fn Format.code(f: Format) -> str {
         .Tiff => "TIFF", .Ico => "ICO", .Tga => "TGA", .Qoi => "QOI", .Ppm => "PPM", .Svg => "SVG"
         .Csv => "CSV", .Tsv => "TSV", .Xlsx => "XLSX", .Json => "JSON", .Yaml => "YAML", .Toml => "TOML"
         .Markdown => "MD", .Html => "HTML", .Docx => "DOCX", .Pdf => "PDF", .Text => "TXT"
-        .Wav => "WAV", .Flac => "FLAC", .Aiff => "AIFF", .Mp3 => "MP3"
+        .Wav => "WAV", .Flac => "FLAC", .Aiff => "AIFF", .Mp3 => "MP3", .M4a => "M4A", .Ogg => "OGG"
     }
 }
 
@@ -55,7 +55,7 @@ pub fn Format.extension(f: Format) -> str {
         .Tiff => "tiff", .Ico => "ico", .Tga => "tga", .Qoi => "qoi", .Ppm => "ppm", .Svg => "svg"
         .Csv => "csv", .Tsv => "tsv", .Xlsx => "xlsx", .Json => "json", .Yaml => "yaml", .Toml => "toml"
         .Markdown => "md", .Html => "html", .Docx => "docx", .Pdf => "pdf", .Text => "txt"
-        .Wav => "wav", .Flac => "flac", .Aiff => "aiff", .Mp3 => "mp3"
+        .Wav => "wav", .Flac => "flac", .Aiff => "aiff", .Mp3 => "mp3", .M4a => "m4a", .Ogg => "ogg"
     }
 }
 
@@ -70,19 +70,21 @@ pub fn Format.from_name(name: str) -> Option<Format> {
     if low == "yml" { return .Some(.Yaml) }
     if low == "markdown" { return .Some(.Markdown) }
     if low == "wave" { return .Some(.Wav) }
+    if low == "m4b" { return .Some(.M4a) }
+    if low == "oga" { return .Some(.Ogg) }
     for f in ALL { if f.extension() == low { return .Some(f) } }
     .None
 }
 
 /// Whether this format comes in more than one quality here.
-pub fn Format.has_quality(f: Format) -> bool { f == .Mp3 || f == .Heic }
+pub fn Format.has_quality(f: Format) -> bool { f == .Mp3 || f == .M4a || f == .Ogg || f == .Heic }
 
 /// Everything `f` can become, best first. Empty when `f` can only be written.
 pub fn targets(f: Format) -> Vec<Format> {
     let all: Vec<Format> = match f.family() {
         .Image => [.Jpeg, .Png, .Heic, .WebP, .Pdf, .Tiff, .Gif, .Ico, .Bmp, .Tga, .Qoi, .Ppm]
         .Data => [.Xlsx, .Csv, .Json, .Yaml, .Toml, .Tsv, .Markdown]
-        .Audio => [.Mp3, .Flac, .Wav, .Aiff]
+        .Audio => [.Mp3, .M4a, .Ogg, .Flac, .Wav, .Aiff]
         .Document => match f {
             .Markdown | .Html | .Docx => [.Html, .Markdown, .Text]
             .Pdf => [.Text]
@@ -113,9 +115,8 @@ pub fn stranger(name: str, data: [u8]) -> str {
     if data.len() >= 12 && starts(data[4..data.len()], b"ftyp") {
         let brand = data[8..12]
         if starts(brand, b"avi") { return "AVIF pictures" }
-        return if starts(brand, b"M4A") { "M4A sound" } else { "MP4 videos" }
+        return "MP4 videos"
     }
-    if starts(data, b"OggS") { return "OGG sound" }
     if starts(data, b"8BPS") { return "Photoshop files" }
     if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
     if starts(data, b"\xd0\xcf\x11\xe0") { return "Office files from before 2007" }
@@ -136,6 +137,8 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if starts(data, b"FORM") && data.len() >= 12 && starts(data[8..12], b"AIF") { return .Some(.Aiff) }
     if starts(data, b"PK\x03\x04") { return office_kind(data) }
     if is_heic(data) { return .Some(.Heic) }
+    if is_m4a(data) { return .Some(.M4a) }
+    if starts(data, b"OggS") { return .Some(.Ogg) }
     if is_mp3(data) { return .Some(.Mp3) }
     if starts(data, b"%PDF-") { return .Some(.Pdf) }
     if starts(data, b"RIFF") && data.len() >= 12 {

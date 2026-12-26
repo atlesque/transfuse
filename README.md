@@ -15,23 +15,25 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
 | SVG | any of the pictures above, or PDF |
 | CSV, XLSX, JSON, YAML, TOML, TSV | any of the others, or a Markdown table |
-| MP3, WAV, FLAC, AIFF | any of the others |
+| MP3, M4A (AAC or Apple Lossless), OGG (Vorbis), FLAC, WAV, AIFF | any of the others |
 | Markdown, HTML, DOCX | HTML, Markdown or plain text (not DOCX) |
 | PDF | plain text |
 
-HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3 and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. JPG, HEIC, MP3 and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
+HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. All three save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
-Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, HEIC about 10% too high, WEBP about 12% and GIF about 19%. The size of an MP3 is always exact.
+Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, HEIC about 10% too high, WEBP about 12% and GIF about 19%. The size of an MP3 is always exact; for longer M4A and OGG files it was within about 5%.
 
-## Its own HEIC and MP3
+## Its own HEIC, MP3, M4A and OGG
 
-Blood can't read or write HEIC and MP3 yet, so Transfuse does both itself, in Blood.
+Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 
 - **Reading** ([`hevc.blood`](core/hevc.blood), [`heic.blood`](core/heic.blood), [`mp3.blood`](core/mp3.blood)): pictures from 60 different x265 settings decode to exactly the pixels they should, and MP3 sound is at most 1 step in 32,768 away from ffmpeg's.
 - **Writing HEIC** ([`hevc_write.blood`](core/hevc_write.blood), [`heic_write.blood`](core/heic_write.blood)): on seven test pictures the files were 28 to 87% smaller than JPGs with the same measured error, and close to those of Apple's own encoder. x265 still makes them up to about 18% smaller. Apple's software, libheif and ffmpeg all open them.
 - **Writing MP3** ([`mp3_write.blood`](core/mp3_write.blood)): on 16 test clips the average noise compared with what the ear can hear was a little lower than LAME's at the same size. That is a calculation, not a listening test. ffmpeg, Apple's software and LAME all play the files, without a gap at the start or end.
+- **Reading M4A and OGG** ([`aac.blood`](core/aac.blood), [`alac.blood`](core/alac.blood), [`m4a.blood`](core/m4a.blood), [`ogg.blood`](core/ogg.blood)): 213 test files from ffmpeg's and Apple's encoders, of which 211 match ffmpeg: Apple Lossless exactly, AAC and Vorbis to within about 1 step in 32,768. Of the other two, one has a speaker layout that is refused and one only has its surround speakers in another order.
+- **Writing M4A and OGG** ([`hearing.blood`](core/hearing.blood), [`aac_write.blood`](core/aac_write.blood), [`ogg_write.blood`](core/ogg_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with Apple's AAC encoder at a similar size. That too is a calculation, not a listening test. The files keep the exact length of the original.
 
-In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
+In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A or OGG under one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
 
 ## How it is put together
 
@@ -77,7 +79,7 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
-- AVIF, OGG, M4A and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
+- AVIF, HE-AAC (M4A files at very low bit rates), Opus, copy-protected songs and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.

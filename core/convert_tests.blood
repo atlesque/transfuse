@@ -319,6 +319,41 @@ test "an MP3 sounds like the original, and its size is known beforehand" {
     }
 }
 
+test "M4A and OGG sound like the original, at the same length" {
+    for to in [Format.M4a, Format.Ogg] { for kind in [(44100u32, 2u8), (48000, 1), (22050, 2), (8000, 1)] {
+        let last: u64 = 0
+        for q in QUALITIES {
+            let a = chord(kind.0, kind.1)
+            let made = write_audio(chord(kind.0, kind.1), to, q)?
+            assert detect("x", made) == .Some(to)
+            assert made.len() > last / 2
+            last = made.len()
+            let back = read_audio(made, to)?
+            assert back.format.sample_rate == kind.0 && back.format.channels == kind.1
+            assert back.pcm_le.len() == a.pcm_le.len()
+            let (miss, all): (f64, f64) = (0.0, 0.0)
+            for i in 0..a.pcm_le.len() / 2 {
+                let (x, y) = (wave_at(a.pcm_le, i), wave_at(back.pcm_le, i))
+                miss += (x - y) * (x - y)
+                all += x * x
+            }
+            assert miss < all / 300.0
+        }
+    } }
+}
+
+test "the shortest and the quietest sounds become M4A and OGG too" {
+    for to in [Format.M4a, Format.Ogg] { for n in [0u64, 1, 2, 127, 1023, 1024, 1025, 3000] { for loud in [false, true] {
+        let pcm: Vec<u8> = []
+        for i in 0..n { let v: i64 = if !loud { 0 } else if i / 7 % 2 == 0 { 32767 } else { -32768 }; pcm.push((v & 255).to_u8()); pcm.push(((v >> 8) & 255).to_u8()) }
+        let made = try write_audio(flac.Audio { format: flac.Format { sample_rate: 44100u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: move pcm }, to, .Good)
+        // Nothing at all may be refused.
+        if n == 0 { continue }
+        let .Ok(song) = made else { fail Error { message: "refused" } }
+        assert read_audio(song, to)?.pcm_le.len() == n * 2
+    } } }
+}
+
 priv fn wave_at(d: [u8], i: u64) -> f64 {
     let v = d[i * 2].to_i64() + d[i * 2 + 1].to_i64() * 256
     (if v > 32767 { v - 65536 } else { v }).to_f64()
@@ -337,17 +372,19 @@ test "titles and covers go along to every kind of sound" {
     let n = told()
     // Not the encoder, and no empty comment.
     assert n.words.len() == 8
-    for to in [Format.Mp3, Format.Flac, Format.Wav, Format.Aiff] {
+    for to in [Format.Mp3, Format.Flac, Format.Wav, Format.Aiff, Format.M4a, Format.Ogg] {
         let bare = write_audio(chord(22050u32, 1u8), to, .Good)?
         let made = n.onto(bare.clone(), to)
-        assert made.len() == bare.len() + n.size(to)
+        // An OGG's pages can shift by a few bytes.
+        let guess = bare.len() + n.size(to)
+        assert if to == .Ogg { made.len() < guess + 60 && guess < made.len() + 60 } else { made.len() == guess }
         assert detect("x", made) == .Some(to)
         assert read_audio(made, to)?.pcm_le == read_audio(bare, to)?.pcm_le
         let back = read_notes(made, to)
         assert back.cover == n.cover && back.mime == "image/jpeg" && back.front
         assert back.all("TITLE") == n.all("TITLE") && back.all("DATE") == n.all("DATE") && back.all("MOOD") == n.all("MOOD")
         assert back.all("TRACKNUMBER") == ["3"] && back.all("TRACKTOTAL") == ["12"]
-        assert back.all("ARTIST") == (if to == .Flac { ["An", "Li"] } else { ["An/Li"] })
+        assert back.all("ARTIST") == (if to == .Flac || to == .Ogg { ["An", "Li"] } else { ["An/Li"] })
         // Through every other format and the shortcut for MP3, which hides behind WAV.
         for next in targets(to) { assert read_notes(convert(made, to, next)?, next).all("TITLE") == n.all("TITLE") }
         if quicken(made, to) is .Some(quick) { assert read_notes(quick.0, quick.1).cover == n.cover }
@@ -386,6 +423,22 @@ test "damaged photos and songs fail instead of trapping" {
         let d = hex(if photo { PHOTO } else { SONG })
         for _ in 0..t.pick(6) + 1 { let at = t.pick(d.len()); d[at] = t.pick(256).to_u8() }
         if photo { let _ = try decode_image(d, .Heic) } else { let _ = try read_audio(d, .Mp3) }
+        true
+    }
+}
+
+test "damaged M4A and OGG files fail instead of trapping" {
+    let songs: Vec<Vec<u8>> = []
+    for to in [Format.M4a, Format.Ogg] { songs.push(told().onto(write_audio(chord(8000u32, 2u8), to, .Small)?, to)) }
+    verify.property(seed: 21, trials: 400) { mut t =>
+        let k = t.pick(2)
+        let to = if k == 0 { Format.M4a } else { Format.Ogg }
+        let d = songs[k].clone()
+        // Half of the time in the part that describes the sound.
+        let reach = if t.pick(2) == 0 { d.len() } else { std.num.min<u64>(d.len(), 3000) }
+        for _ in 0..t.pick(6) + 1 { let at = t.pick(reach); d[at] = t.pick(256).to_u8() }
+        let _ = read_notes(d, to).size(.Mp3)
+        let _ = try read_audio(d[0..d.len() - t.pick(2) * t.pick(d.len() / 2)], to)
         true
     }
 }

@@ -1,0 +1,511 @@
+/// Writing M4A: low-complexity AAC at whatever speed the music needs for an even quality.
+///
+/// Every band of tones is rounded as coarsely as the ear lets pass. Then neighbouring bands give in a little
+/// to each other wherever that saves more bits than it costs.
+namespace transfuse
+
+const DEAR: u64 = 1u64 << 40
+/// Gains a band may take: what it wants, or a few steps finer.
+const TRIES: u64 = 4
+
+/// The standard's tables, ready for writing.
+struct AacTables {
+    lengths: Vec<Vec<u8>> = [], codes: Vec<Vec<u32>> = []
+    power: Vec<f32> = [], step: Vec<f32> = [], fine: Vec<f32> = []
+}
+
+priv fn AacTables.open() -> AacTables {
+    let t = AacTables {}
+    for w in AAC_WORDS.split(" ") { let (l, c) = aac_table(w); t.lengths.push(move l); t.codes.push(move c) }
+    for i in 0..8210u64 { let v = i.to_f64(); t.power.push((v * std.f64.cbrt(v)).to_f32()) }
+    for g in 0..256u64 {
+        let up = (g.to_f64() - 202.0) / 4.0
+        t.step.push(std.f64.exp2(up).to_f32())
+        t.fine.push(std.f64.exp2(up * -0.75).to_f32())
+    }
+    t
+}
+
+/// One channel's frame while its bands are being rounded.
+struct Cutter {
+    edges: Vec<u64> = []
+    x: Vec<f32> = Vec.filled(1024, 0.0f32), size: Vec<f32> = Vec.filled(1024, 0.0f32), bent: Vec<f32> = Vec.filled(1024, 0.0f32)
+    q: Vec<u32> = Vec.filled(1024, 0u32), spare: Vec<u32> = Vec.filled(1024, 0u32)
+    allowed: Vec<f32> = [], energy: Vec<f32> = []
+    /// Per band: its gain, or -1 when nothing of it stays; and the table that writes it.
+    gain: Vec<i32> = [], book: Vec<u64> = []
+}
+
+@overflow(wrap)
+priv fn Cutter.measure(mut c: Cutter) {
+    c.energy.clear()
+    for b in 0..c.edges.len() - 1 {
+        let sum: f32 = 0.0
+        for i in c.edges[b]..c.edges[b + 1] {
+            let v = std.f32.abs(c.x[i])
+            let r = std.f32.sqrt(v)
+            c.size[i] = v; c.bent[i] = r * std.f32.sqrt(r)
+            sum += v * v
+        }
+        c.energy.push(sum)
+    }
+}
+
+/// The noise in a band at a gain.
+@overflow(wrap)
+priv fn Cutter.hiss(c: Cutter, t: AacTables, b: u64, gain: i32) -> f32 {
+    let (step, fine) = (t.step[gain.to_u64()], t.fine[gain.to_u64()])
+    let power = t.power.view_of()
+    let sum: f32 = 0.0
+    for i in c.edges[b]..c.edges[b + 1] {
+        let v = c.bent[i] * fine + 0.4054
+        let d = c.size[i] - power[v.to_u64()] * step
+        sum += d * d
+    }
+    sum
+}
+
+/// Rounds a band into `spare` and says how many bits its best table takes.
+@overflow(wrap)
+priv fn Cutter.try_at(mut c: Cutter, t: AacTables, b: u64, gain: i32) -> u64 {
+    let fine = t.fine[gain.to_u64()]
+    let (from, to) = (c.edges[b], c.edges[b + 1])
+    let top: u32 = 0
+    for i in from..to {
+        let v = (c.bent[i] * fine + 0.4054).to_u32()
+        c.spare[i] = v
+        if v > top { top = v }
+    }
+    if top == 0 { return 0 }
+    let first: u64 = if top == 1 { 1 } else if top == 2 { 3 } else if top <= 4 { 5 } else if top <= 7 { 7 } else if top <= 12 { 9 } else { 11 }
+    let best = aac_cost(t, c.spare[from..to], first)
+    if first < 11 { best = std.num.min<u64>(best, aac_cost(t, c.spare[from..to], first + 1)) }
+    best
+}
+
+/// The bits these values take in a table that can hold them. Signs that the table leaves out are counted.
+@overflow(wrap)
+priv fn aac_cost(t: AacTables, q: [u32], book: u64) -> u64 {
+    let lengths = t.lengths[book - 1].view_of()
+    let sum: u64 = 0
+    let i: u64 = 0
+    if book <= 4 {
+        while i + 4 <= q.len() {
+            let (a, b, c, d) = (q[i].to_u64(), q[i + 1].to_u64(), q[i + 2].to_u64(), q[i + 3].to_u64())
+            // For the signed tables signs matter to the length, but only a little: take the middle.
+            if book <= 2 { sum += (lengths[a * 27 + b * 9 + c * 3 + d + 40] + lengths[40 - a * 27 - b * 9 - c * 3 - d]).to_u64() * 4 }
+            else {
+                sum += lengths[a * 27 + b * 9 + c * 3 + d].to_u64() * 8
+                sum += (if a > 0 { 8 } else { 0 }) + (if b > 0 { 8 } else { 0 }) + (if c > 0 { 8 } else { 0 }) + (if d > 0 { 8 } else { 0 })
+            }
+            i += 4
+        }
+        return sum / 8
+    }
+    if book <= 6 {
+        while i + 2 <= q.len() { let (a, b) = (q[i].to_u64(), q[i + 1].to_u64()); sum += (lengths[a * 9 + b + 40] + lengths[40 + a * 9 - b]).to_u64(); i += 2 }
+        return sum / 2
+    }
+    let mod: u64 = if book <= 8 { 8 } else if book <= 10 { 13 } else { 17 }
+    while i + 2 <= q.len() {
+        let (a, b) = (q[i].to_u64(), q[i + 1].to_u64())
+        sum += (if a > 0 { 1 } else { 0 }) + (if b > 0 { 1 } else { 0 })
+        if book == 11 {
+            if a > 15 { sum += (log2_up(a) - 5) * 2 + 5; a = 16 }
+            if b > 15 { sum += (log2_up(b) - 5) * 2 + 5; b = 16 }
+        }
+        sum += lengths[a * mod + b].to_u64()
+        i += 2
+    }
+    sum
+}
+
+/// Chooses the gains: noise at most `more` times what is allowed, and as few bits as that takes.
+@overflow(wrap)
+priv fn Cutter.fit(mut c: Cutter, t: AacTables, more: f32, per_group: u64) {
+    let bands = c.edges.len() - 1
+    let want: Vec<i32> = []
+    for b in 0..bands {
+        // As in the MP3 writer: scarce bits must not silence a band all at once.
+        let r = c.allowed[b] * more / (c.energy[b] + 1.0e-20)
+        r = r / std.f32.sqrt(1.0 + r * r)
+        if r > 0.85 { want.push(-1i32); continue }
+        let most = c.energy[b] * r
+        let (peak, root): (f32, f32) = (1.0e-20, 1.0e-20)
+        for i in c.edges[b]..c.edges[b + 1] { peak = std.num.max<f32>(peak, c.size[i]); root += std.f32.sqrt(c.size[i]) }
+        let floor = std.num.max<i32>((203.0 + 4.0 * std.f32.log2(peak / 164000.0)).to_i32(), 0i32)
+        let at = (202.0 + 4.0 / 1.5 * std.f32.log2(std.num.max<f32>(most / (0.148 * root), 1.0e-20))).to_i32()
+        at = std.num.min<i32>(std.num.max<i32>(at, floor), 250i32)
+        if c.hiss(t, b, at) <= most { while at < 254i32 && c.hiss(t, b, at + 1i32) <= most { at += 1i32 } }
+        else { while at > floor && c.hiss(t, b, at) > most { at -= 1i32 } }
+        want.push(at)
+    }
+    // Neighbours may differ by 60 steps at most, and every step costs bits.
+    let costs: Vec<u64> = Vec.filled(bands * TRIES, 0)
+    let from: Vec<u64> = Vec.filled(bands * TRIES, 0)
+    let last: i64 = -1
+    let sizes = t.lengths[11].view_of()
+    for b in 0..bands {
+        if want[b] < 0i32 { continue }
+        for k in 0..TRIES {
+            let g = std.num.max<i32>(want[b] - k.to_i32(), 0i32)
+            let own = c.try_at(t, b, g)
+            let best: u64 = if last < 0i64 { 0 } else { DEAR }
+            if last >= 0i64 { for j in 0..TRIES {
+                let far = g - std.num.max<i32>(want[last.to_u64()] - j.to_i32(), 0i32)
+                if far > 60i32 || far < -60i32 { continue }
+                let v = costs[last.to_u64() * TRIES + j] + sizes[(far + 60i32).to_u64()].to_u64()
+                if v < best { best = v; from[b * TRIES + k] = j }
+            } }
+            costs[b * TRIES + k] = best + own
+        }
+        // Too far below the last one, whatever either does: come closer.
+        if costs[b * TRIES] >= DEAR && costs[b * TRIES + TRIES - 1] >= DEAR {
+            let near = want[last.to_u64()]
+            want[b] = if want[b] > near { near + 57i32 } else { near - 57i32 }
+            for k in 0..TRIES { from[b * TRIES + k] = k; costs[b * TRIES + k] = costs[last.to_u64() * TRIES + k] + c.try_at(t, b, std.num.max<i32>(want[b] - k.to_i32(), 0i32)) }
+        }
+        last = b.to_i64()
+    }
+    c.gain = Vec.filled(bands, -1i32)
+    if last >= 0i64 {
+        let pick: u64 = 0
+        for k in 1..TRIES { if costs[last.to_u64() * TRIES + k] < costs[last.to_u64() * TRIES + pick] { pick = k } }
+        let b = last.to_u64() + 1
+        while b > 0 {
+            b -= 1
+            if want[b] < 0i32 { continue }
+            c.gain[b] = std.num.max<i32>(want[b] - pick.to_i32(), 0i32)
+            pick = from[b * TRIES + pick]
+        }
+    }
+    for b in 0..bands {
+        let top: u32 = 0
+        for i in c.edges[b]..c.edges[b + 1] {
+            let v: u32 = if c.gain[b] < 0i32 { 0 } else { std.num.min<f32>(c.bent[i] * t.fine[c.gain[b].to_u64()] + 0.4054, 8191.0).to_u32() }
+            c.q[i] = v
+            if v > top { top = v }
+        }
+        if top == 0 { c.gain[b] = -1i32 }
+    }
+    c.sections(t, per_group)
+}
+
+/// Which table each band uses. Bands that share one save the bits that announce it.
+@overflow(wrap)
+priv fn Cutter.sections(mut c: Cutter, t: AacTables, per_group: u64) {
+    let bands = c.edges.len() - 1
+    c.book = Vec.filled(bands, 0)
+    let head: u64 = if per_group < 20 { 7 } else { 9 }
+    let start: u64 = 0
+    while start < bands {
+        let sums: [u64; 12] = [0; 12]
+        let from: Vec<u64> = []
+        for b in start..start + per_group {
+            let q = c.q[c.edges[b]..c.edges[b + 1]]
+            let top: u32 = 0
+            for v in q { if v > top { top = v } }
+            let least: u64 = if top == 0 { 0 } else if top == 1 { 1 } else if top == 2 { 3 } else if top <= 4 { 5 } else if top <= 7 { 7 } else if top <= 12 { 9 } else { 11 }
+            let best: u64 = 0
+            for k in 1..12u64 { if sums[k] < sums[best] { best = k } }
+            let base = sums[best]
+            for k in 0..12u64 {
+                if b == start { from.push(k); if k >= least { sums[k] = head } else { sums[k] = DEAR; continue } }
+                else if k < least { from.push(best); sums[k] = DEAR; continue }
+                else if sums[k] <= base + head { from.push(k) } else { from.push(best); sums[k] = base + head }
+                if k > 0 { sums[k] = sums[k] + aac_cost(t, q, k) + (if top == 0 { 1 } else { 0 }) }
+            }
+        }
+        let k: u64 = 0
+        for i in 1..12u64 { if sums[i] < sums[k] { k = i } }
+        let b = start + per_group
+        while b > start { b -= 1; c.book[b] = k; k = from[(b - start) * 12 + k] }
+        start += per_group
+    }
+}
+
+/// One channel's part of a frame, up to and including its tones.
+@overflow(wrap)
+priv fn Cutter.store(c: Cutter, t: AacTables, mut out: Mp3Bits, kind: u64, groups: [u64], per_group: u64, alone: bool) {
+    let last: i32 = 0
+    for b in 0..c.gain.len() { if c.gain[b] >= 0i32 { last = c.gain[b]; break } }
+    out.put(last.to_u64(), 8)
+    if alone { aac_top(mut out, kind, groups, per_group) }
+    let width: u64 = if kind == 2 { 3 } else { 5 }
+    let full = (1u64 << width.to_u32()) - 1
+    let at: u64 = 0
+    while at < c.book.len() {
+        let end = (at / per_group + 1) * per_group
+        let run: u64 = 1
+        while at + run < end && c.book[at + run] == c.book[at] { run += 1 }
+        out.put(c.book[at], 4)
+        let left = run
+        while left >= full { out.put(full, width); left -= full }
+        out.put(left, width)
+        at += run
+    }
+    for b in 0..c.book.len() {
+        if c.book[b] == 0 { continue }
+        // A silent band in between keeps the gain of the one before.
+        let g = if c.gain[b] < 0i32 { last } else { c.gain[b] }
+        let k = (g - last + 60i32).to_u64()
+        out.put(t.codes[11][k].to_u64(), t.lengths[11][k].to_u64())
+        last = g
+    }
+    // No pulses, no noise shaping, no gain control.
+    out.put(0, 3)
+    for b in 0..c.book.len() {
+        let book = c.book[b]
+        if book == 0 { continue }
+        let (lengths, codes) = (t.lengths[book - 1].view_of(), t.codes[book - 1].view_of())
+        let i = c.edges[b]
+        while i < c.edges[b + 1] {
+            if book <= 2 {
+                let v: i64 = 0
+                for k in 0..4u64 { let q = c.q[i + k].to_i64(); v = v * 3i64 + (if c.x[i + k] < 0.0 { 1i64 - q } else { 1i64 + q }) }
+                out.put(codes[v.to_u64()].to_u64(), lengths[v.to_u64()].to_u64())
+                i += 4
+                continue
+            }
+            if book == 5 || book == 6 {
+                let v: i64 = 0
+                for k in 0..2u64 { let q = c.q[i + k].to_i64(); v = v * 9i64 + (if c.x[i + k] < 0.0 { 4i64 - q } else { 4i64 + q }) }
+                out.put(codes[v.to_u64()].to_u64(), lengths[v.to_u64()].to_u64())
+                i += 2
+                continue
+            }
+            let n: u64 = if book <= 4 { 4 } else { 2 }
+            let mod: u64 = if book <= 4 { 3 } else if book <= 8 { 8 } else if book <= 10 { 13 } else { 17 }
+            let v: u64 = 0
+            for k in 0..n { v = v * mod + std.num.min<u64>(c.q[i + k].to_u64(), 16) }
+            out.put(codes[v].to_u64(), lengths[v].to_u64())
+            for k in 0..n { if c.q[i + k] > 0 { out.put(if c.x[i + k] < 0.0 { 1 } else { 0 }, 1) } }
+            if book == 11 { for k in 0..2u64 {
+                let q = c.q[i + k].to_u64()
+                if q < 16 { continue }
+                let more = log2_up(q) - 1
+                for _ in 4..more { out.put(1, 1) }
+                out.put(0, 1)
+                out.put(q - (1u64 << more.to_u32()), more)
+            } }
+            i += n
+        }
+    }
+}
+
+/// The kind of blocks, and how short ones are grouped.
+priv fn aac_top(mut out: Mp3Bits, kind: u64, groups: [u64], per_group: u64) {
+    out.put(0, 1); out.put(kind, 2); out.put(0, 1)
+    if kind != 2 { out.put(per_group, 6); out.put(0, 1); return }
+    out.put(per_group, 4)
+    let first = true
+    for g in groups { for w in 0..g { if first { first = false } else { out.put(if w == 0 { 0 } else { 1 }, 1) } } }
+}
+
+/// Short blocks that are about as loud as each other share their gains.
+@overflow(wrap)
+priv fn like_blocks(tracks: [Track]) -> Vec<u64> {
+    let out: Vec<u64> = [1]
+    for w in 1..8u64 {
+        let apart = false
+        for t in tracks {
+            let (a, b): (f32, f32) = (1.0e-9, 1.0e-9)
+            for i in 4..128u64 { let (u, v) = (t.x[w * 128 - 128 + i], t.x[w * 128 + i]); a += u * u; b += v * v }
+            if b > a * 2.5 || a > b * 4.0 { apart = true }
+        }
+        if apart { out.push(1) } else { out[out.len() - 1] = out[out.len() - 1] + 1 }
+    }
+    out
+}
+
+/// How much more noise than hidden each quality gets, and the highest tones it keeps.
+priv fn aac_level(quality: Quality, rate: u64) -> (f32, f64) {
+    match quality { .Small => (0.6, 16500.0), .Good => (0.11, 19500.0), .Best => (0.014, 21000.0) }
+}
+
+pub fn write_m4a(a: flac.Audio, quality: Quality) -> Vec<u8> fails { Error } {
+    let rate = tone_rate(a.format.sample_rate)
+    let index: u64 = 0
+    while AAC_RATES[index] != rate { index += 1 }
+    let feed = feed_of(a, rate)
+    let ways = feed.ways
+    let kin = AAC_KIN[index]
+    let (more, top) = aac_level(quality, rate)
+    let l = Listener.start(Ear.open(rate, ways, aac_edges(AAC_LONG[kin]), aac_edges(AAC_SHORT[kin]), 0, top), feed, a.pcm_le, 0)
+    let t = AacTables.open()
+    let cutters: Vec<Cutter> = []
+    for _ in 0..ways { cutters.push(Cutter {}) }
+    // Bands above the highest tone aren't mentioned at all.
+    let (long, short): (u64, u64) = (0, 0)
+    while long < l.ear.long.len() - 1 && l.ear.cut[l.ear.long[long]] > 0.0 { long += 1 }
+    while short < l.ear.short.len() - 1 && l.ear.cut[l.ear.short[short] * 8 + 4] > 0.0 { short += 1 }
+    let frames = (feed.count + 1023) / 1024 + 1
+    let sound: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    let whole: [u64; 1] = [1]
+    for _ in 0..frames {
+        l.next(feed, a.pcm_le)
+        let kind = l.kind
+        let groups = if kind == 2 { like_blocks(l.tracks) } else { whole.to_vec() }
+        let bands = if kind == 2 { short } else { long }
+        for c in 0..ways {
+            cutters[c].edges.clear(); cutters[c].allowed.clear()
+            if kind != 2 {
+                for i in 0..1024u64 { cutters[c].x[i] = l.tracks[c].x[i] }
+                for b in 0..bands { cutters[c].edges.push(l.ear.long[b]); cutters[c].allowed.push(l.tracks[c].allowed[b]) }
+                cutters[c].edges.push(l.ear.long[bands])
+            } else {
+                let (w, at): (u64, u64) = (0, 0)
+                let all = l.ear.short.len() - 1
+                for g in groups {
+                    for b in 0..bands {
+                        cutters[c].edges.push(at)
+                        let least: f32 = 1.0e30
+                        for k in w..w + g {
+                            least = std.num.min<f32>(least, l.tracks[c].allowed[k * all + b])
+                            for i in l.ear.short[b]..l.ear.short[b + 1] { cutters[c].x[at] = l.tracks[c].x[k * 128 + i]; at += 1 }
+                        }
+                        cutters[c].allowed.push(least * g.to_f32())
+                    }
+                    w += g
+                }
+                cutters[c].edges.push(at)
+            }
+            cutters[c].measure()
+        }
+        let both: Vec<bool> = []
+        let some = false
+        if ways == 2 {
+            // Band by band: would the middle and the difference take fewer bits than left and right?
+            for b in 0..cutters[0].edges.len() - 1 {
+                let (from, to) = (cutters[0].edges[b], cutters[0].edges[b + 1])
+                let (em, es): (f32, f32) = (0.0, 0.0)
+                for i in from..to { let (x, y) = (cutters[0].x[i], cutters[1].x[i]); em += (x + y) * (x + y) * 0.25; es += (x - y) * (x - y) * 0.25 }
+                let (al, ar) = (cutters[0].allowed[b], cutters[1].allowed[b])
+                let least = std.num.min<f32>(al, ar) * 0.5
+                let apart = std.f32.log2(1.0 + cutters[0].energy[b] / al) + std.f32.log2(1.0 + cutters[1].energy[b] / ar)
+                let together = std.f32.log2(1.0 + em / least) + std.f32.log2(1.0 + es / least)
+                let mix = together < apart
+                both.push(mix)
+                if !mix { continue }
+                some = true
+                for i in from..to { let (x, y) = (cutters[0].x[i], cutters[1].x[i]); cutters[0].x[i] = (x + y) * 0.5; cutters[1].x[i] = (x - y) * 0.5 }
+                cutters[0].allowed[b] = least; cutters[1].allowed[b] = least
+            }
+            if some { cutters[0].measure(); cutters[1].measure() }
+        }
+        let level = more
+        loop {
+            let out = Mp3Bits {}
+            for c in 0..ways { cutters[c].fit(t, level, bands) }
+            out.put(if ways == 2 { 1 } else { 0 }, 3); out.put(0, 4)
+            if ways == 2 {
+                out.put(1, 1)
+                aac_top(mut out, kind, groups, bands)
+                out.put(if some { 1 } else { 0 }, 2)
+                if some { for m in both { out.put(if m { 1 } else { 0 }, 1) } }
+            }
+            for c in 0..ways { cutters[c].store(t, mut out, kind, groups, bands, ways == 1) }
+            out.put(7, 3)
+            if out.held > 0 { let gap = 8 - out.held; out.put(0, gap) }
+            // Players don't have to hold more than this.
+            if out.out.len() * 8 > 6144 * ways { level = level * 1.26; continue }
+            sizes.push(out.out.len())
+            for b in out.out { sound.push(b) }
+            break
+        }
+    }
+    if sound.len() > 4200000000u64 { fail Error { message: "This sound is too long for an M4A file." } }
+    m4a_file(rate, index, ways, feed.count, sizes, sound)
+}
+
+priv fn boxed(name: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 8)
+    heic_box(mut b, name, body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Several boxes behind each other in one.
+priv fn boxes_in(name: str, parts: [Vec<u8>]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { for b in p { all.push(b) } }
+    boxed(name, all)
+}
+
+/// A box of numbers, 32 bits each.
+priv fn numbers(name: str, values: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in values { b.push_u32_be(v.to_u32()) }
+    boxed(name, std.bytes.Bytes.into_vec(move b))
+}
+
+/// Frames per chunk: about half a second, which players load at once.
+const CHUNK: u64 = 24
+
+priv fn m4a_file(rate: u64, index: u64, ways: u64, count: u64, sizes: [u64], sound: [u8]) -> Vec<u8> {
+    let frames = sizes.len()
+    let held = frames * 1024
+    let brand = boxed("ftyp", b"M4A \x00\x00\x02\x00M4A isomiso2")
+    let one: u64 = 65536
+    let grid: [u64; 9] = [one, 0, 0, 0, one, 0, 0, 0, 0x40000000]
+    let head: Vec<u64> = [0, 0, 0, rate, count, one, 0x1000000, 0, 0]
+    for g in grid { head.push(g) }
+    for _ in 0..6u64 { head.push(0) }
+    head.push(2)
+    let track: Vec<u64> = [7, 0, 0, 1, 0, count, 0, 0, 0, 0x1000000]
+    for g in grid { track.push(g) }
+    track.push(0); track.push(0)
+    // The setup, wrapped in notes with a kind and a length each.
+    let most: u64 = 0
+    for s in sizes { most = std.num.max<u64>(most, s) }
+    let e = std.bytes.Bytes.new()
+    e.push_u32_be(0u32)
+    e.push_bytes(b"\x03\x19\x00\x00\x00\x04\x11\x40\x15\x00\x18\x00")
+    e.push_u32_be((most * 8 * rate / 1024).to_u32()); e.push_u32_be((sound.len().to_f64() * 8.0 * rate.to_f64() / held.to_f64()).to_u32())
+    e.push_bytes(b"\x05\x02")
+    e.push_u16_be(((2 << 11) | (index << 7) | (ways << 3)).to_u16())
+    e.push_bytes(b"\x06\x01\x02")
+    let voice = std.bytes.Bytes.new()
+    voice.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+    voice.push_u16_be(ways.to_u16()); voice.push_u16_be(16u16); voice.push_u32_be(0u32); voice.push_u32_be((rate << 16).to_u32())
+    voice.push_bytes(boxed("esds", std.bytes.Bytes.into_vec(move e)))
+    let kinds = std.bytes.Bytes.new()
+    kinds.push_u32_be(0u32); kinds.push_u32_be(1u32); kinds.push_bytes(boxed("mp4a", std.bytes.Bytes.into_vec(move voice)))
+    let voices = std.bytes.Bytes.into_vec(move kinds)
+    let (chunks, rest) = ((frames + CHUNK - 1) / CHUNK, frames % CHUNK)
+    let runs: Vec<u64> = if frames < CHUNK { [0, 1, 1, frames, 1] } else if rest == 0 { [0, 1, 1, CHUNK, 1] } else { [0, 2, 1, CHUNK, 1, chunks, rest, 1] }
+    let lengths: Vec<u64> = [0, 0, frames]
+    for s in sizes { lengths.push(s) }
+    let note = std.bytes.Bytes.new()
+    note.push_bytes(boxed("mean", b"\x00\x00\x00\x00com.apple.iTunes")); note.push_bytes(boxed("name", b"\x00\x00\x00\x00iTunSMPB"))
+    let silence = "\x00\x00\x00\x01\x00\x00\x00\x00 00000000 ${hex_of(1024, 8)} ${hex_of(held - 1024 - count, 8)} ${hex_of(count, 16)}"
+    note.push_bytes(boxed("data", std.bytes.of_str(silence)))
+    let words = boxed("ilst", boxed("----", std.bytes.Bytes.into_vec(move note)))
+    let about = boxes_in("meta", [b"\x00\x00\x00\x00".to_vec(), boxed("hdlr", b"\x00\x00\x00\x00\x00\x00\x00\x00mdirappl\x00\x00\x00\x00\x00\x00\x00\x00\x00"), move words])
+    // Where the sound starts depends on how long everything in front of it is, so build that twice.
+    let offsets: Vec<u64> = Vec.filled(chunks + 2, 0)
+    offsets[1] = chunks
+    for turn in 0..2u64 {
+        let table = boxes_in("stbl", [boxed("stsd", voices), numbers("stts", [0, 1, frames, 1024]), numbers("stsc", runs), numbers("stsz", lengths), numbers("stco", offsets)])
+        let info = boxes_in("minf", [numbers("smhd", [0, 0]), boxed("dinf", boxed("dref", b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x0curl \x00\x00\x00\x01")), move table])
+        let media = boxes_in("mdia", [numbers("mdhd", [0, 0, 0, rate, held, 0x55c40000]), boxed("hdlr", b"\x00\x00\x00\x00\x00\x00\x00\x00soun\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Sound\x00"), move info])
+        let song = boxes_in("trak", [numbers("tkhd", track), boxed("edts", numbers("elst", [0, 1, count, 1024, one])), move media])
+        let moov = boxes_in("moov", [numbers("mvhd", head), move song, boxed("udta", about)])
+        if turn == 0 {
+            let (at, i): (u64, u64) = (brand.len() + moov.len() + 8, 0)
+            for c in 0..chunks { offsets[c + 2] = at; for _ in 0..CHUNK { if i < frames { at += sizes[i]; i += 1 } } }
+            continue
+        }
+        let out = std.bytes.Bytes.with_capacity(brand.len() + moov.len() + sound.len() + 8)
+        out.push_bytes(brand); out.push_bytes(moov)
+        out.push_u32_be((sound.len() + 8).to_u32()); out.push_str("mdat"); out.push_bytes(sound)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    []
+}
+
+priv fn hex_of(v: u64, n: u64) -> str {
+    let out: str = ""
+    for i in 0..n { let d = (v >> ((n - 1 - i) * 4).to_u32()) & 15; out.push("0123456789ABCDEF"[d..d + 1]) }
+    out
+}

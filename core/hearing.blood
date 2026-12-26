@@ -1,0 +1,326 @@
+/// What the ear lets pass, for formats that work in blocks of 1024 tones: AAC and Vorbis.
+///
+/// The model is the one MP3 uses here, with twice as fine a view of the tones.
+namespace transfuse
+
+/// 1024 tones is one frame. The samples of a frame overlap those of its neighbours by half.
+const FRAME: u64 = 1024
+/// Brings tones to a scale where 1 is about as loud as it gets: 2 to the power of -9.5.
+const EVEN: f32 = 0.0013810679
+
+/// Everything that stays the same for a whole file.
+struct Ear {
+    rate: u64, ways: u64
+    waves: Waves, brief: Waves
+    slope: Vec<f32> = [], steep: Vec<f32> = []
+    long: Vec<u64> = [], short: Vec<u64> = []
+    bell: Vec<f32> = [], cosine: Vec<f32> = [], sine: Vec<f32> = [], order: Vec<u64> = []
+    groups: Vec<u64> = [], spread: Vec<f32> = [], share: Vec<f32> = []
+    faint: Vec<f32> = [], faint_short: Vec<f32> = []
+    cut: Vec<f32> = []
+    re: Vec<f32> = [], im: Vec<f32> = []
+}
+
+/// One channel: its samples, its past, and what is known of the frame at hand.
+struct Track {
+    wave: Vec<f32> = Vec.filled(3072, 0.0f32)
+    old_re: Vec<f32> = Vec.filled(512, 0.0f32), old_im: Vec<f32> = Vec.filled(512, 0.0f32), old_mag: Vec<f32> = Vec.filled(512, 0.0f32)
+    re2: Vec<f32> = Vec.filled(512, 0.0f32), im2: Vec<f32> = Vec.filled(512, 0.0f32), mag2: Vec<f32> = Vec.filled(512, 0.0f32)
+    thr: Vec<f32> = Vec.filled(128, 1.0e30f32), thr2: Vec<f32> = Vec.filled(128, 1.0e30f32)
+    loud: Vec<f32> = Vec.filled(8, 0.0f32)
+    /// The tones; those of eight short blocks behind each other.
+    x: Vec<f32> = Vec.filled(1024, 0.0f32)
+    /// How much noise each band may get. Short blocks: all bands of the first, then of the second.
+    allowed: Vec<f32> = []
+}
+
+/// The rate to write, given the original's.
+fn tone_rate(was: u32) -> u64 {
+    let w = was.to_u64()
+    if w > 48000 { return if w % 44100 == 0 { 44100 } else { 48000 } }
+    let best: u64 = 48000
+    for r in AAC_RATES { if r >= w && r < best { best = r } }
+    std.num.max<u64>(best, 8000)
+}
+
+/// `kind` is the shape of the window, as in `rise`. Tones above `top` are left out.
+fn Ear.open(rate: u64, ways: u64, move long: Vec<u64>, move short: Vec<u64>, kind: u64, top: f64) -> Ear {
+    let e = Ear { rate, ways, waves: Waves.of(1024), brief: Waves.of(128), slope: rise(1024, kind), steep: rise(128, kind), long: move long, short: move short }
+    e.re = Vec.filled(2048, 0.0f32); e.im = Vec.filled(2048, 0.0f32)
+    for i in 0..2048u64 {
+        e.bell.push((0.5 - 0.5 * std.f64.cos(2.0 * PI * (i.to_f64() + 0.5) / 2048.0)).to_f32())
+        let turned: u64 = 0
+        for b in 0..11u32 { turned = turned * 2 + ((i >> b) & 1) }
+        e.order.push(turned)
+        if i < 1024 { let a = 2.0 * PI * i.to_f64() / 2048.0; e.cosine.push(std.f64.cos(a).to_f32()); e.sine.push(-std.f64.sin(a).to_f32()) }
+    }
+    let hz = rate.to_f64()
+    let line = hz / 2048.0
+    let from: u64 = 0
+    while from < 1024 {
+        e.groups.push(from)
+        let next = from + 1
+        while next < 1024 && bark(next.to_f64() * line) - bark(from.to_f64() * line) < 0.34 { next += 1 }
+        from = next
+    }
+    let n = e.groups.len()
+    e.groups.push(1024)
+    let middles: Vec<f64> = []
+    for i in 0..n { middles.push(bark((e.groups[i] + e.groups[i + 1] - 1).to_f64() / 2.0 * line)) }
+    for i in 0..n {
+        let row: Vec<f64> = []
+        let sum: f64 = 0.0
+        for j in 0..n {
+            let gap = (middles[i] - middles[j]) * (if middles[i] > middles[j] { 1.5 } else { 3.0 })
+            let dip = if gap > 0.5 && gap < 2.5 || gap < -0.5 && gap > -2.5 { let t = std.f64.abs(gap) - 0.5; 8.0 * (t * t - 2.0 * t) } else { 0.0 }
+            if dip > 0.0 { dip = 0.0 }
+            let level = 15.811389 + 7.5 * (gap + 0.474) - 17.5 * std.f64.sqrt(1.0 + (gap + 0.474) * (gap + 0.474)) + dip
+            let v = if level < -60.0 { 0.0 } else { std.f64.pow(10.0, level / 10.0) }
+            row.push(v); sum += v
+        }
+        for v in row { e.spread.push((v / sum).to_f32()) }
+    }
+    for b in 0..e.long.len() - 1 {
+        let (lo, hi) = (e.long[b].to_f64(), e.long[b + 1].to_f64())
+        for i in 0..n {
+            let (a, z) = (e.groups[i].to_f64(), e.groups[i + 1].to_f64())
+            let common = std.num.min<f64>(hi, z) - std.num.max<f64>(lo, a)
+            e.share.push(if common > 0.0 { (common / (z - a)).to_f32() } else { 0.0 })
+        }
+        let least: f64 = 1.0
+        for l in e.long[b]..e.long[b + 1] { least = std.num.min<f64>(least, faintest((l.to_f64() + 0.5) * line)) }
+        e.faint.push(least.to_f32())
+    }
+    for b in 0..e.short.len() - 1 {
+        let least: f64 = 1.0
+        for l in e.short[b]..e.short[b + 1] { least = std.num.min<f64>(least, faintest((l.to_f64() + 0.5) * line * 8.0)) }
+        // An eighth of the samples: an eighth of the height.
+        e.faint_short.push((least / 64.0).to_f32())
+    }
+    for i in 0..1024u64 {
+        let over = ((i.to_f64() + 0.5) * line - top) / 500.0
+        e.cut.push(if over <= 0.0 { 1.0 } else if over >= 1.0 { 0.0 } else { std.f64.cos(over * PI / 2.0).to_f32() })
+    }
+    e
+}
+
+@overflow(wrap)
+priv fn Ear.fourier(mut e: Ear) {
+    let half: u64 = 1
+    let stride: u64 = 1024
+    while half < 2048 {
+        let from: u64 = 0
+        while from < 2048 {
+            for i in 0..half {
+                let (c, s) = (e.cosine[i * stride], e.sine[i * stride])
+                let (a, b) = (from + i, from + i + half)
+                let (x, y) = (e.re[b] * c - e.im[b] * s, e.re[b] * s + e.im[b] * c)
+                let (u, v) = (e.re[a], e.im[a])
+                e.re[b] = u - x; e.im[b] = v - y
+                e.re[a] = u + x; e.im[a] = v + y
+            }
+            from += half * 2
+        }
+        half = half * 2
+        stride = stride / 2
+    }
+}
+
+/// Whether something bursts out in the middle of the next frame.
+@overflow(wrap)
+priv fn Track.burst(mut t: Track) -> bool {
+    let hit = false
+    for b in 0..8u64 {
+        let sum: f32 = 0.0
+        let at = 1536 + b * 128
+        for i in at..at + 128 {
+            let v = t.wave[i] - 1.9 * t.wave[i - 1] + 0.9025 * t.wave[i - 2]
+            sum += v * v
+        }
+        let before: f32 = 0.0
+        for i in 0..8u64 { before += t.loud[i] }
+        if sum > 0.000026 && sum > before / 8.0 * 9.0 && sum > t.loud[7] * 4.0 { hit = true }
+        for i in 0..7u64 { t.loud[i] = t.loud[i + 1] }
+        t.loud[7] = sum
+    }
+    hit
+}
+
+/// How much noise each long band hides, as a share of its own energy. See the MP3 writer for the reasons.
+@overflow(wrap)
+priv fn Ear.hides(e: Ear, mut t: Track, right: bool) -> Vec<f32> {
+    let n = e.groups.len() - 1
+    let all: [f32; 128] = [0.0f32; 128]
+    let wild: [f32; 128] = [0.0f32; 128]
+    let near: [f32; 452] = [0.0f32; 452]
+    let (zr, zi) = (e.re.view_of(), e.im.view_of())
+    for i in 0..452u64 {
+        let j = (2048 - i) & 2047
+        let re = if right { (zi[i] + zi[j]) * 0.5 } else { (zr[i] + zr[j]) * 0.5 }
+        let im = if right { (zr[j] - zr[i]) * 0.5 } else { (zi[i] - zi[j]) * 0.5 }
+        near[i] = re * re + im * im
+    }
+    for g in 0..n {
+        for i in e.groups[g]..e.groups[g + 1] {
+            let j = (2048 - i) & 2047
+            let re = if right { (zi[i] + zi[j]) * 0.5 } else { (zr[i] + zr[j]) * 0.5 }
+            let im = if right { (zr[j] - zr[i]) * 0.5 } else { (zi[i] - zi[j]) * 0.5 }
+            let power = re * re + im * im
+            all[g] = all[g] + power
+            let odd: f32 = 0.4
+            if i < 440 {
+                let mag = std.f32.sqrt(power)
+                let (m1, m2) = (t.old_mag[i], t.mag2[i])
+                let guess = std.f32.abs(2.0 * m1 - m2)
+                let (gr, gi): (f32, f32) = (0.0, 0.0)
+                if m1 > 0.0 && m2 > 0.0 {
+                    let (a, b) = (t.old_re[i] / m1, t.old_im[i] / m1)
+                    let (c, d) = (t.re2[i] / m2, t.im2[i] / m2)
+                    let (u, v) = (a * a - b * b, 2.0 * a * b)
+                    gr = (u * c + v * d) * guess
+                    gi = (v * c - u * d) * guess
+                }
+                let (dr, di) = (re - gr, im - gi)
+                odd = if mag + guess > 0.0 { std.f32.sqrt(dr * dr + di * di) / (mag + guess) } else { 0.0 }
+                if i >= 4 {
+                    let peak = near[i - 1] + near[i] + near[i + 1]
+                    let around = peak + near[i - 4] + near[i - 3] + near[i - 2] + near[i + 2] + near[i + 3] + near[i + 4]
+                    let blunt = (0.97 - peak / (around + 1.0e-20)) * 4.0
+                    odd = std.num.min<f32>(odd, if blunt < 0.04 { 0.04 } else { blunt })
+                }
+                t.re2[i] = t.old_re[i]; t.im2[i] = t.old_im[i]; t.mag2[i] = m1
+                t.old_re[i] = re; t.old_im[i] = im; t.old_mag[i] = mag
+            }
+            wild[g] = wild[g] + power * odd
+        }
+    }
+    let thr: [f32; 128] = [0.0f32; 128]
+    for g in 0..n {
+        let row = e.spread[g * n..g * n + n]
+        let (sum, odd): (f32, f32) = (0.0, 0.0)
+        for j in 0..n { sum += row[j] * all[j]; odd += row[j] * wild[j] }
+        let c = if sum > 0.0 { odd / sum } else { 1.0 }
+        let tone = -0.299 - 0.43 * std.f32.ln(std.num.max<f32>(c, 0.0001))
+        tone = if tone < 0.0 { 0.0 } else if tone > 1.0 { 1.0 } else { tone }
+        let want = sum * std.f32.exp2(-(tone * 24.0 + (1.0 - tone) * 6.5) * 0.33219281)
+        thr[g] = std.num.min<f32>(want, std.num.min<f32>(t.thr[g] * 2.0, t.thr2[g] * 16.0))
+        t.thr2[g] = t.thr[g]
+        t.thr[g] = std.num.max<f32>(want, 1.0e-12)
+    }
+    let out: Vec<f32> = []
+    for b in 0..e.long.len() - 1 {
+        let (sum, own): (f32, f32) = (0.0, 0.0)
+        for g in 0..n { let s = e.share[b * n + g]; if s > 0.0 { sum += s * thr[g]; own += s * all[g] } }
+        out.push(if own > 0.0 { std.num.min<f32>(sum / own, 0.5) } else { 0.5 })
+    }
+    out
+}
+
+/// Frame after frame of a sound, with what each may lose.
+struct Listener { ear: Ear, tracks: Vec<Track> = [], fed: u64 = 0, soon: bool = false, was: bool = false, kind: u64 = 0, f: u64 = 0 }
+
+fn Listener.start(move ear: Ear, feed: Mp3Feed, pcm: [u8], first: u64) -> Listener {
+    let l = Listener { ear: move ear }
+    // Frame 0 holds the 1024 samples before the sound too. A later one starts a little early, to learn the past.
+    let at = if first > 2 { first - 2 } else { 0 }
+    l.f = at
+    for c in 0..l.ear.ways {
+        let t = Track {}
+        let from = at * 1024
+        // The buffer moves on by one frame before use.
+        if from >= 2048 { feed.give(pcm, c, from - 2048, 3072, mut t.wave, 0) }
+        else { feed.give(pcm, c, 0, from + 1024, mut t.wave, 2048 - from) }
+        l.tracks.push(move t)
+    }
+    l.fed = from_frame(at)
+    while l.f < first { l.next(feed, pcm) }
+    l
+}
+
+priv fn from_frame(at: u64) -> u64 { at * 1024 + 1024 }
+
+/// Moves on to the next frame: afterwards `kind`, and per channel `x` and `allowed`, are its.
+@overflow(wrap)
+fn Listener.next(mut l: Listener, feed: Mp3Feed, pcm: [u8]) {
+    let ways = l.ear.ways
+    let first = l.f == 0
+    for c in 0..ways {
+        for i in 0..2048u64 { l.tracks[c].wave[i] = l.tracks[c].wave[i + 1024] }
+        feed.give(pcm, c, l.fed, 1024, mut l.tracks[c].wave, 2048)
+    }
+    l.fed += 1024
+    l.f += 1
+    let next_short = false
+    for c in 0..ways { if l.tracks[c].burst() { next_short = true } }
+    let kind: u64 = if l.soon || (l.was && next_short) { 2 } else if next_short { 1 } else if l.was { 3 } else { 0 }
+    l.was = kind == 2
+    l.soon = next_short
+    l.kind = kind
+    for i in 0..2048u64 {
+        let j = l.ear.order[i]
+        l.ear.re[i] = l.tracks[0].wave[j] * l.ear.bell[j]
+        l.ear.im[i] = if ways == 2 { l.tracks[1].wave[j] * l.ear.bell[j] } else { 0.0 }
+    }
+    l.ear.fourier()
+    for c in 0..ways {
+        let hide = l.ear.hides(mut l.tracks[c], c == 1)
+        l.ear.lines(mut l.tracks[c], kind)
+        l.tracks[c].allowed.clear()
+        if kind == 2 {
+            l.ear.short_hides(mut l.tracks[c])
+            for i in 0..128u64 { l.tracks[c].thr[i] = 1.0e30; l.tracks[c].thr2[i] = 1.0e30 }
+            continue
+        }
+        let most: f32 = if kind == 1 && first { 0.1 } else { 0.5 }
+        for b in 0..l.ear.long.len() - 1 {
+            let sum: f32 = 0.0
+            for i in l.ear.long[b]..l.ear.long[b + 1] { sum += l.tracks[c].x[i] * l.tracks[c].x[i] }
+            l.tracks[c].allowed.push(std.num.max<f32>(sum * std.num.min<f32>(hide[b], most), l.ear.faint[b]))
+        }
+    }
+}
+
+/// From samples to tones.
+@overflow(wrap)
+priv fn Ear.lines(mut e: Ear, mut t: Track, kind: u64) {
+    let y: [f32; 2048] = [0.0f32; 2048]
+    if kind == 2 {
+        for w in 0..8u64 {
+            let from = 448 + w * 128
+            for i in 0..128u64 { y[i] = t.wave[from + i] * e.steep[i]; y[128 + i] = t.wave[from + 128 + i] * e.steep[127 - i] }
+            e.brief.tones(y[0..256], mut t.x, w * 128)
+            for i in 0..128u64 { t.x[w * 128 + i] = t.x[w * 128 + i] * EVEN * e.cut[i * 8 + 4] }
+        }
+        return
+    }
+    for i in 0..1024u64 {
+        let up: f32 = if kind != 3 { e.slope[i] } else if i < 448 { 0.0 } else if i < 576 { e.steep[i - 448] } else { 1.0 }
+        let down: f32 = if kind != 1 { e.slope[1023 - i] } else if i < 448 { 1.0 } else if i < 576 { e.steep[575 - i] } else { 0.0 }
+        y[i] = t.wave[i] * up
+        y[1024 + i] = t.wave[1024 + i] * down
+    }
+    e.waves.tones(y[0..2048], mut t.x, 0)
+    for i in 0..1024u64 { t.x[i] = t.x[i] * EVEN * e.cut[i] }
+}
+
+/// The same for short blocks, from the energies of their bands alone.
+@overflow(wrap)
+priv fn Ear.short_hides(e: Ear, mut t: Track) {
+    let bands = e.short.len() - 1
+    let own: Vec<f32> = []
+    for w in 0..8u64 { for b in 0..bands {
+        let sum: f32 = 0.0
+        for i in w * 128 + e.short[b]..w * 128 + e.short[b + 1] { sum += t.x[i] * t.x[i] }
+        own.push(sum)
+    } }
+    for w in 0..8u64 { for b in 0..bands {
+        let at = w * bands + b
+        let v = own[at]
+        if b > 0 { v = std.num.max<f32>(v, own[at - 1] * 0.04) }
+        if b + 1 < bands { v = std.num.max<f32>(v, own[at + 1] * 0.003) }
+        let a = v * 0.025
+        // A loud moment also hides a little of what follows.
+        if w > 0 { a = std.num.max<f32>(a, t.allowed[at - bands] * 0.3) }
+        t.allowed.push(std.num.max<f32>(a, e.faint_short[b]))
+    } }
+}

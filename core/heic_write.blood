@@ -123,7 +123,7 @@ pub fn encode_heic(src: image.Image, quality: Quality) -> Vec<u8> fails { Error 
 /// The side of a tile: small pictures get a small one.
 priv fn heic_side(n: u64) -> u64 { if n > HEIC_TILE { HEIC_TILE } else { (n + 63) / 64 * 64 } }
 
-priv fn heic_box(mut out: std.bytes.Bytes, name: str, body: [u8]) {
+fn heic_box(mut out: std.bytes.Bytes, name: str, body: [u8]) {
     out.push_u32_be((body.len() + 8).to_u32())
     out.push_str(name)
     out.push_bytes(body)

@@ -1,0 +1,479 @@
+/// AAC, the low-complexity kind that M4A files hold, to 16-bit samples.
+namespace transfuse
+
+/// The standard's code words as trees: a dot splits on the next bit, 0 first, and two characters are what a word stands for, in base 36.
+/// In order: the eleven tables for tones, then the one for scale factors.
+const AAC_WORDS: str = ".14....1v0d.131d..1511.170v.....1m0m.121a..0y16.2410...040s.1s1c..0g18.1y0w....1g1e.0a1w..0c1u.0e0u.....210j.1p1f..1b0z.0x1j...1t19.0p0f..070t.1n1l....0l01.0r1h..1x25.0n27....0509.231r..0b03.0h1z....1o0k.0o1k..2808.2006...0022.1q0q..0i02.1i26 ...14.1v.0d15...1113.0v17..1d.0y0m..1a16.1c12.....0c1m.1s04..101y.1w0w...0g1e.0s0e..0u0a.241g....181u..1b1t.0j0x...1p23.1z0p..0t27.0f01....0b1j.21.1n0l...070h.0503..0r1x.1r19....1h0n.091f..1l0z.251o...0k.1k00..0o0q.2806...1q0i.0820..1i02.2226 .00...0r01.0903...1004..0c0a.0u0d...0s13..140v.11.1i02....051r.1c.070g...190e.1u06..0l0f.0i0b....1l1d.0m16..17.1a0x..0y0j.1v15....1s0w.080h..231f.0t1j...0p.201g..121m.1824...0o0n..0z21.1x26...0q27.1y1e..1h.0k1o..1b.1p1w..1t.2825..1z1n.1k.221q ....140d.1113..0v0r.1000...040u..0s0c.010a...0309...1v17.1d15..1u1s.1c1m....0g.0e16..0m0w.1a12...0y1r.1l19..1j0b.0l05....0f0j.0t07..0x1i.02.0i06....1g24.1y18..1e1w..1f23.1x0p....0h21.0n1p..0z27.1b1n...1t1h..1z25.0o20...081o.0k1k..280q.26.221q .14...0v1d.1513...1c0w.0u1e....0m16.1m12...0l1n.0t1f..0n1l.0x1b....0d1v.1117...0c1g.1w0s..0e1u.1a0y....0o1o.0k1k...0b1t.0p1j..1x1p.0f0j....1004.2524...0318.230r..1h0z.0519....1s0a.0g0q..0226.1i1q...1y06..0i22.1r01...071z.0h27..2109..2008.2800 ....141d.1315..0v1e.0w1c...0u..1l1n.0n0l...0m0x.1m1b..1f12.0t16....1k0o.0k1o...0e1w.1u0y..0c1g.1a0s....1v0d.1117..1x.0b0p..1p1t.1j0j....0f1y..1s0a.0g19...0r25.0503..1h23.0z10....0602.1q0i..0426.220q...241i.18.090h...1r21.1z27..0701..2808.0020 .00..0801..09..0h0a.0g02....0p0b.0i0o..03.0j0q..0c0x.0d15....0r0k.040w...0y0l.1605..1d14.0e0z....0t0s.170m..1e0f..0u06.1c10....1l11.1m18..1f0n.1n1g...1912.0v.1k07...1h1a.1o13..1b1p..1q1i.1j1r ...09.0h08..0a01.0i.000g....020p.0b0q..0j.0r0x..0c0y.0k0o....030z.0s16...150l.0d17..0t10.1804....110w.0m1e..1d0e..0u1f.1914....1g05.121l..1m0n.1h1n...0f1a.0v.1i1o...1c13.061p..1q1j..1b1k.071r .00..0d01..0e..0r0f.0q02....140s.0g.1303...0t15.0h1h..0u0i..1i16.041g.....1u0v.0j17..1v27.1j.050w....1t0k.180l..2x1k.1w28...2k06.2y0y..190x.1l3a.....0m2l..261x.292z...073b.1b1m..1a08.3n2a....0z1y.2w2j..2m3o.3c30...0n2n.2b1z..1o1n.1c40.....2139.31.3p10...0941.3d2c..4d1p.320o....3e3q.202o..110p.4e42...1d22.2d33..430a.2p4f.....3m3r.1q2e..123f.3g1r...3z2f.1e23...342r.4h1f..442q.4g45.....3s1s.2s24..0b4i.2g4c...3t25.2t3h..0c46.353i....3u2u.4j2h..3747.2v2i....363v.383j..3k3l.3x4l...3w48.4k49..4m4n..3y4a.4b4o ....0e0f.0r.0s0d...010g.1514..0t16..0q02.0u1i.....0h1h.001j..1713.031k...0v1v..0i1u.1w18...1x1l.280w..291g.2704.....0j19.1y2a..1m.2b2l..1a0x.1z2y....2m1t.2k05..2x0k.2z2n...1n0y.2c2o..0l1b.301o.....2031.21.2p2d...3b26.2e3c..1c3a.0z06....323d.1p3o..0m2q.333e...2r3p.223q..103n.1d3f.....2f2w.1q2j..41.2s42..3s0n.403g....0734.3r1e..2335.4408...4311.2t2g..3t1r.0o4e.....3h4f.4524..4g46.4h1f...2h39.3u3m..4d09.1s3i....4i12.36.3j0p...474j.2u25..2i3v.374k....0a2v.3z3w..4849.0b4a...3k3x.4c38...4l3y.3l4b..4n0c.4m4o ....000i..800h.010z...0j10..0k1g.1h0y...1102.1i.1x0l...1y12.1z1j..1f03.2e2f......1320.0m2g..1k2h..212w.142v....2x1l.0n2c..1v7p.7n7o...2y7q.1w22..041e.2i2t.....7r7m.7s15..3d1m.2z2j...3a7u.3e3c..7t3r.0x0o....237v.3f7w..487l.304p...162k.567x..3v3u.1n2d......7y5n.3g24..313h.05.3w7z....640p.3t72..2l6l.1o3x...3i17.3y4b..4c7j.2532.....2u4d.2m3z..3j0q.4t06...4s4a.4e26..184f.1p33....4u40.4v4g..5a0r.3b4w...3k1q.2n4r..2759.6734......6819.7k2o..5c.5b4h..3l41.0g29....071s.5d66..695r.1b6a...4235.4y4x..6o5s.0s28.....581r.0u5q..3m1t.2p2q...6q2a.5e6p..5t6b.5u3s....5f1a.4i6r..3750.7543...4j6s.4z2r..5g6n.1c36......0t6d.086c..3n5v.3o76...5p38.1d78..770v.4k2b....6t45.6e44..2s1u.515h...5w79.7a46..743p.4909.....4m4l.5x6u..536v.5y39...3q.4n7b..5i5l.0w52...546g.6f5k..5j47.6x6h.....617c.6w4q..5z4o.0a60...5762.556i..0d6y.7d7e....5m6z.650b..6j7f.7g63...6m70.6k5o..71.0e0c..7h73.0f7i .1o..1n.1p1m..1q.1l1r...1k1s.1j1t...1u1i.1v.1h1w...1g1x.1f.1y1e...1d1z..201c.211b...221a..2423.2526...1917..1827.1615...2814..2913.2a12...2b.110z..2d0x.100y...2c0w..2f2h.0u0v....2e0t.0q0r..0s0o.2g.0p0m....0n.2i0l..0j03.0102...00.2q2r..2s2t.2u39...2p2j.2k2l..2m2n.2o2w.....3334.3536..3738.322x...2y2z.3031..3a06.0809....0a05.2v3c..3b04.070f...0g0i.0k0h..0b0c.0e0d"
+const AAC_RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+/// Which rates share their bands.
+const AAC_KIN: [u64; 13] = [0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 5, 6, 6]
+const AAC_LONG: [str; 7] = [
+    "4 8 12 16 20 24 28 32 36 40 44 48 52 56 64 72 80 88 96 108 120 132 144 156 172 188 212 240 276 320 384 448 512 576 640 704 768 832 896 960 1024"
+    "4 8 12 16 20 24 28 32 36 40 44 48 52 56 64 72 80 88 100 112 124 140 156 172 192 216 240 268 304 344 384 424 464 504 544 584 624 664 704 744 784 824 864 904 944 984 1024"
+    "4 8 12 16 20 24 28 32 36 40 48 56 64 72 80 88 96 108 120 132 144 160 176 196 216 240 264 292 320 352 384 416 448 480 512 544 576 608 640 672 704 736 768 800 832 864 896 928 1024"
+    "4 8 12 16 20 24 28 32 36 40 48 56 64 72 80 88 96 108 120 132 144 160 176 196 216 240 264 292 320 352 384 416 448 480 512 544 576 608 640 672 704 736 768 800 832 864 896 928 960 992 1024"
+    "4 8 12 16 20 24 28 32 36 40 44 52 60 68 76 84 92 100 108 116 124 136 148 160 172 188 204 220 240 260 284 308 336 364 396 432 468 508 552 600 652 704 768 832 896 960 1024"
+    "8 16 24 32 40 48 56 64 72 80 88 100 112 124 136 148 160 172 184 196 212 228 244 260 280 300 320 344 368 396 424 456 492 532 572 616 664 716 772 832 896 960 1024"
+    "12 24 36 48 60 72 84 96 108 120 132 144 156 172 188 204 220 236 252 268 288 308 328 348 372 396 420 448 476 508 544 580 620 664 712 764 820 880 944 1024"
+]
+const AAC_SHORT: [str; 7] = [
+    "4 8 12 16 20 24 32 40 48 64 92 128"
+    "4 8 12 16 20 24 32 40 48 64 92 128"
+    "4 8 12 16 20 28 36 44 56 68 80 96 112 128"
+    "4 8 12 16 20 28 36 44 56 68 80 96 112 128"
+    "4 8 12 16 20 24 28 36 44 52 64 76 92 108 128"
+    "4 8 12 16 20 24 28 32 40 48 60 72 88 108 128"
+    "4 8 12 16 20 24 28 36 44 52 60 72 88 108 128"
+]
+/// The highest band that noise shaping touches, for long and short blocks.
+const SHAPED: [[u64; 13]; 2] = [
+    [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39]
+    [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+]
+
+/// What a file says about its AAC before the sound starts.
+@derive(Copy)
+struct AacSetup { rate: u64, index: u64, channels: u64 }
+
+/// Bits, the highest first.
+struct AacBits { d: Vec<u8>, at: u64 = 0 }
+
+/// The next 24 bits, zeros past the end.
+@inline @overflow(wrap)
+priv fn AacBits.peek(b: AacBits) -> u32 { mp3_peek(b.d.view_of(), b.at) }
+
+@inline @overflow(wrap)
+priv fn AacBits.take(mut b: AacBits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = b.peek() >> (24 - n).to_u32()
+    b.at += n
+    v.to_u64()
+}
+
+@inline @overflow(wrap)
+priv fn AacBits.word(mut b: AacBits, w: Words) -> u64 {
+    let v = b.peek()
+    let hit = w.fast[(v >> 14).to_u64()]
+    b.at += (hit >> 24).to_u64()
+    hit = hit & 16777215
+    while (hit & 65536) == 0 {
+        // Damaged: there is no such word.
+        if hit == 0 || b.at > b.d.len() * 8 { b.at += 1; return 0 }
+        hit = w.kids[hit.to_u64() * 2 + b.take(1)]
+    }
+    (hit & 65535).to_u64()
+}
+
+/// What one channel's block says, before its tones.
+struct AacBlock {
+    kind: u64 = 0
+    shape: u64 = 0
+    top: u64 = 0
+    /// How many short blocks share their scale factors, per group.
+    groups: Vec<u64> = [1]
+    book: Vec<u64> = []
+    scale: Vec<i32> = []
+    /// Noise shaping: per filter its block, first and last tone, direction and factors.
+    filters: Vec<(u64, u64, u64, bool, Vec<f32>)> = []
+}
+
+struct Aac {
+    setup: AacSetup
+    long: Vec<u64> = [], short: Vec<u64> = []
+    words: Vec<Words> = []
+    power: Vec<f32> = []
+    waves: Waves, brief: Waves
+    /// Rising window halves: long sine, long Bessel, short sine, short Bessel.
+    rises: Vec<Vec<f32>> = []
+    x: Vec<Vec<f32>> = [], tail: Vec<Vec<f32>> = [], shape: Vec<u64> = []
+    block: Vec<f32> = [], spare: Vec<f32> = []
+    seed: u32 = 1
+}
+
+fn aac_edges(s: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let n: u64 = 0
+    for c in std.bytes.of_str(s) { if c == 32 { out.push(n); n = 0 } else { n = n * 10 + (c - 48).to_u64() } }
+    out.push(n)
+    out
+}
+
+/// Lengths and codes of one of the standard's tables.
+fn aac_table(words: str) -> (Vec<u8>, Vec<u32>) {
+    let (lengths, codes): (Vec<u8>, Vec<u32>) = (Vec.filled(289, 0u8), Vec.filled(289, 0u32))
+    let d = std.bytes.of_str(words)
+    let (code, long, at): (u32, u8, u64) = (0, 0, 0)
+    while at < d.len() {
+        if d[at] == '.' { code = code * 2; long += 1; at += 1; continue }
+        let v: u64 = 0
+        for k in 0..2u64 { let c = d[at + k]; v = v * 36 + (if c >= 97 { c - 87 } else { c - 48 }).to_u64() }
+        at += 2
+        lengths[v] = long; codes[v] = code
+        while (code & 1) == 1 && long > 0 { code = code >> 1; long -= 1 }
+        code = code | 1
+    }
+    (move lengths, move codes)
+}
+
+/// Reads the setup; says no when the sound is of a kind this can't play.
+fn aac_setup(d: [u8]) -> AacSetup fails { Error } {
+    let b = AacBits { d: d.to_vec() }
+    let strange = Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." }
+    let kind = b.take(5)
+    if kind == 31 { kind = 32 + b.take(6) }
+    let index = b.take(4)
+    let rate: u64 = 0
+    if index == 15 {
+        rate = b.take(24)
+        index = 0
+        while index < 11 && AAC_RATES[index] > rate + rate / 20 { index += 1 }
+    } else if index < 13 { rate = AAC_RATES[index] }
+    let ways = b.take(4)
+    if kind != 2 { fail strange }
+    if rate == 0 || rate > 192000 { fail Error { message: "This M4A is damaged and can't be read." } }
+    // Blocks of 960, and speakers in unusual places.
+    if b.take(1) == 1 || ways == 0 || ways > 7 { fail strange }
+    if b.take(1) == 1 { b.take(14) }
+    b.take(1)
+    if d.len() * 8 >= b.at + 17 && b.take(11) == 0x2b7 && b.take(5) == 5 && b.take(1) == 1 { fail strange }
+    AacSetup { rate, index, channels: if ways == 7 { 8 } else { ways } }
+}
+
+fn Aac.open(setup: AacSetup) -> Aac {
+    let a = Aac { setup, waves: Waves.of(1024), brief: Waves.of(128), block: Vec.filled(2048, 0.0f32), spare: Vec.filled(1024, 0.0f32) }
+    let kin = AAC_KIN[setup.index]
+    a.long = aac_edges(AAC_LONG[kin]); a.short = aac_edges(AAC_SHORT[kin])
+    for w in AAC_WORDS.split(" ") { let (l, c) = aac_table(w); a.words.push(Words.of(l, c, false)) }
+    for i in 0..8207u64 { let v = i.to_f64(); a.power.push((v * std.f64.cbrt(v)).to_f32()) }
+    a.rises = [rise(1024, 0), rise(1024, 1), rise(128, 0), rise(128, 1)]
+    for _ in 0..setup.channels { a.x.push(Vec.filled(1024, 0.0f32)); a.tail.push(Vec.filled(1024, 0.0f32)); a.shape.push(0) }
+    a
+}
+
+priv fn aac_bad() -> Error { Error { message: "This M4A is damaged and can't be read." } }
+
+priv fn aac_head(mut b: AacBits, mut k: AacBlock) fails { Error } {
+    b.take(1)
+    k.kind = b.take(2)
+    k.shape = b.take(1)
+    if k.kind == 2 {
+        k.top = b.take(4)
+        let same = b.take(7)
+        k.groups = [1]
+        for i in 0..7u32 { if ((same >> (6 - i)) & 1) == 1 { k.groups[k.groups.len() - 1] = k.groups[k.groups.len() - 1] + 1 } else { k.groups.push(1) } }
+    } else {
+        k.top = b.take(6)
+        k.groups = [1]
+        // Prediction belongs to other kinds of AAC.
+        if b.take(1) == 1 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+    }
+}
+
+/// One channel's part of a frame: settings, then tones into `x[c]`.
+@overflow(wrap)
+priv fn Aac.channel(mut a: Aac, mut b: AacBits, mut k: AacBlock, shared: bool, c: u64) fails { Error } {
+    let gain = b.take(8).to_i32()
+    if !shared { aac_head(mut b, mut k)? }
+    let short = k.kind == 2
+    let edges = if short { a.short.clone() } else { a.long.clone() }
+    if k.top >= edges.len() { fail aac_bad() }
+    k.book.clear(); k.scale.clear(); k.filters.clear()
+    // Which table each band uses.
+    let width: u64 = if short { 3 } else { 5 }
+    for _ in 0..k.groups.len() {
+        let band: u64 = 0
+        while band < k.top {
+            let book = b.take(4)
+            let run: u64 = 0
+            loop {
+                let more = b.take(width)
+                run += more
+                if more != (1u64 << width.to_u32()) - 1 { break }
+                if b.at > b.d.len() * 8 { fail aac_bad() }
+            }
+            if book == 12 || run == 0 || band + run > k.top { fail aac_bad() }
+            for _ in 0..run { k.book.push(book) }
+            band += run
+        }
+    }
+    let (level, noise, side): (i32, i32, i32) = (gain, gain - 90i32, 0i32)
+    let first = true
+    for i in 0..k.book.len() {
+        let book = k.book[i]
+        if book == 0 { k.scale.push(0i32); continue }
+        if book == 13 && first { first = false; noise += b.take(9).to_i32() - 256i32; k.scale.push(noise); continue }
+        let step = b.word(a.words[11]).to_i32() - 60i32
+        if book >= 14 { side += step; k.scale.push(side) } else if book == 13 { noise += step; k.scale.push(noise) } else { level += step; k.scale.push(level) }
+    }
+    let pulses: Vec<(u64, u64)> = []
+    if b.take(1) == 1 {
+        if short { fail aac_bad() }
+        let count = b.take(2) + 1
+        let band = b.take(6)
+        if band >= edges.len() { fail aac_bad() }
+        let at = edges[band]
+        for _ in 0..count { at += b.take(5); let more = b.take(4); if at < 1024 { pulses.push((at, more)) } }
+    }
+    if b.take(1) == 1 {
+        let (n_width, long_width, order_width): (u64, u64, u64) = if short { (1, 4, 3) } else { (2, 6, 5) }
+        for w in 0..(if short { 8u64 } else { 1u64 }) {
+            let count = b.take(n_width)
+            if count == 0 { continue }
+            let fine = b.take(1)
+            let high = edges.len() - 1
+            for _ in 0..count {
+                let long = b.take(long_width)
+                let order = b.take(order_width)
+                let low = if high > long { high - long } else { 0 }
+                if order > 0 {
+                    if order > (if short { 7u64 } else { 12u64 }) { fail aac_bad() }
+                    let down = b.take(1) == 1
+                    let bits = fine + 3 - b.take(1)
+                    let half = std.f32.exp2((fine + 2).to_f32())
+                    let factors: Vec<f32> = []
+                    for i in 0..order {
+                        let raw = b.take(bits).to_i32()
+                        if raw >= (1i32 << (bits - 1).to_i32()) { raw -= 1i32 << bits.to_i32() }
+                        let r = std.f32.sin(raw.to_f32() * 1.5707964 / (if raw >= 0i32 { half - 0.5 } else { half + 0.5 }))
+                        // From reflections to a filter, one step at a time.
+                        let old = factors.clone()
+                        for j in 0..i { factors[j] = old[j] + r * old[i - 1 - j] }
+                        factors.push(r)
+                    }
+                    let most = std.num.min<u64>(SHAPED[if short { 1u64 } else { 0u64 }][a.setup.index], k.top)
+                    let (from, to) = (edges[std.num.min<u64>(low, most)], edges[std.num.min<u64>(high, most)])
+                    if to > from { k.filters.push((w, from, to, down, move factors)) }
+                }
+                high = low
+            }
+        }
+    }
+    if b.take(1) == 1 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+    // The tones. Those of blocks in one group stand together, band by band.
+    let x: [f32; 1024] = [0.0f32; 1024]
+    let plain: bool = pulses.len() == 0
+    let q: Vec<i32> = if plain { [] } else { Vec.filled(1024, 0i32) }
+    let power = a.power.view_of()
+    let (at, base): (u64, u64) = (0, 0)
+    for size in k.groups {
+        for s in 0..k.top {
+            let book = k.book[at]
+            let scale = k.scale[at]
+            at += 1
+            if book == 0 || book >= 14 { continue }
+            let (from, to) = (edges[s], edges[s + 1])
+            if book == 13 {
+                let loud = std.f32.exp2(scale.to_f32() / 4.0)
+                for w in 0..size {
+                    let sum: f32 = 0.0
+                    for i in from..to {
+                        a.seed = a.seed * 1664525u32 + 1013904223u32
+                        let v = (a.seed >> 16).to_f32() - 32767.5
+                        x[(base + w) * 128 + i] = v
+                        sum += v * v
+                    }
+                    let f = loud / std.f32.sqrt(sum)
+                    for i in from..to { x[(base + w) * 128 + i] = x[(base + w) * 128 + i] * f }
+                }
+                continue
+            }
+            let step = std.f32.exp2((scale - 100i32).to_f32() / 4.0)
+            let words = a.words[book - 1].kids.len()
+            if words == 0 { continue }
+            for w in 0..size {
+                let i = (base + w) * 128 + from
+                let end = (base + w) * 128 + to
+                if b.at > b.d.len() * 8 { fail aac_bad() }
+                while i < end {
+                    let v = b.word(a.words[book - 1])
+                    let y: [i32; 4] = [0, 0, 0, 0]
+                    let n: u64 = 2
+                    if book <= 4 {
+                        n = 4
+                        y = [(v / 27).to_i32(), (v / 9 % 3).to_i32(), (v / 3 % 3).to_i32(), (v % 3).to_i32()]
+                        if book <= 2 { for j in 0..4u64 { y[j] = y[j] - 1i32 } }
+                    } else {
+                        let mod: u64 = if book <= 6 { 9 } else if book <= 8 { 8 } else if book <= 10 { 13 } else { 17 }
+                        y[0] = (v / mod).to_i32(); y[1] = (v % mod).to_i32()
+                        if book <= 6 { y[0] = y[0] - 4i32; y[1] = y[1] - 4i32 }
+                    }
+                    if book == 3 || book == 4 || book > 6 {
+                        let minus: [bool; 4] = [false; 4]
+                        for j in 0..n { if y[j] != 0i32 { minus[j] = b.take(1) == 1 } }
+                        if book == 11 { for j in 0..2u64 { if y[j] == 16i32 {
+                            let more: u64 = 4
+                            while more < 13 && b.take(1) == 1 { more += 1 }
+                            y[j] = (std.num.min<u64>((1u64 << more.to_u32()) + b.take(more), 8191)).to_i32()
+                        } } }
+                        for j in 0..n { if minus[j] { y[j] = -y[j] } }
+                    }
+                    for j in 0..n {
+                        if y[j] == 0i32 || i + j >= 1024 { continue }
+                        if !plain { q[i + j] = y[j] }
+                        let f = power[y[j].abs().to_u64()] * step
+                        x[i + j] = if y[j] < 0i32 { -f } else { f }
+                    }
+                    i += n
+                }
+            }
+        }
+        base += size
+    }
+    for p in pulses {
+        let s: u64 = 0
+        while s + 1 < k.top && edges[s + 1] <= p.0 { s += 1 }
+        if s >= k.top || p.0 >= edges[k.top] || k.book[s] == 0 || k.book[s] > 11 { continue }
+        let v = if q[p.0] > 0i32 { q[p.0] + p.1.to_i32() } else { q[p.0] - p.1.to_i32() }
+        q[p.0] = v
+        let f = power[std.num.min<u64>(v.abs().to_u64(), 8206)] * std.f32.exp2((k.scale[s] - 100i32).to_f32() / 4.0)
+        x[p.0] = if v < 0i32 { -f } else { f }
+    }
+    for i in 0..1024u64 { a.x[c][i] = x[i] }
+}
+
+/// Undoes noise shaping: each tone also carries a share of the ones before it.
+@overflow(wrap)
+priv fn Aac.shaped(mut a: Aac, k: AacBlock, c: u64) {
+    for f in k.filters {
+        let n = f.4.len()
+        let at = f.0 * 128
+        for i in 0..f.2 - f.1 {
+            let p = if f.3 { at + f.2 - 1 - i } else { at + f.1 + i }
+            let v = a.x[c][p]
+            for j in 0..std.num.min<u64>(n, i) { v -= f.4[j] * a.x[c][if f.3 { p + 1 + j } else { p - 1 - j }] }
+            a.x[c][p] = v
+        }
+    }
+}
+
+/// Takes apart what two channels share: middle and difference, or one sound at two strengths.
+@overflow(wrap)
+priv fn Aac.stereo(mut a: Aac, l: AacBlock, r: AacBlock, mask: u64, both: [bool], c: u64, d: u64) {
+    let (at, base): (u64, u64) = (0, 0)
+    for size in l.groups {
+        for s in 0..l.top {
+            let (from, to) = if l.kind == 2 { (a.short[s], a.short[s + 1]) } else { (a.long[s], a.long[s + 1]) }
+            let side = r.book[at] >= 14
+            let mixed = mask == 2 || (mask == 1 && both[at])
+            if side {
+                let f = std.f32.exp2(-r.scale[at].to_f32() / 4.0)
+                if (r.book[at] == 14) != mixed { f = -f }
+                for w in base..base + size { for i in w * 128 + from..w * 128 + to { a.x[d][i] = a.x[c][i] * f } }
+            } else if mixed && l.book[at] < 13 && r.book[at] < 13 {
+                for w in base..base + size { for i in w * 128 + from..w * 128 + to {
+                    let (m, e) = (a.x[c][i], a.x[d][i])
+                    a.x[c][i] = m + e; a.x[d][i] = m - e
+                } }
+            }
+            at += 1
+        }
+        base += size
+    }
+}
+
+/// From tones to 1024 finished samples in `spare`.
+@overflow(wrap)
+priv fn Aac.finish(mut a: Aac, k: AacBlock, c: u64) {
+    a.shaped(k, c)
+    let was = a.shape[c]
+    a.shape[c] = k.shape
+    let y: Vec<f32> = Vec.filled(2048, 0.0f32)
+    if k.kind == 2 {
+        let part: Vec<f32> = Vec.filled(256, 0.0f32)
+        for w in 0..8u64 {
+            a.brief.sound(a.x[c][w * 128..w * 128 + 128], mut part)
+            let up = 2 + (if w == 0 { was } else { k.shape })
+            for i in 0..128u64 {
+                let at = 448 + w * 128 + i
+                y[at] = y[at] + part[i] * a.rises[up][i] / 128.0
+                y[at + 128] = part[128 + i] * a.rises[2 + k.shape][127 - i] / 128.0
+            }
+        }
+    } else {
+        a.waves.sound(a.x[c], mut y)
+        let (up, down) = (a.rises[was].view_of(), a.rises[k.shape].view_of())
+        if k.kind == 3 {
+            for i in 0..448u64 { y[i] = 0.0 }
+            for i in 0..128u64 { y[448 + i] = y[448 + i] * a.rises[2 + was][i] }
+        } else { for i in 0..1024u64 { y[i] = y[i] * up[i] } }
+        if k.kind == 1 {
+            for i in 0..128u64 { y[1472 + i] = y[1472 + i] * a.rises[2 + k.shape][127 - i] }
+            for i in 1600..2048u64 { y[i] = 0.0 }
+        } else { for i in 0..1024u64 { y[1024 + i] = y[1024 + i] * down[1023 - i] } }
+        for i in 0..2048u64 { y[i] = y[i] / 1024.0 }
+    }
+    for i in 0..1024u64 { a.spare[i] = y[i] + a.tail[c][i]; a.tail[c][i] = y[1024 + i] }
+}
+
+/// Where each channel in the file belongs in a WAV: the file starts with the centre and ends with the bass.
+priv fn aac_place(channels: u64, c: u64) -> u64 {
+    let places: [u64; 8] = match channels {
+        3 => [2, 0, 1, 0, 0, 0, 0, 0]
+        4 => [2, 0, 1, 3, 0, 0, 0, 0]
+        5 => [2, 0, 1, 3, 4, 0, 0, 0]
+        6 => [2, 0, 1, 4, 5, 3, 0, 0]
+        7 => [2, 0, 1, 5, 6, 4, 3, 0]
+        8 => [2, 6, 7, 0, 1, 4, 5, 3]
+        _ => [0, 1, 0, 0, 0, 0, 0, 0]
+    }
+    places[c]
+}
+
+/// One frame: 1024 samples a channel, added to `pcm`.
+fn Aac.frame(mut a: Aac, d: [u8], mut pcm: Vec<u8>) fails { Error } {
+    let b = AacBits { d: d.to_vec() }
+    let ways = a.setup.channels
+    let start = pcm.len()
+    for _ in 0..1024 * ways * 2 { pcm.push(0) }
+    let c: u64 = 0
+    while b.at + 3 <= d.len() * 8 {
+        let id = b.take(3)
+        if id == 7 { break }
+        if id == 6 {
+            let count = b.take(4)
+            if count == 15 { count += b.take(8) - 1 }
+            // This is how HE-AAC hides its upper half from players that don't know it.
+            if count > 0 && b.peek() >> 20 >= 13 && b.peek() >> 20 <= 14 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+            b.at += count * 8
+            continue
+        }
+        if id == 4 {
+            b.take(4)
+            let whole = b.take(1) == 1
+            let count = b.take(8)
+            if count == 255 { count += b.take(8) }
+            if whole { b.at = (b.at + 7) / 8 * 8 }
+            b.at += count * 8
+            continue
+        }
+        if id == 2 || id == 5 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+        b.take(4)
+        let pair = id == 1
+        if c + (if pair { 2 } else { 1 }) > ways { fail aac_bad() }
+        let (l, r) = (AacBlock {}, AacBlock {})
+        if pair {
+            let shared = b.take(1) == 1
+            let mask: u64 = 0
+            let both: Vec<bool> = []
+            if shared {
+                aac_head(mut b, mut l)?
+                r.kind = l.kind; r.shape = l.shape; r.top = l.top; r.groups = l.groups.clone()
+                mask = b.take(2)
+                if mask == 1 { for _ in 0..l.top * l.groups.len() { both.push(b.take(1) == 1) } }
+            }
+            a.channel(mut b, mut l, shared, c)?
+            a.channel(mut b, mut r, shared, c + 1)?
+            if shared { a.stereo(l, r, mask, both, c, c + 1) }
+        } else { a.channel(mut b, mut l, false, c)? }
+        for k in 0..(if pair { 2u64 } else { 1u64 }) {
+            if k == 0 { a.finish(l, c) } else { a.finish(r, c + 1) }
+            let place = aac_place(ways, c + k)
+            for i in 0..1024u64 {
+                let v = sixteen(a.spare[i] / 32768.0)
+                let at = start + (i * ways + place) * 2
+                pcm[at] = v.to_u8(); pcm[at + 1] = (v >> 8).to_u8()
+            }
+        }
+        c += if pair { 2 } else { 1 }
+    }
+}

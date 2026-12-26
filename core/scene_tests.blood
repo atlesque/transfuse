@@ -1,10 +1,10 @@
 /// What the eye would notice: jumps, pops, a frozen start, a pause that isn't one.
 namespace transfuse
 
-const FRAME: f64 = 0.0166667
+const BEAT: f64 = 0.0166667
 
 priv fn play(mut m: Motion, mut now: f64, frames: u64) {
-    for _ in 0..frames { now += FRAME; m.tick(now) }
+    for _ in 0..frames { now += BEAT; m.tick(now) }
 }
 
 /// The farthest any drop of `b` is from the same drop of `a`, in place or in size.

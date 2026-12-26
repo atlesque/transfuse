@@ -16,6 +16,7 @@ pub enum Taste {
 }
 
 const BANDS: u64 = 5
+const STRETCHES: u64 = 15
 const MOST_PIXELS: u64 = 600000
 const MOST_SOUND: u64 = 1500000
 
@@ -31,17 +32,33 @@ pub fn taste(data: [u8], f: Format) -> Taste {
             let total = a.pcm_le.len()
             if total <= MOST_SOUND { return .Sound { part: move a, share: 1.0, total } }
             let step = (a.format.bits_per_sample.to_u64() + 7) / 8 * a.format.channels.to_u64()
-            let long = MOST_SOUND / BANDS / step * step
+            let long = MOST_SOUND / STRETCHES / step * step
             let some: Vec<u8> = Vec.with_capacity<u8>(MOST_SOUND)
-            for i in 0..BANDS {
-                let from = (total - long) * i / (BANDS - 1) / step * step
+            for i in 0..STRETCHES {
+                let from = (total - long) * i / (STRETCHES - 1) / step * step
                 for k in from..from + long { some.push(a.pcm_le[k]) }
+                soften(mut some, i * long, long, step, a.format.channels.to_u64())
             }
             let share = some.len().to_f64() / total.to_f64()
             .Sound { part: flac.Audio { format: a.format, pcm_le: move some }, share, total }
         }
         _ => .Whole
     }
+}
+
+/// Fades a stretch in and out, so that the joints don't click: a click takes a lot of space.
+priv fn soften(mut d: Vec<u8>, from: u64, long: u64, step: u64, ways: u64) {
+    let size = step / ways
+    if size < 2 || size > 4 || long < 1024 * step { return }
+    let half = 1i64 << (size * 8 - 1).to_i64()
+    for i in 0..512u64 { for at in [from + i * step, from + long - (i + 1) * step] { for c in 0..ways {
+        let o = at + c * size
+        let v: i64 = 0
+        for k in 0..size { v += d[o + k].to_i64() << (k * 8).to_i64() }
+        if v >= half { v -= half * 2 }
+        v = v * i.to_i64() / 512
+        for k in 0..size { d[o + k] = ((v >> (k * 8).to_i64()) & 255).to_u8() }
+    } } }
 }
 
 priv fn bands(move src: image.Image) -> Taste {
@@ -84,6 +101,12 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
                 return .Some(Weight { bytes: mp3_size(part.format, total / step, quality) + extra, exact: true })
             }
             if share == 1.0 { return whole(data, from, to, quality) }
+            if to == .M4a || to == .Ogg {
+                let .Ok(made) = try write_audio(flac.Audio { format: part.format, pcm_le: part.pcm_le.clone() }, to, quality) else { return .None }
+                // What stands in front of the sound is there once, however long the sound is.
+                let front: u64 = if to == .Ogg { std.num.min<u64>(ogg_front(made), made.len()) } else { 1100 }
+                return .Some(Weight { bytes: ((made.len() - front).to_f64() / share).to_u64() + front + extra, exact: false })
+            }
             if to != .Flac { return .Some(Weight { bytes: total + (total & 1) + extra + (if to == .Wav { 44 } else { 54 }), exact: true }) }
             let .Ok(made) = try flac.encode(part.format, part.pcm_le) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64() + extra, exact: false })

@@ -1,0 +1,550 @@
+/// OGG: Vorbis in pages, to 16-bit samples.
+namespace transfuse
+
+const LITTLE: Ends = Ends { big: false }
+
+/// One song from an OGG file: all its packets behind each other, and where the samples should end.
+struct OggSong {
+    data: Vec<u8> = []
+    ends: Vec<u64> = []
+    /// The packets that were complete at the end of the first page with sound, and the clock there.
+    first: u64 = 0
+    start: u64 = 0
+    last: u64 = 0
+    next: u64 = 0
+}
+
+/// The packets from `from`, up to where another song begins. A file can hold several, such as a recording of a station.
+fn ogg_song(d: [u8], from: u64) -> OggSong {
+    let s = OggSong {}
+    let at = from
+    let serial: u64 = 0
+    let (begun, broken) = (false, false)
+    while at + 27 <= d.len() {
+        if !starts(d[at..d.len()], b"OggS") { at += 1; continue }
+        let count = d[at + 26].to_u64()
+        let body = at + 27 + count
+        if body > d.len() { break }
+        let id = LITTLE.u32(d, at + 14)
+        let kind = d[at + 5]
+        let size: u64 = 0
+        for i in 0..count { size += d[at + 27 + i].to_u64() }
+        if (kind & 2) != 0 {
+            if begun && s.ends.len() > 3 { break }
+            // Pictures can travel along as streams of their own.
+            if !begun && starts(d[body..d.len()], b"\x01vorbis") { begun = true; serial = id }
+        }
+        if begun && id == serial {
+            let p = body
+            // What a lost page left half done can't be finished.
+            if (kind & 1) == 0 && s.data.len() > (if s.ends.len() > 0 { s.ends[s.ends.len() - 1] } else { 0 }) { s.data.truncate(if s.ends.len() > 0 { s.ends[s.ends.len() - 1] } else { 0 }) }
+            for i in 0..count {
+                let n = d[at + 27 + i].to_u64()
+                for k in p..std.num.min<u64>(p + n, d.len()) { s.data.push(d[k]) }
+                p += n
+                if n < 255 { s.ends.push(s.data.len()) }
+            }
+            let clock = LITTLE.u32(d, at + 6)
+            let high = LITTLE.u32(d, at + 10)
+            if high < 65536 && s.ends.len() > 3 {
+                clock = (high << 32) | clock
+                if s.first == 0 { s.first = s.ends.len(); s.start = clock }
+                s.last = clock
+            }
+            if (kind & 4) != 0 { at = body + size; break }
+        }
+        at = body + size
+    }
+    s.next = at
+    s
+}
+
+/// Bits, the lowest first.
+struct OggBits { d: Vec<u8>, at: u64 = 0 }
+
+/// The next 32 bits, zeros past the end.
+@inline @overflow(wrap)
+priv fn OggBits.peek(b: OggBits) -> u64 {
+    let p = b.at >> 3
+    let v: u64 = 0
+    if p + 5 <= b.d.len() { v = b.d[p].to_u64() | (b.d[p + 1].to_u64() << 8) | (b.d[p + 2].to_u64() << 16) | (b.d[p + 3].to_u64() << 24) | (b.d[p + 4].to_u64() << 32) }
+    else { for k in 0..5u64 { if p + k < b.d.len() { v = v | (b.d[p + k].to_u64() << (k * 8).to_u32()) } } }
+    (v >> (b.at & 7).to_u32()) & 0xffffffff
+}
+
+@inline @overflow(wrap)
+fn OggBits.take(mut b: OggBits, n: u64) -> u64 {
+    let v = b.peek() & ((1u64 << n.to_u32()) - 1)
+    b.at += n
+    v
+}
+
+fn OggBits.over(b: OggBits) -> bool { b.at > b.d.len() * 8 }
+
+@inline @overflow(wrap)
+priv fn OggBits.word(mut b: OggBits, w: Words) -> u64 {
+    let hit = w.fast[b.peek() & 1023]
+    b.at += (hit >> 24).to_u64()
+    hit = hit & 16777215
+    while (hit & 65536) == 0 {
+        // Damaged: jump past the end, where everything stops.
+        if hit == 0 || b.over() { b.at = b.d.len() * 8 + 64; return 0 }
+        hit = w.kids[hit.to_u64() * 2 + b.take(1)]
+    }
+    (hit & 65535).to_u64()
+}
+
+struct Codebook { dims: u64 = 0, words: Words, values: Vec<f32> = [] }
+struct OggFloor { classes: Vec<u64> = [], dims: Vec<u64> = [], subs: Vec<u64> = [], master: Vec<u64> = [], books: Vec<Vec<u64>> = [], times: u64 = 1, x: Vec<u64> = [], order: Vec<u64> = [], low: Vec<u64> = [], high: Vec<u64> = [] }
+struct OggRest { kind: u64 = 0, from: u64 = 0, to: u64 = 0, size: u64 = 1, classes: u64 = 1, book: u64 = 0, books: Vec<[u64; 8]> = [] }
+struct OggMap { pairs: Vec<(u64, u64)> = [], part: Vec<u64> = [], floors: Vec<u64> = [], rests: Vec<u64> = [] }
+
+struct Vorbis {
+    channels: u64 = 0
+    rate: u64 = 0
+    sizes: [u64; 2] = [0, 0]
+    books: Vec<Codebook> = []
+    floors: Vec<OggFloor> = []
+    rests: Vec<OggRest> = []
+    maps: Vec<OggMap> = []
+    modes: Vec<(bool, u64)> = []
+    waves: Vec<Waves> = [], rises: Vec<Vec<f32>> = []
+    loud: Vec<f32> = []
+    tail: Vec<Vec<f32>> = []
+    was: u64 = 0
+}
+
+/// How many bits a number takes.
+fn log2_up(v: u64) -> u64 { let (n, r): (u64, u64) = (0, v); while r > 0 { n += 1; r = r >> 1 }; n }
+
+priv fn ogg_bad() -> Error { Error { message: "This OGG is damaged and can't be read." } }
+
+/// The code words that belong to these lengths: each takes the first one that is free. None when they don't fit.
+fn ogg_codes(lengths: [u8]) -> Option<Vec<u32>> {
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0u32)
+    let free: [u64; 33] = [0u64; 33]
+    let first = true
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        if first { first = false; for k in 1..n + 1 { free[k] = 1u64 << (32 - k).to_u32() }; continue }
+        let z = n
+        while z > 0 && free[z] == 0 { z -= 1 }
+        if z == 0 { return .None }
+        let code = free[z]
+        free[z] = 0
+        codes[i] = (code >> (32 - n).to_u32()).to_u32()
+        let y = n
+        while y > z { free[y] = code + (1u64 << (32 - y).to_u32()); y -= 1 }
+    }
+    .Some(move codes)
+}
+
+priv fn ogg_float(v: u64) -> f32 {
+    let m = (v & 0x1fffff).to_f64() * std.f64.exp2(((v >> 21) & 1023).to_f64() - 788.0)
+    (if (v >> 31) == 1 { -m } else { m }).to_f32()
+}
+
+priv fn ogg_book(mut b: OggBits) -> Codebook fails { Error } {
+    if b.take(24) != 0x564342 { fail ogg_bad() }
+    let dims = b.take(16)
+    let count = b.take(24)
+    // 65536 marks a leaf, so words stay below it. Encoders stop far earlier.
+    if dims == 0 || count == 0 || count > 65535 || count * dims > 4000000 { fail ogg_bad() }
+    let lengths: Vec<u8> = Vec.with_capacity<u8>(count)
+    if b.take(1) == 1 {
+        let long = b.take(5) + 1
+        while lengths.len() < count {
+            let n = b.take(log2_up(count - lengths.len()))
+            if lengths.len() + n > count || long > 32 || b.over() { fail ogg_bad() }
+            for _ in 0..n { lengths.push(long.to_u8()) }
+            long += 1
+        }
+    } else {
+        let holes = b.take(1) == 1
+        for _ in 0..count { lengths.push(if holes && b.take(1) == 0 { 0 } else { (b.take(5) + 1).to_u8() }) }
+    }
+    if b.over() { fail ogg_bad() }
+    let .Some(codes) = ogg_codes(lengths) else { fail ogg_bad() }
+    let c = Codebook { dims, words: Words.of(lengths, codes, true) }
+    let kind = b.take(4)
+    if kind > 2 { fail ogg_bad() }
+    if kind > 0 {
+        let low = ogg_float(b.take(32))
+        let step = ogg_float(b.take(32))
+        let bits = b.take(4) + 1
+        let adds = b.take(1) == 1
+        let n: u64 = count * dims
+        if kind == 1 {
+            // The most values per place that still give every combination a word.
+            n = 1
+            loop {
+                let all: u64 = 1
+                for _ in 0..dims { all = all * (n + 1); if all > count { break } }
+                if all > count { break }
+                n += 1
+            }
+        }
+        let steps: Vec<f32> = Vec.with_capacity<f32>(n)
+        for _ in 0..n { steps.push(b.take(bits).to_f32()) }
+        if b.over() { fail ogg_bad() }
+        for i in 0..count {
+            let (last, rest): (f32, u64) = (0.0, i)
+            for k in 0..dims {
+                let v = (if kind == 1 { steps[rest % n] } else { steps[i * dims + k] }) * step + low + last
+                rest = rest / n
+                if adds { last = v }
+                c.values.push(v)
+            }
+        }
+    }
+    c
+}
+
+fn Vorbis.open(first: [u8], setup: [u8]) -> Vorbis fails { Error } {
+    let v = Vorbis {}
+    if first.len() < 29 || !starts(setup, b"\x05vorbis") { fail ogg_bad() }
+    v.channels = first[11].to_u64()
+    v.rate = LITTLE.u32(first, 12)
+    v.sizes = [1u64 << (first[28] & 15).to_u32(), 1u64 << (first[28] >> 4).to_u32()]
+    if v.channels == 0 || v.channels > 8 || v.rate == 0 || v.rate > 655350 || v.sizes[0] < 64 || v.sizes[1] > 8192 || v.sizes[0] > v.sizes[1] { fail ogg_bad() }
+    let b = OggBits { d: setup.to_vec(), at: 56 }
+    let books = b.take(8) + 1
+    for _ in 0..books { v.books.push(ogg_book(mut b)?) }
+    for _ in 0..b.take(6) + 1 { if b.take(16) != 0 { fail ogg_bad() } }
+    for _ in 0..b.take(6) + 1 {
+        if b.take(16) != 1 { fail Error { message: "This OGG uses a very old kind of Vorbis that can't be read." } }
+        let f = OggFloor {}
+        for _ in 0..b.take(5) { f.classes.push(b.take(4)) }
+        let most: u64 = 0
+        for c in f.classes { most = std.num.max<u64>(most, c + 1) }
+        for _ in 0..most {
+            f.dims.push(b.take(3) + 1)
+            let sub = b.take(2)
+            f.subs.push(sub)
+            f.master.push(if sub > 0 { b.take(8) } else { 0 })
+            if f.master[f.master.len() - 1] >= books { fail ogg_bad() }
+            let own: Vec<u64> = []
+            for _ in 0..1u64 << sub.to_u32() { let k = b.take(8); if k > books { fail ogg_bad() }; own.push(k) }
+            f.books.push(move own)
+        }
+        f.times = b.take(2) + 1
+        let bits = b.take(4)
+        f.x = [0, 1u64 << bits.to_u32()]
+        for c in f.classes { for _ in 0..f.dims[c] { f.x.push(b.take(bits)) } }
+        if f.x.len() > 65 { fail ogg_bad() }
+        // From left to right, and each point's nearest neighbours among the ones before it.
+        for i in 0..f.x.len() {
+            let at = f.order.len()
+            f.order.push(i)
+            while at > 0 && f.x[f.order[at - 1]] > f.x[i] { f.order[at] = f.order[at - 1]; at -= 1 }
+            f.order[at] = i
+            let (l, h): (u64, u64) = (0, 1)
+            if i >= 2 { for j in 0..i {
+                if f.x[j] == f.x[i] { fail ogg_bad() }
+                if f.x[j] < f.x[i] && f.x[j] > f.x[l] { l = j }
+                if f.x[j] > f.x[i] && f.x[j] < f.x[h] { h = j }
+            } }
+            f.low.push(l); f.high.push(h)
+        }
+        v.floors.push(move f)
+    }
+    for _ in 0..b.take(6) + 1 {
+        let r = OggRest { kind: b.take(16) }
+        r.from = b.take(24); r.to = b.take(24); r.size = b.take(24) + 1; r.classes = b.take(6) + 1; r.book = b.take(8)
+        if r.kind > 2 || r.book >= books || r.to < r.from { fail ogg_bad() }
+        let uses: Vec<u64> = []
+        for _ in 0..r.classes { let low = b.take(3); uses.push(low | (if b.take(1) == 1 { b.take(5) << 3 } else { 0 })) }
+        for u in uses {
+            let own: [u64; 8] = [256; 8]
+            for k in 0..8u64 { if ((u >> k.to_u32()) & 1) == 1 {
+                own[k] = b.take(8)
+                if own[k] >= books || v.books[own[k]].values.len() == 0 { fail ogg_bad() }
+            } }
+            r.books.push(own)
+        }
+        v.rests.push(move r)
+    }
+    for _ in 0..b.take(6) + 1 {
+        if b.take(16) != 0 { fail ogg_bad() }
+        let m = OggMap {}
+        let parts = if b.take(1) == 1 { b.take(4) + 1 } else { 1 }
+        if b.take(1) == 1 {
+            let bits = log2_up(v.channels - 1)
+            for _ in 0..b.take(8) + 1 {
+                let (x, y) = (b.take(bits), b.take(bits))
+                if x == y || x >= v.channels || y >= v.channels { fail ogg_bad() }
+                m.pairs.push((x, y))
+            }
+        }
+        b.take(2)
+        for _ in 0..v.channels { m.part.push(if parts > 1 { b.take(4) } else { 0 }) }
+        for p in m.part { if p >= parts { fail ogg_bad() } }
+        for _ in 0..parts {
+            b.take(8)
+            let (f, r) = (b.take(8), b.take(8))
+            if f >= v.floors.len() || r >= v.rests.len() { fail ogg_bad() }
+            m.floors.push(f); m.rests.push(r)
+        }
+        v.maps.push(move m)
+    }
+    for _ in 0..b.take(6) + 1 {
+        let long = b.take(1) == 1
+        b.take(32)
+        let map = b.take(8)
+        if map >= v.maps.len() { fail ogg_bad() }
+        v.modes.push((long, map))
+    }
+    if b.take(1) == 0 || b.over() { fail ogg_bad() }
+    for k in 0..2u64 { v.waves.push(Waves.of(v.sizes[k] / 2)); v.rises.push(rise(v.sizes[k] / 2, 2)) }
+    for i in 0..256u64 { v.loud.push(std.f64.exp((i.to_f64() - 255.0) * 0.06296150).to_f32()) }
+    for _ in 0..v.channels { v.tail.push(Vec.filled(v.sizes[1] / 2, 0.0f32)) }
+    v
+}
+
+/// The height of a line between two points.
+@inline @overflow(wrap)
+fn between(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
+    let off = std.num.max<i64>(y1 - y0, y0 - y1) * (x - x0) / (x1 - x0)
+    if y1 < y0 { y0 - off } else { y0 + off }
+}
+
+/// Where the points of a floor really lie, and which of them count, from what is written down about them.
+@overflow(wrap)
+fn OggFloor.points(f: OggFloor, y: [i64], mut used: Vec<bool>) -> Vec<i64> {
+    let ranges: [i64; 4] = [256, 128, 86, 64]
+    let range = ranges[f.times - 1]
+    let out: Vec<i64> = [std.num.min<i64>(y[0], range - 1i64), std.num.min<i64>(y[1], range - 1i64)]
+    used.clear(); used.push(true); used.push(true)
+    for i in 2..f.x.len() {
+        let (l, h) = (f.low[i], f.high[i])
+        let guess = between(f.x[l].to_i64(), out[l], f.x[h].to_i64(), out[h], f.x[i].to_i64())
+        let v = y[i]
+        let (above, below) = (range - guess, guess)
+        let room = std.num.min<i64>(above, below) * 2i64
+        if v == 0i64 { used.push(false); out.push(guess); continue }
+        used[l] = true; used[h] = true
+        used.push(true)
+        let p = if v >= room { if above > below { v - below + guess } else { guess - v + above - 1i64 } } else if (v & 1i64) == 1i64 { guess - (v + 1i64) / 2i64 } else { guess + v / 2i64 }
+        out.push(if p < 0i64 { 0i64 } else if p >= range { range - 1i64 } else { p })
+    }
+    out
+}
+
+/// Draws the floor: a line from point to point, in steps of about half a decibel.
+@overflow(wrap)
+fn OggFloor.draw(f: OggFloor, y: [i64], used: [bool], loud: [f32], n: u64, mut out: Vec<f32>) {
+    let times = f.times.to_i64()
+    let (x0, y0): (i64, i64) = (0, y[0] * times)
+    for o in f.order {
+        if o == 0 || !used[o] { continue }
+        let (x1, y1) = (f.x[o].to_i64(), y[o] * times)
+        let (dy, wide) = (y1 - y0, x1 - x0)
+        let base = dy / wide
+        let extra = std.num.max<i64>(dy, -dy) - std.num.max<i64>(base, -base) * wide
+        let way: i64 = if dy < 0i64 { -1 } else { 1 }
+        let (v, err): (i64, i64) = (y0, 0)
+        for x in x0.to_u64()..std.num.min<u64>(x1.to_u64(), n) {
+            if x > x0.to_u64() { v += base; err += extra; if err >= wide { err -= wide; v += way } }
+            out[x] = loud[(if v < 0i64 { 0i64 } else if v > 255i64 { 255i64 } else { v }).to_u64()]
+        }
+        x0 = x1; y0 = y1
+    }
+    let v = loud[std.num.min<i64>(std.num.max<i64>(y0, 0i64), 255i64).to_u64()]
+    for x in std.num.min<u64>(x0.to_u64(), n)..n { out[x] = v }
+}
+
+/// What remains above the floor, for channels that share a description.
+@overflow(wrap)
+priv fn Vorbis.rest(v: Vorbis, r: OggRest, mut b: OggBits, some: [u64], silent: [bool], n: u64, mut x: Vec<Vec<f32>>) {
+    let mixed = r.kind == 2
+    let ways: u64 = if mixed { 1 } else { some.len() }
+    let whole = if mixed { n * some.len() } else { n }
+    let any = false
+    for c in some { if !silent[c] { any = true } }
+    if !any { return }
+    let one: Vec<f32> = if mixed { Vec.filled(whole, 0.0f32) } else { [] }
+    let (from, to) = (std.num.min<u64>(r.from, whole), std.num.min<u64>(r.to, whole))
+    let parts = (to - from) / r.size
+    let group = v.books[r.book].dims
+    let kinds: Vec<Vec<u64>> = []
+    for _ in 0..ways { kinds.push(Vec.filled(parts + group, 0)) }
+    for pass in 0..8u64 {
+        let p: u64 = 0
+        while p < parts {
+            if pass == 0 { for w in 0..ways {
+                if !mixed && silent[some[w]] { continue }
+                let word = b.word(v.books[r.book].words)
+                if b.over() { p = parts; break }
+                let k = group
+                while k > 0 { k -= 1; kinds[w][p + k] = word % r.classes; word = word / r.classes }
+            } }
+            for _ in 0..group {
+                if p >= parts { break }
+                for w in 0..ways {
+                    if !mixed && silent[some[w]] { continue }
+                    let own = r.books[kinds[w][p]][pass]
+                    if own == 256 { continue }
+                    let dims = v.books[own].dims
+                    let at = from + p * r.size
+                    let steps = r.size / dims
+                    let to_one = mixed
+                    let c = if mixed { 0 } else { some[w] }
+                    for i in 0..steps {
+                        let word = b.word(v.books[own].words) * dims
+                        if b.over() { p = parts; break }
+                        for k in 0..dims {
+                            let add = v.books[own].values[word + k]
+                            if to_one { one[at + i * dims + k] = one[at + i * dims + k] + add }
+                            else { let q = if r.kind == 0 { at + i + k * steps } else { at + i * dims + k }; x[c][q] = x[c][q] + add }
+                        }
+                    }
+                    if p >= parts { break }
+                }
+                p += 1
+            }
+        }
+        if b.over() { break }
+    }
+    if mixed { let ways = some.len(); for w in 0..ways { let c = some[w]; for i in 0..n { x[c][i] = one[i * ways + w] } } }
+}
+
+/// Where each channel belongs in a WAV: OGG puts the centre second and the bass last.
+fn ogg_place(channels: u64, c: u64) -> u64 {
+    let places: [u64; 8] = match channels {
+        3 => [0, 2, 1, 0, 0, 0, 0, 0]
+        5 => [0, 2, 1, 3, 4, 0, 0, 0]
+        6 => [0, 2, 1, 4, 5, 3, 0, 0]
+        7 => [0, 2, 1, 5, 6, 4, 3, 0]
+        8 => [0, 2, 1, 6, 7, 4, 5, 3]
+        _ => [0, 1, 2, 3, 0, 0, 0, 0]
+    }
+    places[c]
+}
+
+/// One packet, added to `pcm`. The first one only prepares the second.
+@overflow(wrap)
+priv fn Vorbis.packet(mut v: Vorbis, d: [u8], mut pcm: Vec<u8>) {
+    let b = OggBits { d: d.to_vec() }
+    if d.len() == 0 || b.take(1) == 1 { return }
+    let mode = b.take(log2_up(v.modes.len() - 1))
+    if mode >= v.modes.len() { return }
+    let long = v.modes[mode].0
+    let (before, after): (u64, u64) = if long { (b.take(1), b.take(1)) } else { (0, 0) }
+    let size: u64 = if long { 1 } else { 0 }
+    let half = v.sizes[size] / 2
+    let m = v.modes[mode].1
+    let ways = v.channels
+    let silent: Vec<bool> = []
+    let floors: Vec<Vec<f32>> = []
+    let x: Vec<Vec<f32>> = []
+    for c in 0..ways {
+        let line: Vec<f32> = Vec.filled(half, 0.0f32)
+        x.push(Vec.filled(half, 0.0f32))
+        let k = v.maps[m].floors[v.maps[m].part[c]]
+        let quiet = b.take(1) == 0
+        if !quiet {
+            let bits: [u64; 4] = [8, 7, 7, 6]
+            let width = bits[v.floors[k].times - 1]
+            let y: Vec<i64> = [b.take(width).to_i64(), b.take(width).to_i64()]
+            for i in 0..v.floors[k].classes.len() {
+                let class = v.floors[k].classes[i]
+                let sub = v.floors[k].subs[class]
+                let word: u64 = if sub > 0 { b.word(v.books[v.floors[k].master[class]].words) } else { 0 }
+                for _ in 0..v.floors[k].dims[class] {
+                    let book = v.floors[k].books[class][word & ((1u64 << sub.to_u32()) - 1)]
+                    word = word >> sub.to_u32()
+                    y.push(if book > 0 { b.word(v.books[book - 1].words).to_i64() } else { 0 })
+                }
+            }
+            if b.over() { quiet = true } else {
+                let used: Vec<bool> = []
+                let points = v.floors[k].points(y, mut used)
+                v.floors[k].draw(points, used, v.loud, half, mut line)
+            }
+        }
+        silent.push(quiet)
+        floors.push(move line)
+    }
+    let quiet = silent.clone()
+    for p in v.maps[m].pairs { if !silent[p.0] || !silent[p.1] { silent[p.0] = false; silent[p.1] = false } }
+    for s in 0..v.maps[m].rests.len() {
+        let some: Vec<u64> = []
+        for c in 0..ways { if v.maps[m].part[c] == s { some.push(c) } }
+        if some.len() > 0 { v.rest(v.rests[v.maps[m].rests[s]], mut b, some, silent, half, mut x) }
+    }
+    let i = v.maps[m].pairs.len()
+    while i > 0 {
+        i -= 1
+        let (p, q) = v.maps[m].pairs[i]
+        for k in 0..half {
+            let (a, t) = (x[p][k], x[q][k])
+            if a > 0.0 { if t > 0.0 { x[q][k] = a - t } else { x[q][k] = a; x[p][k] = a + t } }
+            else { if t > 0.0 { x[q][k] = a + t } else { x[q][k] = a; x[p][k] = a - t } }
+        }
+    }
+    let n = half * 2
+    let made = if v.was > 0 { v.was / 4 + n / 4 } else { 0 }
+    let start = pcm.len()
+    for _ in 0..made * ways * 2 { pcm.push(0) }
+    let y: Vec<f32> = Vec.filled(n, 0.0f32)
+    let (l, r) = (if long && before == 0 { 0 } else { size }, if long && after == 0 { 0 } else { size })
+    for c in 0..ways {
+        if quiet[c] { for k in 0..n { y[k] = 0.0 } } else {
+            for k in 0..half { x[c][k] = x[c][k] * floors[c][k] }
+            v.waves[size].sound(x[c], mut y)
+            let (up, down) = (v.sizes[l] / 2, v.sizes[r] / 2)
+            let at = n / 4 - up / 2
+            for k in 0..at { y[k] = 0.0 }
+            for k in 0..up { y[at + k] = y[at + k] * v.rises[l][k] }
+            let end = n * 3 / 4 - down / 2
+            for k in 0..down { y[end + k] = y[end + k] * v.rises[r][down - 1 - k] }
+            for k in end + down..n { y[k] = 0.0 }
+        }
+        let place = ogg_place(ways, c)
+        for t in 0..made {
+            let s: f32 = if t < v.was / 2 { v.tail[c][t] } else { 0.0 }
+            if t + half >= made { s += y[half + t - made] }
+            let u = sixteen(s)
+            let p = start + (t * ways + place) * 2
+            pcm[p] = u.to_u8(); pcm[p + 1] = (u >> 8).to_u8()
+        }
+        for k in 0..half { v.tail[c][k] = y[half + k] }
+    }
+    v.was = n
+}
+
+fn read_ogg(d: [u8]) -> flac.Audio fails { Error } {
+    let pcm: Vec<u8> = []
+    let (rate, channels): (u64, u64) = (0, 0)
+    let at: u64 = 0
+    while at + 27 <= d.len() {
+        let s = ogg_song(d, at)
+        at = std.num.max<u64>(s.next, at + 1)
+        if s.ends.len() < 4 {
+            if rate > 0 { break }
+            let start = d[0..std.num.min<u64>(d.len(), 200)]
+            for i in 0..start.len() {
+                if starts(start[i..start.len()], b"OpusHead") { fail Error { message: "This OGG holds Opus sound, which can't be read yet." } }
+                if starts(start[i..start.len()], b"\x7fFLAC") || starts(start[i..start.len()], b"Speex ") { fail Error { message: "This OGG holds a kind of sound that can't be read yet." } }
+                if starts(start[i..start.len()], b"theora") { fail Error { message: "OGG videos can't be read yet." } }
+            }
+            fail ogg_bad()
+        }
+        let v = Vorbis.open(s.data[0..s.ends[0]], s.data[s.ends[1]..s.ends[2]])?
+        // A new song at another speed doesn't fit behind the first.
+        if rate > 0 && (v.rate != rate || v.channels != channels) { break }
+        rate = v.rate; channels = v.channels
+        let step = channels * 2
+        let start = pcm.len()
+        let clock: u64 = 0
+        for i in 3..s.ends.len() {
+            if pcm.len() + 16384 * step > MAX_PCM { fail Error { message: "This OGG is too long to convert here." } }
+            v.packet(s.data[s.ends[i - 1]..s.ends[i]], mut pcm)
+            if i + 1 == s.first { let made = (pcm.len() - start) / step; if s.start > made { clock = s.start - made } }
+        }
+        if s.last > clock && start + (s.last - clock) * step < pcm.len() { pcm.truncate(start + (s.last - clock) * step) }
+    }
+    if pcm.len() == 0 { fail Error { message: "This OGG holds no sound." } }
+    flac.Audio { format: flac.Format { sample_rate: rate.to_u32(), channels: channels.to_u8(), bits_per_sample: 16u8 }, pcm_le: move pcm }
+}

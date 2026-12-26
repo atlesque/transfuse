@@ -17,6 +17,10 @@ const NAMES: [(str, str, str); 21] = [
 const INFO: [(str, str); 9] = [
     ("TITLE", "INAM"), ("ARTIST", "IART"), ("ALBUM", "IPRD"), ("COMMENT", "ICMT"), ("GENRE", "IGNR"), ("DATE", "ICRD"), ("TRACKNUMBER", "ITRK"), ("TRACKNUMBER", "IPRT"), ("COPYRIGHT", "ICOP")
 ]
+/// What M4A files call them: a c in front stands for the copyright sign, except in cprt. All others go by their full name.
+const ITUNES: [(str, str); 11] = [
+    ("TITLE", "cnam"), ("ARTIST", "cART"), ("ALBUM", "calb"), ("ALBUMARTIST", "aART"), ("COMPOSER", "cwrt"), ("GENRE", "cgen"), ("DATE", "cday"), ("COMMENT", "ccmt"), ("LYRICS", "clyr"), ("GROUPING", "cgrp"), ("COPYRIGHT", "cprt")
+]
 /// Old tags give a genre by number.
 const GENRES: str = "Blues|Classic Rock|Country|Dance|Disco|Funk|Grunge|Hip-Hop|Jazz|Metal|New Age|Oldies|Other|Pop|R&B|Rap|Reggae|Rock|Techno|Industrial|Alternative|Ska|Death Metal|Pranks|Soundtrack|Euro-Techno|Ambient|Trip-Hop|Vocal|Jazz+Funk|Fusion|Trance|Classical|Instrumental|Acid|House|Game|Sound Clip|Gospel|Noise|Alternative Rock|Bass|Soul|Punk|Space|Meditative|Instrumental Pop|Instrumental Rock|Ethnic|Gothic|Darkwave|Techno-Industrial|Electronic|Pop-Folk|Eurodance|Dream|Southern Rock|Comedy|Cult|Gangsta|Top 40|Christian Rap|Pop/Funk|Jungle|Native US|Cabaret|New Wave|Psychedelic|Rave|Showtunes|Trailer|Lo-Fi|Tribal|Acid Punk|Acid Jazz|Polka|Retro|Musical|Rock & Roll|Hard Rock"
 
@@ -145,6 +149,11 @@ fn read_notes(d: [u8], from: Format) -> Notes {
         .Flac => n.blocks(d)
         .Wav => n.chunks(d, false)
         .Aiff => n.chunks(d, true)
+        .M4a => n.atoms(d)
+        .Ogg => {
+            let s = ogg_song(d[0..std.num.min<u64>(d.len(), 33554432)], 0)
+            if s.ends.len() > 1 { let b = s.data[s.ends[0]..s.ends[1]]; if starts(b, b"\x03vorbis") { n.comments(b[7..b.len()]) } }
+        }
         _ => {}
     }
     n
@@ -269,36 +278,226 @@ priv fn Notes.tag(mut n: Notes, d: [u8]) -> u64 {
     size
 }
 
+/// A list of names and words, as FLAC and OGG have it.
+priv fn Notes.comments(mut n: Notes, b: [u8]) {
+    if b.len() < 8 { return }
+    let k = 4 + LITTLE.u32(b, 0)
+    let count = LITTLE.u32(b, k)
+    k += 4
+    while count > 0 && k + 4 <= b.len() {
+        let long = LITTLE.u32(b, k)
+        k += 4
+        if k + long > b.len() { break }
+        let said = b[k..k + long]
+        for i in 0..said.len() { if said[i] == '=' {
+            let name = guessed(said[0..i])
+            // OGG has no place for pictures, so they are spelled out in letters.
+            if upper(name) == "METADATA_BLOCK_PICTURE" { n.sleeve(unspelled(said[i + 1..said.len()])) } else { n.add(name, guessed(said[i + 1..said.len()])) }
+            break
+        } }
+        k += long
+        count -= 1
+    }
+}
+
+/// A picture as FLAC keeps it.
+priv fn Notes.sleeve(mut n: Notes, b: [u8]) {
+    if b.len() < 32 { return }
+    let k = 4 + 4 + BIG.u32(b, 4)
+    if k + 4 > b.len() { return }
+    let mime = guessed(b[8..k])
+    k += 4 + BIG.u32(b, k) + 16
+    if k + 4 > b.len() { return }
+    let long = BIG.u32(b, k)
+    if k + 4 + long <= b.len() { n.picture(b[k + 4..k + 4 + long], mime, BIG.u32(b, 0) == 3) }
+}
+
+priv fn Notes.sleeved(n: Notes) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(if n.front { 3u32 } else { 0u32 })
+    out.push_u32_be(n.mime.len().to_u32()); out.push_str(n.mime)
+    // No description, and width, height and depth are left for the picture to tell.
+    for _ in 0..5u64 { out.push_u32_be(0u32) }
+    out.push_u32_be(n.cover.len().to_u32()); out.push_bytes(n.cover)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Three bytes as four letters.
+priv fn spelled(d: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let left = std.num.min<u64>(d.len() - i, 3)
+        let v: u64 = 0
+        for k in 0..3u64 { v = v * 256 + (if k < left { d[i + k].to_u64() } else { 0 }) }
+        for k in 0..4u64 { out.push(if k <= left { LETTERS.byte((v >> ((3 - k) * 6).to_u32()) & 63) } else { '=' }) }
+        i += 3
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+priv fn unspelled(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (v, n): (u64, u64) = (0, 0)
+    for c in d {
+        let k: u64 = 64
+        if c >= 'A' && c <= 'Z' { k = (c - 65).to_u64() } else if c >= 'a' && c <= 'z' { k = (c - 71).to_u64() } else if c >= '0' && c <= '9' { k = (c + 4).to_u64() } else if c == '+' { k = 62 } else if c == '/' { k = 63 }
+        if k == 64 { continue }
+        v = ((v << 6) | k) & 0xffffff
+        n += 6
+        if n >= 8 { n -= 8; out.push(((v >> n.to_u32()) & 255).to_u8()) }
+    }
+    out
+}
+
+/// The words of an M4A: a box for each, with the value in a box of its own.
+priv fn Notes.atoms(mut n: Notes, d: [u8]) {
+    let .Some(w) = mp4_words(d) else { return }
+    let at = w.0
+    while at + 8 <= w.1 {
+        let size = BIG.u32(d, at)
+        if size < 8 || at + size > w.1 { break }
+        let (name, from, to) = (d[at + 4..at + 8], at + 8, at + size)
+        at += size
+        let inside = from
+        while mp4_box(d, inside, to, b"data") is .Some(v) {
+            inside = v.1
+            if v.0 + 8 > v.1 { continue }
+            let kind = BIG.u32(d, v.0) & 0xffffff
+            let b = d[v.0 + 8..v.1]
+            if starts(name, b"covr") { n.picture(b, if kind == 13 { "image/jpeg" } else if kind == 14 { "image/png" } else { "" }, n.cover.len() == 0); continue }
+            if starts(name, b"trkn") || starts(name, b"disk") {
+                let disc = starts(name, b"disk")
+                if BIG.u16(b, 2) > 0 { n.add(if disc { "DISCNUMBER" } else { "TRACKNUMBER" }, "${BIG.u16(b, 2)}") }
+                if BIG.u16(b, 4) > 0 { n.add(if disc { "DISCTOTAL" } else { "TRACKTOTAL" }, "${BIG.u16(b, 4)}") }
+                continue
+            }
+            if starts(name, b"tmpo") { if BIG.u16(b, 0) > 0 { n.add("BPM", "${BIG.u16(b, 0)}") }; continue }
+            if starts(name, b"cpil") { if b.len() > 0 && b[b.len() - 1] == 1 { n.add("COMPILATION", "1") }; continue }
+            if starts(name, b"gnre") { if BIG.u16(b, 0) > 0 { n.add("GENRE", genre(BIG.u16(b, 0) - 1)) }; continue }
+            let said = if kind == 2 { letters(b, 2) } else if kind == 1 || kind == 0 { guessed(b) } else { continue }
+            if starts(name, b"----") {
+                if mp4_box(d, from, to, b"name") is .Some(k) { if k.0 + 4 < k.1 { n.add(guessed(d[k.0 + 4..k.1]), said) } }
+                continue
+            }
+            for i in ITUNES { if starts(name, itunes_name(i.1)) { n.add(i.0, said) } }
+        }
+    }
+}
+
+priv fn itunes_name(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    if s.byte(0) == 'c' && s != "cprt" { out[0] = 0xa9 }
+    out
+}
+
+/// One box of an M4A's words.
+priv fn atom_of(mut out: std.bytes.Bytes, name: [u8], label: str, kind: u64, value: [u8]) {
+    let extra: u64 = if label.len() > 0 { 28 + 12 + label.len() } else { 0 }
+    out.push_u32_be((24 + extra + value.len()).to_u32()); out.push_bytes(name)
+    if extra > 0 {
+        out.push_u32_be(28u32); out.push_str("mean"); out.push_u32_be(0u32); out.push_str("com.apple.iTunes")
+        out.push_u32_be((12 + label.len()).to_u32()); out.push_str("name"); out.push_u32_be(0u32); out.push_str(label)
+    }
+    out.push_u32_be((16 + value.len()).to_u32()); out.push_str("data"); out.push_u32_be(kind.to_u32()); out.push_u32_be(0u32); out.push_bytes(value)
+}
+
+/// A small whole number, or 0.
+priv fn number_of(words: [str]) -> u64 {
+    if words.len() == 0 || words[0].len() == 0 || words[0].len() > 4 || !digits(words[0], 0, words[0].len()) { return 0 }
+    let v: u64 = 0
+    for c in std.bytes.of_str(words[0]) { v = v * 10 + (c - 48).to_u64() }
+    v
+}
+
+priv fn Notes.itunes(n: Notes) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let done: Vec<str> = []
+    for w in n.words {
+        if done.contains(w.0) { continue }
+        done.push(w.0.clone())
+        let disc = w.0 == "DISCNUMBER" || w.0 == "DISCTOTAL"
+        if disc || w.0 == "TRACKNUMBER" || w.0 == "TRACKTOTAL" {
+            let (one, all) = if disc { ("DISCNUMBER", "DISCTOTAL") } else { ("TRACKNUMBER", "TRACKTOTAL") }
+            let (i, of) = (number_of(n.all(one)), number_of(n.all(all)))
+            if i > 0 || (of > 0 && n.all(one).len() == 0) {
+                done.push(one.clone()); done.push(all.clone())
+                let v: Vec<u8> = [0, 0, (i >> 8).to_u8(), (i & 255).to_u8(), (of >> 8).to_u8(), (of & 255).to_u8()]
+                if !disc { v.push(0); v.push(0) }
+                atom_of(mut out, if disc { b"disk" } else { b"trkn" }, "", 0, v)
+                continue
+            }
+        }
+        if w.0 == "BPM" && number_of(n.all("BPM")) > 0 { let v = number_of(n.all("BPM")); atom_of(mut out, b"tmpo", "", 21, [(v >> 8).to_u8(), (v & 255).to_u8()]); continue }
+        if w.0 == "COMPILATION" { if w.1 == "1" { atom_of(mut out, b"cpil", "", 21, [1u8]) }; continue }
+        let all: str = ""
+        for v in n.all(w.0) { if all.len() > 0 { all.push(if w.0 == "COMMENT" || w.0 == "LYRICS" { "\n" } else { "/" }) }; all.push(v) }
+        let known: Vec<u8> = []
+        for i in ITUNES { if i.0 == w.0 { known = itunes_name(i.1) } }
+        if known.len() > 0 { atom_of(mut out, known, "", 1, std.bytes.of_str(all)) } else { atom_of(mut out, b"----", w.0, 1, std.bytes.of_str(all)) }
+    }
+    if n.cover.len() > 0 && (n.mime == "image/jpeg" || n.mime == "image/png") { atom_of(mut out, b"covr", "", if n.mime == "image/png" { 14 } else { 13 }, n.cover) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The second packet of an OGG, with these notes in it.
+priv fn Notes.vorbis(n: Notes) -> Vec<u8> {
+    let words = n.words.clone()
+    if n.cover.len() > 0 { words.push(("METADATA_BLOCK_PICTURE", spelled(n.sleeved()))) }
+    ogg_words(words)
+}
+
+/// Puts them in a finished OGG: new pages for the words, and all later ones move up a number.
+priv fn Notes.into_ogg(n: Notes, made: [u8]) -> Vec<u8> {
+    let p = OggPages.open()
+    let (at, page): (u64, u64) = (0, 0)
+    let (body, ends): (Vec<u8>, Vec<u64>) = ([], [])
+    while at + 27 <= made.len() {
+        let count = made[at + 26].to_u64()
+        let size = 27 + count
+        for i in 0..count { size += made[at + 27 + i].to_u64() }
+        if page == 0 || ends.len() == 2 {
+            let start = p.out.len()
+            for i in at..at + size { p.out.push(made[i]) }
+            for k in 0..4u64 { p.out[start + 18 + k] = ((p.number >> (k * 8).to_u32()) & 255).to_u8(); p.out[start + 22 + k] = 0 }
+            p.seal(start)
+            p.number += 1
+        } else {
+            let q = at + 27 + count
+            for i in 0..count { let l = made[at + 27 + i].to_u64(); for k in q..q + l { body.push(made[k]) }; q += l; if l < 255 { ends.push(body.len()) } }
+            if ends.len() == 2 { p.add(n.vorbis(), 0); p.add(body[ends[0]..ends[1]], 0); p.turn(false) }
+        }
+        at += size
+        page += 1
+    }
+    p.out
+}
+
+/// Puts them in a finished M4A, behind what it already says. The sound moves back by as much.
+priv fn into_m4a(made: [u8], part: [u8]) -> Vec<u8> {
+    let .Some(w) = mp4_words(made) else { return made.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(made.len() + part.len())
+    for i in 0..w.1 { out.push(made[i]) }
+    for b in part { out.push(b) }
+    for i in w.1..made.len() { out.push(made[i]) }
+    let heads: Vec<u64> = [w.0 - 8]
+    for path in ["moov", "moov udta", "moov udta meta"] { if mp4_path(made, 0, made.len(), path) is .Some(b) { heads.push(b.0 - 8) } }
+    if mp4_path(made, 0, made.len(), "moov trak mdia minf stbl stco") is .Some(c) { for i in 0..BIG.u32(made, c.0 + 4) { heads.push(c.0 + 8 + i * 4) } }
+    for h in heads { let v = BIG.u32(made, h) + part.len(); for k in 0..4u64 { out[h + k] = ((v >> ((3 - k) * 8).to_u32()) & 255).to_u8() } }
+    out
+}
+
 /// The pieces in front of the sound of a FLAC.
 priv fn Notes.blocks(mut n: Notes, d: [u8]) {
-    let little = Ends { big: false }
     let at: u64 = 4
     while at + 4 <= d.len() {
         let size = BIG.u32(d, at) & 0xffffff
         let (kind, last) = (d[at] & 127, d[at] >= 128)
         let b = d[at + 4..std.num.min<u64>(at + 4 + size, d.len())]
-        if kind == 4 && b.len() >= 8 {
-            let k = 4 + little.u32(b, 0)
-            let count = little.u32(b, k)
-            k += 4
-            while count > 0 && k + 4 <= b.len() {
-                let long = little.u32(b, k)
-                k += 4
-                if k + long > b.len() { break }
-                let said = b[k..k + long]
-                for i in 0..said.len() { if said[i] == '=' { n.add(guessed(said[0..i]), guessed(said[i + 1..said.len()])); break } }
-                k += long
-                count -= 1
-            }
-        }
-        if kind == 6 && b.len() >= 32 {
-            let k = 4 + 4 + BIG.u32(b, 4)
-            if k + 4 <= b.len() {
-                let mime = guessed(b[8..k])
-                k += 4 + BIG.u32(b, k) + 16
-                if k + 4 <= b.len() { let long = BIG.u32(b, k); if k + 4 + long <= b.len() { n.picture(b[k + 4..k + 4 + long], mime, BIG.u32(b, 0) == 3) } }
-            }
-        }
+        if kind == 4 { n.comments(b) }
+        if kind == 6 { n.sleeve(b) }
         if last { break }
         at += 4 + size
     }
@@ -335,8 +534,11 @@ priv fn Notes.chunks(mut n: Notes, d: [u8], big: bool) {
 
 // --- Writing ---
 
-/// How many bytes these notes take in a file of this kind.
-fn Notes.size(n: Notes, to: Format) -> u64 { n.part(to).len() }
+/// How many bytes these notes take in a file of this kind. For an OGG that depends a little on what follows.
+fn Notes.size(n: Notes, to: Format) -> u64 {
+    if to == .Ogg { if n.none() { return 0 }; let more = n.vorbis().len() - ogg_words([]).len(); return more + more / 255 + more / 65025 * 27 }
+    n.part(to).len()
+}
 
 /// The bytes to add to a file: at the start of an MP3, after the first piece of a FLAC, at the end of the others.
 priv fn Notes.part(n: Notes, to: Format) -> Vec<u8> {
@@ -344,6 +546,7 @@ priv fn Notes.part(n: Notes, to: Format) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     match to {
         .Mp3 => return n.id3()
+        .M4a => return n.itunes()
         .Flac => {
             let b = std.bytes.Bytes.new()
             b.push_u32_le(9u32); b.push_str("Transfuse"); b.push_u32_le(n.words.len().to_u32())
@@ -353,11 +556,7 @@ priv fn Notes.part(n: Notes, to: Format) -> Vec<u8> {
             if made.len() < 16777216 { out.push_u32_be((0x04000000 + made.len()).to_u32()); out.push_bytes(made) }
             if n.cover.len() > 0 {
                 out.push_u32_be((0x06000000 + 32 + n.mime.len() + n.cover.len()).to_u32())
-                out.push_u32_be(if n.front { 3u32 } else { 0u32 })
-                out.push_u32_be(n.mime.len().to_u32()); out.push_str(n.mime)
-                // No description, and width, height and depth are left for the picture to tell.
-                for _ in 0..5u64 { out.push_u32_be(0u32) }
-                out.push_u32_be(n.cover.len().to_u32()); out.push_bytes(n.cover)
+                out.push_bytes(n.sleeved())
             }
         }
         .Wav => {
@@ -386,8 +585,10 @@ priv fn Notes.part(n: Notes, to: Format) -> Vec<u8> {
 
 /// Adds notes to a finished file.
 fn Notes.onto(n: Notes, move made: Vec<u8>, to: Format) -> Vec<u8> {
+    if to == .Ogg { return if n.none() { made } else { n.into_ogg(made) } }
     let part = n.part(to)
     if part.len() == 0 { return made }
+    if to == .M4a { return into_m4a(made, part) }
     if to == .Mp3 { for b in made { part.push(b) }; return part }
     if to == .Flac {
         if made.len() < 42 { return made }

@@ -102,7 +102,7 @@ struct Mp3Past {
 struct Mp3Bits { out: Vec<u8> = [], hold: u64 = 0, held: u64 = 0 }
 
 @inline @overflow(wrap)
-priv fn Mp3Bits.put(mut b: Mp3Bits, v: u64, n: u64) {
+fn Mp3Bits.put(mut b: Mp3Bits, v: u64, n: u64) {
     b.hold = (b.hold << n.to_u32()) | v
     b.held += n
     while b.held >= 8 { b.held -= 8; b.out.push(((b.hold >> b.held.to_u32()) & 255).to_u8()) }
@@ -119,7 +119,7 @@ struct Mp3Feed {
     mix: [[f32; 8]; 2]
 }
 
-priv fn feed_of(a: flac.Audio, rate: u64) -> Mp3Feed {
+fn feed_of(a: flac.Audio, rate: u64) -> Mp3Feed {
     let wide = a.format.channels.to_u64()
     let size = (a.format.bits_per_sample.to_u64() + 7) / 8
     let n = a.pcm_le.len() / (wide * size)
@@ -174,11 +174,11 @@ priv fn Mp3Feed.mixed(f: Mp3Feed, d: [u8], n: u64, c: u64) -> f32 {
     sum
 }
 
-/// Fills `out` from `at` with 576 samples, starting with sample `from`; silence past the end.
+/// Fills `out` from `at` with `long` samples, starting with sample `from`; silence past the end.
 @overflow(wrap)
-priv fn Mp3Feed.give(f: Mp3Feed, d: [u8], c: u64, from: u64, mut out: Vec<f32>, at: u64) {
+fn Mp3Feed.give(f: Mp3Feed, d: [u8], c: u64, from: u64, long: u64, mut out: Vec<f32>, at: u64) {
     let whole = d.len() / (f.wide * f.size)
-    for i in 0..576u64 {
+    for i in 0..long {
         let n = from + i
         if n >= f.count { out[at + i] = 0.0; continue }
         if f.reach == 0 { out[at + i] = f.mixed(d, n, c); continue }
@@ -239,10 +239,10 @@ priv fn mp3_codes(kids: [u32]) -> Vec<u32> {
 }
 
 /// Bark: how high a tone sounds, in steps as wide as the ear can tell apart.
-priv fn bark(hz: f64) -> f64 { 13.0 * std.f64.atan(0.00076 * hz) + 3.5 * std.f64.atan(hz / 7500.0 * (hz / 7500.0)) }
+fn bark(hz: f64) -> f64 { 13.0 * std.f64.atan(0.00076 * hz) + 3.5 * std.f64.atan(hz / 7500.0 * (hz / 7500.0)) }
 
 /// The faintest tone people hear, as energy where 1 is as loud as it gets.
-priv fn faintest(hz: f64) -> f64 {
+fn faintest(hz: f64) -> f64 {
     let k = std.num.max<f64>(hz, 20.0) / 1000.0
     let level = 3.64 * std.f64.pow(k, -0.8) - 6.5 * std.f64.exp(-0.6 * (k - 3.3) * (k - 3.3)) + 0.0006 * k * k * k * k
     std.f64.pow(10.0, (std.num.min<f64>(level, 90.0) - 100.0) / 10.0)
@@ -1030,7 +1030,7 @@ pub fn write_mp3(a: flac.Audio, quality: Quality) -> Vec<u8> fails { Error } {
     // How much more noise than hidden everyone gets, in half decibels, and what suits this music.
     let usual: f32 = 0.0
     let fed: u64 = 0
-    for c in 0..ways { feed.give(a.pcm_le, c, 0, mut pasts[c].wave, 1728) }
+    for c in 0..ways { feed.give(a.pcm_le, c, 0, 576, mut pasts[c].wave, 1728) }
     fed = 576
     let now_short = false
     let was_short = false
@@ -1043,7 +1043,7 @@ pub fn write_mp3(a: flac.Audio, quality: Quality) -> Vec<u8> fails { Error } {
             // The buffer holds two granules of the past, this one and the next.
             for c in 0..ways {
                 for i in 0..1728u64 { pasts[c].wave[i] = pasts[c].wave[i + 576] }
-                feed.give(a.pcm_le, c, fed, mut pasts[c].wave, 1728)
+                feed.give(a.pcm_le, c, fed, 576, mut pasts[c].wave, 1728)
             }
             fed += 576
             let next_short = false

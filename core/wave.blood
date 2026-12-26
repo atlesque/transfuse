@@ -1,0 +1,162 @@
+/// From waves to tones and back, as AAC and Vorbis both do it: blocks that overlap by half, whose errors cancel out.
+namespace transfuse
+
+/// One block length. `n` counts the tones; a block has twice as many samples.
+struct Waves {
+    n: u64
+    turn: Vec<f32> = [], turn2: Vec<f32> = []
+    cosine: Vec<f32> = [], sine: Vec<f32> = []
+    order: Vec<u64> = []
+    re: Vec<f32> = [], im: Vec<f32> = []
+    /// Folded samples, or tones on their way back.
+    fold: Vec<f32> = []
+}
+
+fn Waves.of(n: u64) -> Waves {
+    let w = Waves { n, re: Vec.filled(n / 2, 0.0f32), im: Vec.filled(n / 2, 0.0f32), fold: Vec.filled(n, 0.0f32) }
+    let half = n / 2
+    let bits: u64 = 0
+    while (1u64 << bits.to_u32()) < half { bits += 1 }
+    for k in 0..half {
+        let a = PI * (8 * k + 1).to_f64() / (8 * n).to_f64()
+        w.turn.push(std.f64.cos(a).to_f32()); w.turn2.push(-std.f64.sin(a).to_f32())
+        let turned: u64 = 0
+        for b in 0..bits { turned = turned * 2 + ((k >> b.to_u32()) & 1) }
+        w.order.push(turned)
+        let c = 2.0 * PI * k.to_f64() / half.to_f64()
+        w.cosine.push(std.f64.cos(c).to_f32()); w.sine.push(-std.f64.sin(c).to_f32())
+    }
+    w
+}
+
+/// A cosine transform of `fold`, in place. It is its own opposite, but for a factor.
+@overflow(wrap)
+priv fn Waves.spin(mut w: Waves) {
+    let n = w.n
+    let half = n / 2
+    for k in 0..half {
+        let (a, b) = (w.fold[2 * k], w.fold[n - 1 - 2 * k])
+        let (c, s) = (w.turn[k], w.turn2[k])
+        let j = w.order[k]
+        w.re[j] = a * c - b * s
+        w.im[j] = a * s + b * c
+    }
+    let long: u64 = 1
+    let stride = half / 2
+    while long < half {
+        let from: u64 = 0
+        while from < half {
+            for i in 0..long {
+                let (c, s) = (w.cosine[i * stride], w.sine[i * stride])
+                let (a, b) = (from + i, from + i + long)
+                let (x, y) = (w.re[b] * c - w.im[b] * s, w.re[b] * s + w.im[b] * c)
+                let (u, v) = (w.re[a], w.im[a])
+                w.re[b] = u - x; w.im[b] = v - y
+                w.re[a] = u + x; w.im[a] = v + y
+            }
+            from += long * 2
+        }
+        long = long * 2
+        stride = stride / 2
+    }
+    for k in 0..half {
+        let (a, b) = (w.re[k], w.im[k])
+        let (c, s) = (w.turn[k], w.turn2[k])
+        w.fold[2 * k] = a * c - b * s
+        w.fold[n - 1 - 2 * k] = -(a * s + b * c)
+    }
+}
+
+/// `n` tones become 2n samples, before their window.
+@overflow(wrap)
+fn Waves.sound(mut w: Waves, x: [f32], mut out: Vec<f32>) {
+    let n = w.n
+    for i in 0..n { w.fold[i] = x[i] }
+    w.spin()
+    let half = n / 2
+    for i in 0..half {
+        out[i] = w.fold[i + half]
+        out[n - 1 - i] = -w.fold[i + half]
+        out[n + i] = -w.fold[half - 1 - i]
+        out[2 * n - 1 - i] = -w.fold[half - 1 - i]
+    }
+}
+
+/// 2n samples, already under their window, become `n` tones from `at`.
+@overflow(wrap)
+fn Waves.tones(mut w: Waves, y: [f32], mut out: Vec<f32>, at: u64) {
+    let n = w.n
+    let half = n / 2
+    for i in 0..half {
+        w.fold[half + i] = y[i] - y[n - 1 - i]
+        w.fold[half - 1 - i] = -y[n + i] - y[2 * n - 1 - i]
+    }
+    w.spin()
+    for i in 0..n { out[at + i] = w.fold[i] }
+}
+
+/// The rising half of a window over `n` samples: a sine, Vorbis' softer one, or Kaiser and Bessel's.
+fn rise(n: u64, kind: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    if kind == 1 {
+        let alpha = PI * (if n > 200 { 4.0 } else { 6.0 })
+        let sums: Vec<f64> = []
+        let sum: f64 = 0.0
+        for i in 0..n + 1 {
+            let r = 2.0 * i.to_f64() / n.to_f64() - 1.0
+            let x = alpha * std.f64.sqrt(std.num.max<f64>(1.0 - r * r, 0.0)) / 2.0
+            let (term, all): (f64, f64) = (1.0, 1.0)
+            for k in 1..60u64 { term = term * (x / k.to_f64()) * (x / k.to_f64()); all += term }
+            sum += all
+            sums.push(sum)
+        }
+        for i in 0..n { out.push(std.f64.sqrt(sums[i] / sum).to_f32()) }
+        return out
+    }
+    for i in 0..n {
+        let s = std.f64.sin(PI * (i.to_f64() + 0.5) / (2 * n).to_f64())
+        out.push((if kind == 2 { std.f64.sin(PI / 2.0 * s * s) } else { s }).to_f32())
+    }
+    out
+}
+
+/// Code words of different lengths: a table for the first ten bits, and splits for what is longer. 65536 marks a leaf.
+struct Words { fast: Vec<u32> = [], kids: Vec<u32> = [] }
+
+const SHORTCUT: u64 = 10
+
+/// From the lengths and codes of all words. `last` means that the lowest bit of a byte comes first.
+fn Words.of(lengths: [u8], codes: [u32], last: bool) -> Words {
+    let w = Words { kids: [0, 0] }
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u32()
+        if n == 0 { continue }
+        let at: u64 = 0
+        for k in 1..n + 1 {
+            let slot = at * 2 + ((codes[i] >> (n - k)) & 1).to_u64()
+            if k == n { w.kids[slot] = 65536 | i.to_u32(); break }
+            if w.kids[slot] == 0 || (w.kids[slot] & 65536) != 0 { w.kids[slot] = (w.kids.len() / 2).to_u32(); w.kids.push(0u32); w.kids.push(0u32) }
+            at = w.kids[slot].to_u64()
+        }
+    }
+    for b in 0..1u64 << SHORTCUT.to_u32() {
+        let (v, n): (u32, u32) = (0, 0)
+        while n < SHORTCUT.to_u32() && (v & 65536) == 0 {
+            let bit = if last { (b >> n) & 1 } else { (b >> (SHORTCUT.to_u32() - 1 - n)) & 1 }
+            v = w.kids[v.to_u64() * 2 + bit]
+            n += 1
+            // Nothing leads here.
+            if v == 0 { break }
+        }
+        w.fast.push(if v == 0 { 0 } else { (n << 24) | v })
+    }
+    w
+}
+
+/// From floating point between -1 and 1 to 16 bits.
+@inline @overflow(wrap)
+fn sixteen(v: f32) -> u16 {
+    let s = v * 32768.0
+    let c: f32 = if s > 32767.0 { 32767.0 } else if s < -32768.0 { -32768.0 } else if s == s { s } else { 0.0 }
+    (std.f32.floor(c + 0.5).to_i32() + 65536i32).to_u32().to_u16()
+}

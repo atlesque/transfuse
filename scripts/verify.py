@@ -245,6 +245,22 @@ for word, speed in [("small", 128), ("good", 192), ("best", 320)]:
     near = closeness(sound("tone.wav"), sound(f"our-{word}.mp3"))
     kbps = os.path.getsize(f"our-{word}.mp3") * 8 / 1000
     check(f"wav -> mp3 ({word})", near > 30 and speed <= kbps < speed * 1.12, f"noise {near:.0f} dB down, same length, {kbps:.0f} kbit/s")
+# M4A and OGG, from other programs and our own.
+for name, ext, args in [("aac", "m4a", ["-c:a", "aac", "-aac_pns", "0", "-b:a", "128k"]), ("aac-mono", "m4a", ["-ac", "1", "-c:a", "aac", "-aac_pns", "0", "-b:a", "64k"]), ("aac-low", "m4a", ["-ar", "22050", "-c:a", "aac", "-aac_pns", "0", "-b:a", "48k"]), ("alac", "m4a", ["-c:a", "alac"]), ("alac-24", "m4a", ["-c:a", "alac", "-sample_fmt", "s32p"]), ("vorbis", "ogg", ["-c:a", "vorbis", "-strict", "-2"]), ("vorbis-low", "ogg", ["-ar", "22050", "-c:a", "vorbis", "-strict", "-2"])]:
+    ffmpeg("-i", "tone.wav", *args, f"in-{name}.{ext}")
+    if make(f"in-{name}.{ext}", f"in-{name}.wav"):
+        # ffmpeg's faster Vorbis code strays from the standard on some processors.
+        off = furthest(sound(f"in-{name}.wav"), ffmpeg("-cpuflags", "0", "-i", f"in-{name}.{ext}", "-f", "s16le", "-"))
+        check(f"{ext} ({name}) -> wav", off <= (0 if name == "alac" else 2), f"at most {off} of 32768 off")
+for ext in ("m4a", "ogg"):
+    for word in ("small", "good", "best"):
+        r = run("tone.wav", f"our-{word}.{ext}", word)
+        if r.returncode:
+            check(f"wav -> {ext} ({word})", False, r.stderr.strip())
+            continue
+        near = closeness(sound("tone.wav"), sound(f"our-{word}.{ext}"))
+        check(f"wav -> {ext} ({word})", near > 25, f"noise {near:.0f} dB down, same length, {os.path.getsize(f'our-{word}.{ext}') * 8 / 1000:.0f} kbit/s")
+
 # Titles and covers go along.
 words = {"title": "Één liedje, 日本 🎵", "artist": "Zoë & Co", "album": "Plain", "genre": "Rock", "date": "2020-05-03", "comment": "Hello"}
 ffmpeg("-i", "photo.png", "cover.jpg")
@@ -252,15 +268,16 @@ ffmpeg("-i", "tone.wav", "-i", "cover.jpg", "-map", "0", "-map", "1", "-c:v", "c
 
 
 def told(path):
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", path], capture_output=True, check=True).stdout
-    return {k.lower(): v for k, v in json.loads(out)["format"].get("tags", {}).items()}
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "json", path], capture_output=True, check=True).stdout
+    found = json.loads(out)
+    return {k.lower(): v for k, v in {**found["streams"][0].get("tags", {}), **found["format"].get("tags", {})}.items()}
 
 
 def cover(path):
     return ffmpeg("-i", path, "-map", "0:v", "-c", "copy", "-f", "image2pipe", "-")
 
 
-for a, b in [("song.flac", "song.mp3"), ("song.flac", "song.wav"), ("song.flac", "song.aiff"), ("song.mp3", "from-mp3.flac"), ("song.wav", "from-wav.flac"), ("song.aiff", "from-aiff.mp3")]:
+for a, b in [("song.flac", "song.mp3"), ("song.flac", "song.wav"), ("song.flac", "song.aiff"), ("song.mp3", "from-mp3.flac"), ("song.wav", "from-wav.flac"), ("song.aiff", "from-aiff.mp3"), ("song.flac", "song.m4a"), ("song.flac", "song.ogg"), ("song.m4a", "from-m4a.ogg"), ("song.ogg", "from-ogg.m4a")]:
     if make(a, b):
         got = told(b)
         check(f"{a} -> {b} keeps the title and cover", {k: got.get(k) for k in words} == words and cover(b) == open("cover.jpg", "rb").read())
