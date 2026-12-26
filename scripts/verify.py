@@ -245,6 +245,25 @@ for word, speed in [("small", 128), ("good", 192), ("best", 320)]:
     near = closeness(sound("tone.wav"), sound(f"our-{word}.mp3"))
     kbps = os.path.getsize(f"our-{word}.mp3") * 8 / 1000
     check(f"wav -> mp3 ({word})", near > 30 and speed <= kbps < speed * 1.12, f"noise {near:.0f} dB down, same length, {kbps:.0f} kbit/s")
+# Titles and covers go along.
+words = {"title": "Één liedje, 日本 🎵", "artist": "Zoë & Co", "album": "Plain", "genre": "Rock", "date": "2020-05-03", "comment": "Hello"}
+ffmpeg("-i", "photo.png", "cover.jpg")
+ffmpeg("-i", "tone.wav", "-i", "cover.jpg", "-map", "0", "-map", "1", "-c:v", "copy", "-disposition:v", "attached_pic", *(x for k, v in words.items() for x in ("-metadata", f"{k}={v}")), "song.flac")
+
+
+def told(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", path], capture_output=True, check=True).stdout
+    return {k.lower(): v for k, v in json.loads(out)["format"].get("tags", {}).items()}
+
+
+def cover(path):
+    return ffmpeg("-i", path, "-map", "0:v", "-c", "copy", "-f", "image2pipe", "-")
+
+
+for a, b in [("song.flac", "song.mp3"), ("song.flac", "song.wav"), ("song.flac", "song.aiff"), ("song.mp3", "from-mp3.flac"), ("song.wav", "from-wav.flac"), ("song.aiff", "from-aiff.mp3")]:
+    if make(a, b):
+        got = told(b)
+        check(f"{a} -> {b} keeps the title and cover", {k: got.get(k) for k in words} == words and cover(b) == open("cover.jpg", "rb").read())
 check("refuses an unknown quality", run("tone.wav", "odd.mp3", "great").returncode == 1)
 if make("tone.wav", "tone.aiff"):
     check("wav -> aiff", sound("tone.aiff") == sound("tone.wav"), "same samples")

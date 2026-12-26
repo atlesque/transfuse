@@ -78,14 +78,15 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
         }
         .Sound { part, share, total } => {
+            let extra = read_notes(data, from).size(to)
             if to == .Mp3 {
                 let step = (part.format.bits_per_sample.to_u64() + 7) / 8 * part.format.channels.to_u64()
-                return .Some(Weight { bytes: mp3_size(part.format, total / step, quality), exact: true })
+                return .Some(Weight { bytes: mp3_size(part.format, total / step, quality) + extra, exact: true })
             }
             if share == 1.0 { return whole(data, from, to, quality) }
-            if to != .Flac { return .Some(Weight { bytes: total + (if to == .Wav { 44 } else { 54 }), exact: true }) }
+            if to != .Flac { return .Some(Weight { bytes: total + (total & 1) + extra + (if to == .Wav { 44 } else { 54 }), exact: true }) }
             let .Ok(made) = try flac.encode(part.format, part.pcm_le) else { return .None }
-            .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
+            .Some(Weight { bytes: (made.len().to_f64() / share).to_u64() + extra, exact: false })
         }
     }
 }

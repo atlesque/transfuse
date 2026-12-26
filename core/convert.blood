@@ -23,7 +23,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
     match from.family() {
         .Image => encode_image(decode_image(data, from)?, to, quality)?
         .Data => write_data(read_data(data, from)?, to)?
-        .Audio => write_audio(read_audio(data, from)?, to, quality)?
+        .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)
         .Document => match from {
             .Pdf => pdf_text(data)?
             _ => write_prose(read_prose(data, from)?, to)

@@ -1,0 +1,491 @@
+/// What a song says about itself: its title, artist and so on, and its cover.
+///
+/// Whatever the file, the words are kept under the names FLAC gives them. MP3, WAV and AIFF hold them
+/// in an ID3 tag, which comes in three versions and four ways to write letters.
+namespace transfuse
+
+struct Notes { words: Vec<(str, str)> = [], cover: Vec<u8> = [], mime: str = "", front: bool = false }
+
+const NAMES: [(str, str, str); 21] = [
+    ("TITLE", "TIT2", "TT2"), ("ARTIST", "TPE1", "TP1"), ("ALBUM", "TALB", "TAL"), ("ALBUMARTIST", "TPE2", "TP2")
+    ("COMPOSER", "TCOM", "TCM"), ("CONDUCTOR", "TPE3", "TP3"), ("REMIXER", "TPE4", "TP4"), ("LYRICIST", "TEXT", "TXT")
+    ("GENRE", "TCON", "TCO"), ("DATE", "TDRC", "TYE"), ("TRACKNUMBER", "TRCK", "TRK"), ("DISCNUMBER", "TPOS", "TPA")
+    ("BPM", "TBPM", "TBP"), ("INITIALKEY", "TKEY", "TKE"), ("ISRC", "TSRC", "TRC"), ("COPYRIGHT", "TCOP", "TCR")
+    ("LABEL", "TPUB", "TPB"), ("GROUPING", "TIT1", "TT1"), ("SUBTITLE", "TIT3", "TT3"), ("LANGUAGE", "TLAN", "TLA"), ("COMPILATION", "TCMP", "TCP")
+]
+/// The few that WAV files have a place for of their own.
+const INFO: [(str, str); 9] = [
+    ("TITLE", "INAM"), ("ARTIST", "IART"), ("ALBUM", "IPRD"), ("COMMENT", "ICMT"), ("GENRE", "IGNR"), ("DATE", "ICRD"), ("TRACKNUMBER", "ITRK"), ("TRACKNUMBER", "IPRT"), ("COPYRIGHT", "ICOP")
+]
+/// Old tags give a genre by number.
+const GENRES: str = "Blues|Classic Rock|Country|Dance|Disco|Funk|Grunge|Hip-Hop|Jazz|Metal|New Age|Oldies|Other|Pop|R&B|Rap|Reggae|Rock|Techno|Industrial|Alternative|Ska|Death Metal|Pranks|Soundtrack|Euro-Techno|Ambient|Trip-Hop|Vocal|Jazz+Funk|Fusion|Trance|Classical|Instrumental|Acid|House|Game|Sound Clip|Gospel|Noise|Alternative Rock|Bass|Soul|Punk|Space|Meditative|Instrumental Pop|Instrumental Rock|Ethnic|Gothic|Darkwave|Techno-Industrial|Electronic|Pop-Folk|Eurodance|Dream|Southern Rock|Comedy|Cult|Gangsta|Top 40|Christian Rap|Pop/Funk|Jungle|Native US|Cabaret|New Wave|Psychedelic|Rave|Showtunes|Trailer|Lo-Fi|Tribal|Acid Punk|Acid Jazz|Polka|Retro|Musical|Rock & Roll|Hard Rock"
+
+fn Notes.none(n: Notes) -> bool { n.words.len() == 0 && n.cover.len() == 0 }
+
+fn Notes.all(n: Notes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in n.words { if w.0 == name { out.push(w.1.clone()) } }
+    out
+}
+
+/// Adds words, unless they are empty, already there, or only mean something in the file they came from.
+fn Notes.add(mut n: Notes, name: str, said: str) {
+    let value = trimmed(said)
+    let key = upper(name)
+    if value.len() == 0 || key.len() == 0 || n.words.len() >= 500 { return }
+    for skip in ["ITUN", "WAVEFORMAT", "ENCODE", "METADATA_BLOCK", "MAJOR_BRAND", "MINOR_VERSION", "COMPATIBLE_BRANDS"] { if starts(std.bytes.of_str(key), std.bytes.of_str(skip)) { return } }
+    if key == "YEAR" { key = "DATE" }
+    if key == "ALBUM ARTIST" || key == "ALBUM_ARTIST" { key = "ALBUMARTIST" }
+    if key == "DESCRIPTION" { key = "COMMENT" }
+    if key == "UNSYNCEDLYRICS" { key = "LYRICS" }
+    if key == "TOTALTRACKS" { key = "TRACKTOTAL" }
+    if key == "TOTALDISCS" { key = "DISCTOTAL" }
+    if key == "TRACKNUMBER" || key == "DISCNUMBER" {
+        // "3 of 12" in one go.
+        for i in 0..value.len() { if value.byte(i) == '/' {
+            n.add(if key == "TRACKNUMBER" { "TRACKTOTAL" } else { "DISCTOTAL" }, value[i + 1..value.len()])
+            n.add(key, value[0..i])
+            return
+        } }
+    }
+    for w in n.words { if w.0 == key && w.1 == value { return } }
+    n.words.push((move key, move value))
+}
+
+/// The same, but only where nothing is known yet.
+priv fn Notes.fill(mut n: Notes, name: str, said: str) { if n.all(name).len() == 0 { n.add(name, said) } }
+
+fn Notes.picture(mut n: Notes, d: [u8], mime: str, front: bool) {
+    // Too large for FLAC, or only the address of a picture.
+    if d.len() < 8 || d.len() > 16000000 || mime == "-->" || (n.cover.len() > 0 && (n.front || !front)) { return }
+    n.mime = if starts(d, b"\xff\xd8") { "image/jpeg" } else if starts(d, b"\x89PNG") { "image/png" } else if mime.len() > 0 { mime.clone() } else { return }
+    n.cover = d.to_vec()
+    n.front = front
+}
+
+priv fn upper(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(if b >= 97 && b <= 122 { b - 32 } else { b }) }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Without spaces and zeros around it.
+priv fn trimmed(s: str) -> str {
+    let (a, z): (u64, u64) = (0, s.len())
+    while a < z && s.byte(a) <= 32 { a += 1 }
+    while z > a && s.byte(z - 1) <= 32 { z -= 1 }
+    s[a..z].clone()
+}
+
+// --- Letters ---
+
+priv fn spell(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 { out.push(c.to_u8()) }
+    else if c < 0x800u32 { out.push((0xc0u32 | (c >> 6)).to_u8()); out.push((0x80u32 | (c & 63u32)).to_u8()) }
+    else if c < 0x10000u32 { out.push((0xe0u32 | (c >> 12)).to_u8()); out.push((0x80u32 | ((c >> 6) & 63u32)).to_u8()); out.push((0x80u32 | (c & 63u32)).to_u8()) }
+    else { out.push((0xf0u32 | (c >> 18)).to_u8()); out.push((0x80u32 | ((c >> 12) & 63u32)).to_u8()); out.push((0x80u32 | ((c >> 6) & 63u32)).to_u8()); out.push((0x80u32 | (c & 63u32)).to_u8()) }
+}
+
+/// Text in one of the four ways of ID3: Latin letters, two kinds of UTF-16, and UTF-8.
+priv fn letters(d: [u8], way: u8) -> str {
+    let out: Vec<u8> = []
+    if way == 3 { if (try std.text.from_utf8_slice(d)) is .Ok(s) { return s } }
+    if way == 1 || way == 2 {
+        let at: u64 = 0
+        let big = way == 2
+        if d.len() >= 2 && d[0] == 0xff && d[1] == 0xfe { big = false; at = 2 } else if d.len() >= 2 && d[0] == 0xfe && d[1] == 0xff { big = true; at = 2 }
+        let e = Ends { big }
+        while at + 2 <= d.len() {
+            let c = e.u16(d, at)
+            at += 2
+            if c >= 0xd800 && c < 0xdc00 && at + 2 <= d.len() {
+                let low = e.u16(d, at)
+                if low >= 0xdc00 && low < 0xe000 { c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00; at += 2 }
+            }
+            if c >= 0xd800 && c < 0xe000 { c = 0xfffd }
+            // A second value may start with a mark of its own.
+            if c != 0xfeff { spell(mut out, c.to_u32()) }
+        }
+    } else { for b in d { spell(mut out, b.to_u32()) } }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Text that doesn't say how it was written.
+priv fn guessed(d: [u8]) -> str { std.text.from_utf8_slice(d) ?? letters(d, 0) }
+
+/// Where the first text in `d` ends, and where the next one starts.
+priv fn first_text(d: [u8], way: u8) -> (u64, u64) {
+    let step: u64 = if way == 1 || way == 2 { 2 } else { 1 }
+    let at: u64 = 0
+    while at + step <= d.len() {
+        if d[at] == 0 && (step == 1 || d[at + 1] == 0) { return (at, at + step) }
+        at += step
+    }
+    (d.len(), d.len())
+}
+
+// --- Reading ---
+
+/// Everything a song says about itself. Never fails: what can't be understood is left out.
+fn read_notes(d: [u8], from: Format) -> Notes {
+    let n = Notes {}
+    match from {
+        .Mp3 => {
+            let at: u64 = 0
+            while at + 10 <= d.len() && starts(d[at..d.len()], b"ID3") { at += n.tag(d[at..d.len()]) }
+            // The old way: 128 bytes at the very end, used where the new one is silent.
+            if d.len() > 128 && starts(d[d.len() - 128..d.len()], b"TAG") {
+                let t = d[d.len() - 125..d.len()]
+                n.fill("TITLE", until_zero(t[0..30])); n.fill("ARTIST", until_zero(t[30..60])); n.fill("ALBUM", until_zero(t[60..90]))
+                n.fill("DATE", until_zero(t[90..94])); n.fill("COMMENT", until_zero(t[94..124]))
+                if t[122] == 0 && t[123] > 0 { n.fill("TRACKNUMBER", "${t[123]}") }
+                n.fill("GENRE", genre(t[124].to_u64()))
+            }
+        }
+        .Flac => n.blocks(d)
+        .Wav => n.chunks(d, false)
+        .Aiff => n.chunks(d, true)
+        _ => {}
+    }
+    n
+}
+
+priv fn until_zero(d: [u8]) -> str { guessed(d[0..first_text(d, 0).0]) }
+
+priv fn genre(n: u64) -> str {
+    let (from, i): (u64, u64) = (0, 0)
+    for k in 0..GENRES.len() + 1 { if k == GENRES.len() || GENRES.byte(k) == '|' {
+        if i == n { return GENRES[from..k].clone() }
+        i += 1
+        from = k + 1
+    } }
+    ""
+}
+
+/// "17", "(17)" and "(17)Hard Rock" all occur.
+fn genre_of(s: str) -> str {
+    let at: u64 = if s.len() > 0 && s.byte(0) == '(' { 1 } else { 0 }
+    let (n, from): (u64, u64) = (0, at)
+    while at < s.len() && at < from + 3 && s.byte(at) >= '0' && s.byte(at) <= '9' { n = n * 10 + (s.byte(at) - 48).to_u64(); at += 1 }
+    if at == from { return s.clone() }
+    if from == 1 { if at >= s.len() || s.byte(at) != ')' { return s.clone() }; at += 1 }
+    if at < s.len() { return if from == 1 { s[at..s.len()].clone() } else { s.clone() } }
+    genre(n)
+}
+
+/// Seven bits a byte, so that a size never looks like sound.
+priv fn sevens(d: [u8], at: u64) -> u64 { ((d[at] & 127).to_u64() << 21) | ((d[at + 1] & 127).to_u64() << 14) | ((d[at + 2] & 127).to_u64() << 7) | (d[at + 3] & 127).to_u64() }
+
+/// Takes out the zeros that keep a tag from looking like sound.
+priv fn together(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    for i in 0..d.len() { if !(d[i] == 0 && i > 0 && d[i - 1] == 255) { out.push(d[i]) } }
+    out
+}
+
+priv fn is_name(d: [u8], at: u64, long: u64) -> bool {
+    for i in at..at + long { if !((d[i] >= 65 && d[i] <= 90) || (d[i] >= 48 && d[i] <= 57)) { return false } }
+    true
+}
+
+/// Reads an ID3 tag and returns its length.
+priv fn Notes.tag(mut n: Notes, d: [u8]) -> u64 {
+    if d.len() < 10 { return d.len() }
+    let version = d[3]
+    let whole = 10 + sevens(d, 6)
+    let end = std.num.min<u64>(whole, d.len())
+    let size = whole + (if version == 4 && (d[5] & 16) != 0 { 10 } else { 0 })
+    if version < 2 || version > 4 { return size }
+    let body = if (d[5] & 128) != 0 && version < 4 { together(d[10..end]) } else { d[10..end].to_vec() }
+    let long: u64 = if version == 2 { 3 } else { 4 }
+    let head: u64 = if version == 2 { 6 } else { 10 }
+    let at: u64 = 0
+    if version > 2 && (d[5] & 64) != 0 && body.len() >= 4 { at = if version == 4 { sevens(body, 0) } else { BIG.u32(body, 0) + 4 } }
+    let day: str = ""
+    while at + head < body.len() && is_name(body, at, long) {
+        let plain = BIG.u32(body, at + long)
+        let count = if version == 2 { plain >> 8 } else if version == 3 { plain } else { sevens(body, at + 4) }
+        if version == 4 && count != plain {
+            // Older iTunes wrote ordinary sizes here. What follows tells which one it is.
+            let next = at + head + count
+            let fine = next == body.len() || (next + 4 <= body.len() && (body[next] == 0 || is_name(body, next, 4)))
+            if !fine { count = plain }
+        }
+        let from = at + head
+        let to = from + count
+        if to > body.len() { break }
+        let name = std.text.from_utf8_slice(body[at..at + long]) ?? ""
+        let flags: u8 = if version == 2 { 0 } else { body[at + 9] }
+        at = to
+        let part = body[from..to].to_vec()
+        if version == 3 { if (flags & 0xc0) != 0 { continue }; if (flags & 0x20) != 0 && part.len() > 0 { part = part[1..part.len()].to_vec() } }
+        if version == 4 {
+            // Packed or locked.
+            if (flags & 0x0c) != 0 { continue }
+            let skip = (if (flags & 0x40) != 0 { 1u64 } else { 0u64 }) + (if (flags & 1) != 0 { 4u64 } else { 0u64 })
+            if skip > part.len() { continue }
+            part = part[skip..part.len()].to_vec()
+            if (flags & 2) != 0 || (d[5] & 128) != 0 { let joined = together(part); part = move joined }
+        }
+        if part.len() < 2 { continue }
+        let way = part[0]
+        let rest = part[1..part.len()]
+        if name == "APIC" || name == "PIC" {
+            let mime: str = ""
+            let k: u64 = 0
+            if version == 2 { if rest.len() < 5 { continue }; mime = guessed(rest[0..3]); k = 3 } else { let (a, b) = first_text(rest, 0); mime = guessed(rest[0..a]); k = b }
+            if k >= rest.len() { continue }
+            let front = rest[k] == 3
+            let (_, b) = first_text(rest[k + 1..rest.len()], way)
+            n.picture(rest[k + 1 + b..rest.len()], mime, front)
+        } else if name == "COMM" || name == "COM" || name == "USLT" || name == "ULT" {
+            if rest.len() < 4 { continue }
+            let (a, b) = first_text(rest[3..rest.len()], way)
+            // Players leave themselves messages here, with a name.
+            if starts(std.bytes.of_str(upper(letters(rest[3..3 + a], way))), b"ITUN") { continue }
+            let text = rest[3 + b..rest.len()]
+            n.add(if name == "COMM" || name == "COM" { "COMMENT" } else { "LYRICS" }, letters(text[0..first_text(text, way).0], way))
+        } else if name == "TXXX" || name == "TXX" {
+            let (a, b) = first_text(rest, way)
+            let text = rest[b..rest.len()]
+            n.add(letters(rest[0..a], way), letters(text[0..first_text(text, way).0], way))
+        } else if name == "TYER" { n.fill("DATE", letters(rest, way)) }
+        else if name == "TDAT" { day = trimmed(letters(rest, way)) }
+        else if rest[0] != 0 || way == 1 || way == 2 {
+            for k in NAMES { if k.1 == name || k.2 == name {
+                let left = rest
+                // Several values stand one after the other.
+                while left.len() > 0 {
+                    let (a, b) = first_text(left, way)
+                    let said = letters(left[0..a], way)
+                    n.add(k.0, if k.0 == "GENRE" { genre_of(trimmed(said)) } else { said })
+                    left = left[b..left.len()]
+                }
+            } }
+        }
+    }
+    // Day and month had a place of their own once.
+    if day.len() == 4 && digits(day, 0, 4) { for i in 0..n.words.len() { if n.words[i].0 == "DATE" && n.words[i].1.len() == 4 { let year = n.words[i].1.clone(); n.words[i].1 = "${year}-${day[2..4]}-${day[0..2]}" } } }
+    size
+}
+
+/// The pieces in front of the sound of a FLAC.
+priv fn Notes.blocks(mut n: Notes, d: [u8]) {
+    let little = Ends { big: false }
+    let at: u64 = 4
+    while at + 4 <= d.len() {
+        let size = BIG.u32(d, at) & 0xffffff
+        let (kind, last) = (d[at] & 127, d[at] >= 128)
+        let b = d[at + 4..std.num.min<u64>(at + 4 + size, d.len())]
+        if kind == 4 && b.len() >= 8 {
+            let k = 4 + little.u32(b, 0)
+            let count = little.u32(b, k)
+            k += 4
+            while count > 0 && k + 4 <= b.len() {
+                let long = little.u32(b, k)
+                k += 4
+                if k + long > b.len() { break }
+                let said = b[k..k + long]
+                for i in 0..said.len() { if said[i] == '=' { n.add(guessed(said[0..i]), guessed(said[i + 1..said.len()])); break } }
+                k += long
+                count -= 1
+            }
+        }
+        if kind == 6 && b.len() >= 32 {
+            let k = 4 + 4 + BIG.u32(b, 4)
+            if k + 4 <= b.len() {
+                let mime = guessed(b[8..k])
+                k += 4 + BIG.u32(b, k) + 16
+                if k + 4 <= b.len() { let long = BIG.u32(b, k); if k + 4 + long <= b.len() { n.picture(b[k + 4..k + 4 + long], mime, BIG.u32(b, 0) == 3) } }
+            }
+        }
+        if last { break }
+        at += 4 + size
+    }
+}
+
+/// The pieces of a WAV or AIFF. A tag inside goes before the few words the format has itself.
+priv fn Notes.chunks(mut n: Notes, d: [u8], big: bool) {
+    let e = Ends { big }
+    for turn in 0..2u64 {
+        let at: u64 = 12
+        while at + 8 <= d.len() {
+            let size = e.u32(d, at + 4)
+            let b = d[at + 8..std.num.min<u64>(at + 8 + size, d.len())]
+            let name = d[at..at + 4]
+            at += 8 + size + (size & 1)
+            if turn == 0 { if (starts(name, b"id3 ") || starts(name, b"ID3 ")) && starts(b, b"ID3") { n.tag(b) }; continue }
+            if big {
+                if starts(name, b"NAME") { n.fill("TITLE", until_zero(b)) }
+                if starts(name, b"AUTH") { n.fill("ARTIST", until_zero(b)) }
+                if starts(name, b"(c) ") { n.fill("COPYRIGHT", until_zero(b)) }
+                if starts(name, b"ANNO") { n.fill("COMMENT", until_zero(b)) }
+            } else if starts(name, b"LIST") && starts(b, b"INFO") {
+                let k: u64 = 4
+                while k + 8 <= b.len() {
+                    let long = e.u32(b, k + 4)
+                    let to = std.num.min<u64>(k + 8 + long, b.len())
+                    for i in INFO { if starts(b[k..k + 4], std.bytes.of_str(i.1)) { n.fill(i.0, until_zero(b[k + 8..to])) } }
+                    k += 8 + long + (long & 1)
+                }
+            }
+        }
+    }
+}
+
+// --- Writing ---
+
+/// How many bytes these notes take in a file of this kind.
+fn Notes.size(n: Notes, to: Format) -> u64 { n.part(to).len() }
+
+/// The bytes to add to a file: at the start of an MP3, after the first piece of a FLAC, at the end of the others.
+priv fn Notes.part(n: Notes, to: Format) -> Vec<u8> {
+    if n.none() { return [] }
+    let out = std.bytes.Bytes.new()
+    match to {
+        .Mp3 => return n.id3()
+        .Flac => {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(9u32); b.push_str("Transfuse"); b.push_u32_le(n.words.len().to_u32())
+            for w in n.words { b.push_u32_le((w.0.len() + 1 + w.1.len()).to_u32()); b.push_str(w.0); b.push_str("="); b.push_str(w.1) }
+            let made = std.bytes.Bytes.into_vec(move b)
+            // The size has three bytes. Nobody writes sixteen million letters, but a file may claim so.
+            if made.len() < 16777216 { out.push_u32_be((0x04000000 + made.len()).to_u32()); out.push_bytes(made) }
+            if n.cover.len() > 0 {
+                out.push_u32_be((0x06000000 + 32 + n.mime.len() + n.cover.len()).to_u32())
+                out.push_u32_be(if n.front { 3u32 } else { 0u32 })
+                out.push_u32_be(n.mime.len().to_u32()); out.push_str(n.mime)
+                // No description, and width, height and depth are left for the picture to tell.
+                for _ in 0..5u64 { out.push_u32_be(0u32) }
+                out.push_u32_be(n.cover.len().to_u32()); out.push_bytes(n.cover)
+            }
+        }
+        .Wav => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("INFO")
+            for i in INFO {
+                let said = n.all(i.0)
+                if said.len() == 0 || i.1 == "IPRT" { continue }
+                b.push_str(i.1); b.push_u32_le((said[0].len() + 1).to_u32()); b.push_str(said[0]); b.push_byte(0u8)
+                if said[0].len() % 2 == 0 { b.push_byte(0u8) }
+            }
+            if b.len() > 4 { out.push_str("LIST"); out.push_u32_le(b.len().to_u32()); out.push_bytes(std.bytes.Bytes.into_vec(move b)) }
+            let tag = n.id3()
+            out.push_str("id3 "); out.push_u32_le(tag.len().to_u32()); out.push_bytes(tag)
+            if tag.len() % 2 == 1 { out.push_byte(0u8) }
+        }
+        .Aiff => {
+            let tag = n.id3()
+            out.push_str("ID3 "); out.push_u32_be(tag.len().to_u32()); out.push_bytes(tag)
+            if tag.len() % 2 == 1 { out.push_byte(0u8) }
+        }
+        _ => {}
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Adds notes to a finished file.
+fn Notes.onto(n: Notes, move made: Vec<u8>, to: Format) -> Vec<u8> {
+    let part = n.part(to)
+    if part.len() == 0 { return made }
+    if to == .Mp3 { for b in made { part.push(b) }; return part }
+    if to == .Flac {
+        if made.len() < 42 { return made }
+        // The first piece says how the sound is stored, and may have been the last one.
+        let out: Vec<u8> = Vec.with_capacity<u8>(made.len() + part.len())
+        let last = made[4] & 128
+        for i in 0..42u64 { out.push(if i == 4 { made[i] & 127 } else { made[i] }) }
+        let start = out.len()
+        for b in part { out.push(b) }
+        if last != 0 {
+            let at = start
+            loop {
+                let next = at + 4 + (BIG.u32(out, at) & 0xffffff)
+                if next >= out.len() { out[at] = out[at] | 128; break }
+                at = next
+            }
+        }
+        for i in 42..made.len() { out.push(made[i]) }
+        return out
+    }
+    if made.len() + part.len() > 4294967000u64 { return made }
+    for b in part { made.push(b) }
+    let size = made.len() - 8
+    for i in 0..4u64 { made[4 + i] = ((size >> ((if to == .Wav { i } else { 3 - i }) * 8)) & 255).to_u8() }
+    made
+}
+
+/// An ID3 tag, version 2.3: the one that everything reads.
+priv fn Notes.id3(n: Notes) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let done: Vec<str> = []
+    for w in n.words {
+        if done.contains(w.0) { continue }
+        done.push(w.0.clone())
+        let all: str = ""
+        for v in n.all(w.0) { if all.len() > 0 { all.push(if w.0 == "COMMENT" || w.0 == "LYRICS" { "\n" } else { "/" }) }; all.push(v) }
+        if w.0 == "TRACKTOTAL" && n.all("TRACKNUMBER").len() > 0 || w.0 == "DISCTOTAL" && n.all("DISCNUMBER").len() > 0 { continue }
+        if w.0 == "TRACKNUMBER" || w.0 == "DISCNUMBER" {
+            let total = n.all(if w.0 == "TRACKNUMBER" { "TRACKTOTAL" } else { "DISCTOTAL" })
+            all = if total.len() > 0 { "${w.1}/${total[0]}" } else { w.1.clone() }
+        }
+        if w.0 == "COMMENT" || w.0 == "LYRICS" { frame_of(mut b, if w.0 == "COMMENT" { "COMM" } else { "USLT" }, "", all, true); continue }
+        if w.0 == "DATE" {
+            // This version wants the year here, and day and month apart.
+            let s = w.1
+            if !digits(s, 0, 4) { frame_of(mut b, "TXXX", "DATE", s, false); continue }
+            frame_of(mut b, "TYER", "", s[0..4], false)
+            if digits(s, 8, 10) && s.byte(4) == '-' && s.byte(7) == '-' && digits(s, 5, 7) { frame_of(mut b, "TDAT", "", "${s[8..10]}${s[5..7]}", false) }
+            continue
+        }
+        let known: str = ""
+        for k in NAMES { if k.0 == w.0 { known = k.1.clone() } }
+        if known.len() > 0 { frame_of(mut b, known, "", all, false) } else { frame_of(mut b, "TXXX", w.0, all, false) }
+    }
+    if n.cover.len() > 0 {
+        b.push_str("APIC"); b.push_u32_be((n.mime.len() + 4 + n.cover.len()).to_u32()); b.push_u16_be(0u16)
+        b.push_byte(0u8); b.push_str(n.mime); b.push_byte(0u8); b.push_byte(if n.front { 3u8 } else { 0u8 }); b.push_byte(0u8)
+        b.push_bytes(n.cover)
+    }
+    let body = std.bytes.Bytes.into_vec(move b)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 10)
+    out.push_str("ID3"); out.push_byte(3u8); out.push_byte(0u8); out.push_byte(0u8)
+    for i in 0..4u64 { out.push_byte(((body.len() >> ((3 - i) * 7)) & 127).to_u8()) }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether these bytes are there and are all digits, which also makes it safe to cut there.
+priv fn digits(s: str, from: u64, to: u64) -> bool {
+    if s.len() < to { return false }
+    for i in from..to { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    to == s.len() || s.byte(to) < 128
+}
+
+/// One piece of a tag. Plain letters stay plain; anything else becomes UTF-16.
+priv fn frame_of(mut b: std.bytes.Bytes, name: str, label: str, said: str, tongue: bool) {
+    let wide = false
+    for c in std.bytes.of_str(said) { if c > 127 { wide = true } }
+    for c in std.bytes.of_str(label) { if c > 127 { wide = true } }
+    let body: Vec<u8> = [if wide { 1u8 } else { 0u8 }]
+    if tongue { for c in b"und" { body.push(c) } }
+    if tongue || name == "TXXX" { written(mut body, label, wide); body.push(0); if wide { body.push(0) } }
+    written(mut body, said, wide)
+    b.push_str(name); b.push_u32_be(body.len().to_u32()); b.push_u16_be(0u16); b.push_bytes(body)
+}
+
+priv fn written(mut out: Vec<u8>, s: str, wide: bool) {
+    let d = std.bytes.of_str(s)
+    if !wide { for c in d { out.push(c) }; return }
+    out.push(255); out.push(254)
+    let at: u64 = 0
+    while at < d.len() {
+        let c = d[at].to_u64()
+        let more: u64 = if c >= 0xf0 { 3 } else if c >= 0xe0 { 2 } else if c >= 0xc0 { 1 } else { 0 }
+        if more > 0 { c = c & (0x3f >> more) }
+        for k in 1..more + 1 { if at + k < d.len() { c = (c << 6) | (d[at + k] & 63).to_u64() } }
+        at += 1 + more
+        if c >= 0x10000 { let v = c - 0x10000; let top = 0xd800 + (v >> 10); out.push((top & 255).to_u8()); out.push((top >> 8).to_u8()); c = 0xdc00 + (v & 1023) }
+        out.push((c & 255).to_u8()); out.push((c >> 8).to_u8())
+    }
+}

@@ -324,6 +324,62 @@ priv fn wave_at(d: [u8], i: u64) -> f64 {
     (if v > 32767 { v - 65536 } else { v }).to_f64()
 }
 
+/// A song with words in several alphabets, and a cover.
+priv fn told() -> Notes {
+    let n = Notes {}
+    n.add("title", "Één 日本 🎵"); n.add("ARTIST", "An"); n.add("ARTIST", "Li"); n.add("TRACKNUMBER", "3/12")
+    n.add("DATE", "2020-05-03"); n.add("GENRE", "Rock"); n.add("MOOD", "calm"); n.add("ENCODER", "someone else"); n.add("COMMENT", " ")
+    n.picture(b"\xff\xd8\xff\x00\xff\xe0 a small picture", "image/jpg", true)
+    n
+}
+
+test "titles and covers go along to every kind of sound" {
+    let n = told()
+    // Not the encoder, and no empty comment.
+    assert n.words.len() == 8
+    for to in [Format.Mp3, Format.Flac, Format.Wav, Format.Aiff] {
+        let bare = write_audio(chord(22050u32, 1u8), to, .Good)?
+        let made = n.onto(bare.clone(), to)
+        assert made.len() == bare.len() + n.size(to)
+        assert detect("x", made) == .Some(to)
+        assert read_audio(made, to)?.pcm_le == read_audio(bare, to)?.pcm_le
+        let back = read_notes(made, to)
+        assert back.cover == n.cover && back.mime == "image/jpeg" && back.front
+        assert back.all("TITLE") == n.all("TITLE") && back.all("DATE") == n.all("DATE") && back.all("MOOD") == n.all("MOOD")
+        assert back.all("TRACKNUMBER") == ["3"] && back.all("TRACKTOTAL") == ["12"]
+        assert back.all("ARTIST") == (if to == .Flac { ["An", "Li"] } else { ["An/Li"] })
+        // Through every other format and the shortcut for MP3, which hides behind WAV.
+        for next in targets(to) { assert read_notes(convert(made, to, next)?, next).all("TITLE") == n.all("TITLE") }
+        if quicken(made, to) is .Some(quick) { assert read_notes(quick.0, quick.1).cover == n.cover }
+        assert read_notes(bare, to).none()
+    }
+}
+
+test "old and odd song tags are understood" {
+    // Version 2.2, with a genre by number and a cover.
+    let two = b"ID3\x02\x00\x00\x00\x00\x00\x37TT2\x00\x00\x05\x00Old\x00TCO\x00\x00\x05\x00(17)PIC\x00\x00\x0e\x00PNG\x03\x00\x89PNG1234\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let a = read_notes(two, .Mp3)
+    assert a.all("TITLE") == ["Old"] && a.all("GENRE") == ["Rock"] && a.mime == "image/png" && a.front
+    // UTF-16 with zeros put in after every 255, and two values in version 2.4.
+    let odd = b"ID3\x03\x00\x80\x00\x00\x00\x10TIT2\x00\x00\x00\x05\x00\x00\x01\xff\x00\xfeA\x00"
+    assert read_notes(odd, .Mp3).all("TITLE") == ["A"]
+    let four = b"ID3\x04\x00\x00\x00\x00\x00\x0eTPE1\x00\x00\x00\x04\x00\x00\x03A\x00B"
+    assert read_notes(four, .Mp3).all("ARTIST") == ["A", "B"]
+    assert genre_of("(9)Metalcore") == "Metalcore" && genre_of("9") == "Metal" && genre_of("80s") == "80s" && genre_of("(500)") == ""
+}
+
+test "damaged song tags never trap" {
+    verify.property(seed: 9, trials: 2000) { mut t =>
+        let to = [Format.Mp3, Format.Flac, Format.Wav, Format.Aiff][t.pick(4)]
+        let shell: Vec<u8> = match to { .Mp3 => [], .Flac => b"fLaC\x80\x00\x00\x22".to_vec(), .Wav => b"RIFF\x00\x00\x00\x00WAVE".to_vec(), _ => b"FORM\x00\x00\x00\x00AIFF".to_vec() }
+        if to == .Flac { for _ in 0..34u64 { shell.push(0) } }
+        let d = told().onto(move shell, to)
+        for _ in 0..t.pick(6) + 1 { let at = t.pick(d.len()); d[at] = t.pick(256).to_u8() }
+        let _ = read_notes(d[0..d.len() - t.pick(d.len() / 2)], to).size(.Mp3)
+        true
+    }
+}
+
 test "damaged photos and songs fail instead of trapping" {
     verify.property(seed: 5, trials: 300) { mut t =>
         let photo = t.pick(2) == 1
