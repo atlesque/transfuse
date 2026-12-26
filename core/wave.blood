@@ -31,7 +31,7 @@ fn Waves.of(n: u64) -> Waves {
 
 /// A cosine transform of `fold`, in place. It is its own opposite, but for a factor.
 @overflow(wrap)
-priv fn Waves.spin(mut w: Waves) {
+fn Waves.spin(mut w: Waves) {
     let n = w.n
     let half = n / 2
     for k in 0..half {

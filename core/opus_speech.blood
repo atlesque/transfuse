@@ -1,0 +1,552 @@
+/// Opus for speech: a voice as a filter, a pitch and a few pulses. All in whole numbers, so it comes out the same everywhere.
+namespace transfuse
+
+/// What one channel remembers.
+struct SpeechTrack {
+    /// Thousands of samples a second: 8, 12 or 16; and quarters of the frame.
+    khz: u64 = 0, parts: u64 = 4
+    gain: i64 = 0, gain_was: i64 = 65536, pitch: i64 = 0, voiced: bool = false, fresh: bool = true
+    past: Vec<i64> = Vec.filled(640, 0i64)
+    tail: [i64; 16] = [0i64; 16]
+    shape: [i64; 16] = [0i64; 16]
+    /// The way up to 48000 samples a second.
+    up: [i64; 6] = [0i64; 6], line: [i64; 8] = [0i64; 8], late: Vec<i64> = Vec.filled(16, 0i64), up_khz: u64 = 0
+    speaks: [bool; 3] = [false; 3], again: [bool; 3] = [false; 3]
+}
+
+/// The notes of one frame.
+struct SpeechNotes {
+    kind: u64 = 0, rough: u64 = 0
+    gains: [i64; 4] = [0i64; 4]
+    shape: [i64; 17] = [0i64; 17]
+    glide: i64 = 4
+    lag: i64 = 0, curve: u64 = 0, echo: u64 = 0, echoes: [u64; 4] = [0; 4], scale: u64 = 0, seed: i64 = 0
+}
+
+struct Speech {
+    tracks: [SpeechTrack; 2]
+    /// Channels of the last packet, and whether its side was left out.
+    ways: u64 = 0, middle: bool = false
+    lean: [i64; 2] = [0i64; 2]
+    edge: [[i64; 2]; 2] = [[0i64; 2]; 2]
+    /// 48000 samples a second, per channel.
+    out: Vec<Vec<f32>> = []
+}
+
+fn Speech.open() -> Speech { Speech { tracks: [SpeechTrack {}, SpeechTrack {}], out: [[], []] } }
+
+@inline @overflow(wrap)
+priv fn w32(v: i64) -> i64 { (v << 32) >> 32 }
+@inline
+priv fn s32(v: i64) -> i64 { if v > 2147483647i64 { 2147483647 } else if v < -2147483648i64 { -2147483648 } else { v } }
+@inline
+priv fn s16(v: i64) -> i64 { if v > 32767i64 { 32767 } else if v < -32768i64 { -32768 } else { v } }
+/// A times the lower 16 bits of B, over 65536.
+@inline @overflow(wrap)
+priv fn mwb(a: i64, b: i64) -> i64 { (a * ((b << 48) >> 48)) >> 16 }
+@inline @overflow(wrap)
+priv fn mww(a: i64, b: i64) -> i64 { w32((a * b) >> 16) }
+@inline @overflow(wrap)
+priv fn rnd(v: i64, n: i64) -> i64 { ((v >> (n - 1)) + 1) >> 1 }
+priv fn room32(v: i64) -> i64 { 32i64 - bit_count(v.abs().to_u64()).to_i64() }
+
+@overflow(wrap)
+priv fn sp_inverse(b: i64, q: i64) -> i64 {
+    let up = room32(b) - 1
+    let n = b << up
+    let v = 536870911i64 / (n >> 16)
+    let miss = w32((536870912i64 - mwb(n, v)) << 3)
+    let r = w32((v << 16) + ((miss * v) >> 16))
+    let down = 61 - up - q
+    if down <= 0i64 { s32(r << (-down)) } else if down < 32i64 { r >> down } else { 0 }
+}
+
+@overflow(wrap)
+priv fn sp_divide(a: i64, b: i64, q: i64) -> i64 {
+    let (ua, ub) = (room32(a) - 1, room32(b) - 1)
+    let (na, nb) = (a << ua, b << ub)
+    let v = 536870911i64 / (nb >> 16)
+    let r = mwb(na, v)
+    na = w32(na - w32(((nb * r) >> 32) << 3))
+    r = w32(r + mwb(na, v))
+    let down = 29 + ua - ub - q
+    if down < 0i64 { s32(r << (-down)) } else if down < 32i64 { r >> down } else { 0 }
+}
+
+/// Reads the notes of one frame. `tied` says how much they lean on the frame before: 0 not, 1 not but without a scale, 2 they do.
+priv fn SpeechTrack.notes(t: SpeechTrack, mut b: OpusBits, speaks: bool, tied: u64, voiced: bool, pitch: i64) -> SpeechNotes {
+    let n = SpeechNotes {}
+    let v = if speaks { b.pick(0, b"\xe8\x9e\x0a\x00", 0, 8) + 2 } else { b.pick(0, b"\xe6\x00", 0, 8) }
+    n.kind = v / 2; n.rough = v & 1
+    if tied == 2 { n.gains[0] = b.pick(0, SPEECH_GAIN_STEPS, 0, 8).to_i64() }
+    else { let high = b.pick(0, SPEECH_GAINS, n.kind * 8, 8) * 8; n.gains[0] = (high + b.pick(0, b"\xe0\xc0\xa0\x80\x60\x40\x20\x00", 0, 8)).to_i64() }
+    for i in 1..t.parts { n.gains[i] = b.pick(0, SPEECH_GAIN_STEPS, 0, 8).to_i64() }
+    let wide = t.khz == 16
+    let order: u64 = if wide { 16 } else { 10 }
+    let row = b.pick(0, if wide { WIDE_ODDS } else { NARROW_ODDS }, (n.kind / 2) * 32, 8)
+    n.shape[0] = row.to_i64()
+    for i in 0..order {
+        let pick = if wide { WIDE_PICKS[row * 8 + i / 2] } else { NARROW_PICKS[row * 5 + i / 2] }.to_u64()
+        let at = (if (i & 1) == 0 { pick >> 1 } else { pick >> 5 }) & 7
+        let v = b.pick(0, if wide { WIDE_FINE_ODDS } else { NARROW_FINE_ODDS }, at * 9, 8).to_i64()
+        let more = b"\x64\x28\x10\x07\x03\x01\x00"
+        if v == 0i64 { v = -b.pick(0, more, 0, 8).to_i64() } else if v == 8i64 { v += b.pick(0, more, 0, 8).to_i64() }
+        n.shape[i + 1] = v - 4
+    }
+    if t.parts == 4 { n.glide = b.pick(0, b"\xf3\xdd\xc0\xb5\x00", 0, 8).to_i64() }
+    if n.kind == 2 {
+        let step: u64 = 0
+        if tied == 2 && voiced { step = b.pick(0, SPEECH_PITCH_STEPS, 0, 8) }
+        if step > 0 { n.lag = pitch + step.to_i64() - 9 } else {
+            let high = b.pick(0, SPEECH_PITCH, 0, 8) * (t.khz / 2)
+            let low = if wide { b.pick(0, b"\xe0\xc0\xa0\x80\x60\x40\x20\x00", 0, 8) } else if t.khz == 12 { b.pick(0, b"\xd5\xab\x80\x55\x2b\x00", 0, 8) } else { b.pick(0, b"\xc0\x80\x40\x00", 0, 8) }
+            n.lag = (high + low).to_i64()
+        }
+        n.curve = if t.khz == 8 { if t.parts == 4 { b.pick(0, SPEECH_CURVES_NARROW, 0, 8) } else { b.pick(0, b"\x71\x3f\x00", 0, 8) } }
+            else if t.parts == 4 { b.pick(0, SPEECH_CURVES, 0, 8) } else { b.pick(0, SPEECH_CURVES_SHORT, 0, 8) }
+        n.echo = b.pick(0, b"\xb3\x63\x00", 0, 8)
+        for i in 0..t.parts { n.echoes[i] = b.pick(0, SPEECH_ECHO_ODDS, (8u64 << n.echo.to_u32()) - 8, 8) }
+        if tied == 0 { n.scale = b.pick(0, b"\x80\x40\x00", 0, 8) }
+    }
+    n.seed = b.pick(0, b"\xc0\x80\x40\x00", 0, 8).to_i64()
+    n
+}
+
+/// Shares `k` pulses out over 16 places by halves.
+priv fn sp_halves(mut b: OpusBits, k: u64, at: u64, n: u64, table: u64, mut y: Vec<i64>) {
+    if n == 1 { y[at] = k.to_i64(); return }
+    let one: u64 = 0
+    if k > 0 { one = b.pick(0, SPEECH_SHELLS, table * 152 + SPEECH_SHELLS_AT[k].to_u64(), 8) }
+    let next = if table > 0 { table - 1 } else { 0 }
+    sp_halves(mut b, one, at, n / 2, next, mut y)
+    sp_halves(mut b, k - one, at + n / 2, n / 2, next, mut y)
+}
+
+@overflow(wrap)
+priv fn sp_pulses(mut b: OpusBits, n: SpeechNotes, size: u64) -> Vec<i64> {
+    let blocks = (size + 15) / 16
+    let y: Vec<i64> = Vec.filled(blocks * 16, 0i64)
+    let rate = b.pick(0, SPEECH_RATES, (n.kind / 2) * 9, 8)
+    let (sums, lows): ([u64; 20], [u64; 20]) = ([0; 20], [0; 20])
+    for i in 0..blocks {
+        let s = b.pick(0, SPEECH_PULSES, rate * 18, 8)
+        while s == 17 && lows[i] < 11 { lows[i] = lows[i] + 1; s = b.pick(0, SPEECH_PULSES, 162 + (if lows[i] == 10 { 1 } else { 0 }), 8) }
+        sums[i] = s
+    }
+    for i in 0..blocks { if sums[i] > 0 { sp_halves(mut b, std.num.min<u64>(sums[i], 16), i * 16, 16, 3, mut y) } }
+    for i in 0..blocks { if lows[i] > 0 { for k in i * 16..i * 16 + 16 { for _ in 0..lows[i] { y[k] = y[k] * 2 + b.pick(0, b"\x78\x00", 0, 8).to_i64() } } } }
+    for i in 0..blocks { if sums[i] > 0 || lows[i] > 0 {
+        let odds: [u8; 2] = [SPEECH_SIGNS[7 * (n.rough + n.kind * 2) + std.num.min<u64>(sums[i], 6)], 0]
+        for k in i * 16..i * 16 + 16 { if y[k] > 0i64 { if b.pick(0, odds, 0, 8) == 0 { y[k] = -y[k] } } }
+    } }
+    y
+}
+
+/// The shape of the voice, from its two-step table, kept in rising order.
+@overflow(wrap)
+priv fn sp_shape(ix: [i64; 17], wide: bool) -> [i64; 16] {
+    let order: u64 = if wide { 16 } else { 10 }
+    let row = ix[0].to_u64()
+    let v: [i64; 16] = [0i64; 16]
+    let step: i64 = if wide { 9830 } else { 11796 }
+    let out: i64 = 0
+    let i = order
+    while i > 0 {
+        i -= 1
+        let pick = if wide { WIDE_PICKS[row * 8 + i / 2] } else { NARROW_PICKS[row * 5 + i / 2] }.to_u64()
+        let second = if (i & 1) == 0 { pick & 1 } else { (pick >> 4) & 1 }
+        let tie = (if wide { WIDE_TIES[second * 15 + std.num.min<u64>(i, 14 + 15 * (1 - second))] } else { NARROW_TIES[second * 9 + std.num.min<u64>(i, 8 + 9 * (1 - second))] }).to_i64()
+        let from = (out * tie) >> 8
+        out = ix[i + 1] << 10
+        if out > 0i64 { out -= 102 } else if out < 0i64 { out += 102 }
+        out = from + mwb(out, step)
+        // Division towards zero.
+        let weight = (if wide { WIDE_WEIGHTS[row * 16 + i] } else { NARROW_WEIGHTS[row * 10 + i] }).to_i64()
+        let base = (if wide { WIDE_SHAPES[row * 16 + i] } else { NARROW_SHAPES[row * 10 + i] }).to_i64()
+        v[i] = std.num.max<i64>(0, std.num.min<i64>(32767, (out << 14) / weight + (base << 7)))
+    }
+    let gap: [i64; 17] = [0i64; 17]
+    for i in 0..order + 1 { gap[i] = if wide { WIDE_GAPS[i] } else { NARROW_GAPS[i] } }
+    for _ in 0..20u64 {
+        let (least, at): (i64, u64) = (v[0] - gap[0], 0)
+        for i in 1..order { let d = v[i] - v[i - 1] - gap[i]; if d < least { least = d; at = i } }
+        let d = 32768i64 - v[order - 1] - gap[order]
+        if d < least { least = d; at = order }
+        if least >= 0i64 { return v }
+        if at == 0 { v[0] = gap[0] } else if at == order { v[order - 1] = 32768i64 - gap[order] } else {
+            let (low, high): (i64, i64) = (gap[at] >> 1, 32768 - (gap[at] >> 1))
+            for k in 0..at { low += gap[k] }
+            for k in at + 1..order + 1 { high -= gap[k] }
+            let c = std.num.max<i64>(low, std.num.min<i64>(high, rnd(v[at - 1] + v[at], 1)))
+            v[at - 1] = c - (gap[at] >> 1)
+            v[at] = v[at - 1] + gap[at]
+        }
+    }
+    for i in 1..order { let (x, j) = (v[i], i); while j > 0 && v[j - 1] > x { v[j] = v[j - 1]; j -= 1 }; v[j] = x }
+    v[0] = std.num.max<i64>(v[0], gap[0])
+    for i in 1..order { v[i] = std.num.max<i64>(v[i], s16(v[i - 1] + gap[i])) }
+    v[order - 1] = std.num.min<i64>(v[order - 1], 32768i64 - gap[order])
+    let j = order - 1
+    while j > 0 { j -= 1; v[j] = std.num.min<i64>(v[j], v[j + 1] - gap[j + 1]) }
+    v
+}
+
+@overflow(wrap)
+priv fn sp_soften(mut a: [i64; 16], n: u64, by: i64) {
+    let (c, less) = (by, by - 65536)
+    for i in 0..n - 1 { a[i] = mww(c, a[i]); c += rnd(c * less, 16) }
+    a[n - 1] = mww(c, a[n - 1])
+}
+
+/// The filter that belongs to a shape.
+@overflow(wrap)
+priv fn sp_filter(shape: [i64; 16], wide: bool) -> [i64; 16] {
+    let n: u64 = if wide { 16 } else { 10 }
+    let half = n / 2
+    let order: [u64; 16] = if wide { [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1] } else { [0, 9, 6, 3, 4, 5, 8, 1, 2, 7, 0, 0, 0, 0, 0, 0] }
+    let c: [i64; 16] = [0i64; 16]
+    for k in 0..n {
+        let (i, f) = ((shape[k] >> 8).to_u64(), shape[k] & 255i64)
+        c[order[k]] = rnd((SPEECH_COS[i] << 8) + (SPEECH_COS[i + 1] - SPEECH_COS[i]) * f, 4)
+    }
+    let two: [[i64; 9]; 2] = [[0i64; 9]; 2]
+    for s in 0..2u64 {
+        let p: [i64; 9] = [0i64; 9]
+        p[0] = 65536; p[1] = -c[s]
+        for k in 1..half {
+            let f = c[2 * k + s]
+            p[k + 1] = w32((p[k - 1] << 1) - rnd(f * p[k], 16))
+            let m = k
+            while m > 1 { p[m] = w32(p[m] + p[m - 2] - rnd(f * p[m - 1], 16)); m -= 1 }
+            p[1] = p[1] - f
+        }
+        two[s] = p
+    }
+    let a: [i64; 16] = [0i64; 16]
+    for k in 0..half {
+        let (p, q) = (two[0][k + 1] + two[0][k], two[1][k + 1] - two[1][k])
+        a[k] = w32(-q - p); a[n - 1 - k] = w32(q - p)
+    }
+    // Into 16 bits, and calm enough not to run away.
+    let out: [i64; 16] = [0i64; 16]
+    let fits = false
+    for _ in 0..10u64 {
+        let (most, at): (i64, u64) = (0, 0)
+        for k in 0..n { let v = a[k].abs(); if v > most { most = v; at = k } }
+        most = rnd(most, 5)
+        if most <= 32767i64 { fits = true; break }
+        most = std.num.min<i64>(most, 163838)
+        sp_soften(mut a, n, 65470i64 - ((most - 32767) << 14) / ((most * (at + 1).to_i64()) >> 2))
+    }
+    for k in 0..n { out[k] = if fits { rnd(a[k], 5) } else { s16(rnd(a[k], 5)) }; if !fits { a[k] = out[k] << 5 } }
+    for i in 0..16u64 {
+        if sp_calm(out, n) { break }
+        sp_soften(mut a, n, 65536i64 - (2i64 << i.to_i64()))
+        for k in 0..n { out[k] = rnd(a[k], 5) }
+    }
+    out
+}
+
+/// Whether a filter dies away.
+@overflow(wrap)
+priv fn sp_calm(f: [i64; 16], n: u64) -> bool {
+    let a: [i64; 16] = [0i64; 16]
+    let sum: i64 = 0
+    for k in 0..n { sum += f[k]; a[k] = f[k] << 12 }
+    if sum >= 4096i64 { return false }
+    let left: i64 = 1073741824
+    let k = n - 1
+    loop {
+        if a[k].abs() > 16773022i64 { return false }
+        let r = -(a[k] << 7)
+        let m = 1073741824i64 - ((r * r) >> 32)
+        left = ((left * m) >> 32) << 2
+        if left < 107374i64 { return false }
+        if k == 0 { return true }
+        let up = bit_count(m.abs().to_u64()).to_i64()
+        let g = sp_inverse(m, up + 30)
+        for i in 0..(k + 1) / 2 {
+            let (x, y) = (a[i], a[k - 1 - i])
+            let u = rnd(s32(x - rnd(y * r, 31)) * g, up)
+            let v = rnd(s32(y - rnd(x * r, 31)) * g, up)
+            if u != w32(u) || v != w32(v) { return false }
+            a[i] = u; a[k - 1 - i] = v
+        }
+        k -= 1
+    }
+    true
+}
+
+priv fn sp_power(v: i64) -> i64 {
+    let x = std.num.min<i64>(((v * 1907825) >> 16) + 2090, 3967)
+    let (whole, f) = (1i64 << (x >> 7), x & 127i64)
+    let bend = f + ((f * (128 - f) * -174) >> 16)
+    if x < 2048i64 { whole + ((whole * bend) >> 7) } else { whole + (whole >> 7) * bend }
+}
+
+/// One frame of one channel: from notes and pulses to samples.
+@overflow(wrap)
+priv fn SpeechTrack.frame(mut t: SpeechTrack, n: SpeechNotes, y: [i64], tied: u64) -> Vec<i64> {
+    let khz = t.khz
+    let (size, part, back) = (t.parts * 5 * khz, 5 * khz, 20 * khz)
+    let wide = khz == 16
+    let order: u64 = if wide { 16 } else { 10 }
+    let gains: [i64; 4] = [0i64; 4]
+    for k in 0..t.parts {
+        if k == 0 && tied != 2 { t.gain = std.num.max<i64>(n.gains[0], t.gain - 16) } else {
+            let v = n.gains[k] - 4
+            let far = 8 + t.gain
+            t.gain += if v > far { (v << 1) - far } else { v }
+        }
+        t.gain = std.num.max<i64>(0, std.num.min<i64>(63, t.gain))
+        gains[k] = sp_power(t.gain)
+    }
+    let shape = sp_shape(n.shape, wide)
+    let second = sp_filter(shape, wide)
+    let first = second
+    let glide = if t.fresh { 4i64 } else { n.glide }
+    if glide < 4i64 {
+        let mid: [i64; 16] = [0i64; 16]
+        for i in 0..order { mid[i] = t.shape[i] + ((glide * (shape[i] - t.shape[i])) >> 2) }
+        first = sp_filter(mid, wide)
+    }
+    t.shape = shape
+    let lags: [i64; 4] = [0i64; 4]
+    let voiced = n.kind == 2
+    if voiced { for k in 0..t.parts {
+        let bend = if khz == 8 { if t.parts == 4 { SPEECH_BENDS_NARROW[k * 11 + n.curve].to_i64() } else if k == 0 { (if n.curve == 1 { 1i64 } else { 0i64 }) } else { (if n.curve == 2 { 1i64 } else { 0i64 }) } }
+            else if t.parts == 4 { SPEECH_BENDS[k * 34 + n.curve].to_i64() } else { SPEECH_BENDS_SHORT[k * 12 + n.curve].to_i64() }
+        lags[k] = std.num.max<i64>((2 * khz).to_i64(), std.num.min<i64>((18 * khz).to_i64(), (2 * khz).to_i64() + n.lag + bend))
+    } }
+    let scale = [15565i64, 12288, 8192][n.scale]
+    let off = [100i64, 240, 32, 100][(n.kind / 2) * 2 + n.rough]
+    // The pulses, with a pattern of signs that both sides know.
+    let seed = n.seed
+    let pushes: Vec<i64> = Vec.filled(size, 0i64)
+    for i in 0..size {
+        seed = w32(907633515 + seed * 196314165)
+        let v = y[i] << 14
+        if v > 0i64 { v -= 1280 } else if v < 0i64 { v += 1280 }
+        v += off << 4
+        pushes[i] = if seed < 0i64 { -v } else { v }
+        seed = w32(seed + y[i])
+    }
+    let out: Vec<i64> = Vec.filled(size, 0i64)
+    let line: Vec<i64> = Vec.filled(16 + part, 0i64)
+    for i in 0..16u64 { line[i] = t.tail[i] }
+    let echo: Vec<i64> = Vec.filled(back + size, 0i64)
+    let at = back
+    for k in 0..t.parts {
+        let f = if k < 2 { first } else { second }
+        let small = gains[k] >> 6
+        let turn = sp_inverse(gains[k], 47)
+        let change: i64 = 65536
+        if gains[k] != t.gain_was { change = sp_divide(t.gain_was, gains[k], 16); for i in 0..16u64 { line[i] = mww(change, line[i]) } }
+        t.gain_was = gains[k]
+        let lag = lags[k].to_u64()
+        if voiced {
+            if k == 0 || (k == 2 && glide < 4i64) {
+                // What the voice was before its filter.
+                let from = back - lag - order - 2
+                if k == 2 { for i in 0..2 * part { t.past[back + i] = out[i] } }
+                if k == 0 { turn = w32(mwb(turn, scale) << 2) }
+                for i in 0..lag + 2 {
+                    let p = back - 1 - i + k * part
+                    let v: i64 = 0
+                    if back - 1 - i >= from + order {
+                        for j in 0..order { v += t.past[p - 1 - j] * f[j] }
+                        v = s16(rnd(w32((t.past[p] << 12) - v), 12))
+                    }
+                    echo[at - 1 - i] = mwb(turn, v)
+                }
+            } else if change != 65536i64 { for i in 0..lag + 2 { echo[at - 1 - i] = mww(change, echo[at - 1 - i]) } }
+        }
+        let row = ((8u64 << n.echo.to_u32()) - 8) * 5 + n.echoes[k] * 5
+        for i in 0..part {
+            let v = pushes[k * part + i]
+            if voiced {
+                let e: i64 = 2
+                for j in 0..5u64 { e += mwb(echo[at + 2 - lag - j], SPEECH_ECHOES[row + j].to_i64() << 7) }
+                v = w32(v + (w32(e) << 1))
+                echo[at] = w32(v << 1)
+                at += 1
+            }
+            let s: i64 = (order / 2).to_i64()
+            for j in 0..order { s += mwb(line[15 + i - j], f[j]) }
+            let x = s32(v + s32(w32(s) << 4))
+            line[16 + i] = x
+            out[k * part + i] = s16(rnd(mww(x, small), 8))
+        }
+        if !voiced { at += part }
+        for i in 0..16u64 { line[i] = line[part + i] }
+    }
+    for i in 0..16u64 { t.tail[i] = line[i] }
+    for i in 0..back - size { t.past[i] = t.past[i + size] }
+    for i in 0..size { t.past[back - size + i] = out[i] }
+    t.fresh = false
+    out
+}
+
+/// Another speed: nothing from before holds.
+priv fn SpeechTrack.tune(mut t: SpeechTrack, khz: u64, parts: u64) {
+    t.parts = parts
+    if t.khz == khz { return }
+    t.khz = khz
+    t.clear()
+}
+priv fn SpeechTrack.clear(mut t: SpeechTrack) {
+    t.fresh = true; t.gain = 10; t.voiced = false
+    for i in 0..640u64 { t.past[i] = 0i64 }
+    t.tail = [0i64; 16]
+}
+
+/// To 48000 samples a second.
+@overflow(wrap)
+priv fn SpeechTrack.rise(mut t: SpeechTrack, x: [i64], mut out: Vec<f32>) {
+    let khz = t.khz
+    if t.up_khz != khz { t.up_khz = khz; t.up = [0i64; 6]; t.line = [0i64; 8]; for i in 0..16u64 { t.late[i] = 0i64 } }
+    let wait: u64 = if khz == 8 { 0 } else if khz == 12 { 4 } else { 7 }
+    let n = x.len()
+    let twice: Vec<i64> = Vec.with_capacity<i64>(8 + 2 * n)
+    for i in 0..8u64 { twice.push(t.line[i]) }
+    for i in 0..n {
+        let v = (if i < wait { t.late[i] } else { x[i - wait] }) << 10
+        for h in 0..2u64 {
+            let c: [i64; 3] = if h == 0 { [1746, 14986, -26453] } else { [6854, 25769, -9994] }
+            let p = h * 3
+            let d = mwb(w32(v - t.up[p]), c[0])
+            let a = w32(t.up[p] + d)
+            t.up[p] = w32(v + d)
+            d = mwb(w32(a - t.up[p + 1]), c[1])
+            let b = w32(t.up[p + 1] + d)
+            t.up[p + 1] = w32(a + d)
+            let y = w32(b - t.up[p + 2])
+            d = w32(y + mwb(y, c[2]))
+            a = w32(t.up[p + 2] + d)
+            t.up[p + 2] = w32(b + d)
+            twice.push(s16(rnd(a, 10)))
+        }
+    }
+    for i in 0..wait { t.late[i] = x[n - wait + i] }
+    let step = sp_pace(khz)
+    let batch = 10 * khz
+    let from: u64 = 0
+    while from < n {
+        let k = if from == 0 { khz } else { std.num.min<u64>(batch, n - from) }
+        let at: u64 = 0
+        while at < k << 17 {
+            let r = ((at & 65535) * 12) >> 16
+            let p = 2 * from + (at >> 16)
+            let v: i64 = 0
+            for j in 0..4u64 { v += twice[p + j] * SPEECH_RISE[r * 4 + j] + twice[p + 7 - j] * SPEECH_RISE[(11 - r) * 4 + j] }
+            out.push(s16(rnd(w32(v), 15)).to_f32() / 32768.0)
+            at += step
+        }
+        from += k
+    }
+    for i in 0..8u64 { t.line[i] = twice[2 * n + i] }
+}
+@overflow(wrap)
+priv fn sp_pace(khz: u64) -> u64 {
+    let (a, b) = (khz * 1000, 48000u64)
+    let v = ((a << 15) / b) << 2
+    while (v * b) >> 16 < a << 1 { v += 1 }
+    v
+}
+
+/// How both sides lean on their middle.
+priv fn sp_lean(mut b: OpusBits) -> [i64; 2] {
+    let n = b.pick(0, b"\xf9\xf7\xf6\xf5\xf4\xea\xd2\xca\xc9\xc8\xc5\xae\x52\x3b\x38\x37\x36\x2e\x16\x0c\x0b\x0a\x09\x07\x00", 0, 8)
+    let high: [u64; 2] = [n / 5, n % 5]
+    let r: [i64; 2] = [0i64; 2]
+    for i in 0..2u64 {
+        let k = b.pick(0, b"\xab\x55\x00", 0, 8) + 3 * high[i]
+        let f = b.pick(0, b"\xcd\x9a\x66\x33\x00", 0, 8).to_i64()
+        r[i] = SPEECH_LEANS[k] + mwb(SPEECH_LEANS[k + 1] - SPEECH_LEANS[k], 6554) * (2 * f + 1)
+    }
+    r[0] = r[0] - r[1]
+    r
+}
+
+/// All frames of one packet, `ms` long, into `out` for `wanted` channels.
+@overflow(wrap)
+fn Speech.packet(mut s: Speech, mut b: OpusBits, ways: u64, wanted: u64, khz: u64, ms: u64) {
+    let frames: u64 = if ms <= 20 { 1 } else { ms / 20 }
+    let parts: u64 = if ms == 10 { 2 } else { 4 }
+    if ways > s.ways { s.tracks[1] = SpeechTrack {} }
+    let alone = ways == 1 && s.ways == 2 && s.tracks[0].khz == khz
+    for c in 0..ways { s.tracks[c].tune(khz, parts) }
+    if ways == 2 && s.ways == 1 {
+        s.lean = [0i64; 2]; s.edge[1] = [0i64; 2]
+        s.tracks[1].up = s.tracks[0].up; s.tracks[1].line = s.tracks[0].line; s.tracks[1].late = s.tracks[0].late.clone(); s.tracks[1].up_khz = s.tracks[0].up_khz
+    }
+    s.ways = ways
+    let spare: [bool; 2] = [false; 2]
+    for c in 0..ways { for i in 0..frames { s.tracks[c].speaks[i] = b.flag(false, 1) }; spare[c] = b.flag(false, 1) }
+    for c in 0..ways {
+        s.tracks[c].again = [false; 3]
+        if !spare[c] { continue }
+        let v: u64 = 1
+        if frames == 2 { v = b.pick(0, b"\xcb\x96\x00", 0, 8) + 1 } else if frames == 3 { v = b.pick(0, b"\xd7\xc3\xa6\x7d\x6e\x52\x00", 0, 8) + 1 }
+        for i in 0..frames { s.tracks[c].again[i] = (v >> i.to_u32()) & 1 == 1 }
+    }
+    let (told, lags): ([bool; 2], [i64; 2]) = ([false; 2], [0i64; 2])
+    for c in 0..2u64 { told[c] = s.tracks[c].voiced; lags[c] = s.tracks[c].pitch }
+    let size = parts * 5 * khz
+    // Copies of the packet before, for who lost it: skipped.
+    for i in 0..frames { for c in 0..ways { if s.tracks[c].again[i] {
+        if ways == 2 && c == 0 { let _ = sp_lean(mut b); if !s.tracks[1].again[i] { b.pick(0, b"\x40\x00", 0, 8) } }
+        let n = s.tracks[c].notes(mut b, true, if i > 0 && s.tracks[c].again[i - 1] { 2 } else { 0 }, told[c], lags[c])
+        told[c] = n.kind == 2
+        if told[c] { lags[c] = n.lag }
+        let _ = sp_pulses(mut b, n, size)
+    } } }
+    for i in 0..frames {
+        let (lean, middle): ([i64; 2], bool) = ([0i64; 2], false)
+        if ways == 2 {
+            lean = sp_lean(mut b)
+            if !s.tracks[1].speaks[i] { middle = b.pick(0, b"\x40\x00", 0, 8) == 1 }
+            if !middle && s.middle { let g = s.tracks[1].khz; s.tracks[1].clear(); s.tracks[1].khz = g }
+        }
+        let two: Vec<Vec<i64>> = []
+        for c in 0..ways {
+            if c == 1 && middle { two.push(Vec.filled(size, 0i64)); continue }
+            let tied: u64 = if i == 0 { 0 } else if c == 1 && s.middle { 1 } else { 2 }
+            let n = s.tracks[c].notes(mut b, s.tracks[c].speaks[i], tied, told[c], lags[c])
+            told[c] = n.kind == 2
+            if told[c] { lags[c] = n.lag }
+            let y = sp_pulses(mut b, n, size)
+            two.push(s.tracks[c].frame(n, y, tied))
+        }
+        s.middle = middle
+        // Both sides again, one sample late.
+        let (m, d): (Vec<i64>, Vec<i64>) = (Vec.with_capacity<i64>(size + 2), Vec.with_capacity<i64>(size + 2))
+        for j in 0..2u64 { m.push(s.edge[0][j]) }
+        for v in two[0] { m.push(v) }
+        s.edge[0] = [m[size], m[size + 1]]
+        if ways == 2 {
+            for j in 0..2u64 { d.push(s.edge[1][j]) }
+            for v in two[1] { d.push(v) }
+            s.edge[1] = [d[size], d[size + 1]]
+            let slide = 8 * khz
+            let unit = 65536i64 / slide.to_i64()
+            let (p, q) = (s.lean[0], s.lean[1])
+            let (dp, dq) = (rnd((lean[0] - p) * unit, 16), rnd((lean[1] - q) * unit, 16))
+            for j in 0..size {
+                if j < slide { p += dp; q += dq } else { p = lean[0]; q = lean[1] }
+                let sum = (m[j] + m[j + 2] + (m[j + 1] << 1)) << 9
+                sum = (d[j + 1] << 8) + mwb(sum, p) + mwb(m[j + 1] << 11, q)
+                d[j + 1] = s16(rnd(sum, 8))
+            }
+            s.lean = lean
+            for j in 1..size + 1 { let (a, e) = (m[j], d[j]); m[j] = s16(a + e); d[j] = s16(a - e) }
+        }
+        s.tracks[0].rise(m[1..size + 1], mut s.out[0])
+        if wanted == 2 {
+            if ways == 2 { s.tracks[1].rise(d[1..size + 1], mut s.out[1]) }
+            else if alone { s.tracks[1].rise(m[1..size + 1], mut s.out[1]) }
+            else { let from = s.out[1].len(); for j in from..s.out[0].len() { s.out[1].push(s.out[0][j]) } }
+        }
+    }
+    for c in 0..2u64 { s.tracks[c].voiced = told[c]; s.tracks[c].pitch = lags[c] }
+}

@@ -1,0 +1,288 @@
+/// Opus for music: turns one packet's bits back into sound at 48000 samples a second.
+namespace transfuse
+
+/// How far back the pitch filter looks.
+const OPUS_PAST: u64 = 1100
+
+struct OpusMusic {
+    q: OpusBands
+    /// Channels that come out.
+    ways: u64
+    turns: Vec<Turns> = []
+    /// Loudness per band in steps of 6 dB, now and in the last two frames.
+    now: Vec<f32> = Vec.filled(42, 0.0f32), was: Vec<f32> = Vec.filled(42, -28.0f32), old: Vec<f32> = Vec.filled(42, -28.0f32)
+    /// Per channel: the past, this frame, and the start of the next.
+    mem: Vec<Vec<f32>> = []
+    soft: [f32; 2] = [0.0f32; 2]
+    /// The pitch filter of the last two frames: how far back, how strong, which of three shapes.
+    comb: (u64, f32, u64), comb_was: (u64, f32, u64)
+    out: Vec<Vec<f32>> = []
+}
+
+fn OpusMusic.open(ways: u64) -> OpusMusic {
+    let m = OpusMusic { q: OpusBands.open(OpusBits {}), ways, comb: (0, 0.0, 0), comb_was: (0, 0.0, 0) }
+    for n in [120u64, 240, 480, 960] { m.turns.push(Turns.of(n)) }
+    for _ in 0..ways { m.mem.push(Vec.filled(OPUS_PAST + 1080, 0.0f32)); m.out.push(Vec.filled(960, 0.0f32)) }
+    m
+}
+
+/// Forgets everything that came before.
+fn OpusMusic.reset(mut m: OpusMusic) {
+    for i in 0..42u64 { m.now[i] = 0.0; m.was[i] = -28.0; m.old[i] = -28.0 }
+    for c in 0..m.ways { for i in 0..OPUS_PAST + 1080 { m.mem[c][i] = 0.0 } }
+    m.soft = [0.0f32; 2]
+    m.comb = (0, 0.0, 0); m.comb_was = (0, 0.0, 0)
+    m.q.seed = 0
+}
+
+/// A step in loudness: small ones are likely.
+@overflow(wrap)
+fn op_step(mut b: OpusBits, v: i64, first: u64, decay: u64) -> i64 {
+    let half = 16384 - decay
+    let (low, size): (u64, u64) = (0, first)
+    if b.make {
+        let r = v
+        if v != 0i64 {
+            let minus = v < 0i64
+            let k = v.abs().to_u64()
+            low = size; size = ((32768 - 32 - size) * half) >> 15
+            let i: u64 = 1
+            while size > 0 && i < k { size = size * 2; low += size + 2; size = (size * decay) >> 15; i += 1 }
+            if size == 0 {
+                // Rare: every step costs the same.
+                let most = ((32768 - low + 1) >> 1)
+                if !minus { most = (32768 - low) >> 1 }
+                let far = std.num.min<u64>(k - i, most - 1)
+                low += 2 * far + (if minus { 0 } else { 1 })
+                size = std.num.min<u64>(1, 32768 - low)
+                r = if minus { -(i + far).to_i64() } else { (i + far).to_i64() }
+            } else { size += 1; if !minus { low += size } }
+        }
+        b.took(low, low + size, 32768)
+        return r
+    }
+    let at = b.look(32768)
+    let k: i64 = 0
+    if at >= size {
+        k = 1
+        low = size
+        size = (((32768 - 32 - size) * half) >> 15) + 1
+        while size > 1 && at >= low + 2 * size { size = size * 2; low += size; size = (((size - 2) * decay) >> 15) + 1; k += 1 }
+        if size <= 1 { let far = (at - low) / 2; k += far.to_i64(); low += 2 * far }
+        if at < low + size { k = -k } else { low += size }
+    }
+    b.took(low, std.num.min<u64>(low + size, 32768), 32768)
+    k
+}
+
+/// Tells or learns the loudness of every band, in whole steps. A writer leaves the wanted loudness in `want` and gets back what is missing.
+@overflow(wrap)
+fn op_loud(mut b: OpusBits, mut v: Vec<f32>, mut want: Vec<f32>, from: u64, to: u64, ways: u64, lm: u64, alone: bool) {
+    let (tie, leak) = if alone { (0.0f32, 0.149993896484375f32) } else { (OPUS_TIES[lm], OPUS_LEAKS[lm]) }
+    let row = (lm * 2 + (if alone { 1 } else { 0 })) * 42
+    let budget = (b.size * 8).to_i64()
+    let run: [f32; 2] = [0.0f32; 2]
+    for i in from..to { for c in 0..ways {
+        let k = c * 21 + i
+        let left = budget - b.told()
+        let base = tie * std.num.max<f32>(-9.0, v[k]) + run[c]
+        let step: i64 = 0
+        if b.make {
+            let f = want[k] - base
+            step = std.f32.floor(0.5 + f).to_i64()
+            // Loudness never falls faster than hearing notices.
+            let least = std.num.max<f32>(-28.0, v[k] - 0.0) - 16.0
+            if step < 0i64 && want[k] < least { step = std.num.min<i64>(0, step + (least - want[k]).to_i64()) }
+            let room = left - 3 * (ways * (to - i)).to_i64()
+            if i != from && room < 30i64 { if room < 24i64 { step = std.num.min<i64>(1, step) }; if room < 16i64 { step = std.num.max<i64>(-1, step) } }
+        }
+        if left >= 15i64 {
+            let p = 2 * std.num.min<u64>(i, 20)
+            step = op_step(mut b, step, OPUS_LEVELS[row + p].to_u64() << 7, OPUS_LEVELS[row + p + 1].to_u64() << 6)
+        } else if left >= 2i64 {
+            step = std.num.max<i64>(-1, std.num.min<i64>(1, step))
+            let s = b.pick(if step < 0i64 { 1 } else if step > 0i64 { 2 } else { 0 }, b"\x02\x01\x00", 0, 2)
+            step = if s == 1 { -1 } else if s == 2 { 1 } else { 0 }
+        } else if left >= 1i64 { step = if b.flag(step < 0i64, 1) { -1 } else { 0 } } else { step = -1 }
+        let s = step.to_f32()
+        v[k] = base + s
+        if b.make { want[k] = want[k] - v[k] }
+        run[c] = run[c] + s - leak * s
+    } }
+}
+
+/// The finer steps of loudness; then, at the end, one bit more where bits are left.
+fn op_loud_fine(mut b: OpusBits, mut v: Vec<f32>, mut miss: Vec<f32>, q: [i64], from: u64, to: u64, ways: u64) {
+    for i in from..to { if q[i] > 0i64 { for c in 0..ways {
+        let n: u64 = 1u64 << q[i].to_u32()
+        let k = c * 21 + i
+        let t = if b.make { std.num.max<i64>(0, std.num.min<i64>(n.to_i64() - 1, std.f32.floor((miss[k] + 0.5) * n.to_f32()).to_i64())).to_u64() } else { 0 }
+        t = b.plain(t, q[i].to_u64())
+        let off = (t.to_f32() + 0.5) / n.to_f32() - 0.5
+        v[k] = v[k] + off; miss[k] = miss[k] - off
+    } } }
+}
+fn op_loud_last(mut b: OpusBits, mut v: Vec<f32>, mut miss: Vec<f32>, q: [i64], later: [bool], from: u64, to: u64, ways: u64) {
+    let left = (b.size * 8).to_i64() - b.told()
+    for late in [false, true] { for i in from..to {
+        if left < ways.to_i64() { break }
+        if q[i] >= 8i64 || later[i] != late { continue }
+        for c in 0..ways {
+            let k = c * 21 + i
+            let t = b.plain(if b.make && miss[k] >= 0.0 { 1 } else { 0 }, 1)
+            let off = (t.to_f32() - 0.5) / (1u64 << (q[i] + 1).to_u32()).to_f32()
+            v[k] = v[k] + off; miss[k] = miss[k] - off
+            left -= 1
+        }
+    } }
+}
+
+/// The pitch filter: adds what sounded one period ago, sliding from one setting to another over the first 120 samples.
+@overflow(wrap)
+fn op_comb(mut v: Vec<f32>, at: u64, n: u64, a: (u64, f32, u64), b: (u64, f32, u64)) {
+    if a.1 == 0.0 && b.1 == 0.0 { return }
+    let (s, t) = (std.num.max<u64>(a.0, 15), std.num.max<u64>(b.0, 15))
+    let (a0, a1, a2) = (a.1 * OPUS_COMBS[a.2 * 3], a.1 * OPUS_COMBS[a.2 * 3 + 1], a.1 * OPUS_COMBS[a.2 * 3 + 2])
+    let (b0, b1, b2) = (b.1 * OPUS_COMBS[b.2 * 3], b.1 * OPUS_COMBS[b.2 * 3 + 1], b.1 * OPUS_COMBS[b.2 * 3 + 2])
+    let slide: u64 = if a.1 == b.1 && s == t && a.2 == b.2 { 0 } else { 120 }
+    for i in 0..slide {
+        let f = OPUS_BELL[i] * OPUS_BELL[i]
+        let g = 1.0 - f
+        let (p, r) = (at + i - s, at + i - t)
+        v[at + i] = v[at + i] + g * (a0 * v[p] + a1 * (v[p + 1] + v[p - 1]) + a2 * (v[p + 2] + v[p - 2])) + f * (b0 * v[r] + b1 * (v[r + 1] + v[r - 1]) + b2 * (v[r + 2] + v[r - 2]))
+    }
+    if b.1 == 0.0 { return }
+    for i in slide..n {
+        let r = at + i - t
+        v[at + i] = v[at + i] + b0 * v[r] + b1 * (v[r + 1] + v[r - 1]) + b2 * (v[r + 2] + v[r - 2])
+    }
+}
+
+/// One frame of 120 << `lm` samples per channel, into `out`. The bits stand ready in `q.bits`; without any, the sound dies away.
+@overflow(wrap)
+fn OpusMusic.frame(mut m: OpusMusic, lm: u64, ways: u64, from: u64, to: u64, lost: bool) {
+    let n: u64 = 120u64 << lm.to_u32()
+    for i in 0..1920u64 { m.q.x[i] = 0.0 }
+    let blocks: u64 = 1
+    if !lost {
+        m.q.lm = lm
+        if ways == 1 { for i in 0..21u64 { m.now[i] = std.num.max<f32>(m.now[i], m.now[21 + i]) } }
+        let total = (m.q.bits.size * 8).to_i64()
+        let told = m.q.bits.told()
+        let silent = false
+        if told >= total { silent = true } else if told == 1i64 { silent = m.q.bits.flag(false, 15) }
+        if silent { m.q.bits.total += (total - m.q.bits.told()).to_u64(); told = total }
+        let comb: (u64, f32, u64) = (0, 0.0, 0)
+        if from == 0 && told + 16 <= total {
+            if m.q.bits.flag(false, 1) {
+                let high = m.q.bits.whole(0, 6)
+                comb.0 = (16u64 << high.to_u32()) + m.q.bits.plain(0, 4 + high) - 1
+                comb.1 = 0.09375 * (m.q.bits.plain(0, 3) + 1).to_f32()
+                if m.q.bits.told() + 2 <= total { comb.2 = m.q.bits.pick(0, b"\x02\x01\x00", 0, 2) }
+            }
+            told = m.q.bits.told()
+        }
+        let sudden = false
+        if lm > 0 && told + 3 <= total { sudden = m.q.bits.flag(false, 3); told = m.q.bits.told() }
+        if sudden { blocks = 1u64 << lm.to_u32() }
+        let alone = told + 3 <= total && m.q.bits.flag(false, 3)
+        let none: Vec<f32> = Vec.filled(42, 0.0f32)
+        op_loud(mut m.q.bits, mut m.now, mut none, from, to, ways, lm, alone)
+        m.q.learn_turns(from, to, sudden, 0)
+        m.q.spread = 2
+        if m.q.bits.told() + 4 <= total { m.q.spread = m.q.bits.pick(0, OPUS_SPREADS, 0, 5) }
+        let fine = total * 8
+        let rare: u64 = 6
+        for i in 0..21u64 { m.q.extra[i] = 0i64; m.q.share[i] = 0i64; m.q.plain[i] = 0i64 }
+        for i in from..to {
+            let w = (ways * (op_edge(i + 1, lm) - op_edge(i, lm))).to_i64()
+            let step = std.num.min<i64>(w * 8, std.num.max<i64>(48, w))
+            let (each, more, cap) = (rare, 0i64, op_cap(i, lm, ways))
+            while m.q.bits.told_fine() + (each * 8).to_i64() < fine && more < cap {
+                if !m.q.bits.flag(false, each) { break }
+                more += step; fine -= step; each = 1
+            }
+            m.q.extra[i] = more
+            if more > 0i64 { rare = std.num.max<u64>(2, rare - 1) }
+        }
+        let tilt: i64 = 5
+        if m.q.bits.told_fine() + 48 <= fine { tilt = m.q.bits.pick(0, OPUS_TILTS, 0, 7).to_i64() }
+        let left = total * 8 - m.q.bits.told_fine() - 1
+        let kept: i64 = if sudden && lm >= 2 && left >= ((lm + 2) * 8).to_i64() { 8 } else { 0 }
+        m.q.allot(from, to, ways, tilt, left - kept, (0, false, 0))
+        op_loud_fine(mut m.q.bits, mut m.now, mut none, m.q.plain, from, to, ways)
+        m.q.shapes(from, to, ways, blocks, total * 8 - kept)
+        let refill = kept > 0i64 && m.q.bits.plain(0, 1) == 1
+        op_loud_last(mut m.q.bits, mut m.now, mut none, m.q.plain, m.q.later, from, to, ways)
+        if refill { m.q.refill(from, to, ways, m.now, m.was, m.old) }
+        if silent { for i in 0..21 * ways { m.now[i] = -28.0 } }
+        // From shapes to tones.
+        for c in 0..ways { for i in from..to {
+            let g = if silent { 0.0f32 } else { std.f32.exp(0.6931471806 * std.num.min<f32>(32.0, m.now[c * 21 + i] + OPUS_MEANS[i])) }
+            for j in op_edge(i, lm)..op_edge(i + 1, lm) { m.q.x[c * OPUS_ROOM + j] = m.q.x[c * OPUS_ROOM + j] * g }
+        } }
+        if ways == 2 && m.ways == 1 { for i in 0..n { m.q.x[i] = 0.5 * (m.q.x[i] + m.q.x[OPUS_ROOM + i]) } }
+        m.sound(n, blocks, ways)
+        for c in 0..m.ways {
+            op_comb(mut m.mem[c], OPUS_PAST, 120, m.comb_was, m.comb)
+            if lm > 0 { op_comb(mut m.mem[c], OPUS_PAST + 120, n - 120, m.comb, comb) }
+        }
+        m.comb_was = if lm > 0 { comb } else { m.comb }
+        m.comb = comb
+        if ways == 1 { for i in 0..21u64 { m.now[21 + i] = m.now[i] } }
+        if !sudden { for i in 0..42u64 { m.old[i] = m.was[i]; m.was[i] = m.now[i] } }
+        else { for i in 0..42u64 { m.was[i] = std.num.min<f32>(m.was[i], m.now[i]) } }
+        for c in 0..2u64 { for i in 0..21u64 { if i < from || i >= to { m.now[c * 21 + i] = 0.0; m.was[c * 21 + i] = -28.0; m.old[c * 21 + i] = -28.0 } } }
+        m.q.seed = m.q.bits.span
+    } else { m.sound(n, 1, 1) }
+    for c in 0..m.ways {
+        let s = m.soft[c]
+        for i in 0..n { let v = m.mem[c][OPUS_PAST + i] + s; s = 0.8500061035 * v; m.out[c][i] = v / 32768.0 }
+        m.soft[c] = s
+        for i in 0..OPUS_PAST + 120 { m.mem[c][i] = m.mem[c][i + n] }
+    }
+}
+
+/// Which bands are finer in time and which in tone. A writer gives its wish as the lowest bit of `turns`.
+fn OpusBands.learn_turns(mut q: OpusBands, from: u64, to: u64, sudden: bool, choice: u64) {
+    let budget = (q.bits.size * 8).to_i64()
+    let rare: u64 = if sudden { 2 } else { 4 }
+    let kept = q.lm > 0 && q.bits.told() + rare.to_i64() + 1 <= budget
+    if kept { budget -= 1 }
+    let (now, any) = (0i64, 0u64)
+    for i in from..to {
+        if q.bits.told() + rare.to_i64() <= budget {
+            if q.bits.flag(q.turns[i] != now, rare) { now = 1 - now }
+            if now == 1i64 { any = 1 }
+        }
+        q.turns[i] = now
+        rare = if sudden { 4 } else { 5 }
+    }
+    let row = q.lm * 8 + (if sudden { 4 } else { 0 })
+    let pick: u64 = 0
+    if kept && OPUS_TURNS[row + any] != OPUS_TURNS[row + 2 + any] { if q.bits.flag(choice == 1, 1) { pick = 2 } }
+    for i in from..to { q.turns[i] = OPUS_TURNS[row + pick + q.turns[i].to_u64()] }
+}
+
+/// From tones to samples: one long block or a few short ones, each sliding into the next over 120 samples.
+@overflow(wrap)
+priv fn OpusMusic.sound(mut m: OpusMusic, n: u64, blocks: u64, ways: u64) {
+    let size = n / blocks
+    let k: u64 = if size == 120 { 0 } else if size == 240 { 1 } else if size == 480 { 2 } else { 3 }
+    let skip = (size - 120) / 2
+    let half = size / 2
+    for c in 0..m.ways {
+        let from = if ways == 2 { c * OPUS_ROOM } else { 0 }
+        for b in 0..blocks {
+            for i in 0..size { m.turns[k].fold[i] = m.q.x[from + b + i * blocks] }
+            m.turns[k].spin()
+            let at = OPUS_PAST + b * size
+            for p in 0..size + 120 {
+                let i = skip + p
+                let v = if i < half { m.turns[k].fold[half + i] } else if i < size + half { -m.turns[k].fold[size + half - 1 - i] } else { -m.turns[k].fold[i - size - half] }
+                if p < 120 { m.mem[c][at + p] = m.mem[c][at + p] + v * OPUS_BELL[p] }
+                else { m.mem[c][at + p] = if p >= size { v * OPUS_BELL[size + 119 - p] } else { v } }
+            }
+        }
+    }
+}

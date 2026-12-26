@@ -1,0 +1,652 @@
+/// The upper half of HE-AAC: made again from the lower half, with notes on how loud, how noisy and how clear it should be.
+namespace transfuse
+
+/// What one channel is told, and what it remembers.
+struct SbrTrack {
+    /// How many stretches this frame has, where they start and end in pairs of samples per band, and which are finely divided.
+    parts: u64 = 0, edge: [u64; 7] = [0; 7], fine: [bool; 7] = [false; 7]
+    /// Stretches for the noise, and where the second starts.
+    hisses: u64 = 1, turn: u64 = 0
+    coarse: bool = false
+    /// The stretch where a sudden sound starts, now and in the frame before: -1 for none.
+    burst: i64 = -1, late: i64 = -1
+    ended: u64 = 0
+    level: Vec<f32> = [], hiss: Vec<f32> = []
+    calm: [u64; 5] = [0; 5], calm_was: [u64; 5] = [0; 5], bent: [f32; 5] = [0.0f32; 5]
+    clear: [bool; 48] = [false; 48], clear_was: [bool; 64] = [false; 64]
+    /// Samples on their way in, and on their way out.
+    into: Vec<f32> = Vec.filled(320, 0.0f32)
+    /// 64 bands by 40 moments: the lower half, 8 moments of it from before.
+    lr: Vec<f32> = Vec.filled(1280, 0.0f32), li: Vec<f32> = Vec.filled(1280, 0.0f32)
+    /// The upper half as it will sound: this frame, then the one before. Moments by 64.
+    yr: Vec<f32> = Vec.filled(2560, 0.0f32), yi: Vec<f32> = Vec.filled(2560, 0.0f32)
+    zr: Vec<f32> = Vec.filled(2560, 0.0f32), zi: Vec<f32> = Vec.filled(2560, 0.0f32)
+    /// Loudness and noise of the last moments, for soft changes.
+    gains: Vec<f32> = Vec.filled(2304, 0.0f32), hums: Vec<f32> = Vec.filled(2304, 0.0f32)
+    noise: u64 = 0, wave: u64 = 0
+}
+
+/// Both halves' tools, for the one or two channels of one element.
+struct Sbr {
+    ways: u64
+    rate: u64
+    words: Vec<Words> = []
+    waves: Waves
+    bell: Vec<f32> = []
+    tracks: Vec<SbrTrack> = []
+    /// Settings of the header.
+    started: bool = false, anew: bool = false
+    head: [u64; 6] = [99; 6]
+    coarse: bool = false, limit: u64 = 2, most: u64 = 2, apart: bool = true, abrupt: bool = true
+    shared: bool = false
+    /// Bands: all, fine, coarse, noise, limits; and which lower bands are copied to where.
+    all: Vec<u64> = [], high: Vec<u64> = [], low: Vec<u64> = [], hush: Vec<u64> = [], lims: Vec<u64> = []
+    copies: Vec<(u64, u64)> = []
+    /// First band and number of bands of the upper half, and those of the frame before.
+    from: u64 = 32, wide: u64 = 0, from_was: u64 = 32, wide_was: u64 = 0
+    /// All bands of up to two channels, 38 moments by 64.
+    xr: Vec<Vec<f32>> = [], xi: Vec<Vec<f32>> = []
+    /// The samples on their way out per channel, 1280 long.
+    out: Vec<Vec<f32>> = []
+    ps: PsStage
+}
+
+fn Sbr.open(ways: u64, rate: u64) -> Sbr {
+    let s = Sbr { ways, rate, waves: Waves.of(64), ps: PsStage.open() }
+    for w in SBR_WORDS.split(" ") { let (l, c) = aac_table(w); s.words.push(Words.of(l, c, false)) }
+    for i in 0..640u64 {
+        let v = SBR_BELL[if i <= 320 { i } else { 640 - i }]
+        // Its pieces change sign, and the borders belong to the later piece.
+        s.bell.push(if i > 320 && i % 128 == 0 { -v } else { v })
+    }
+    for _ in 0..ways { s.tracks.push(SbrTrack { level: Vec.filled(288, 0.0f32), hiss: Vec.filled(15, 0.0f32) }) }
+    for _ in 0..2u64 { s.xr.push(Vec.filled(2432, 0.0f32)); s.xi.push(Vec.filled(2432, 0.0f32)); s.out.push(Vec.filled(1280, 0.0f32)) }
+    s
+}
+
+priv fn sbr_bad() -> Error { Error { message: "This M4A is damaged and can't be read." } }
+
+/// Numbers close to a geometric row from `from` to `to`: the steps between them.
+priv fn sbr_steps(from: u64, to: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let grow = std.f64.exp(std.f64.ln(to.to_f64() / from.to_f64()) / n.to_f64())
+    let (now, was) = (from.to_f64(), from)
+    for _ in 1..n { now = now * grow; let v = sbr_near(now); out.push(v - was); was = v }
+    out.push(if to > was { to - was } else { 0 })
+    out
+}
+
+/// The nearest whole number.
+priv fn sbr_near(v: f64) -> u64 { std.f64.floor(v + 0.5).to_u64() }
+
+/// Works out all bands from the header.
+priv fn Sbr.divide(mut s: Sbr) fails { Error } {
+    let fs = s.rate
+    let (a, b): (u64, u64) = if fs < 32000 { (3000, 6000) } else if fs < 64000 { (4000, 8000) } else { (5000, 10000) }
+    let (least, most) = (((a << 7) + fs / 2) / fs, ((b << 7) + fs / 2) / fs)
+    let row: u64 = if fs <= 16000 { 0 } else if fs <= 22050 { 1 } else if fs <= 24000 { 2 } else if fs <= 32000 { 3 } else if fs <= 64000 { 4 } else { 5 }
+    let (start, stop, scale, alter, skip, hush) = (s.head[0], s.head[1], s.head[2], s.head[3], s.head[4], s.head[5])
+    let first = least.to_i64() + SBR_STARTS[row][start]
+    if first < 1i64 { fail sbr_bad() }
+    let k0 = first.to_u64()
+    let k2: u64 = if stop == 15 { 3 * k0 } else if stop == 14 { 2 * k0 } else {
+        let d = sbr_steps(most, 64, 13)
+        d.sort()
+        let v = most
+        for i in 0..stop { v += d[i] }
+        v
+    }
+    k2 = std.num.min<u64>(k2, 64)
+    let widest: u64 = if fs <= 32000 { 48 } else if fs <= 44100 { 35 } else { 32 }
+    if k2 <= k0 || k2 - k0 > widest { fail sbr_bad() }
+    s.all = [k0]
+    if scale == 0 {
+        let step = alter + 1
+        let n = (k2 - k0 + (step & 2)) >> step.to_u32() << 1
+        if n == 0 { fail sbr_bad() }
+        let d: Vec<u64> = Vec.filled(n, step)
+        let gap = k2.to_i64() - k0.to_i64() - (n * step).to_i64()
+        if gap < 0i64 { d[0] = d[0] - 1; if gap < -1i64 { d[1] = d[1] - 1 } } else if gap > 0i64 { d[n - 1] = d[n - 1] + 1 }
+        for v in d { s.all.push(s.all[s.all.len() - 1] + v) }
+    } else {
+        let half = (7 - scale).to_f64()
+        let two = 49 * k2 > 110 * k0
+        let k1 = if two { 2 * k0 } else { k2 }
+        let n = sbr_near(half * std.f64.ln(k1.to_f64() / k0.to_f64()) / 0.6931471805599453) * 2
+        if n == 0 { fail sbr_bad() }
+        let d = sbr_steps(k0, k1, n)
+        d.sort()
+        if d[0] == 0 { fail sbr_bad() }
+        for v in d { s.all.push(s.all[s.all.len() - 1] + v) }
+        if two {
+            let warp = if alter == 1 { 0.76923076923076923077 } else { 1.0 }
+            let m = sbr_near(half * warp * std.f64.ln(k2.to_f64() / k1.to_f64()) / 0.6931471805599453) * 2
+            if m == 0 { fail sbr_bad() }
+            let e = sbr_steps(k1, k2, m)
+            e.sort()
+            if e[0] < d[n - 1] {
+                let change = std.num.min<u64>(d[n - 1] - e[0], (e[m - 1] - e[0]) / 2)
+                e[0] = e[0] + change; e[m - 1] = e[m - 1] - change
+            }
+            e.sort()
+            if e[0] == 0 { fail sbr_bad() }
+            for v in e { s.all.push(s.all[s.all.len() - 1] + v) }
+        }
+    }
+    let count = s.all.len() - 1
+    if skip >= count { fail sbr_bad() }
+    s.high = s.all[skip..s.all.len()].to_vec()
+    let n = s.high.len() - 1
+    s.from = s.high[0]; s.wide = s.high[n] - s.high[0]
+    if s.from + s.wide > 64 || s.from > 32 || n > 48 { fail sbr_bad() }
+    let odd = n & 1
+    s.low = [s.high[0]]
+    for k in 1..(n + 1) / 2 + 1 { s.low.push(s.high[2 * k - odd]) }
+    let lows = s.low.len() - 1
+    let q = std.num.max<u64>(1, sbr_near(hush.to_f64() * std.f64.ln(k2.to_f64() / s.from.to_f64()) / 0.6931471805599453))
+    if q > 5 { fail sbr_bad() }
+    s.hush = [s.low[0]]
+    let at: u64 = 0
+    for k in 1..q + 1 { at += (lows - at) / (q + 1 - k); s.hush.push(s.low[at]) }
+    // Which stretches of the lower half are copied to fill the upper one.
+    s.copies.clear()
+    let end = s.from + s.wide
+    let goal = ((1000u64 << 11) + fs / 2) / fs
+    let (msb, usb) = (k0, s.from)
+    let k = count
+    if goal < end { k = 0; while s.all[k] < goal { k += 1 } }
+    loop {
+        let i = k
+        let (sb, odd): (u64, u64) = (0, 0)
+        loop {
+            sb = s.all[i]
+            odd = (sb + k0) & 1
+            if i == 0 || sb + 1 + odd <= k0 + msb { break }
+            i -= 1
+        }
+        let n = if sb > usb { sb - usb } else { 0 }
+        if n + odd > k0 || s.copies.len() > 5 { fail sbr_bad() }
+        if n > 0 { s.copies.push((k0 - odd - n, n)); usb = sb; msb = sb } else {
+            if msb == s.from && k == count { fail sbr_bad() }
+            msb = s.from
+        }
+        if s.all[k] < sb + 3 { k = count }
+        if sb == end { break }
+    }
+    if s.copies.len() > 1 && s.copies[s.copies.len() - 1].1 < 3 { s.copies.truncate(s.copies.len() - 1) }
+    if s.copies.len() > 5 || s.copies.len() == 0 { fail sbr_bad() }
+    // Bands within which loudness may not jump.
+    if s.limit == 0 { s.lims = [s.low[0], s.low[lows]]; return }
+    let warp: f64 = [1.0f64, 1.32715174233856803909, 1.18509277094158210129, 1.11987160404675912501][s.limit]
+    let joints: Vec<u64> = [s.from]
+    for c in s.copies { joints.push(joints[joints.len() - 1] + c.1) }
+    let t = s.low.clone()
+    for i in 1..joints.len() - 1 { t.push(joints[i]) }
+    t.sort()
+    let out: Vec<u64> = [t[0]]
+    for i in 1..t.len() {
+        let last = out[out.len() - 1]
+        if t[i].to_f64() >= last.to_f64() * warp { out.push(t[i]); continue }
+        if t[i] == last || !joints.contains(t[i]) { continue }
+        if !joints.contains(last) { out[out.len() - 1] = t[i] } else { out.push(t[i]) }
+    }
+    s.lims = move out
+}
+
+/// The notes of one frame, up to bit `end`. Gives whether they hold stereo notes.
+fn Sbr.read(mut s: Sbr, mut b: AacBits, checked: bool, end: u64) fails { Error } {
+    if checked { b.take(10) }
+    s.anew = false
+    if b.take(1) == 1 {
+        s.coarse = b.take(1) == 1
+        let now: [u64; 6] = [b.take(4), b.take(4), 2, 1, b.take(3), 2]
+        b.take(2)
+        let (one, two) = (b.take(1), b.take(1))
+        if one == 1 { now[2] = b.take(2); now[3] = b.take(1); now[5] = b.take(2) }
+        let limit: u64 = 2
+        s.most = 2; s.apart = true; s.abrupt = true
+        if two == 1 { limit = b.take(2); s.most = b.take(2); s.apart = b.take(1) == 1; s.abrupt = b.take(1) == 1 }
+        let same = limit == s.limit
+        for i in 0..6u64 { if now[i] != s.head[i] { same = false; s.anew = true } }
+        s.head = now
+        s.limit = limit
+        if !same || !s.started {
+            s.anew = s.anew || !s.started
+            s.started = false
+            s.from = 32; s.wide = 0
+            s.divide()?
+        }
+        s.started = true
+    }
+    if !s.started { return }
+    if s.ways == 1 {
+        if b.take(1) == 1 { b.take(4) }
+        s.grid(mut b, 0)?
+        let turns = s.turns(mut b, 0)
+        s.moods(mut b, 0)
+        s.levels(mut b, 0, turns.0)?
+        s.hisses(mut b, 0, turns.1)?
+        s.shared = false
+        s.clears(mut b, 0)
+    } else {
+        if b.take(1) == 1 { b.take(8) }
+        s.shared = b.take(1) == 1
+        s.grid(mut b, 0)?
+        if s.shared {
+            let (l, r) = (s.tracks[0].parts, s.tracks[1].parts)
+            s.next_grid(1)
+            s.tracks[1].parts = l; s.tracks[1].edge = s.tracks[0].edge
+            for i in 1..7u64 { s.tracks[1].fine[i] = s.tracks[0].fine[i] }
+            s.tracks[1].hisses = s.tracks[0].hisses; s.tracks[1].turn = s.tracks[0].turn
+            s.tracks[1].coarse = s.tracks[0].coarse; s.tracks[1].burst = s.tracks[0].burst
+            // Whether the last burst ended with its frame.
+            s.tracks[1].late = if s.tracks[1].late == r.to_i64() { 0 } else { -1 }
+        } else { s.grid(mut b, 1)? }
+        let (t, u) = (s.turns(mut b, 0), s.turns(mut b, 1))
+        s.moods(mut b, 0)
+        if s.shared {
+            s.tracks[1].calm_was = s.tracks[1].calm; s.tracks[1].calm = s.tracks[0].calm
+            s.levels(mut b, 0, t.0)?; s.hisses(mut b, 0, t.1)?
+            s.levels(mut b, 1, u.0)?; s.hisses(mut b, 1, u.1)?
+        } else {
+            s.moods(mut b, 1)
+            s.levels(mut b, 0, t.0)?; s.levels(mut b, 1, u.0)?
+            s.hisses(mut b, 0, t.1)?; s.hisses(mut b, 1, u.1)?
+        }
+        s.clears(mut b, 0); s.clears(mut b, 1)
+    }
+    if b.at > end { fail sbr_bad() }
+    if b.take(1) == 1 {
+        let left = b.take(4)
+        if left == 15 { left += b.take(8) }
+        let stop = std.num.min<u64>(b.at + left * 8, end)
+        while b.at + 8 <= stop {
+            if b.take(2) == 2 && s.ways == 1 { s.ps.read(mut b, stop) } else { break }
+        }
+    }
+}
+
+/// Keeps what the next grid needs of this one.
+priv fn Sbr.next_grid(mut s: Sbr, c: u64) {
+    let n = s.tracks[c].parts
+    s.tracks[c].ended = s.tracks[c].edge[n]
+    s.tracks[c].fine[0] = s.tracks[c].fine[n]
+    s.tracks[c].late = s.tracks[c].burst
+}
+
+/// How the frame is divided in time.
+priv fn Sbr.grid(mut s: Sbr, mut b: AacBits, c: u64) fails { Error } {
+    let was = s.tracks[c].parts
+    s.next_grid(c)
+    let kind = b.take(2)
+    let (n, pointer): (u64, u64) = (0, 0)
+    let edge: [u64; 7] = [0; 7]
+    s.tracks[c].coarse = s.coarse
+    let bits: [u64; 6] = [0, 1, 2, 2, 3, 3]
+    if kind == 0 {
+        n = 1u64 << b.take(2).to_u32()
+        if n > 4 { fail sbr_bad() }
+        if n == 1 { s.tracks[c].coarse = false }
+        let fine = b.take(1) == 1
+        for i in 1..n + 1 { edge[i] = 16 / n * i; s.tracks[c].fine[i] = fine }
+    } else {
+        edge[0] = if kind >= 2 { b.take(2) } else { 0 }
+        let last: u64 = 16 + (if (kind & 1) == 1 { b.take(2) } else { 0 })
+        let lead: u64 = if kind >= 2 { b.take(2) } else { 0 }
+        let trail: u64 = if (kind & 1) == 1 { b.take(2) } else { 0 }
+        n = lead + trail + 1
+        if n > 5 { fail sbr_bad() }
+        edge[n] = last
+        for i in 0..lead { edge[i + 1] = edge[i] + 2 * b.take(2) + 2 }
+        for i in 0..trail { let d = 2 * b.take(2) + 2; if edge[n - i] < d { fail sbr_bad() }; edge[n - 1 - i] = edge[n - i] - d }
+        pointer = b.take(bits[n])
+        if pointer > n + 1 { fail sbr_bad() }
+        for i in 0..n { let k = if kind == 1 { n - i } else { i + 1 }; s.tracks[c].fine[k] = b.take(1) == 1 }
+    }
+    for i in 1..n + 1 { if edge[i] <= edge[i - 1] { s.tracks[c].parts = 0; fail sbr_bad() } }
+    s.tracks[c].parts = n
+    s.tracks[c].edge = edge
+    s.tracks[c].hisses = if n > 1 { 2 } else { 1 }
+    let turn: u64 = if kind == 0 { n / 2 } else if (kind & 1) == 1 { n - (if pointer > 1 { pointer - 1 } else { 1 }) } else if pointer == 0 { 1 } else if pointer == 1 { n - 1 } else { pointer - 1 }
+    s.tracks[c].turn = if n > 1 { edge[std.num.min<u64>(turn, n)] } else { edge[n] }
+    s.tracks[c].late = if s.tracks[c].late == was.to_i64() { 0 } else { -1 }
+    s.tracks[c].burst = if (kind & 1) == 1 && pointer > 0 { (n + 1 - pointer).to_i64() } else if kind == 2 && pointer > 1 { (pointer - 1).to_i64() } else { -1 }
+}
+
+/// Whether each stretch builds on the one before, for levels and for noise.
+priv fn Sbr.turns(s: Sbr, mut b: AacBits, c: u64) -> ([bool; 5], [bool; 5]) {
+    let (x, y): ([bool; 5], [bool; 5]) = ([false; 5], [false; 5])
+    for i in 0..s.tracks[c].parts { x[i] = b.take(1) == 1 }
+    for i in 0..s.tracks[c].hisses { y[i] = b.take(1) == 1 }
+    (x, y)
+}
+
+priv fn Sbr.moods(mut s: Sbr, mut b: AacBits, c: u64) {
+    s.tracks[c].calm_was = s.tracks[c].calm
+    for i in 0..s.hush.len() - 1 { s.tracks[c].calm[i] = b.take(2) }
+}
+
+/// Levels per stretch and band. The first row is the last one of the frame before.
+priv fn Sbr.levels(mut s: Sbr, mut b: AacBits, c: u64, turns: [bool; 5]) fails { Error } {
+    let coarse = s.tracks[c].coarse
+    let balance = s.shared && c == 1
+    let step: f32 = if balance { 2.0 } else { 1.0 }
+    let own: u64 = (if coarse { 4 } else { 0 }) + (if balance { 2 } else { 0 })
+    let bits: u64 = 7 - (if coarse { 1 } else { 0 }) - (if balance { 1 } else { 0 })
+    let odd = (s.high.len() - 1) & 1
+    for i in 0..s.tracks[c].parts {
+        let fine = s.tracks[c].fine[i + 1]
+        let n = (if fine { s.high.len() } else { s.low.len() }) - 1
+        let same = fine == s.tracks[c].fine[i]
+        for j in 0..n {
+            let v: f32 = 0.0
+            if turns[i] {
+                let k = if same { j } else if fine { (j + odd) >> 1 } else if j > 0 { 2 * j - odd } else { 0 }
+                v = s.tracks[c].level[i * 48 + k] + step * (b.word(s.words[own]).to_i64() - SBR_ZERO[own]).to_f32()
+            } else if j == 0 { v = step * b.take(bits).to_f32() }
+            else { v = s.tracks[c].level[i * 48 + 48 + j - 1] + step * (b.word(s.words[own + 1]).to_i64() - SBR_ZERO[own + 1]).to_f32() }
+            if v < 0.0 || v > 127.0 { fail sbr_bad() }
+            s.tracks[c].level[i * 48 + 48 + j] = v
+        }
+    }
+    let last = s.tracks[c].parts * 48
+    for j in 0..48u64 { s.tracks[c].level[j] = s.tracks[c].level[last + j] }
+}
+
+priv fn Sbr.hisses(mut s: Sbr, mut b: AacBits, c: u64, turns: [bool; 5]) fails { Error } {
+    let balance = s.shared && c == 1
+    let step: f32 = if balance { 2.0 } else { 1.0 }
+    let (over, along): (u64, u64) = if balance { (9, 7) } else { (8, 5) }
+    for i in 0..s.tracks[c].hisses {
+        for j in 0..s.hush.len() - 1 {
+            let v: f32 = 0.0
+            if turns[i] { v = s.tracks[c].hiss[i * 5 + j] + step * (b.word(s.words[over]).to_i64() - SBR_ZERO[over]).to_f32() }
+            else if j == 0 { v = step * b.take(5).to_f32() }
+            else { v = s.tracks[c].hiss[i * 5 + 5 + j - 1] + step * (b.word(s.words[along]).to_i64() - SBR_ZERO[along]).to_f32() }
+            if v < 0.0 || v > 30.0 { fail sbr_bad() }
+            s.tracks[c].hiss[i * 5 + 5 + j] = v
+        }
+    }
+    let last = s.tracks[c].hisses * 5
+    for j in 0..5u64 { s.tracks[c].hiss[j] = s.tracks[c].hiss[last + j] }
+}
+
+priv fn Sbr.clears(mut s: Sbr, mut b: AacBits, c: u64) {
+    let any = b.take(1) == 1
+    for i in 0..s.high.len() - 1 { s.tracks[c].clear[i] = any && b.take(1) == 1 }
+}
+
+/// Levels and noise as energies, per channel: rows of 48 and of 5.
+priv fn Sbr.energies(s: Sbr) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let (e, q): (Vec<Vec<f32>>, Vec<Vec<f32>>) = ([], [])
+    for c in 0..s.ways { e.push(Vec.filled(240, 0.0f32)); q.push(Vec.filled(10, 0.0f32)) }
+    let pair = s.shared && s.ways == 2
+    for c in 0..(if pair { 1 } else { s.ways }) {
+        let alpha: f32 = if s.tracks[c].coarse { 1.0 } else { 0.5 }
+        for i in 0..s.tracks[c].parts * 48 {
+            let v = s.tracks[c].level[48 + i]
+            if !pair { e[c][i] = std.f32.exp2(alpha * v + 6.0); continue }
+            let both = std.f32.exp2(v * alpha + 7.0)
+            let side = std.f32.exp2(((if alpha == 1.0 { 12.0 } else { 24.0 }) - s.tracks[1].level[48 + i]) * alpha)
+            e[0][i] = both / (1.0 + side); e[1][i] = both / (1.0 + side) * side
+        }
+        for i in 0..s.tracks[c].hisses * 5 {
+            let v = s.tracks[c].hiss[5 + i]
+            if !pair { q[c][i] = std.f32.exp2(6.0 - v); continue }
+            let both = std.f32.exp2(7.0 - v)
+            let side = std.f32.exp2(12.0 - s.tracks[1].hiss[5 + i])
+            q[0][i] = both / (1.0 + side); q[1][i] = both / (1.0 + side) * side
+        }
+    }
+    (move e, move q)
+}
+
+/// 1024 samples to 32 moments of 32 bands, behind the last 8 of the frame before.
+@overflow(wrap)
+priv fn Sbr.split(mut s: Sbr, x: [f32], c: u64) {
+    for t in 0..8u64 { for k in 0..32u64 {
+        s.tracks[c].lr[t * 32 + k] = s.tracks[c].lr[1024 + t * 32 + k]
+        s.tracks[c].li[t * 32 + k] = s.tracks[c].li[1024 + t * 32 + k]
+    } }
+    let all: Vec<f32> = Vec.filled(1312, 0.0f32)
+    for i in 0..288u64 { all[i] = s.tracks[c].into[32 + i] }
+    for i in 0..1024u64 { all[288 + i] = x[i] }
+    for i in 0..320u64 { s.tracks[c].into[i] = all[992 + i] }
+    for t in 0..32u64 {
+        let end = t * 32 + 319
+        let u: [f32; 64] = [0.0f32; 64]
+        for n in 0..64u64 {
+            let v: f32 = 0.0
+            for j in 0..5u64 { let i = n + 64 * j; v += all[end - i] * s.bell[2 * i] }
+            u[n] = v
+        }
+        // Odd places of a transform twice as long, folded at both ends.
+        for turn in 0..2u64 {
+            for i in 0..64u64 { s.waves.fold[i] = 0.0 }
+            for n in 0..64u64 {
+                let (at, sign): (u64, f32) = if n == 0 { (0, if turn == 0 { 1.0 } else { -1.0 }) } else if n <= 32 { (2 * n - 1, 1.0) } else { (128 - 2 * n, if turn == 0 { -1.0 } else { 1.0 }) }
+                // The sine half goes in back to front.
+                let to = if turn == 0 { at } else { 63 - at }
+                s.waves.fold[to] = s.waves.fold[to] + u[n] * sign
+            }
+            s.waves.spin()
+            for k in 0..32u64 {
+                let v = s.waves.fold[k] * 2.0
+                if turn == 0 { s.tracks[c].lr[256 + t * 32 + k] = v } else { s.tracks[c].li[256 + t * 32 + k] = if (k & 1) == 1 { -v } else { v } }
+            }
+        }
+    }
+}
+
+/// 32 moments of 64 bands to 2048 samples.
+@overflow(wrap)
+fn Sbr.join(mut s: Sbr, c: u64, mut y: Vec<f32>) {
+    let v: Vec<f32> = Vec.filled(1280 + 4096, 0.0f32)
+    for i in 0..1280u64 { v[4096 + i] = s.out[c][i] }
+    for t in 0..32u64 {
+        let base = 4096 - (t + 1) * 128
+        let a: [f32; 64] = [0.0f32; 64]
+        for k in 0..64u64 { s.waves.fold[k] = s.xr[c][t * 64 + k] }
+        s.waves.spin()
+        for k in 0..64u64 { a[k] = s.waves.fold[k] }
+        for k in 0..64u64 { s.waves.fold[63 - k] = s.xi[c][t * 64 + k] }
+        s.waves.spin()
+        for n in 0..64u64 {
+            let (p, q) = (a[n], if (n & 1) == 1 { -s.waves.fold[n] } else { s.waves.fold[n] })
+            // cos(-1-n) = cos(n) and cos(127-n) = -cos(n); the sine the other way round.
+            v[base + 127 - n] = p + q
+            v[base + n] = q - p
+        }
+        for k in 0..64u64 {
+            let sum: f32 = 0.0
+            for n in 0..5u64 {
+                sum += v[base + 256 * n + k] * s.bell[128 * n + k] + v[base + 256 * n + 192 + k] * s.bell[128 * n + 64 + k]
+            }
+            y[t * 64 + k] = sum / 64.0
+        }
+    }
+    for i in 0..1280u64 { s.out[c][i] = v[i] }
+}
+
+/// One frame of one element: `x` holds 1024 samples per channel. Afterwards the bands stand in `xr` and `xi`.
+@overflow(wrap)
+fn Sbr.make(mut s: Sbr, x: [Vec<f32>]) {
+    let (from, wide): (u64, u64) = if s.started { (s.from, s.wide) } else { (32, 0) }
+    let (e, q) = s.energies()
+    for c in 0..s.ways {
+        s.split(x[c], c)
+        // The bands below, with nothing where they didn't belong to the lower half.
+        let (lr, li): (Vec<f32>, Vec<f32>) = (Vec.filled(1280, 0.0f32), Vec.filled(1280, 0.0f32))
+        for t in 0..40u64 { let n = if t < 8 { s.from_was } else { from }; for k in 0..std.num.min<u64>(n, 32) { lr[k * 40 + t] = s.tracks[c].lr[t * 32 + k]; li[k * 40 + t] = s.tracks[c].li[t * 32 + k] } }
+        for i in 0..2560u64 { s.tracks[c].zr[i] = s.tracks[c].yr[i]; s.tracks[c].zi[i] = s.tracks[c].yi[i]; s.tracks[c].yr[i] = 0.0; s.tracks[c].yi[i] = 0.0 }
+        if s.started && s.tracks[c].parts > 0 { s.raise(c, lr, li, e[c], q[c]) }
+        let over: u64 = if s.tracks[c].ended > 16 { (s.tracks[c].ended - 16) * 2 } else { 0 }
+        for i in 0..2432u64 { s.xr[c][i] = 0.0; s.xi[c][i] = 0.0 }
+        for t in 0..38u64 {
+            let early = t < over
+            let (low, up) = if early { (s.from_was, s.from_was + s.wide_was) } else { (from, from + wide) }
+            for k in 0..std.num.min<u64>(low, 32) { s.xr[c][t * 64 + k] = lr[k * 40 + t + 2]; s.xi[c][t * 64 + k] = li[k * 40 + t + 2] }
+            if t >= 32 { continue }
+            for k in low..up {
+                if early { s.xr[c][t * 64 + k] = s.tracks[c].zr[(t + 32) * 64 + k]; s.xi[c][t * 64 + k] = s.tracks[c].zi[(t + 32) * 64 + k] }
+                else { s.xr[c][t * 64 + k] = s.tracks[c].yr[t * 64 + k]; s.xi[c][t * 64 + k] = s.tracks[c].yi[t * 64 + k] }
+            }
+        }
+    }
+    s.from_was = from; s.wide_was = wide
+}
+
+/// Copies the lower half up and makes it sound as noted.
+@overflow(wrap)
+priv fn Sbr.raise(mut s: Sbr, c: u64, lr: [f32], li: [f32], e: [f32], q: [f32]) {
+    let n = s.tracks[c].parts
+    let edge = s.tracks[c].edge
+    let quiets = s.hush.len() - 1
+    for i in 0..quiets {
+        let (now, was) = (s.tracks[c].calm[i], s.tracks[c].calm_was[i])
+        let steps: [f32; 4] = [0.0, 0.75, 0.9, 0.98]
+        let want: f32 = if now + was == 1 { 0.6 } else { steps[now] }
+        let old = s.tracks[c].bent[i]
+        want = if want < old { 0.75 * want + 0.25 * old } else { 0.90625 * want + 0.09375 * old }
+        s.tracks[c].bent[i] = if want < 0.015625 { 0.0 } else { want }
+    }
+    // Copies, made less tonal by undoing part of what can be foretold from the two moments before.
+    let (hr, hi): (Vec<f32>, Vec<f32>) = (Vec.filled(2560, 0.0f32), Vec.filled(2560, 0.0f32))
+    let k = s.from
+    let g: u64 = 0
+    for copy in s.copies { for p in copy.0..copy.0 + copy.1 {
+        while g + 1 < quiets && k >= s.hush[g + 1] { g += 1 }
+        let (r, m) = (lr[p * 40..p * 40 + 40], li[p * 40..p * 40 + 40])
+        let (f11, f22, r01, i01, r02, i02, r12, i12): (f64, f64, f64, f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        for t in 2..40u64 {
+            let (ar, ai, br, bi, cr, ci) = (r[t].to_f64(), m[t].to_f64(), r[t - 1].to_f64(), m[t - 1].to_f64(), r[t - 2].to_f64(), m[t - 2].to_f64())
+            f11 += br * br + bi * bi; f22 += cr * cr + ci * ci
+            r01 += ar * br + ai * bi; i01 += ai * br - ar * bi
+            r02 += ar * cr + ai * ci; i02 += ai * cr - ar * ci
+            r12 += br * cr + bi * ci; i12 += bi * cr - br * ci
+        }
+        let d = f22 * f11 - (r12 * r12 + i12 * i12) / 1.000001
+        let (a0r, a0i, a1r, a1i): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+        if d != 0.0 {
+            a1r = (r01 * r12 - i01 * i12 - r02 * f11) / d
+            a1i = (r01 * i12 + i01 * r12 - i02 * f11) / d
+        }
+        if f11 != 0.0 {
+            a0r = -(r01 + a1r * r12 + a1i * i12) / f11
+            a0i = -(i01 + a1i * r12 - a1r * i12) / f11
+        }
+        if a0r * a0r + a0i * a0i >= 16.0 || a1r * a1r + a1i * a1i >= 16.0 { a0r = 0.0; a0i = 0.0; a1r = 0.0; a1i = 0.0 }
+        let (a0r, a0i, a1r, a1i) = (a0r.to_f32(), a0i.to_f32(), a1r.to_f32(), a1i.to_f32())
+        let w = s.tracks[c].bent[g]
+        a0r = a0r * w; a0i = a0i * w; a1r = a1r * w * w; a1i = a1i * w * w
+        for t in 2 * edge[0]..2 * edge[n] {
+            let i = t + 2
+            hr[t * 64 + k] = r[i] + a0r * r[i - 1] - a0i * m[i - 1] + a1r * r[i - 2] - a1i * m[i - 2]
+            hi[t * 64 + k] = m[i] + a0r * m[i - 1] + a0i * r[i - 1] + a1r * m[i - 2] + a1i * r[i - 2]
+        }
+        k += 1
+    } }
+    let (from, wide) = (s.from, s.wide)
+    let (burst, late) = (s.tracks[c].burst, s.tracks[c].late)
+    // Loudness, noise and clear tones for each stretch and band.
+    let (gain, hum, tone): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(320, 0.0f32), Vec.filled(320, 0.0f32), Vec.filled(320, 0.0f32))
+    let limits: [f32; 4] = [0.70795, 1.0, 1.41254, 10000000000.0]
+    let lit: [bool; 64] = [false; 64]
+    for p in 0..n {
+        let fine = s.tracks[c].fine[p + 1]
+        let bands = if fine { s.high.clone() } else { s.low.clone() }
+        let want: [f32; 64] = [0.0f32; 64]
+        let rough: [f32; 64] = [0.0f32; 64]
+        let has: [f32; 64] = [0.0f32; 64]
+        let near: [bool; 64] = [false; 64]
+        lit = [false; 64]
+        for j in 0..s.high.len() - 1 { if s.tracks[c].clear[j] {
+            let mid = (s.high[j] + s.high[j + 1]) / 2 - from
+            lit[mid] = p.to_i64() >= burst || s.tracks[c].clear_was[mid]
+        } }
+        let row = if s.tracks[c].hisses > 1 && edge[p] >= s.tracks[c].turn { 5u64 } else { 0u64 }
+        for j in 0..quiets { for i in s.hush[j]..s.hush[j + 1] { rough[i - from] = q[row + j] } }
+        for j in 0..bands.len() - 1 {
+            let any = false
+            for i in bands[j]..bands[j + 1] { want[i - from] = e[p * 48 + j]; if lit[i - from] { any = true } }
+            if any { for i in bands[j]..bands[j + 1] { near[i - from] = true } }
+        }
+        let long = (2 * (edge[p + 1] - edge[p])).to_f32()
+        for i in 0..wide {
+            let sum: f32 = 0.0
+            for t in 2 * edge[p]..2 * edge[p + 1] { let (a, b) = (hr[t * 64 + from + i], hi[t * 64 + from + i]); sum += a * a + b * b }
+            has[i] = sum / long
+        }
+        if !s.apart {
+            for j in 0..bands.len() - 1 {
+                let sum: f32 = 0.0
+                for i in bands[j]..bands[j + 1] { sum += has[i - from] }
+                for i in bands[j]..bands[j + 1] { has[i - from] = sum / (bands[j + 1] - bands[j]).to_f32() }
+            }
+        }
+        let sudden = p.to_i64() == burst || p.to_i64() == late
+        for b in 0..s.lims.len() - 1 {
+            let (l, h) = (s.lims[b] - from, s.lims[b + 1] - from)
+            let (a, o): (f32, f32) = (1.1920929e-7, 1.1920929e-7)
+            for i in l..h {
+                let part = want[i] / (1.0 + rough[i])
+                hum[p * 64 + i] = std.f32.sqrt(part * rough[i])
+                tone[p * 64 + i] = if lit[i] { std.f32.sqrt(part) } else { 0.0 }
+                gain[p * 64 + i] = if near[i] { std.f32.sqrt(want[i] * rough[i] / ((1.0 + has[i]) * (1.0 + rough[i]))) }
+                    else { std.f32.sqrt(want[i] / ((1.0 + has[i]) * (1.0 + (if sudden { 0.0 } else { rough[i] })))) }
+                a += want[i]; o += has[i]
+            }
+            let top = std.num.min<f32>(limits[s.most] * std.f32.sqrt(a / o), 100000.0)
+            let got: f32 = 1.1920929e-7
+            for i in l..h {
+                let v = gain[p * 64 + i]
+                if v > top { hum[p * 64 + i] = hum[p * 64 + i] * top / v; gain[p * 64 + i] = top; v = top }
+                got += has[i] * v * v + tone[p * 64 + i] * tone[p * 64 + i]
+                if !sudden && !lit[i] { got += hum[p * 64 + i] * hum[p * 64 + i] }
+            }
+            let more = std.num.min<f32>(std.f32.sqrt(a / got), 1.584893192)
+            for i in l..h { gain[p * 64 + i] = gain[p * 64 + i] * more; hum[p * 64 + i] = hum[p * 64 + i] * more; tone[p * 64 + i] = tone[p * 64 + i] * more }
+        }
+    }
+    s.tracks[c].clear_was = lit
+    // Put together, moment by moment. Loudness changes softly over five of them if asked.
+    let soft: [f32; 5] = [0.33333333333333, 0.30150283239582, 0.21816949906249, 0.11516383427084, 0.03183050093751]
+    let start = 2 * edge[0]
+    if !s.abrupt {
+        for t in 0..4u64 { for i in 0..wide {
+            let at = (start + t) * 48 + i
+            if s.anew { s.tracks[c].gains[at] = gain[i]; s.tracks[c].hums[at] = hum[i] }
+            else { let o = (2 * s.tracks[c].ended + t) * 48 + i; s.tracks[c].gains[at] = s.tracks[c].gains[o]; s.tracks[c].hums[at] = s.tracks[c].hums[o] }
+        } }
+    }
+    let (noise, wave) = (if s.anew { 0 } else { s.tracks[c].noise }, s.tracks[c].wave)
+    for p in 0..n {
+        let sudden = p.to_i64() == burst || p.to_i64() == late
+        for t in 2 * edge[p]..2 * edge[p + 1] {
+            for i in 0..wide {
+                let (v, h) = (gain[p * 64 + i], hum[p * 64 + i])
+                if !s.abrupt {
+                    s.tracks[c].gains[(t + 4) * 48 + i] = v; s.tracks[c].hums[(t + 4) * 48 + i] = h
+                    if !sudden {
+                        v = 0.0; h = 0.0
+                        for j in 0..5u64 { v += s.tracks[c].gains[(t + 4 - j) * 48 + i] * soft[j]; h += s.tracks[c].hums[(t + 4 - j) * 48 + i] * soft[j] }
+                    }
+                }
+                let at = t * 64 + from + i
+                let (a, b) = (hr[at] * v, hi[at] * v)
+                let clear = tone[p * 64 + i]
+                noise = (noise + 1) & 511
+                if clear != 0.0 {
+                    let flip = (from + i) & 1 == 1
+                    if wave == 0 { a += clear } else if wave == 2 { a -= clear } else if (wave == 1) != flip { b += clear } else { b -= clear }
+                } else if !sudden { a += h * SBR_HISS[noise * 2]; b += h * SBR_HISS[noise * 2 + 1] }
+                s.tracks[c].yr[at] = a; s.tracks[c].yi[at] = b
+            }
+            wave = (wave + 1) & 3
+        }
+    }
+    s.tracks[c].noise = noise; s.tracks[c].wave = wave
+}
+
+/// Makes the second side from the notes.
+fn Sbr.widen(mut s: Sbr, top: u64) { s.ps.apply(mut s.xr, mut s.xi, top) }

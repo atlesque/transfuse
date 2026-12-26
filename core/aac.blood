@@ -33,7 +33,11 @@ const SHAPED: [[u64; 13]; 2] = [
 
 /// What a file says about its AAC before the sound starts.
 @derive(Copy)
-struct AacSetup { rate: u64, index: u64, channels: u64 }
+struct AacSetup {
+    rate: u64, index: u64, channels: u64
+    /// Whether the upper half is made from notes, and whether the second channel is. Files don't always say so in front.
+    half: bool = false, lone: bool = false
+}
 
 /// Bits, the highest first.
 struct AacBits { d: Vec<u8>, at: u64 = 0 }
@@ -43,7 +47,7 @@ struct AacBits { d: Vec<u8>, at: u64 = 0 }
 priv fn AacBits.peek(b: AacBits) -> u32 { mp3_peek(b.d.view_of(), b.at) }
 
 @inline @overflow(wrap)
-priv fn AacBits.take(mut b: AacBits, n: u64) -> u64 {
+fn AacBits.take(mut b: AacBits, n: u64) -> u64 {
     if n == 0 { return 0 }
     let v = b.peek() >> (24 - n).to_u32()
     b.at += n
@@ -51,7 +55,7 @@ priv fn AacBits.take(mut b: AacBits, n: u64) -> u64 {
 }
 
 @inline @overflow(wrap)
-priv fn AacBits.word(mut b: AacBits, w: Words) -> u64 {
+fn AacBits.word(mut b: AacBits, w: Words) -> u64 {
     let v = b.peek()
     let hit = w.fast[(v >> 14).to_u64()]
     b.at += (hit >> 24).to_u64()
@@ -88,6 +92,10 @@ struct Aac {
     x: Vec<Vec<f32>> = [], tail: Vec<Vec<f32>> = [], shape: Vec<u64> = []
     block: Vec<f32> = [], spare: Vec<f32> = []
     seed: u32 = 1
+    /// Finished samples of a frame, per channel, and the makers of the upper half with the channel they start at.
+    /// Once settled, surprises are ignored.
+    settled: bool = false
+    done: Vec<Vec<f32>> = [], uppers: Vec<(u64, Sbr)> = []
 }
 
 fn aac_edges(s: str) -> Vec<u64> {
@@ -118,7 +126,7 @@ fn aac_table(words: str) -> (Vec<u8>, Vec<u32>) {
 /// Reads the setup; says no when the sound is of a kind this can't play.
 fn aac_setup(d: [u8]) -> AacSetup fails { Error } {
     let b = AacBits { d: d.to_vec() }
-    let strange = Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." }
+    let strange = Error { message: "This M4A uses a kind of AAC that can't be read yet." }
     let kind = b.take(5)
     if kind == 31 { kind = 32 + b.take(6) }
     let index = b.take(4)
@@ -129,14 +137,20 @@ fn aac_setup(d: [u8]) -> AacSetup fails { Error } {
         while index < 11 && AAC_RATES[index] > rate + rate / 20 { index += 1 }
     } else if index < 13 { rate = AAC_RATES[index] }
     let ways = b.take(4)
+    let (half, lone) = (kind == 5 || kind == 29, kind == 29)
+    if half { if b.take(4) == 15 { b.take(24) }; kind = b.take(5) }
     if kind != 2 { fail strange }
     if rate == 0 || rate > 192000 { fail Error { message: "This M4A is damaged and can't be read." } }
     // Blocks of 960, and speakers in unusual places.
     if b.take(1) == 1 || ways == 0 || ways > 7 { fail strange }
     if b.take(1) == 1 { b.take(14) }
     b.take(1)
-    if d.len() * 8 >= b.at + 17 && b.take(11) == 0x2b7 && b.take(5) == 5 && b.take(1) == 1 { fail strange }
-    AacSetup { rate, index, channels: if ways == 7 { 8 } else { ways } }
+    if !half && d.len() * 8 >= b.at + 17 && b.take(11) == 0x2b7 && b.take(5) == 5 && b.take(1) == 1 {
+        half = true
+        if b.take(4) == 15 { b.take(24) }
+        lone = d.len() * 8 >= b.at + 12 && b.take(11) == 0x548 && b.take(1) == 1
+    }
+    AacSetup { rate, index, channels: if ways == 7 { 8 } else { ways }, half: half && rate <= 48000, lone: lone && ways == 1 && rate <= 48000 }
 }
 
 fn Aac.open(setup: AacSetup) -> Aac {
@@ -146,7 +160,7 @@ fn Aac.open(setup: AacSetup) -> Aac {
     for w in AAC_WORDS.split(" ") { let (l, c) = aac_table(w); a.words.push(Words.of(l, c, false)) }
     for i in 0..8207u64 { let v = i.to_f64(); a.power.push((v * std.f64.cbrt(v)).to_f32()) }
     a.rises = [rise(1024, 0), rise(1024, 1), rise(128, 0), rise(128, 1)]
-    for _ in 0..setup.channels { a.x.push(Vec.filled(1024, 0.0f32)); a.tail.push(Vec.filled(1024, 0.0f32)); a.shape.push(0) }
+    for _ in 0..setup.channels { a.x.push(Vec.filled(1024, 0.0f32)); a.tail.push(Vec.filled(1024, 0.0f32)); a.shape.push(0); a.done.push(Vec.filled(1024, 0.0f32)) }
     a
 }
 
@@ -165,7 +179,7 @@ priv fn aac_head(mut b: AacBits, mut k: AacBlock) fails { Error } {
         k.top = b.take(6)
         k.groups = [1]
         // Prediction belongs to other kinds of AAC.
-        if b.take(1) == 1 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+        if b.take(1) == 1 { fail Error { message: "This M4A uses a kind of AAC that can't be read yet." } }
     }
 }
 
@@ -248,7 +262,7 @@ priv fn Aac.channel(mut a: Aac, mut b: AacBits, mut k: AacBlock, shared: bool, c
             }
         }
     }
-    if b.take(1) == 1 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+    if b.take(1) == 1 { fail Error { message: "This M4A uses a kind of AAC that can't be read yet." } }
     // The tones. Those of blocks in one group stand together, band by band.
     let x: [f32; 1024] = [0.0f32; 1024]
     let plain: bool = pulses.len() == 0
@@ -419,22 +433,36 @@ priv fn aac_place(channels: u64, c: u64) -> u64 {
     places[c]
 }
 
-/// One frame: 1024 samples a channel, added to `pcm`.
-fn Aac.frame(mut a: Aac, d: [u8], mut pcm: Vec<u8>) fails { Error } {
+/// How many channels come out, and how many samples each per frame.
+fn Aac.shape_out(a: Aac) -> (u64, u64) { (if a.setup.lone { 2 } else { a.setup.channels }, if a.setup.half { 2048 } else { 1024 }) }
+
+/// One frame, added to `pcm`. Says no when notes on an upper half or a second side turn up that nobody announced:
+/// `setup` then tells, and the song has to start over.
+fn Aac.frame(mut a: Aac, d: [u8], mut pcm: Vec<u8>) -> bool fails { Error } {
     let b = AacBits { d: d.to_vec() }
     let ways = a.setup.channels
-    let start = pcm.len()
-    for _ in 0..1024 * ways * 2 { pcm.push(0) }
     let c: u64 = 0
+    // The element before this one, and which channels got notes.
+    let (last, two): (u64, bool) = (0, false)
+    let noted: Vec<u64> = []
     while b.at + 3 <= d.len() * 8 {
         let id = b.take(3)
         if id == 7 { break }
         if id == 6 {
             let count = b.take(4)
-            if count == 15 { count += b.take(8) - 1 }
-            // This is how HE-AAC hides its upper half from players that don't know it.
-            if count > 0 && b.peek() >> 20 >= 13 && b.peek() >> 20 <= 14 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
-            b.at += count * 8
+            if count == 15 { count = 14 + b.take(8) }
+            let end = b.at + count * 8
+            let sign = b.peek() >> 20
+            if count > 0 && sign >= 13 && sign <= 14 && c > 0 && a.setup.rate <= 48000 && end <= d.len() * 8 && !noted.contains(last) && (a.setup.half || !a.settled) {
+                if !a.setup.half { a.setup.half = true; return false }
+                b.take(4)
+                noted.push(last)
+                let i = a.upper(last, if two { 2 } else { 1 })
+                // Damaged notes leave the upper half as it was.
+                let _ = try a.uppers[i].1.read(mut b, sign == 14, end)
+                if a.uppers[i].1.ps.begun && !a.setup.lone && ways == 1 && !a.settled { a.setup.lone = true; return false }
+            }
+            b.at = end
             continue
         }
         if id == 4 {
@@ -446,7 +474,7 @@ fn Aac.frame(mut a: Aac, d: [u8], mut pcm: Vec<u8>) fails { Error } {
             b.at += count * 8
             continue
         }
-        if id == 2 || id == 5 { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+        if id == 2 || id == 5 { fail Error { message: "This M4A uses a kind of AAC that can't be read yet." } }
         b.take(4)
         let pair = id == 1
         if c + (if pair { 2 } else { 1 }) > ways { fail aac_bad() }
@@ -467,13 +495,50 @@ fn Aac.frame(mut a: Aac, d: [u8], mut pcm: Vec<u8>) fails { Error } {
         } else { a.channel(mut b, mut l, false, c)? }
         for k in 0..(if pair { 2u64 } else { 1u64 }) {
             if k == 0 { a.finish(l, c) } else { a.finish(r, c + 1) }
-            let place = aac_place(ways, c + k)
-            for i in 0..1024u64 {
-                let v = sixteen(a.spare[i] / 32768.0)
-                let at = start + (i * ways + place) * 2
-                pcm[at] = v.to_u8(); pcm[at + 1] = (v >> 8).to_u8()
-            }
+            for i in 0..1024u64 { a.done[c + k][i] = a.spare[i] }
         }
+        if a.setup.half { a.upper(c, if pair { 2 } else { 1 }) }
+        last = c; two = pair
         c += if pair { 2 } else { 1 }
+    }
+    let (out, long) = a.shape_out()
+    let start = pcm.len()
+    for _ in 0..long * out * 2 { pcm.push(0) }
+    if !a.setup.half {
+        for k in 0..c { aac_store(mut pcm, start, out, aac_place(ways, k), a.done[k]) }
+        return true
+    }
+    let y: Vec<f32> = Vec.filled(2048, 0.0f32)
+    for i in 0..a.uppers.len() {
+        let first = a.uppers[i].0
+        if first >= c { continue }
+        let n = a.uppers[i].1.ways
+        a.uppers[i].1.make(a.done[first..first + n])
+        if a.setup.lone {
+            let top = a.uppers[i].1.from_was + a.uppers[i].1.wide_was
+            a.uppers[i].1.widen(top)
+            n = 2
+        }
+        for k in 0..n {
+            a.uppers[i].1.join(k, mut y)
+            aac_store(mut pcm, start, out, if a.setup.lone { k } else { aac_place(ways, first + k) }, y)
+        }
+    }
+    true
+}
+
+/// The maker of the upper half for the element at channel `c`.
+priv fn Aac.upper(mut a: Aac, c: u64, n: u64) -> u64 {
+    for i in 0..a.uppers.len() { if a.uppers[i].0 == c && a.uppers[i].1.ways == n { return i } }
+    a.uppers.push((c, Sbr.open(n, a.setup.rate * 2)))
+    a.uppers.len() - 1
+}
+
+@overflow(wrap)
+priv fn aac_store(mut pcm: Vec<u8>, start: u64, ways: u64, place: u64, x: [f32]) {
+    for i in 0..x.len() {
+        let v = sixteen(x[i] / 32768.0)
+        let at = start + (i * ways + place) * 2
+        pcm[at] = v.to_u8(); pcm[at + 1] = (v >> 8).to_u8()
     }
 }

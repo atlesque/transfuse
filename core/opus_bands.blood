@@ -1,0 +1,665 @@
+/// The heart of Opus music: how bits are shared out over the bands, and the shape of every band. Reads and writes alike.
+namespace transfuse
+
+/// Room for one frame: 960 tones for each of two channels.
+const OPUS_ROOM: u64 = 960
+
+struct OpusBands {
+    bits: OpusBits
+    x: Vec<f32> = Vec.filled(1920, 0.0f32)
+    /// Finished bands to copy from: both channels, then a place to try things.
+    norm: Vec<f32> = Vec.filled(2200, 0.0f32)
+    /// How many ways there are to share pulses: 178 by 131.
+    ways: Vec<u64> = []
+    seed: u64 = 0
+    /// The settings of this frame, and of the band at hand.
+    lm: u64 = 0, spread: u64 = 2, band: u64 = 0, turn: i64 = 0, left: i64 = 0, meet: u64 = 0, whole: bool = true
+    /// Shares, per band: bits, plain bits for loudness, and who is served last at the end.
+    share: Vec<i64> = Vec.filled(21, 0i64), plain: Vec<i64> = Vec.filled(21, 0i64), later: Vec<bool> = Vec.filled(21, false)
+    extra: Vec<i64> = Vec.filled(21, 0i64), turns: Vec<i64> = Vec.filled(21, 0i64)
+    rest: i64 = 0, coded: u64 = 0, dual: bool = false
+    filled: Vec<u64> = Vec.filled(42, 0u64)
+    /// How strong both channels are per band; only a writer knows.
+    loud: Vec<f32> = Vec.filled(42, 0.0f32)
+}
+
+fn OpusBands.open(move bits: OpusBits) -> OpusBands {
+    let q = OpusBands { bits: move bits }
+    let limit: u64 = 1u64 << 34
+    q.ways = Vec.filled(178 * 131, 0u64)
+    q.ways[0] = 1
+    for n in 1..178u64 { for k in 1..131u64 { q.ways[n * 131 + k] = std.num.min<u64>(limit, q.ways[(n - 1) * 131 + k] + q.ways[n * 131 + k - 1] + q.ways[(n - 1) * 131 + k - 1]) } }
+    q
+}
+
+priv fn op_near(a: i64, b: i64) -> i64 { (16384i64 + a * b) >> 15 }
+/// A cosine that comes out the same everywhere.
+priv fn op_cos(x: i64) -> i64 {
+    let s = (4096i64 + x * x) >> 13
+    1i64 + 32767i64 - s + op_near(s, -7651i64 + op_near(s, 8277i64 + op_near(-626i64, s)))
+}
+priv fn op_ratio(side: i64, mid: i64) -> i64 {
+    let (lm, ls) = (bit_count(mid.to_u64()), bit_count(side.to_u64()))
+    let (m, s) = (mid << (15 - lm).to_i64(), side << (15 - ls).to_i64())
+    (ls.to_i64() - lm.to_i64()) * 2048 + op_near(s, op_near(s, -2597i64) + 7932i64) - op_near(m, op_near(m, -2597i64) + 7932i64)
+}
+
+priv fn op_width(band: u64) -> u64 { (OPUS_EDGES[band + 1] - OPUS_EDGES[band]).to_u64() }
+fn op_edge(band: u64, lm: u64) -> u64 { OPUS_EDGES[band].to_u64() << lm.to_u32() }
+
+/// The most bits a band can use.
+fn op_cap(band: u64, lm: u64, ways: u64) -> i64 { ((OPUS_CAPS[21 * (2 * lm + ways - 1) + band].to_u64() + 64) * ways * (op_width(band) << lm.to_u32()) / 4).to_i64() }
+
+/// Shares `total` eighths of bits out over the bands. `want` is where a writer likes the channels to meet and whether they go
+/// apart, `before` how many bands it had in the frame before.
+fn OpusBands.allot(mut q: OpusBands, from: u64, to: u64, ways: u64, tilt: i64, total: i64, want: (u64, bool, u64)) {
+    let lm = q.lm.to_i64()
+    let c = ways.to_i64()
+    let left = std.num.max<i64>(total, 0)
+    let skipped: i64 = if left >= 8i64 { 8 } else { 0 }
+    left -= skipped
+    let (meets, duals): (i64, i64) = (0, 0)
+    if ways == 2 {
+        meets = OPUS_LOGS[to - from].to_i64()
+        if meets > left { meets = 0 } else { left -= meets; if left >= 8i64 { duals = 8; left -= 8 } }
+    }
+    let (least, lean, one, two, cap): (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) = (Vec.filled(21, 0i64), Vec.filled(21, 0i64), Vec.filled(21, 0i64), Vec.filled(21, 0i64), Vec.filled(21, 0i64))
+    for j in from..to {
+        let w = op_width(j).to_i64()
+        cap[j] = op_cap(j, q.lm, ways)
+        least[j] = std.num.max<i64>(c * 8, (3 * w << lm << 3) >> 4)
+        lean[j] = (c * w * (tilt - 5 - lm) * (to - j - 1).to_i64() * (1i64 << (lm + 3))) >> 6
+        if (w << lm) == 1i64 { lean[j] = lean[j] - c * 8 }
+    }
+    let (lo, hi): (u64, u64) = (1, 10)
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let (sum, done): (i64, bool) = (0, false)
+        let j = to
+        while j > from {
+            j -= 1
+            let v = op_row(mid, j, c, lm)
+            if v > 0i64 { v = std.num.max<i64>(0, v + lean[j]) }
+            v += q.extra[j]
+            if v >= least[j] || done { done = true; sum += std.num.min<i64>(v, cap[j]) } else if v >= c * 8 { sum += c * 8 }
+        }
+        if sum > left { hi = mid - 1 } else { lo = mid + 1 }
+    }
+    hi = lo; lo = lo - 1
+    let keep = from
+    for j in from..to {
+        let a = op_row(lo, j, c, lm)
+        let b = if hi >= 11 { cap[j] } else { op_row(hi, j, c, lm) }
+        if a > 0i64 { a = std.num.max<i64>(0, a + lean[j]) }
+        if b > 0i64 { b = std.num.max<i64>(0, b + lean[j]) }
+        if lo > 0 { a += q.extra[j] }
+        b += q.extra[j]
+        if q.extra[j] > 0i64 { keep = j }
+        one[j] = a; two[j] = std.num.max<i64>(0, b - a)
+    }
+    // Between two rows.
+    let floor = c * 8
+    let (l, h): (i64, i64) = (0, 64)
+    for _ in 0..6u64 {
+        let mid = (l + h) >> 1
+        let (sum, done): (i64, bool) = (0, false)
+        let j = to
+        while j > from {
+            j -= 1
+            let v = one[j] + ((mid * two[j]) >> 6)
+            if v >= least[j] || done { done = true; sum += std.num.min<i64>(v, cap[j]) } else if v >= floor { sum += floor }
+        }
+        if sum > left { h = mid } else { l = mid }
+    }
+    let (sum, done): (i64, bool) = (0, false)
+    let j = to
+    while j > from {
+        j -= 1
+        let v = one[j] + ((l * two[j]) >> 6)
+        if v < least[j] && !done { v = if v >= floor { floor } else { 0 } } else { done = true }
+        v = std.num.min<i64>(v, cap[j])
+        q.share[j] = v
+        sum += v
+    }
+    // Which of the highest bands are left out.
+    let coded = to
+    loop {
+        let j = coded - 1
+        if j <= keep { left += skipped; break }
+        let gap = left - sum
+        let all = OPUS_EDGES[coded] - OPUS_EDGES[from]
+        let each = gap / all
+        gap -= all * each
+        let more = std.num.max<i64>(gap - (OPUS_EDGES[j] - OPUS_EDGES[from]), 0)
+        let w = op_width(j).to_i64()
+        let has = q.share[j] + each * w + more
+        if has >= std.num.max<i64>(least[j], floor + 8) {
+            let deep: i64 = if coded > 17 { if j < want.2 { 7 } else { 9 } } else { 0 }
+            if q.bits.flag(coded <= from + 2 || has > (deep * w << lm << 3) >> 4, 1) { break }
+            sum += 8; has -= 8
+        }
+        sum -= q.share[j] + meets
+        if meets > 0i64 { meets = OPUS_LOGS[j - from].to_i64() }
+        sum += meets
+        if has >= floor { sum += floor; q.share[j] = floor } else { q.share[j] = 0 }
+        coded -= 1
+    }
+    q.coded = coded
+    q.meet = 0
+    if meets > 0i64 { q.meet = from + q.bits.whole(std.num.min<u64>(std.num.max<u64>(want.0, from), coded) - from, coded + 1 - from) }
+    if q.meet <= from { left += duals; duals = 0 }
+    q.dual = duals > 0i64 && q.bits.flag(want.1, 1)
+    let gap = left - sum
+    let all = OPUS_EDGES[coded] - OPUS_EDGES[from]
+    let each = gap / all
+    gap -= all * each
+    for j in from..coded { q.share[j] = q.share[j] + each * op_width(j).to_i64() }
+    for j in from..coded { let v = std.num.min<i64>(gap, op_width(j).to_i64()); q.share[j] = q.share[j] + v; gap -= v }
+    let rest: i64 = 0
+    let (half, eights) = (c - 1, 3i64)
+    for j in from..coded {
+        let w = op_width(j).to_i64()
+        let n = w << lm
+        let bit = q.share[j] + rest
+        let over: i64 = 0
+        if n > 1i64 {
+            over = std.num.max<i64>(bit - cap[j], 0)
+            let v = bit - over
+            let den = c * n + (if ways == 2 && n > 2i64 && !q.dual && j < q.meet { 1i64 } else { 0i64 })
+            let logs = den * (OPUS_WIDTHS[j] + lm * 8)
+            let off = (logs >> 1) - den * 21
+            if n == 2i64 { off += (den << 3) >> 2 }
+            if v + off < den * 2 << 3 { off += logs >> 2 } else if v + off < den * 3 << 3 { off += logs >> 3 }
+            let e = std.num.max<i64>(0, v + off + (den << 2)) / den >> 3
+            if c * e > (v >> 3) { e = v >> half >> 3 }
+            e = std.num.min<i64>(e, 8)
+            q.later[j] = e * (den << 3) >= v + off
+            q.plain[j] = e
+            q.share[j] = v - (c * e << 3)
+        } else {
+            over = std.num.max<i64>(0, bit - (c << 3))
+            q.share[j] = bit - over; q.plain[j] = 0; q.later[j] = true
+        }
+        if over > 0i64 {
+            let e = std.num.min<i64>(over >> (half + eights), 8 - q.plain[j])
+            q.plain[j] = q.plain[j] + e
+            let used = e * c << 3
+            q.later[j] = used >= over - rest
+            over -= used
+        }
+        rest = over
+    }
+    q.rest = rest
+    for j in coded..to { q.plain[j] = q.share[j] >> half >> 3; q.share[j] = 0; q.later[j] = q.plain[j] < 1i64 }
+}
+
+priv fn op_row(row: u64, band: u64, c: i64, lm: i64) -> i64 { ((c * op_width(band).to_i64() * OPUS_SHARES[row * 21 + band].to_i64()) << lm) >> 2 }
+
+/// The shapes of all bands.
+@overflow(wrap)
+fn OpusBands.shapes(mut q: OpusBands, from: u64, to: u64, ways: u64, blocks: u64, total: i64) {
+    let lm = q.lm
+    let m: u64 = 1u64 << lm.to_u32()
+    let base = op_edge(from, lm)
+    let (source, renew): (u64, bool) = (0, true)
+    let rest = q.rest
+    let apart = q.dual
+    q.whole = blocks == 1
+    let full: u64 = (1u64 << blocks.to_u32()) - 1
+    for i in from..to {
+        q.band = i; q.turn = q.turns[i]
+        let at = op_edge(i, lm)
+        let n = op_edge(i + 1, lm) - at
+        let told = q.bits.told_fine()
+        if i != from { rest -= told }
+        q.left = total - told - 1
+        let b: i64 = 0
+        if i < q.coded { b = std.num.max<i64>(0, std.num.min<i64>(16383, std.num.min<i64>(q.left + 1, q.share[i] + rest / std.num.min<i64>(3, (q.coded - i).to_i64())))) }
+        if !q.bits.make && (at - n >= base || i == from + 1) && (renew || source == 0) { source = i }
+        if i == from + 1 && !q.bits.make {
+            let (one, two) = (op_edge(from + 1, lm) - base, op_edge(from + 2, lm) - op_edge(from + 1, lm))
+            for j in one..std.num.max<u64>(one, two) { q.norm[j] = q.norm[2 * one - two + j - one]; if apart { q.norm[OPUS_ROOM + j] = q.norm[OPUS_ROOM + 2 * one - two + j - one] } }
+        }
+        let low: i64 = -1
+        let (fx, fy) = (full, full)
+        if source != 0 && (q.spread != 3 || blocks > 1 || q.turn < 0i64) {
+            let start = op_edge(source, lm)
+            let l = if start > base + n { start - base - n } else { 0 }
+            low = l.to_i64()
+            let a = source - 1
+            while op_edge(a, lm) > l + base { a -= 1 }
+            let z = source
+            while z < i && op_edge(z, lm) < l + base + n { z += 1 }
+            fx = 0; fy = 0
+            for k in a..std.num.max<u64>(z, a + 1) { fx = fx | q.filled[k * ways]; fy = fy | q.filled[k * ways + ways - 1] }
+        }
+        if apart && i == q.meet {
+            apart = false
+            if !q.bits.make { for j in 0..at - base { q.norm[j] = 0.5 * (q.norm[j] + q.norm[OPUS_ROOM + j]) } }
+        }
+        let out: i64 = if i + 1 == to { -1 } else { (at - base).to_i64() }
+        let l = lm.to_i64()
+        if apart {
+            let half = b / 2
+            fx = q.shape(at, n, half, blocks, low, l, out, 1.0, fx)
+            fy = q.shape(OPUS_ROOM + at, n, half, blocks, if low < 0i64 { -1 } else { low + 960 }, l, if out < 0i64 { -1 } else { out + 960 }, 1.0, fy)
+        } else {
+            fx = if ways == 2 { q.both(at, OPUS_ROOM + at, n, b, blocks, low, l, out, fx | fy) } else { q.shape(at, n, b, blocks, low, l, out, 1.0, fx | fy) }
+            fy = fx
+        }
+        q.filled[i * ways] = fx; q.filled[i * ways + ways - 1] = fy
+        rest += q.share[i] + told
+        renew = b > (n * 8).to_i64()
+    }
+}
+
+struct OpusAngle { flip: bool = false, mid: i64 = 32767, side: i64 = 0, tilt: i64 = 0, angle: i64 = 0, cost: i64 = 0, b: i64 = 0, fill: u64 = 0 }
+
+/// How strong two halves are against each other: written as an angle.
+@overflow(wrap)
+priv fn OpusBands.angle(mut q: OpusBands, x: u64, y: u64, n: u64, b: i64, blocks: u64, was: u64, lm: i64, pair: bool, fill: u64) -> OpusAngle {
+    let r = OpusAngle { b, fill }
+    let cap = OPUS_WIDTHS[q.band] + lm * 8
+    let off = (cap >> 1) - (if pair && n == 2 { 16i64 } else { 4i64 })
+    let size = (2 * n).to_i64() - 1
+    if pair && n == 2 { size -= 1 }
+    let fine = std.num.min<i64>(64, std.num.min<i64>(b - cap - 32, (b + size * off) / size))
+    let steps: u64 = 1
+    if fine >= 4i64 { steps = (((OPUS_FINER[(fine & 7i64).to_u64()] >> (14i64 - (fine >> 3))) + 1) >> 1 << 1).to_u64() }
+    if pair && q.band >= q.meet { steps = 1 }
+    let make = q.bits.make
+    let angle: u64 = 0
+    if make {
+        let (em, es): (f32, f32) = (1.0e-15, 1.0e-15)
+        if pair { for j in 0..n { let (u, v) = (q.x[x + j], q.x[y + j]); em += (u + v) * (u + v); es += (u - v) * (u - v) } }
+        else { for j in 0..n { let (u, v) = (q.x[x + j], q.x[y + j]); em += u * u; es += v * v } }
+        angle = std.f32.floor(0.5 + 16384.0 * 0.63662 * std.f32.atan2(std.f32.sqrt(es), std.f32.sqrt(em))).to_u64()
+    }
+    let told = q.bits.told_fine()
+    if steps != 1 {
+        if make {
+            angle = (angle * steps + 8192) >> 14
+            if !pair && was > 1 && angle > 0 && angle < steps {
+                let a = (angle * 16384 / steps).to_i64()
+                let d = op_near((n - 1).to_i64() << 7, op_ratio(op_cos(16384i64 - a), op_cos(a)))
+                if d > b { angle = steps } else if d < -b { angle = 0 }
+            }
+        }
+        if pair && n > 2 {
+            let half = steps / 2
+            let all = 3 * (half + 1) + half
+            if !make { let f = q.bits.look(all); angle = if f < (half + 1) * 3 { f / 3 } else { half + 1 + f - (half + 1) * 3 } }
+            if angle <= half { q.bits.took(3 * angle, 3 * angle + 3, all) } else { let f = angle - 1 - half + (half + 1) * 3; q.bits.took(f, f + 1, all) }
+        } else if was > 1 || pair { angle = q.bits.whole(angle, steps + 1) } else {
+            let half = steps / 2
+            let all = (half + 1) * (half + 1)
+            if !make {
+                let f = q.bits.look(all)
+                angle = if f < half * (half + 1) / 2 { (op_root(8 * f + 1) - 1) / 2 } else { (2 * (steps + 1) - op_root(8 * (all - f - 1) + 1)) / 2 }
+            }
+            if angle <= half { let f = angle * (angle + 1) / 2; q.bits.took(f, f + angle + 1, all) }
+            else { let f = all - (steps + 1 - angle) * (steps + 2 - angle) / 2; q.bits.took(f, f + steps + 1 - angle, all) }
+        }
+        angle = angle * 16384 / steps
+        if make && pair { if angle == 0 { q.merge_loud(x, y, n) } else { for j in 0..n { let (u, v) = (0.70710678 * q.x[x + j], 0.70710678 * q.x[y + j]); q.x[x + j] = u + v; q.x[y + j] = v - u } } }
+    } else if pair {
+        if make {
+            r.flip = angle > 8192
+            if r.flip { for j in 0..n { q.x[y + j] = -q.x[y + j] } }
+            q.merge_loud(x, y, n)
+        }
+        if b > 16i64 && q.left > 16i64 { r.flip = q.bits.flag(r.flip, 2) } else { r.flip = false }
+        angle = 0
+    }
+    r.cost = q.bits.told_fine() - told
+    r.b = b - r.cost
+    let all: u64 = (1u64 << blocks.to_u32()) - 1
+    r.angle = angle.to_i64()
+    if angle == 0 { r.fill = fill & all; r.tilt = -16384 }
+    else if angle == 16384 { r.mid = 0; r.side = 32767; r.fill = fill & (all << blocks.to_u32()); r.tilt = 16384 }
+    else {
+        r.mid = op_cos(r.angle); r.side = op_cos(16384i64 - r.angle)
+        r.tilt = op_near((n - 1).to_i64() << 7, op_ratio(r.side, r.mid))
+    }
+    r
+}
+
+priv fn op_root(v: u64) -> u64 { let r = std.f64.sqrt(v.to_f64()).to_u64(); while r * r > v { r -= 1 }; while (r + 1) * (r + 1) <= v { r += 1 }; r }
+
+/// Two channels as one, weighed by how strong each is.
+priv fn OpusBands.merge_loud(mut q: OpusBands, x: u64, y: u64, n: u64) {
+    let (l, r) = (q.loud[q.band], q.loud[21 + q.band])
+    let all = 1.0e-15 + std.f32.sqrt(1.0e-15 + l * l + r * r)
+    for j in 0..n { q.x[x + j] = l / all * q.x[x + j] + r / all * q.x[y + j] }
+}
+
+/// One value: only its sign is told.
+priv fn OpusBands.sign(mut q: OpusBands, at: u64) {
+    let minus = q.bits.make && q.x[at] < 0.0
+    if q.left >= 8i64 { minus = q.bits.plain(if minus { 1 } else { 0 }, 1) == 1; q.left -= 8 } else { minus = false }
+    q.x[at] = if minus { -1.0 } else { 1.0 }
+}
+
+/// One band of two channels together.
+@overflow(wrap)
+priv fn OpusBands.both(mut q: OpusBands, x: u64, y: u64, n: u64, bits: i64, blocks: u64, low: i64, lm: i64, out: i64, fill: u64) -> u64 {
+    if n == 1 {
+        q.sign(x); q.sign(y)
+        if out >= 0i64 { q.norm[out.to_u64()] = q.x[x] }
+        return 1
+    }
+    let a = q.angle(x, y, n, bits, blocks, blocks, lm, true, fill)
+    let (mid, side) = (a.mid.to_f32() / 32768.0, a.side.to_f32() / 32768.0)
+    let b = a.b
+    let cm: u64 = 0
+    if n == 2 {
+        let other: i64 = if a.angle != 0i64 && a.angle != 16384i64 { 8 } else { 0 }
+        q.left -= a.cost + other
+        let (u, v) = if a.angle > 8192i64 { (y, x) } else { (x, y) }
+        let minus = false
+        if other > 0i64 { minus = q.bits.plain(if q.x[u] * q.x[v + 1] - q.x[u + 1] * q.x[v] < 0.0 { 1 } else { 0 }, 1) == 1 }
+        cm = q.shape(u, 2, b - other, blocks, low, lm, out, 1.0, fill)
+        if q.bits.make { return cm }
+        let s: f32 = if minus { -1.0 } else { 1.0 }
+        q.x[v] = -s * q.x[u + 1]; q.x[v + 1] = s * q.x[u]
+        for j in 0..2u64 { let (l, r) = (mid * q.x[x + j], side * q.x[y + j]); q.x[x + j] = l - r; q.x[y + j] = l + r }
+    } else {
+        let mb = std.num.max<i64>(0, std.num.min<i64>(b, (b - a.tilt) / 2))
+        let sb = b - mb
+        q.left -= a.cost
+        let start = q.left
+        if mb >= sb {
+            cm = q.shape(x, n, mb, blocks, low, lm, out, 1.0, a.fill)
+            let more = mb - (start - q.left)
+            if more > 24i64 && a.angle != 0i64 { sb += more - 24 }
+            cm = cm | q.shape(y, n, sb, blocks, -1, lm, -1, side, a.fill >> blocks.to_u32())
+        } else {
+            cm = q.shape(y, n, sb, blocks, -1, lm, -1, side, a.fill >> blocks.to_u32())
+            let more = sb - (start - q.left)
+            if more > 24i64 && a.angle != 16384i64 { mb += more - 24 }
+            cm = cm | q.shape(x, n, mb, blocks, low, lm, out, 1.0, a.fill)
+        }
+        if q.bits.make { return cm }
+        let (cross, power): (f32, f32) = (0.0, 0.0)
+        for j in 0..n { cross += q.x[x + j] * q.x[y + j]; power += q.x[y + j] * q.x[y + j] }
+        cross = cross * mid
+        let (el, er) = (mid * mid + power - 2.0 * cross, mid * mid + power + 2.0 * cross)
+        if er < 0.0006 || el < 0.0006 { for j in 0..n { q.x[y + j] = q.x[x + j] } } else {
+            let (gl, gr) = (1.0 / std.f32.sqrt(el), 1.0 / std.f32.sqrt(er))
+            for j in 0..n { let (l, r) = (mid * q.x[x + j], q.x[y + j]); q.x[x + j] = gl * (l - r); q.x[y + j] = gr * (l + r) }
+        }
+    }
+    if a.flip { for j in 0..n { q.x[y + j] = -q.x[y + j] } }
+    cm
+}
+
+/// Sums and differences of neighbours: finer in time, coarser in tone.
+@overflow(wrap)
+priv fn op_haar(mut v: Vec<f32>, at: u64, n: u64, stride: u64) {
+    for i in 0..stride { for j in 0..n / 2 {
+        let (a, b) = (at + stride * 2 * j + i, at + stride * (2 * j + 1) + i)
+        let (x, y) = (0.70710678 * v[a], 0.70710678 * v[b])
+        v[a] = x + y; v[b] = x - y
+    } }
+}
+
+/// Puts the moments of a band one after the other, or back between each other.
+priv fn op_sort(mut v: Vec<f32>, at: u64, n: u64, stride: u64, ordered: bool, back: bool) {
+    let t: [f32; 176] = [0.0f32; 176]
+    for i in 0..stride {
+        let row = (if ordered { OPUS_ORDER[stride - 2 + i] } else { i }) * n
+        if back { for j in 0..n { t[j * stride + i] = v[at + row + j] } } else { for j in 0..n { t[row + j] = v[at + j * stride + i] } }
+    }
+    for i in 0..n * stride { v[at + i] = t[i] }
+}
+
+/// One band of one channel. `low` is a band to copy from and `out` where to leave this one for others: -1 for none.
+/// Gives which moments have any sound.
+@overflow(wrap)
+priv fn OpusBands.shape(mut q: OpusBands, x: u64, n: u64, b: i64, blocks: u64, low: i64, lm: i64, out: i64, gain: f32, fill: u64) -> u64 {
+    if n == 1 {
+        q.sign(x)
+        if out >= 0i64 { q.norm[out.to_u64()] = q.x[x] }
+        return 1
+    }
+    let make = q.bits.make
+    let (merge, turn): (u64, i64) = (0, q.turn)
+    if turn > 0i64 { merge = turn.to_u64() }
+    let (count, each) = (blocks, n / blocks)
+    let long = blocks == 1
+    let from = low
+    if low >= 0i64 && !make && (merge > 0 || ((each & 1) == 0 && turn < 0i64) || blocks > 1) {
+        for j in 0..n { q.norm[1920 + j] = q.norm[low.to_u64() + j] }
+        from = 1920
+    }
+    let l = if from >= 0i64 && !make { from.to_u64() } else { 0 }
+    let has = from >= 0i64 && !make
+    let some = fill
+    for k in 0..merge {
+        if make { op_haar(mut q.x, x, n >> k.to_u32(), 1u64 << k.to_u32()) }
+        if has { op_haar(mut q.norm, l, n >> k.to_u32(), 1u64 << k.to_u32()) }
+        let zip: [u64; 16] = [0u64, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+        some = zip[some & 15] | (zip[(some >> 4) & 15] << 2)
+    }
+    count = count >> merge.to_u32(); each = each << merge.to_u32()
+    let split: u64 = 0
+    while (each & 1) == 0 && turn < 0i64 {
+        if make { op_haar(mut q.x, x, each, count) }
+        if has { op_haar(mut q.norm, l, each, count) }
+        some = some | (some << count.to_u32())
+        count = count * 2; each = each / 2
+        split += 1; turn += 1
+    }
+    let (count0, each0) = (count, each)
+    if count > 1 {
+        if make { op_sort(mut q.x, x, each >> merge.to_u32(), count << merge.to_u32(), long, false) }
+        if has { op_sort(mut q.norm, l, each >> merge.to_u32(), count << merge.to_u32(), long, false) }
+    }
+    let cm = q.part(x, n, b, count, from, lm, gain, some)
+    if make { return cm }
+    if count > 1 { op_sort(mut q.x, x, each >> merge.to_u32(), count << merge.to_u32(), long, true) }
+    count = count0; each = each0
+    for k in 0..split { count = count / 2; each = each * 2; cm = cm | (cm >> count.to_u32()); op_haar(mut q.x, x, each, count) }
+    for k in 0..merge {
+        let zip: [u64; 16] = [0u64, 3, 12, 15, 48, 51, 60, 63, 192, 195, 204, 207, 240, 243, 252, 255]
+        cm = zip[cm & 15]
+        op_haar(mut q.x, x, n >> k.to_u32(), 1u64 << k.to_u32())
+    }
+    count = count << merge.to_u32()
+    if out >= 0i64 { let s = std.f32.sqrt(n.to_f32()); let o = out.to_u64(); for j in 0..n { q.norm[o + j] = s * q.x[x + j] } }
+    cm & ((1u64 << count.to_u32()) - 1)
+}
+
+/// Halves a band until its bits fit one word, then places the pulses.
+@overflow(wrap)
+priv fn OpusBands.part(mut q: OpusBands, x: u64, n: u64, b: i64, blocks: u64, low: i64, lm: i64, gain: f32, fill: u64) -> u64 {
+    let cost = OPUS_COSTS_AT[(lm + 1).to_u64() * 21 + q.band]
+    if lm != -1i64 && n > 2 && cost >= 0i64 && b > OPUS_COSTS[cost.to_u64() + OPUS_COSTS[cost.to_u64()].to_u64()].to_i64() + 12 {
+        let half = n / 2
+        let y = x + half
+        let some = if blocks == 1 { (fill & 1) | (fill << 1) } else { fill }
+        let count = (blocks + 1) / 2
+        let a = q.angle(x, y, half, b, count, blocks, lm - 1, false, some)
+        let (mid, side) = (gain * (a.mid.to_f32() / 32768.0), gain * (a.side.to_f32() / 32768.0))
+        let tilt = a.tilt
+        if blocks > 1 && (a.angle & 0x3fffi64) != 0i64 {
+            if a.angle > 8192i64 { tilt -= tilt >> (4i64 - (lm - 1)) } else { tilt = std.num.min<i64>(0, tilt + ((half * 8).to_i64() >> (5i64 - (lm - 1)))) }
+        }
+        let mb = std.num.max<i64>(0, std.num.min<i64>(a.b, (a.b - tilt) / 2))
+        let sb = a.b - mb
+        q.left -= a.cost
+        let next = if low >= 0i64 { low + half.to_i64() } else { -1 }
+        let start = q.left
+        let up = (blocks / 2).to_u32()
+        if mb >= sb {
+            let cm = q.part(x, half, mb, count, low, lm - 1, mid, a.fill)
+            let more = mb - (start - q.left)
+            if more > 24i64 && a.angle != 0i64 { sb += more - 24 }
+            return cm | (q.part(y, half, sb, count, next, lm - 1, side, a.fill >> count.to_u32()) << up)
+        }
+        let cm = q.part(y, half, sb, count, next, lm - 1, side, a.fill >> count.to_u32()) << up
+        let more = sb - (start - q.left)
+        if more > 24i64 && a.angle != 16384i64 { mb += more - 24 }
+        return cm | q.part(x, half, mb, count, low, lm - 1, mid, a.fill)
+    }
+    // How many pulses this many bits buy.
+    let k: u64 = 0
+    if cost >= 0i64 {
+        let c = cost.to_u64()
+        let (lo, hi): (u64, u64) = (0, OPUS_COSTS[c].to_u64())
+        let want = b - 1
+        for _ in 0..6u64 { let mid = (lo + hi + 1) / 2; if OPUS_COSTS[c + mid].to_i64() >= want { hi = mid } else { lo = mid } }
+        k = if want - (if lo == 0 { -1i64 } else { OPUS_COSTS[c + lo].to_i64() }) <= OPUS_COSTS[c + hi].to_i64() - want { lo } else { hi }
+        let price: i64 = if k == 0 { 0 } else { OPUS_COSTS[c + k].to_i64() + 1 }
+        q.left -= price
+        while q.left < 0i64 && k > 0 {
+            q.left += price
+            k -= 1
+            price = if k == 0 { 0 } else { OPUS_COSTS[c + k].to_i64() + 1 }
+            q.left -= price
+        }
+    }
+    if k != 0 { return q.pulses(x, n, if k < 8 { k } else { (8 + (k & 7)) << ((k >> 3) - 1).to_u32() }, blocks, gain) }
+    if q.bits.make { return 0 }
+    let all: u64 = (1u64 << blocks.to_u32()) - 1
+    let some = fill & all
+    if some == 0 { for j in 0..n { q.x[x + j] = 0.0 }; return 0 }
+    if low < 0i64 {
+        for j in 0..n { q.seed = (1664525 * q.seed + 1013904223) & 0xffffffff; q.x[x + j] = ((q.seed << 32).to_i64() >> 52i64).to_f32() }
+        some = all
+    } else {
+        // A copy of a lower band, with a little noise so it's never empty.
+        for j in 0..n { q.seed = (1664525 * q.seed + 1013904223) & 0xffffffff; q.x[x + j] = q.norm[low.to_u64() + j] + (if (q.seed & 0x8000) != 0 { 0.00390625 } else { -0.00390625 }) }
+    }
+    op_level(mut q.x, x, n, gain)
+    some
+}
+
+/// Makes the power of `n` values `gain` squared.
+fn op_level(mut v: Vec<f32>, at: u64, n: u64, gain: f32) {
+    let sum: f32 = 1.0e-15
+    for j in at..at + n { sum += v[j] * v[j] }
+    let g = gain / std.f32.sqrt(sum)
+    for j in at..at + n { v[j] = v[j] * g }
+}
+
+/// Spreads few pulses over their neighbours, or undoes that.
+@overflow(wrap)
+priv fn OpusBands.smear(mut q: OpusBands, at: u64, n: u64, back: bool, blocks: u64, k: u64) {
+    if 2 * k >= n || q.spread == 0 { return }
+    let factor = [15u64, 10, 5][q.spread - 1]
+    let g = n.to_f64() / (n + factor * k).to_f64()
+    let a = 0.25 * PI * g * g
+    let (c, s) = (std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32())
+    let far: u64 = 0
+    if n >= 8 * blocks { far = 1; while (far * far + far) * blocks + (blocks >> 2) < n { far += 1 } }
+    let each = n / blocks
+    for i in 0..blocks {
+        let p = at + i * each
+        if back { if far > 0 { op_rotate(mut q.x, p, each, far, s, c) }; op_rotate(mut q.x, p, each, 1, c, s) }
+        else { op_rotate(mut q.x, p, each, 1, c, -s); if far > 0 { op_rotate(mut q.x, p, each, far, s, -c) } }
+    }
+}
+@overflow(wrap)
+priv fn op_rotate(mut v: Vec<f32>, at: u64, n: u64, stride: u64, c: f32, s: f32) {
+    if n <= stride { return }
+    for i in at..at + n - stride { let (a, b) = (v[i], v[i + stride]); v[i + stride] = c * b + s * a; v[i] = c * a - s * b }
+    if n <= 2 * stride { return }
+    let i = at + n - 2 * stride
+    while i > at { i -= 1; let (a, b) = (v[i], v[i + stride]); v[i + stride] = c * b + s * a; v[i] = c * a - s * b }
+}
+
+/// `k` pulses over `n` places, as one number.
+@overflow(wrap)
+priv fn OpusBands.pulses(mut q: OpusBands, x: u64, n: u64, k: u64, blocks: u64, gain: f32) -> u64 {
+    let y: [i64; 176] = [0i64; 176]
+    if q.bits.make {
+        q.smear(x, n, false, blocks, k)
+        q.seek(x, n, k, mut y)
+        let (sum, left): (u64, u64) = (0, 0)
+        for i in 0..n {
+            let j = n - 1 - i
+            sum += q.ways[(i + 1) * 131 + left]
+            left += y[j].abs().to_u64()
+            if y[j] < 0i64 { sum += q.ways[(i + 1) * 131 + left + 1] }
+        }
+        q.bits.whole(sum, q.ways[n * 131 + k] + q.ways[n * 131 + k + 1])
+        return 0
+    }
+    let v = q.bits.whole(0, q.ways[n * 131 + k] + q.ways[n * 131 + k + 1])
+    let (left, power): (u64, u64) = (k, 0)
+    for i in 0..n {
+        let row = (n - i) * 131
+        let minus = v >= q.ways[row + left + 1]
+        if minus { v -= q.ways[row + left + 1] }
+        let was = left
+        while q.ways[row + left] > v { left -= 1 }
+        v -= q.ways[row + left]
+        let many = was - left
+        power += many * many
+        y[i] = if minus { -many.to_i64() } else { many.to_i64() }
+    }
+    let g = gain / std.f32.sqrt(power.to_f32())
+    for i in 0..n { q.x[x + i] = g * y[i].to_f32() }
+    q.smear(x, n, true, blocks, k)
+    if blocks <= 1 { return 1 }
+    let (mask, each): (u64, u64) = (0, n / blocks)
+    for i in 0..blocks { for j in 0..each { if y[i * each + j] != 0i64 { mask = mask | (1u64 << i.to_u32()) } } }
+    mask
+}
+
+/// Where `k` pulses come closest to the shape: one at a time at the best place.
+@overflow(wrap)
+priv fn OpusBands.seek(q: OpusBands, x: u64, n: u64, k: u64, mut y: [i64; 176]) {
+    let a: [f32; 176] = [0.0f32; 176]
+    let sum: f32 = 0.0
+    for j in 0..n { a[j] = q.x[x + j].abs(); sum += a[j] }
+    let (xy, yy, left): (f32, f32, u64) = (0.0, 0.0, k)
+    if !(sum > 1.0e-15 && sum < 64.0) { a[0] = 1.0; for j in 1..n { a[j] = 0.0 }; sum = 1.0 }
+    if k > n / 2 {
+        let r = (k.to_f32() + 0.8) / sum
+        for j in 0..n { let v = std.f32.floor(r * a[j]); y[j] = v.to_i64(); yy += v * v; xy += a[j] * v; left -= v.to_u64() }
+    }
+    if left > n + 3 { let v = left.to_f32(); yy += v * v + 2.0 * v * y[0].to_f32(); xy += v * a[0]; y[0] = y[0] + left.to_i64(); left = 0 }
+    while left > 0 {
+        yy += 1.0
+        let (best, num, den): (u64, f32, f32) = (0, -1.0, 1.0)
+        for j in 0..n {
+            let r = xy + a[j]
+            let p = yy + 2.0 * y[j].to_f32()
+            if den * r * r > p * num { best = j; num = r * r; den = p }
+        }
+        xy += a[best]; yy += 2.0 * y[best].to_f32()
+        y[best] = y[best] + 1
+        left -= 1
+    }
+    for j in 0..n { if q.x[x + j] < 0.0 { y[j] = -y[j] } }
+}
+
+/// Fills moments that stayed empty after a sudden sound with soft noise.
+@overflow(wrap)
+fn OpusBands.refill(mut q: OpusBands, from: u64, to: u64, ways: u64, now: [f32], was: [f32], old: [f32]) {
+    for i in from..to {
+        let w = op_width(i)
+        let lm = q.lm.to_u32()
+        let deep = ((1i64 + q.share[i]) / w.to_i64()) >> q.lm.to_i64()
+        let most = 0.5 * std.f32.exp(-0.125 * 0.6931471806 * deep.to_f32())
+        let each = 1.0 / std.f32.sqrt((w << lm).to_f32())
+        for c in 0..ways {
+            let (a, b) = (was[c * 21 + i], old[c * 21 + i])
+            if ways == 1 { a = std.num.max<f32>(a, was[21 + i]); b = std.num.max<f32>(b, old[21 + i]) }
+            let gap = std.num.max<f32>(0.0, now[c * 21 + i] - std.num.min<f32>(a, b))
+            let r = 2.0 * std.f32.exp(-0.6931471806 * gap)
+            if q.lm == 3 { r = r * 1.41421356 }
+            r = std.num.min<f32>(most, r) * each
+            let at = c * OPUS_ROOM + op_edge(i, q.lm)
+            let any = false
+            for k in 0..(1u64 << lm) {
+                if (q.filled[i * ways + c] >> k.to_u32()) & 1 == 1 { continue }
+                for j in 0..w { q.seed = (1664525 * q.seed + 1013904223) & 0xffffffff; q.x[at + (j << lm) + k] = if (q.seed & 0x8000) != 0 { r } else { -r } }
+                any = true
+            }
+            if any { op_level(mut q.x, at, w << lm, 1.0) }
+        }
+    }
+}

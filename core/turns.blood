@@ -1,0 +1,89 @@
+/// The cosine transform for block lengths that are 30 times a power of two, as Opus has them.
+namespace transfuse
+
+struct Turns {
+    n: u64
+    turn: Vec<f32> = [], turn2: Vec<f32> = []
+    cosine: Vec<f32> = [], sine: Vec<f32> = []
+    order: Vec<u64> = []
+    re: Vec<f32> = [], im: Vec<f32> = []
+    fold: Vec<f32> = []
+}
+
+fn Turns.of(n: u64) -> Turns {
+    let half = n / 2
+    let w = Turns { n, re: Vec.filled(half, 0.0f32), im: Vec.filled(half, 0.0f32), fold: Vec.filled(n, 0.0f32) }
+    for k in 0..half {
+        let a = PI * (8 * k + 1).to_f64() / (8 * n).to_f64()
+        w.turn.push(std.f64.cos(a).to_f32()); w.turn2.push(-std.f64.sin(a).to_f32())
+        let c = 2.0 * PI * k.to_f64() / half.to_f64()
+        w.cosine.push(std.f64.cos(c).to_f32()); w.sine.push(-std.f64.sin(c).to_f32())
+    }
+    let parts = half / 15
+    for i in 0..parts {
+        let (turned, b): (u64, u64) = (0, 1)
+        while b < parts { turned = turned * 2; if (i & b) != 0 { turned += 1 }; b = b * 2 }
+        w.order.push(turned)
+    }
+    w
+}
+
+/// A cosine transform of `fold`, in place: its own opposite, but for a factor.
+@overflow(wrap)
+fn Turns.spin(mut w: Turns) {
+    let n = w.n
+    let half = n / 2
+    let parts = half / 15
+    let (xr, xi): ([f32; 15], [f32; 15]) = ([0.0f32; 15], [0.0f32; 15])
+    for p in 0..parts {
+        for t in 0..15u64 {
+            let k = p + parts * t
+            let (a, b) = (w.fold[2 * k], w.fold[n - 1 - 2 * k])
+            xr[t] = a * w.turn[k] - b * w.turn2[k]; xi[t] = a * w.turn2[k] + b * w.turn[k]
+        }
+        // Fifteen at once: five threes, then three fives.
+        let at = w.order[p] * 15
+        let (yr, yi): ([f32; 15], [f32; 15]) = ([0.0f32; 15], [0.0f32; 15])
+        for q in 0..5u64 {
+            let (ar, ai, br, bi, cr, ci) = (xr[q], xi[q], xr[q + 5], xi[q + 5], xr[q + 10], xi[q + 10])
+            let (sr, si) = (br + cr, bi + ci)
+            let (dr, di) = ((br - cr) * 0.8660254, (bi - ci) * 0.8660254)
+            let (mr, mi) = (ar - 0.5 * sr, ai - 0.5 * si)
+            yr[q] = ar + sr; yi[q] = ai + si
+            yr[q + 5] = mr + di; yi[q + 5] = mi - dr
+            yr[q + 10] = mr - di; yi[q + 10] = mi + dr
+        }
+        for r in 0..3u64 { for k in 0..5u64 {
+            let (sr, si): (f32, f32) = (0.0, 0.0)
+            for q in 0..5u64 {
+                let i = q * (r + 3 * k) % 15 * parts
+                let (u, v) = (yr[r * 5 + q], yi[r * 5 + q])
+                sr += u * w.cosine[i] - v * w.sine[i]; si += u * w.sine[i] + v * w.cosine[i]
+            }
+            w.re[at + r + 3 * k] = sr; w.im[at + r + 3 * k] = si
+        } }
+    }
+    let long: u64 = 15
+    let stride = parts / 2
+    while long < half {
+        let from: u64 = 0
+        while from < half {
+            for i in 0..long {
+                let (c, s) = (w.cosine[i * stride], w.sine[i * stride])
+                let (a, b) = (from + i, from + i + long)
+                let (x, y) = (w.re[b] * c - w.im[b] * s, w.re[b] * s + w.im[b] * c)
+                let (u, v) = (w.re[a], w.im[a])
+                w.re[b] = u - x; w.im[b] = v - y
+                w.re[a] = u + x; w.im[a] = v + y
+            }
+            from += long * 2
+        }
+        long = long * 2
+        stride = stride / 2
+    }
+    for k in 0..half {
+        let (a, b) = (w.re[k], w.im[k])
+        w.fold[2 * k] = a * w.turn[k] - b * w.turn2[k]
+        w.fold[n - 1 - 2 * k] = -(a * w.turn2[k] + b * w.turn[k])
+    }
+}

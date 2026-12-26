@@ -1,0 +1,247 @@
+/// Opus files: packets of speech, of music or of both on top of each other, at 48000 samples a second.
+namespace transfuse
+
+priv fn opus_bad() -> Error { Error { message: "This Opus file is damaged and can't be read." } }
+
+/// One stream of one or two channels.
+struct OpusStream {
+    ways: u64
+    music: OpusMusic, speech: Speech
+    /// What the packet before held: 0 nothing, 1 speech, 2 both, 3 music. And whether it ended in music that eases a change.
+    was: u64 = 0, eased: bool = false
+    /// The last sample of each channel.
+    end: [f32; 2] = [0.0f32; 2]
+    out: Vec<Vec<f32>> = []
+}
+
+fn OpusStream.open(ways: u64) -> OpusStream { OpusStream { ways, music: OpusMusic.open(ways), speech: Speech.open(), out: if ways == 2 { [[], []] } else { [[]] } } }
+
+/// How many samples a packet's frames have each.
+fn op_length(first: u8) -> u64 {
+    let v = first.to_u32()
+    if (v & 128) != 0 { return 120u64 << ((v >> 3) & 3) }
+    if (v & 96) == 96 { return if (v & 8) != 0 { 960 } else { 480 } }
+    if ((v >> 3) & 3) == 3 { 2880 } else { 480u64 << ((v >> 3) & 3) }
+}
+
+priv fn op_size(d: [u8], mut at: u64, end: u64) -> Option<u64> {
+    if at >= end { return .None }
+    let a = d[at].to_u64()
+    at += 1
+    if a < 252 { return .Some(a) }
+    if at >= end { return .None }
+    at += 1
+    .Some(d[at - 1].to_u64() * 4 + a)
+}
+
+/// The frames of a packet and where the next packet starts. All but the last stream's packets say how long they are.
+fn op_frames(d: [u8], from: u64, said: bool) -> Option<(Vec<(u64, u64)>, u64)> {
+    let end = d.len()
+    if from >= end { return .None }
+    let first = d[from]
+    let at = from + 1
+    let sizes: Vec<u64> = []
+    let (count, same): (u64, bool) = (1, true)
+    match first & 3 {
+        0 => {}
+        1 => { count = 2 }
+        2 => { count = 2; same = false; let .Some(n) = op_size(d, mut at, end) else { return .None }; sizes.push(n) }
+        _ => {
+            if at >= end { return .None }
+            let v = d[at].to_u64()
+            at += 1
+            count = v & 63
+            if count == 0 || count * op_length(first) > 5760 { return .None }
+            if (v & 64) != 0 {
+                loop {
+                    if at >= end { return .None }
+                    let p = d[at].to_u64()
+                    at += 1
+                    let pad = if p == 255 { 254 } else { p }
+                    if pad > end - at { return .None }
+                    end -= pad
+                    if p != 255 { break }
+                }
+            }
+            if (v & 128) != 0 { same = false; for _ in 1..count { let .Some(n) = op_size(d, mut at, end) else { return .None }; sizes.push(n) } }
+        }
+    }
+    let used: u64 = 0
+    for n in sizes { used += n }
+    if said {
+        let .Some(n) = op_size(d, mut at, end) else { return .None }
+        if same { for _ in 0..count { sizes.push(n) } } else { sizes.push(n) }
+    } else {
+        if at + used > end { return .None }
+        let left = end - at - used
+        if same { if left % count != 0 { return .None }; for _ in 0..count { sizes.push(left / count) } } else { sizes.push(left) }
+    }
+    let out: Vec<(u64, u64)> = []
+    for n in sizes { if n > 1275 || at + n > end { return .None }; out.push((at, at + n)); at += n }
+    .Some((move out, if said { at } else { d.len() }))
+}
+
+/// Slides from `a` to what stands in `v` over 120 samples.
+@overflow(wrap)
+priv fn op_slide(a: [f32], at: u64, mut v: Vec<f32>, from: u64) {
+    for i in 0..120u64 { let w = OPUS_BELL[i] * OPUS_BELL[i]; v[from + i] = w * v[from + i] + (1.0 - w) * a[at + i] }
+}
+
+/// One frame of `n` samples, added to `out`. An empty one is a pause.
+@overflow(wrap)
+fn OpusStream.frame(mut s: OpusStream, d: [u8], first: u8, n: u64) {
+    let start = s.out[0].len()
+    let v = first.to_u64()
+    let ways: u64 = if (v & 4) != 0 { 2 } else { 1 }
+    let kind: u64 = if (v & 128) != 0 { 3 } else if (v & 96) == 96 { 2 } else { 1 }
+    if d.len() < 2 {
+        // Nothing was sent: what still sounds dies away.
+        for c in 0..s.ways { for _ in 0..n { s.out[c].push(0.0) } }
+        if s.was == 3 || s.was == 2 {
+            s.music.frame(0, 1, 0, 21, true)
+            for c in 0..s.ways { for i in 0..120u64 { s.out[c][start + i] = s.music.out[c][i] } }
+        }
+        return
+    }
+    let bits = OpusBits.read(d)
+    let part = (v >> 5) & 3
+    let top: u64 = if kind == 3 { [13u64, 17, 19, 21][part] } else if kind == 2 { if (v & 16) != 0 { 21 } else { 19 } } else if part == 0 { 13 } else { 17 }
+    if kind != 3 {
+        if s.was == 3 { s.speech = Speech.open() }
+        s.speech.out = [[], []]
+        s.speech.packet(mut bits, ways, s.ways, if kind == 2 || part == 2 { 16 } else if part == 1 { 12 } else { 8 }, n / 48)
+    }
+    // A spare piece of music that eases the change between speech and music.
+    let (spare, before, from): (bool, bool, u64) = (false, false, d.len())
+    if kind != 3 && bits.told() + 17 + (if kind == 2 { 20i64 } else { 0i64 }) <= (8 * d.len()).to_i64() {
+        spare = if kind == 2 { bits.flag(false, 12) } else { true }
+        if spare {
+            before = bits.flag(false, 1)
+            let size = if kind == 2 { bits.whole(0, 256) + 2 } else { d.len() - ((bits.told() + 7) >> 3).to_u64() }
+            if size > d.len() || ((d.len() - size) * 8).to_i64() < bits.told() { spare = false; bits.size = 0 } else { from = d.len() - size; bits.size = from }
+        }
+    }
+    // Without one, what sounded slides out below what comes.
+    let slide = s.was != 0 && !s.eased && !(spare && before) && (kind == 3) != (s.was == 3)
+    let fall: Vec<Vec<f32>> = []
+    if slide {
+        if s.was == 3 { s.music.frame(0, ways, 0, top, true) }
+        for c in 0..s.ways {
+            let v: Vec<f32> = Vec.with_capacity<f32>(120)
+            for i in 0..120u64 { v.push(if s.was == 3 { s.music.out[c][i] } else { s.end[c] * OPUS_BELL[119 - i] }) }
+            fall.push(move v)
+        }
+    }
+    let ease: Vec<Vec<f32>> = []
+    if spare && before {
+        s.music.q.bits = OpusBits.read(d[from..d.len()])
+        s.music.frame(1, ways, 0, top, false)
+        for c in 0..s.ways { ease.push(s.music.out[c][0..240].to_vec()) }
+    }
+    if kind != 1 {
+        if kind != s.was && s.was != 0 && !s.eased { s.music.reset() }
+        s.music.q.bits = move bits
+        let lm: u64 = if n == 120 { 0 } else if n == 240 { 1 } else if n == 480 { 2 } else { 3 }
+        s.music.frame(lm, ways, if kind == 2 { 17 } else { 0 }, top, false)
+        for c in 0..s.ways { for i in 0..n { s.out[c].push(s.music.out[c][i]) } }
+    } else {
+        for c in 0..s.ways { for _ in 0..n { s.out[c].push(0.0) } }
+        if s.was == 2 && !(spare && before && s.eased) {
+            s.music.q.bits = OpusBits.read(b"\xff\xff")
+            s.music.frame(0, ways, 0, top, false)
+            for c in 0..s.ways { for i in 0..120u64 { s.out[c][start + i] = s.music.out[c][i] } }
+        }
+    }
+    if kind != 3 { for c in 0..s.ways { for i in 0..n { s.out[c][start + i] = s.out[c][start + i] + s.speech.out[c][i] } } }
+    if spare && !before {
+        s.music.reset()
+        s.music.q.bits = OpusBits.read(d[from..d.len()])
+        s.music.frame(1, ways, 0, top, false)
+        for c in 0..s.ways {
+            let a = s.out[c][start + n - 120..start + n].to_vec()
+            for i in 0..120u64 { s.out[c][start + n - 120 + i] = s.music.out[c][120 + i] }
+            op_slide(a, 0, mut s.out[c], start + n - 120)
+        }
+    }
+    if spare && before && (s.was != 1 || s.eased) {
+        for c in 0..s.ways {
+            for i in 0..120u64 { s.out[c][start + i] = ease[c][i] }
+            op_slide(ease[c], 120, mut s.out[c], start + 120)
+        }
+    }
+    if slide { for c in 0..s.ways { for i in 0..120u64 { let v = s.out[c][start + i]; s.out[c][start + i] = fall[c][i] + (if kind == 3 { v } else { v * OPUS_BELL[i] * OPUS_BELL[i] }) } } }
+    for c in 0..s.ways { s.end[c] = s.out[c][start + n - 1] }
+    s.was = kind
+    s.eased = spare && !before
+}
+
+fn read_opus(d: [u8]) -> flac.Audio fails { Error } {
+    let pcm: Vec<u8> = []
+    let channels: u64 = 0
+    let at: u64 = 0
+    while at + 27 <= d.len() {
+        let s = ogg_song(d, at)
+        at = std.num.max<u64>(s.next, at + 1)
+        if !s.opus || s.ends.len() < 3 { if channels > 0 { break }; fail opus_bad() }
+        let head = s.data[0..s.ends[0]]
+        if head.len() < 19 || head[8] > 15 { fail opus_bad() }
+        let ways = head[9].to_u64()
+        let skip = LITTLE.u16(head, 10)
+        let loud = LITTLE.u16(head, 16)
+        let gain = std.f64.exp((loud.to_f64() - (if loud > 32767 { 65536.0 } else { 0.0 })) / 256.0 * 0.11512925464970228).to_f32()
+        let (count, pairs): (u64, u64) = (1, if ways == 2 { 1 } else { 0 })
+        let map: [u64; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+        if ways == 0 || ways > 8 { fail Error { message: "Opus files with more than 8 channels can't be read yet." } }
+        if head[18] == 0 { if ways > 2 { fail opus_bad() } } else {
+            if head[18] != 1 { fail Error { message: "Opus files with sound from all around can't be read yet." } }
+            if head.len() < 21 + ways { fail opus_bad() }
+            count = head[19].to_u64(); pairs = head[20].to_u64()
+            if count == 0 || pairs > count || count + pairs > 255 { fail opus_bad() }
+            for c in 0..ways { map[c] = head[21 + c].to_u64(); if map[c] != 255 && map[c] >= count + pairs { fail opus_bad() } }
+        }
+        if channels > 0 && ways != channels { break }
+        channels = ways
+        let streams: Vec<OpusStream> = []
+        for i in 0..count { streams.push(OpusStream.open(if i < pairs { 2 } else { 1 })) }
+        // Which stream and side each channel plays, in the order of a WAV.
+        let plays: [(u64, u64); 8] = [(0, 0); 8]
+        for c in 0..ways {
+            let v = map[c]
+            plays[ogg_place(ways, c)] = if v == 255 { (255, 0) } else if v < 2 * pairs { (v / 2, v % 2) } else { (v - pairs, 0) }
+        }
+        let step = ways * 2
+        let start = pcm.len()
+        let (made, clock): (u64, u64) = (0, 0)
+        for i in 2..s.ends.len() {
+            let p = s.data[s.ends[i - 1]..s.ends[i]]
+            if p.len() > 0 {
+                let from: u64 = 0
+                let size: u64 = 0
+                for k in 0..count {
+                    let .Some((frames, next)) = op_frames(p, from, k + 1 < count) else { break }
+                    let n = op_length(p[from])
+                    if k == 0 { size = n * frames.len() }
+                    for c in 0..streams[k].ways { streams[k].out[c].clear() }
+                    for f in frames { streams[k].frame(p[f.0..f.1], p[from], n) }
+                    from = next
+                }
+                if pcm.len() + size * step > MAX_PCM { fail Error { message: "This Opus file is too long to convert here." } }
+                for t in 0..size { if made + t >= skip { for c in 0..ways {
+                    let (k, side) = plays[c]
+                    let v: f32 = if k == 255 || t >= streams[k].out[side].len() { 0.0 } else { streams[k].out[side][t] * gain }
+                    let w = sixteen(v)
+                    pcm.push((w & 255).to_u8()); pcm.push((w >> 8).to_u8())
+                } } }
+                made += size
+            }
+            if i + 1 == s.first && s.start > made { clock = s.start - made }
+        }
+        if s.last > clock {
+            let length = s.last - clock
+            let keep = if length > skip { length - skip } else { 0 }
+            if start + keep * step < pcm.len() { pcm.truncate(start + keep * step) }
+        }
+    }
+    if pcm.len() == 0 { fail Error { message: "This Opus file holds no sound." } }
+    flac.Audio { format: flac.Format { sample_rate: 48000u32, channels: channels.to_u8(), bits_per_sample: 16u8 }, pcm_le: move pcm }
+}

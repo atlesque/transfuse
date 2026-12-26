@@ -1,0 +1,398 @@
+/// Stereo from one channel, as HE-AAC's second version has it: notes per band say how strong, how alike and how shifted both sides are.
+namespace transfuse
+
+const PS_ROWS: [u64; 6] = [10, 20, 34, 10, 20, 34]
+const PS_SHIFTS: [u64; 6] = [5, 11, 17, 5, 11, 17]
+/// Differences in strength, in decibels, and how alike both sides can be.
+const PS_FINE: [f64; 16] = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 13.0, 16.0, 19.0, 22.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]
+const PS_COARSE: [f64; 8] = [0.0, 2.0, 4.0, 7.0, 10.0, 14.0, 18.0, 25.0]
+const PS_ALIKE: [f64; 8] = [1.0, 0.937, 0.84118, 0.60092, 0.36764, 0.0, -0.589, -1.0]
+const PS_ZERO: [i64; 10] = [30, 30, 14, 14, 7, 7, 0, 0, 0, 0]
+/// Delays and strengths of the three echoes that make the second side unlike the first.
+const PS_LINKS: [f64; 3] = [0.43, 0.75, 0.347]
+const PS_ECHO: [f32; 3] = [0.65143905753106, 0.56471812200776, 0.48954165955695]
+
+struct PsStage {
+    begun: bool = false
+    words: Vec<Words> = []
+    /// Whether each kind of note is in use, and how it is divided.
+    tilts: bool = false, likes: bool = false, extra: bool = false, turns: bool = false
+    tilt_mode: u64 = 0, like_mode: u64 = 0
+    parts: u64 = 0, parts_was: u64 = 0
+    edge: [i64; 6] = [0i64; 6]
+    /// Notes per stretch, 34 each: strength, likeness, two phases.
+    tilt: Vec<i64> = Vec.filled(204, 0i64), like: Vec<i64> = Vec.filled(204, 0i64), shift: Vec<i64> = Vec.filled(204, 0i64), whole: Vec<i64> = Vec.filled(204, 0i64)
+    wide: bool = false, wide_was: bool = false
+    /// The first bands' last six moments; five bands of 44 moments.
+    nr: Vec<f32> = Vec.filled(220, 0.0f32), ni: Vec<f32> = Vec.filled(220, 0.0f32)
+    /// Up to 91 bands: 14 moments of delay in front of 32 new ones.
+    dr: Vec<f32> = Vec.filled(4186, 0.0f32), di: Vec<f32> = Vec.filled(4186, 0.0f32)
+    /// The echoes: 50 bands, three each, five moments in front.
+    er: Vec<f32> = Vec.filled(5550, 0.0f32), ei: Vec<f32> = Vec.filled(5550, 0.0f32)
+    peak: Vec<f32> = Vec.filled(34, 0.0f32), calm: Vec<f32> = Vec.filled(34, 0.0f32), jump: Vec<f32> = Vec.filled(34, 0.0f32)
+    /// The mixing at the end of the frame before: eight numbers a band.
+    mix: Vec<f32> = Vec.filled(272, 0.0f32)
+    /// The last two phases of every band.
+    old_shift: Vec<u64> = Vec.filled(34, 0u64), old_whole: Vec<u64> = Vec.filled(34, 0u64)
+    /// Turns of each band's delay, and of its echoes, for 71 and for 91 bands.
+    first: Vec<Vec<f32>> = [], links: Vec<Vec<f32>> = []
+    /// Filters that divide the lowest bands further.
+    eight: Vec<f32> = [], twelve: Vec<f32> = [], eighth: Vec<f32> = [], four: Vec<f32> = []
+}
+
+fn PsStage.open() -> PsStage {
+    let p = PsStage {}
+    for w in PS_WORDS.split(" ") { let (l, c) = aac_table(w); p.words.push(Words.of(l, c, false)) }
+    for wide in [false, true] {
+        let (a, b): (Vec<f32>, Vec<f32>) = ([], [])
+        for k in 0..(if wide { 50u64 } else { 30u64 }) {
+            let at = if wide { if k < 32 { PS_CENTRES_34[k].to_f64() / 24.0 } else { k.to_f64() - 26.5 } } else if k < 10 { PS_CENTRES_20[k].to_f64() / 8.0 } else { k.to_f64() - 6.5 }
+            a.push(std.f64.cos(PI * 0.39 * at).to_f32()); a.push(-std.f64.sin(PI * 0.39 * at).to_f32())
+            for m in 0..3u64 { b.push(std.f64.cos(PI * PS_LINKS[m] * at).to_f32()); b.push(-std.f64.sin(PI * PS_LINKS[m] * at).to_f32()) }
+        }
+        p.first.push(move a); p.links.push(move b)
+    }
+    p.eight = ps_filter(PS_EIGHT, 8); p.twelve = ps_filter(PS_TWELVE, 12); p.eighth = ps_filter(PS_EIGHTH, 8); p.four = ps_filter(PS_FOUR, 4)
+    p
+}
+
+/// A low-pass moved to the middle of each of `n` parts: 13 pairs a part.
+priv fn ps_filter(half: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for q in 0..n { for i in 0..13u64 {
+        let a = 2.0 * PI * (q.to_f64() + 0.5) * (i.to_f64() - 6.0) / n.to_f64()
+        let g = half[if i <= 6 { i } else { 12 - i }].to_f64()
+        out.push((g * std.f64.cos(a)).to_f32()); out.push((-g * std.f64.sin(a)).to_f32())
+    } }
+    out
+}
+
+/// One row of notes per stretch. Out of range means damaged.
+priv fn PsStage.row(p: PsStage, mut b: AacBits, mut v: Vec<i64>, count: u64, table: u64, along: u64, e: u64, over: bool, low: i64, high: i64, round: bool) -> bool {
+    let before = if e > 0 { e - 1 } else if p.parts_was > 0 { p.parts_was - 1 } else { 0 }
+    let last: i64 = 0
+    let w = if over { table } else { along }
+    for i in 0..count {
+        let x = b.word(p.words[w]).to_i64() - PS_ZERO[w] + (if over { v[before * 34 + i] } else { last })
+        if round { x = x & 7i64 }
+        if x < low || x > high { return false }
+        v[e * 34 + i] = x
+        last = x
+    }
+    true
+}
+
+/// Reads the notes; ignores them when they are damaged.
+fn PsStage.read(mut p: PsStage, mut b: AacBits, end: u64) {
+    if !p.notes(mut b, end) || b.at > end {
+        b.at = end
+        p.parts = 0; p.tilts = false; p.likes = false; p.turns = false
+        for i in 0..204u64 { p.tilt[i] = 0i64; p.like[i] = 0i64; p.shift[i] = 0i64; p.whole[i] = 0i64 }
+    } else { p.begun = true }
+}
+
+priv fn PsStage.notes(mut p: PsStage, mut b: AacBits, end: u64) -> bool {
+    let head = b.take(1) == 1
+    if head {
+        p.tilts = b.take(1) == 1
+        if p.tilts { let m = b.take(3); if m > 5 { return false }; p.tilt_mode = m }
+        p.likes = b.take(1) == 1
+        if p.likes { let m = b.take(3); if m > 5 { return false }; p.like_mode = m }
+        p.extra = b.take(1) == 1
+    }
+    let free = b.take(1) == 1
+    p.parts_was = p.parts
+    p.parts = [0u64, 1, 2, 4, 1, 2, 3, 4][(if free { 4u64 } else { 0u64 }) + b.take(2)]
+    let n = p.parts
+    p.edge[0] = -1i64
+    for e in 1..n + 1 {
+        p.edge[e] = if free { b.take(5).to_i64() } else { (e * 32 / n).to_i64() - 1i64 }
+        if p.edge[e] < p.edge[e - 1] { return false }
+    }
+    let fine = p.tilt_mode > 2
+    let most: i64 = if fine { 15 } else { 7 }
+    let (tilt, like, shift, whole) = (p.tilt.clone(), p.like.clone(), p.shift.clone(), p.whole.clone())
+    if p.tilts { for e in 0..n { let over = b.take(1) == 1; if !p.row(mut b, mut tilt, PS_ROWS[p.tilt_mode], if fine { 1 } else { 3 }, if fine { 0 } else { 2 }, e, over, -most, most, false) { return false } } }
+    else { for i in 0..204u64 { tilt[i] = 0i64 } }
+    if p.likes { for e in 0..n { let over = b.take(1) == 1; if !p.row(mut b, mut like, PS_ROWS[p.like_mode], 5, 4, e, over, 0i64, 7i64, false) { return false } } }
+    else { for i in 0..204u64 { like[i] = 0i64 } }
+    if p.extra {
+        let left = b.take(4)
+        if left == 15 { left += b.take(8) }
+        let stop = b.at + left * 8
+        if stop > end { return false }
+        while b.at + 8 <= stop {
+            if b.take(2) != 0 { break }
+            p.turns = b.take(1) == 1
+            if p.turns {
+                for e in 0..n {
+                    let count = PS_SHIFTS[p.tilt_mode]
+                    let over = b.take(1) == 1
+                    p.row(mut b, mut shift, count, 7, 6, e, over, 0i64, 7i64, true)
+                    over = b.take(1) == 1
+                    p.row(mut b, mut whole, count, 9, 8, e, over, 0i64, 7i64, true)
+                }
+            }
+            b.take(1)
+        }
+        b.at = stop
+    }
+    // The last stretch lasts until the end of the frame.
+    if n == 0 || p.edge[n] < 31i64 {
+        let from = if n > 0 { n - 1 } else if p.parts_was > 0 { p.parts_was - 1 } else { 0 }
+        if from != n { for i in 0..34u64 { tilt[n * 34 + i] = tilt[from * 34 + i]; like[n * 34 + i] = like[from * 34 + i]; shift[n * 34 + i] = shift[from * 34 + i]; whole[n * 34 + i] = whole[from * 34 + i] } }
+        p.parts = n + 1
+        p.edge[n + 1] = 31i64
+    }
+    p.wide_was = p.wide
+    if p.tilts || p.likes { p.wide = (p.tilts && PS_ROWS[p.tilt_mode] == 34) || (p.likes && PS_ROWS[p.like_mode] == 34) }
+    if !p.turns { for i in 0..204u64 { shift[i] = 0i64; whole[i] = 0i64 } }
+    p.tilt = move tilt; p.like = move like; p.shift = move shift; p.whole = move whole
+    true
+}
+
+/// Notes on `count` bands spread over 20 or 34.
+priv fn ps_spread(v: [i64], count: u64, wide: bool) -> [i64; 34] {
+    let x: [i64; 34] = [0i64; 34]
+    if wide && (count == 34 || count == 17) || count == 20 && !wide { for i in 0..std.num.min<u64>(count, 34) { x[i] = v[i] }; return x }
+    if wide {
+        // From 20 or 10.
+        let from: [u64; 34] = [0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 8, 8, 9, 9, 10, 11, 12, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 18, 18, 19, 19]
+        let ten: [u64; 34] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9]
+        for i in 0..34u64 {
+            if count == 10 || count == 5 { if count == 10 || i < 16 { x[i] = v[ten[i]] }; continue }
+            if count == 11 && i >= 17 { continue }
+            if i == 1 { x[1] = (v[0] + v[1]) / 2 } else if i == 4 { x[4] = (v[2] + v[3]) / 2 } else { x[i] = v[from[i]] }
+        }
+        return x
+    }
+    if count == 34 || count == 17 {
+        x[0] = (2 * v[0] + v[1]) / 3; x[1] = (v[1] + 2 * v[2]) / 3; x[2] = (2 * v[3] + v[4]) / 3; x[3] = (v[4] + 2 * v[5]) / 3
+        x[4] = (v[6] + v[7]) / 2; x[5] = (v[8] + v[9]) / 2; x[6] = v[10]; x[7] = v[11]; x[8] = (v[12] + v[13]) / 2; x[9] = (v[14] + v[15]) / 2; x[10] = v[16]
+        if count == 34 {
+            x[11] = v[17]; x[12] = v[18]; x[13] = v[19]; x[14] = (v[20] + v[21]) / 2; x[15] = (v[22] + v[23]) / 2; x[16] = (v[24] + v[25]) / 2
+            x[17] = (v[26] + v[27]) / 2; x[18] = (v[28] + v[29] + v[30] + v[31]) / 4; x[19] = (v[32] + v[33]) / 2
+        }
+        return x
+    }
+    if count == 11 { for i in 0..11u64 { x[i] = v[i] }; return x }
+    for i in 0..count { x[2 * i] = v[i]; if count == 10 || i < 5 { x[2 * i + 1] = v[i] } }
+    if count == 5 { x[10] = 0i64 }
+    x
+}
+
+/// How both sides are mixed from the sound and its echo, for one strength and likeness.
+priv fn PsStage.blend(p: PsStage, tilt: i64, like: i64) -> [f32; 4] {
+    let size = tilt.abs().to_u64()
+    let db = if p.tilt_mode > 2 { PS_FINE[std.num.min<u64>(size, 15)] } else { PS_COARSE[std.num.min<u64>(size, 7)] }
+    let c = std.f64.exp((if tilt < 0i64 { -db } else { db }) * 0.11512925464970228)
+    let r = PS_ALIKE[like.to_u64()]
+    if p.like_mode < 3 {
+        let c1 = std.f64.sqrt(2.0 / (1.0 + c * c))
+        let c2 = c * c1
+        let a = 0.5 * std.f64.acos(r)
+        let b = a * (c1 - c2) * 0.7071067811865476
+        return [(c2 * std.f64.cos(b + a)).to_f32(), (c1 * std.f64.cos(b - a)).to_f32(), (c2 * std.f64.sin(b + a)).to_f32(), (c1 * std.f64.sin(b - a)).to_f32()]
+    }
+    let rho = std.num.max<f64>(r, 0.05)
+    let a = 0.5 * std.f64.atan2(2.0 * c * rho, c * c - 1.0)
+    let m = c + 1.0 / c
+    m = std.f64.sqrt(1.0 + (4.0 * rho * rho - 4.0) / (m * m))
+    let g = std.f64.atan(std.f64.sqrt((1.0 - m) / (1.0 + m)))
+    if a < 0.0 { a += PI / 2.0 }
+    let q = 1.4142135623730951
+    [(q * std.f64.cos(a) * std.f64.cos(g)).to_f32(), (q * std.f64.sin(a) * std.f64.cos(g)).to_f32(), (-q * std.f64.sin(a) * std.f64.sin(g)).to_f32(), (q * std.f64.cos(a) * std.f64.sin(g)).to_f32()]
+}
+
+/// Divides one band into `n` narrower ones, from row `at` of the output.
+@overflow(wrap)
+priv fn PsStage.divide(p: PsStage, band: u64, f: [f32], n: u64, mut r: Vec<f32>, mut m: Vec<f32>, at: u64) {
+    for t in 0..32u64 { for q in 0..n {
+        let (a, b): (f32, f32) = (0.0, 0.0)
+        for i in 0..13u64 {
+            let (x, y) = (p.nr[band * 44 + t + i], p.ni[band * 44 + t + i])
+            let (c, d) = (f[(q * 13 + i) * 2], f[(q * 13 + i) * 2 + 1])
+            a += x * c - y * d; b += x * d + y * c
+        }
+        r[(at + q) * 32 + t] = a; m[(at + q) * 32 + t] = b
+    } }
+}
+
+/// Turns the one channel in `xr[0]` and `xi[0]`, 38 moments of 64 bands, into two.
+@overflow(wrap)
+fn PsStage.apply(mut p: PsStage, mut xr: Vec<Vec<f32>>, mut xi: Vec<Vec<f32>>, top: u64) {
+    if !p.begun || p.parts == 0 { for i in 0..2432u64 { xr[1][i] = xr[0][i]; xi[1][i] = xi[0][i] }; return }
+    let wide = p.wide
+    let (bands, echoed, short, rows, less): (u64, u64, u64, u64, u64) = if wide { (91, 50, 62, 34, 27) } else { (71, 30, 42, 20, 7) }
+    let place = if wide { PS_BANDS_34.to_vec() } else { PS_BANDS_20.to_vec() }
+    // The lowest bands, divided further.
+    let (r, m): (Vec<f32>, Vec<f32>) = (Vec.filled(2912, 0.0f32), Vec.filled(2912, 0.0f32))
+    for k in 0..5u64 {
+        for t in 0..38u64 { p.nr[k * 44 + 6 + t] = xr[0][t * 64 + k]; p.ni[k * 44 + 6 + t] = xi[0][t * 64 + k] }
+    }
+    if wide {
+        p.divide(0, p.twelve, 12, mut r, mut m, 0)
+        p.divide(1, p.eighth, 8, mut r, mut m, 12)
+        for k in 2..5u64 { p.divide(k, p.four, 4, mut r, mut m, 12 + k * 4) }
+    } else {
+        let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(256, 0.0f32), Vec.filled(256, 0.0f32))
+        p.divide(0, p.eight, 8, mut a, mut b, 0)
+        for t in 0..32u64 {
+            for q in 0..4u64 { let from = [6u64, 7, 0, 1][q]; r[q * 32 + t] = a[from * 32 + t]; m[q * 32 + t] = b[from * 32 + t] }
+            r[128 + t] = a[64 + t] + a[160 + t]; m[128 + t] = b[64 + t] + b[160 + t]
+            r[160 + t] = a[96 + t] + a[128 + t]; m[160 + t] = b[96 + t] + b[128 + t]
+            for k in 1..3u64 {
+                let at = k * 44 + t
+                let (x, y) = (PS_TWO[6] * p.nr[at + 6], PS_TWO[6] * p.ni[at + 6])
+                let (u, v): (f32, f32) = (0.0, 0.0)
+                for j in [1u64, 3, 5] { u += PS_TWO[j] * (p.nr[at + j] + p.nr[at + 12 - j]); v += PS_TWO[j] * (p.ni[at + j] + p.ni[at + 12 - j]) }
+                let (sum, gap) = if k == 1 { (7u64, 6u64) } else { (8u64, 9u64) }
+                r[sum * 32 + t] = x + u; m[sum * 32 + t] = y + v
+                r[gap * 32 + t] = x - u; m[gap * 32 + t] = y - v
+            }
+        }
+    }
+    for k in 0..5u64 { for t in 0..6u64 { p.nr[k * 44 + t] = p.nr[k * 44 + 32 + t]; p.ni[k * 44 + t] = p.ni[k * 44 + 32 + t] } }
+    for k in (if wide { 5u64 } else { 3u64 })..64u64 { for t in 0..32u64 { r[(k + less) * 32 + t] = xr[0][t * 64 + k]; m[(k + less) * 32 + t] = xi[0][t * 64 + k] } }
+    if p.wide != p.wide_was {
+        for i in 0..34u64 { p.peak[i] = 0.0; p.calm[i] = 0.0; p.jump[i] = 0.0 }
+        for i in 0..4186u64 { p.dr[i] = 0.0; p.di[i] = 0.0 }
+        for i in 0..5550u64 { p.er[i] = 0.0; p.ei[i] = 0.0 }
+    }
+    // Nothing is above the highest band.
+    for i in (top + less) * 46..bands * 46 { p.dr[i] = 0.0; p.di[i] = 0.0 }
+    if top + less < echoed { for i in (top + less) * 111..echoed * 111 { p.er[i] = 0.0; p.ei[i] = 0.0 } }
+    // Echoes stay soft after a sudden sound.
+    let loud: Vec<f32> = Vec.filled(1088, 0.0f32)
+    for k in 0..bands { let b = place[k] * 32; for t in 0..32u64 { let (x, y) = (r[k * 32 + t], m[k * 32 + t]); loud[b + t] = loud[b + t] + x * x + y * y } }
+    for b in 0..rows { for t in 0..32u64 {
+        let v = loud[b * 32 + t]
+        p.peak[b] = std.num.max<f32>(p.peak[b] * 0.76592833836465, v)
+        p.calm[b] = p.calm[b] + 0.25 * (v - p.calm[b])
+        p.jump[b] = p.jump[b] + 0.25 * (p.peak[b] - v - p.jump[b])
+        let d = 1.5 * p.jump[b]
+        loud[b * 32 + t] = if d > p.calm[b] { p.calm[b] / d } else { 1.0 }
+    } }
+    let (er, ei): (Vec<f32>, Vec<f32>) = (Vec.filled(2912, 0.0f32), Vec.filled(2912, 0.0f32))
+    let kind: u64 = if wide { 1 } else { 0 }
+    for k in 0..bands {
+        let d = k * 46
+        for t in 0..14u64 { p.dr[d + t] = p.dr[d + 32 + t]; p.di[d + t] = p.di[d + 32 + t] }
+        for t in 0..32u64 { p.dr[d + 14 + t] = r[k * 32 + t]; p.di[d + 14 + t] = m[k * 32 + t] }
+        let b = place[k] * 32
+        if k >= echoed {
+            let back: u64 = if k < short { 14 } else { 1 }
+            for t in 0..32u64 { er[k * 32 + t] = p.dr[d + 14 + t - back] * loud[b + t]; ei[k * 32 + t] = p.di[d + 14 + t - back] * loud[b + t] }
+            continue
+        }
+        let cut: u64 = if wide { 32 } else { 10 }
+        let g: f32 = if k <= cut { 1.0 } else { std.num.max<f32>(1.0 - 0.05 * (k - cut).to_f32(), 0.0) }
+        for l in 0..3u64 { let e = (k * 3 + l) * 37; for t in 0..5u64 { p.er[e + t] = p.er[e + 32 + t]; p.ei[e + t] = p.ei[e + 32 + t] } }
+        let (c, s) = (p.first[kind][k * 2], p.first[kind][k * 2 + 1])
+        for t in 0..32u64 {
+            let (x, y) = (p.dr[d + 12 + t] * c - p.di[d + 12 + t] * s, p.dr[d + 12 + t] * s + p.di[d + 12 + t] * c)
+            for l in 0..3u64 {
+                let e = (k * 3 + l) * 37 + t
+                let a = PS_ECHO[l] * g
+                let (u, v) = (p.er[e + 2 - l], p.ei[e + 2 - l])
+                let (lc, ls) = (p.links[kind][(k * 3 + l) * 2], p.links[kind][(k * 3 + l) * 2 + 1])
+                let (nx, ny) = (u * lc - v * ls - a * x, u * ls + v * lc - a * y)
+                p.er[e + 5] = x + a * nx; p.ei[e + 5] = y + a * ny
+                x = nx; y = ny
+            }
+            er[k * 32 + t] = x * loud[b + t]; ei[k * 32 + t] = y * loud[b + t]
+        }
+    }
+    p.stage(wide, bands, rows, place, mut r, mut m, mut er, mut ei)
+    // The lowest bands whole again.
+    for t in 0..32u64 {
+        for side in 0..2u64 {
+            let (x, y) = if side == 0 { (r.view_of(), m.view_of()) } else { (er.view_of(), ei.view_of()) }
+            let first = if wide { [0u64, 12, 20, 24, 28, 32] } else { [0u64, 6, 8, 10, 10, 10] }
+            for k in 0..(if wide { 5u64 } else { 3u64 }) {
+                let (a, b): (f32, f32) = (0.0, 0.0)
+                for i in first[k]..first[k + 1] { a += x[i * 32 + t]; b += y[i * 32 + t] }
+                xr[side][t * 64 + k] = a; xi[side][t * 64 + k] = b
+            }
+            for k in (if wide { 5u64 } else { 3u64 })..64u64 { xr[side][t * 64 + k] = x[(k + less) * 32 + t]; xi[side][t * 64 + k] = y[(k + less) * 32 + t] }
+        }
+    }
+}
+
+/// Mixes the sound and its echo into left and right, gliding from one stretch's notes to the next.
+@overflow(wrap)
+priv fn PsStage.stage(mut p: PsStage, wide: bool, bands: u64, rows: u64, place: [u64], mut lr: Vec<f32>, mut li: Vec<f32>, mut er: Vec<f32>, mut ei: Vec<f32>) {
+    if wide != p.wide_was {
+        // The last mix, on the other division.
+        let old = p.mix.clone()
+        for j in 0..8u64 {
+            let v: [f32; 34] = [0.0f32; 34]
+            for i in 0..34u64 { v[i] = old[i * 8 + j] }
+            let x: [f32; 34] = [0.0f32; 34]
+            if wide {
+                let from: [u64; 34] = [0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 8, 8, 9, 9, 10, 11, 12, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 18, 18, 19, 19]
+                for i in 0..34u64 { x[i] = v[from[i]] }
+                x[1] = (v[0] + v[1]) * 0.5; x[4] = (v[2] + v[3]) * 0.5
+            } else {
+                x[0] = (2.0 * v[0] + v[1]) * 0.33333333; x[1] = (v[1] + 2.0 * v[2]) * 0.33333333; x[2] = (2.0 * v[3] + v[4]) * 0.33333333; x[3] = (v[4] + 2.0 * v[5]) * 0.33333333
+                x[4] = (v[6] + v[7]) * 0.5; x[5] = (v[8] + v[9]) * 0.5; x[6] = v[10]; x[7] = v[11]; x[8] = (v[12] + v[13]) * 0.5; x[9] = (v[14] + v[15]) * 0.5
+                for i in 10..14u64 { x[i] = v[i + 6] }
+                x[14] = (v[20] + v[21]) * 0.5; x[15] = (v[22] + v[23]) * 0.5; x[16] = (v[24] + v[25]) * 0.5; x[17] = (v[26] + v[27]) * 0.5
+                x[18] = (v[28] + v[29] + v[30] + v[31]) * 0.25; x[19] = (v[32] + v[33]) * 0.5
+            }
+            for i in 0..34u64 { p.mix[i * 8 + j] = x[i] }
+        }
+        for i in 0..34u64 { p.old_shift[i] = 0; p.old_whole[i] = 0 }
+    }
+    let shifted: u64 = if wide { 17 } else { 11 }
+    let (tilts, likes) = (PS_ROWS[p.tilt_mode], PS_ROWS[p.like_mode])
+    for e in 0..p.parts {
+        let tilt = ps_spread(p.tilt[e * 34..e * 34 + 34], tilts, wide)
+        let like = ps_spread(p.like[e * 34..e * 34 + 34], likes, wide)
+        let shift = ps_spread(p.shift[e * 34..e * 34 + 34], PS_SHIFTS[p.tilt_mode], wide)
+        let whole = ps_spread(p.whole[e * 34..e * 34 + 34], PS_SHIFTS[p.tilt_mode], wide)
+        let next: [f32; 272] = [0.0f32; 272]
+        for b in 0..rows {
+            let h = p.blend(tilt[b], like[b])
+            for j in 0..4u64 { next[b * 8 + j] = h[j] }
+            if !p.turns || b >= shifted { continue }
+            let (or, oi) = ps_phase(p.old_whole[b], whole[b].to_u64())
+            let (ir, ii) = ps_phase(p.old_shift[b], shift[b].to_u64())
+            p.old_whole[b] = (p.old_whole[b] % 8) * 8 + whole[b].to_u64(); p.old_shift[b] = (p.old_shift[b] % 8) * 8 + shift[b].to_u64()
+            let (ar, ai) = (or * ir + oi * ii, oi * ir - or * ii)
+            next[b * 8] = h[0] * or; next[b * 8 + 1] = h[1] * ar; next[b * 8 + 2] = h[2] * or; next[b * 8 + 3] = h[3] * ar
+            next[b * 8 + 4] = h[0] * oi; next[b * 8 + 5] = h[1] * ai; next[b * 8 + 6] = h[2] * oi; next[b * 8 + 7] = h[3] * ai
+        }
+        let (from, to) = ((p.edge[e] + 1i64).to_u64(), (p.edge[e + 1] + 1i64).to_u64())
+        let part: f32 = if to > from { 1.0 / (to - from).to_f32() } else { 1.0 }
+        for k in 0..bands {
+            let b = place[k] * 8
+            let h: [f32; 8] = [0.0f32; 8]
+            let step: [f32; 8] = [0.0f32; 8]
+            // The lowest parts run the other way round.
+            let back = if wide { k >= 9 && k <= 13 } else { k <= 1 }
+            for j in 0..8u64 {
+                h[j] = p.mix[b + j]; step[j] = (next[b + j] - h[j]) * part
+                if back && j >= 4 { h[j] = -h[j]; step[j] = (next[b + j] - h[j]) * part }
+            }
+            for t in from..to {
+                for j in 0..8u64 { h[j] = h[j] + step[j] }
+                let i = k * 32 + t
+                let (a, c, d, f) = (lr[i], li[i], er[i], ei[i])
+                lr[i] = h[0] * a + h[2] * d - h[4] * c - h[6] * f
+                li[i] = h[0] * c + h[2] * f + h[4] * a + h[6] * d
+                er[i] = h[1] * a + h[3] * d - h[5] * c - h[7] * f
+                ei[i] = h[1] * c + h[3] * f + h[5] * a + h[7] * d
+            }
+        }
+        for j in 0..272u64 { p.mix[j] = next[j] }
+    }
+}
+
+/// A phase in eighths of a turn, softened by the two before it.
+priv fn ps_phase(old: u64, now: u64) -> (f32, f32) {
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    for v in [(old / 8 % 8, 0.25f64), (old % 8, 0.5f64), (now, 1.0f64)] { let a = PI / 4.0 * v.0.to_f64(); x += std.f64.cos(a) * v.1; y += std.f64.sin(a) * v.1 }
+    let n = std.f64.sqrt(x * x + y * y)
+    ((x / n).to_f32(), (y / n).to_f32())
+}

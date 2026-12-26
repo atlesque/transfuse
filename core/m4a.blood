@@ -172,17 +172,28 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
         if frames.len() == 0 { fail Error { message: "This M4A holds no sound." } }
         let pcm: Vec<u8> = []
         let (rate, channels, bits, held): (u64, u64, u64, u64) = (0, 0, 16, 0)
+        let half = false
         if starts(kind, b"mp4a") {
             let place = mp4_box(d, inside, end, b"esds")
             if place is .None { place = mp4_path(d, inside, end, "wave esds") }
             let .Some(e) = place else { fail bad }
-            let .Some(n) = mp4_notes(d, e.0, e.1) else { fail Error { message: "This M4A uses HE-AAC or another kind of sound that can't be read yet." } }
+            let .Some(n) = mp4_notes(d, e.0, e.1) else { fail Error { message: "This M4A uses a kind of AAC that can't be read yet." } }
             let a = Aac.open(aac_setup(d[n.0..n.1])?)
-            rate = a.setup.rate; channels = a.setup.channels
+            // The first frames tell what the setup may have left out.
+            for turn in 0..3u64 {
+                let (some, right): (Vec<u8>, bool) = ([], true)
+                for f in frames[0..std.num.min<u64>(frames.len(), 40)] { if !a.frame(d[f.0..f.0 + f.1], mut some)? { right = false; break } }
+                a = Aac.open(a.setup)
+                if right { break }
+            }
+            a.settled = true
+            half = a.setup.half
+            let (ways, long) = a.shape_out()
+            rate = if long == 2048 { a.setup.rate * 2 } else { a.setup.rate }; channels = ways
             if frames.len() * 2048 * channels > MAX_PCM { fail Error { message: "This M4A is too long to convert here." } }
             pcm = Vec.with_capacity<u8>(frames.len() * 2048 * channels)
-            for f in frames { a.frame(d[f.0..f.0 + f.1], mut pcm)? }
-            held = frames.len() * 1024
+            for f in frames { if !a.frame(d[f.0..f.0 + f.1], mut pcm)? { fail bad } }
+            held = frames.len() * long
         } else if starts(kind, b"alac") {
             let place = mp4_box(d, inside, end, b"alac")
             if place is .None { place = mp4_path(d, inside, end, "wave alac") }
@@ -195,7 +206,7 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
         } else { fail Error { message: "This M4A holds a kind of sound that can't be read yet." } }
         // The encoder's silence at the start and the filler at the end aren't part of the song.
         let step = channels * bits / 8
-        let (front, long) = mp4_margins(d, t, rate, held)
+        let (front, long) = mp4_margins(d, t, rate, held, half)
         if front >= held || long == 0 { fail Error { message: "This M4A holds no sound." } }
         let last = std.num.min<u64>(front + long, held)
         pcm.truncate(last * step)
@@ -207,9 +218,13 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
 }
 
 /// Where the song starts and how long it is, in samples.
-priv fn mp4_margins(d: [u8], t: (u64, u64), rate: u64, held: u64) -> (u64, u64) {
+priv fn mp4_margins(d: [u8], t: (u64, u64), rate: u64, held: u64, half: bool) -> (u64, u64) {
     // What iTunes writes down is exact.
-    if gapless(d) is .Some(g) { if g.0 < held && g.1 > 0 && g.0 + g.1 <= held { return g } }
+    if gapless(d) is .Some(g) {
+        // With HE-AAC it can count samples of the lower half: then it accounts for only half of the sound.
+        let twice: u64 = if half && (g.0 + g.1) * 2 <= held { 2 } else { 1 }
+        if g.0 * twice < held && g.1 > 0 && (g.0 + g.1) * twice <= held { return (g.0 * twice, g.1 * twice) }
+    }
     let all = held
     let own = rate
     if mp4_path(d, t.0, t.1, "mdia mdhd") is .Some(m) { own = BIG.u32(d, m.0 + (if d[m.0] == 1 { 20 } else { 12 })) }

@@ -1,0 +1,191 @@
+/// Opus packs numbers by how likely they are, from the front, and plain bits from the back.
+namespace transfuse
+
+/// Reads or, with `make`, writes one packet.
+struct OpusBits {
+    d: Vec<u8> = [], make: bool = false
+    /// How many bytes there are, how many were used in front, and how many behind.
+    size: u64 = 0, at: u64 = 0, back: u64 = 0
+    window: u64 = 0, held: u64 = 0
+    total: u64 = 0, span: u64 = 0, val: u64 = 0, unit: u64 = 0
+    /// Bytes that may still change by a carry.
+    rest: i64 = -1, ones: u64 = 0
+}
+
+/// How many bits a number has.
+@inline
+@overflow(wrap)
+fn bit_count(v: u64) -> u64 {
+    let (x, n): (u64, u64) = (v, 0)
+    if x >= 65536 { x = x >> 16; n += 16 }
+    if x >= 256 { x = x >> 8; n += 8 }
+    if x >= 16 { x = x >> 4; n += 4 }
+    if x >= 4 { x = x >> 2; n += 2 }
+    if x >= 2 { x = x >> 1; n += 1 }
+    n + x
+}
+
+fn OpusBits.read(d: [u8]) -> OpusBits {
+    let b = OpusBits { d: d.to_vec(), size: d.len(), total: 9, span: 128 }
+    let first = b.front()
+    b.rest = first.to_i64()
+    b.val = 127 - (first >> 1)
+    b.fit()
+    b
+}
+
+fn OpusBits.write(size: u64) -> OpusBits { OpusBits { d: Vec.filled(size, 0u8), make: true, size, total: 33, span: 2147483648 } }
+
+@inline
+priv fn OpusBits.front(mut b: OpusBits) -> u64 { if b.at < b.size { b.at += 1; b.d[b.at - 1].to_u64() } else { 0 } }
+
+/// Keeps the span wide enough to divide.
+@overflow(wrap)
+priv fn OpusBits.fit(mut b: OpusBits) {
+    while b.span <= 8388608 {
+        b.total += 8
+        b.span = b.span << 8
+        if b.make { b.carry(b.val >> 23); b.val = (b.val << 8) & 0x7fffffff } else {
+            let was = b.rest.to_u64()
+            let now = b.front()
+            b.rest = now.to_i64()
+            b.val = ((b.val << 8) + (255 - ((((was << 8) | now) >> 1) & 255))) & 0x7fffffff
+        }
+    }
+}
+
+priv fn OpusBits.push(mut b: OpusBits, v: u64) { if b.at + b.back < b.size { b.d[b.at] = (v & 255).to_u8(); b.at += 1 } }
+
+priv fn OpusBits.carry(mut b: OpusBits, c: u64) {
+    if c == 255 { b.ones += 1; return }
+    let up = c >> 8
+    if b.rest >= 0i64 { b.push(b.rest.to_u64() + up) }
+    while b.ones > 0 { b.push(255 + up); b.ones -= 1 }
+    b.rest = (c & 255).to_i64()
+}
+
+/// Bits used so far, and the same in eighths of a bit.
+fn OpusBits.told(b: OpusBits) -> i64 { b.total.to_i64() - bit_count(b.span).to_i64() }
+@overflow(wrap)
+fn OpusBits.told_fine(b: OpusBits) -> i64 {
+    let l = bit_count(b.span)
+    let r = b.span >> (l - 16).to_u32()
+    let edges: [u64; 8] = [35733u64, 38967, 42495, 46340, 50535, 55109, 60097, 65535]
+    let k = (r >> 12) - 8
+    if r > edges[k] { k += 1 }
+    (b.total * 8).to_i64() - (l * 8 + k).to_i64()
+}
+
+/// Where in a scale of `n` the next number lies; `took` then says which part it was.
+fn OpusBits.look(mut b: OpusBits, n: u64) -> u64 {
+    b.unit = b.span / n
+    let s = b.val / b.unit
+    n - std.num.min<u64>(s + 1, n)
+}
+@overflow(wrap)
+fn OpusBits.took(mut b: OpusBits, low: u64, high: u64, n: u64) {
+    if b.make {
+        let r = b.span / n
+        if low > 0 { b.val += b.span - r * (n - low); b.span = r * (high - low) } else { b.span -= r * (n - high) }
+    } else {
+        let s = b.unit * (n - high)
+        b.val -= s
+        b.span = if low > 0 { b.unit * (high - low) } else { b.span - s }
+    }
+    b.fit()
+}
+
+/// A yes that is as rare as one in two to the power `rare`.
+@overflow(wrap)
+fn OpusBits.flag(mut b: OpusBits, yes: bool, rare: u64) -> bool {
+    let s = b.span >> rare.to_u32()
+    let truth = yes
+    if b.make { if yes { b.val += b.span - s; b.span = s } else { b.span -= s } }
+    else { truth = b.val < s; if truth { b.span = s } else { b.val -= s; b.span -= s } }
+    b.fit()
+    truth
+}
+
+/// One of a few, by a falling table of odds that starts at `from`.
+@overflow(wrap)
+fn OpusBits.pick(mut b: OpusBits, v: u64, odds: [u8], from: u64, scale: u64) -> u64 {
+    let r = b.span >> scale.to_u32()
+    if b.make {
+        let low = r * odds[from + v].to_u64()
+        if v > 0 { let high = r * odds[from + v - 1].to_u64(); b.val += b.span - high; b.span = high - low } else { b.span -= low }
+        b.fit()
+        return v
+    }
+    let (s, t, i): (u64, u64, u64) = (b.span, 0, from)
+    loop {
+        t = s
+        s = r * odds[i].to_u64()
+        if b.val >= s { break }
+        i += 1
+    }
+    b.val -= s
+    b.span = t - s
+    b.fit()
+    i - from
+}
+
+/// Any number below `n`, all as likely.
+fn OpusBits.whole(mut b: OpusBits, v: u64, n: u64) -> u64 {
+    let most = n - 1
+    let bits = bit_count(most)
+    if bits > 8 {
+        let low = bits - 8
+        let part = (most >> low.to_u32()) + 1
+        let s = if b.make { v >> low.to_u32() } else { b.look(part) }
+        b.took(s, s + 1, part)
+        let t = (s << low.to_u32()) | b.plain(v & ((1u64 << low.to_u32()) - 1), low)
+        return std.num.min<u64>(t, most)
+    }
+    let s = if b.make { v } else { b.look(n) }
+    b.took(s, s + 1, n)
+    s
+}
+
+/// `n` plain bits, from the back.
+@overflow(wrap)
+fn OpusBits.plain(mut b: OpusBits, v: u64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    b.total += n
+    if b.make {
+        b.window = b.window | (v << b.held.to_u32())
+        b.held += n
+        while b.held >= 8 {
+            if b.at + b.back < b.size { b.back += 1; b.d[b.size - b.back] = (b.window & 255).to_u8() }
+            b.window = b.window >> 8; b.held -= 8
+        }
+        return v
+    }
+    while b.held < n {
+        let c: u64 = 0
+        if b.back < b.size { b.back += 1; c = b.d[b.size - b.back].to_u64() }
+        b.window = b.window | (c << b.held.to_u32())
+        b.held += 8
+    }
+    let r = b.window & ((1u64 << n.to_u32()) - 1)
+    b.window = b.window >> n.to_u32(); b.held -= n
+    r
+}
+
+/// The finished packet.
+@overflow(wrap)
+fn OpusBits.done(move b: OpusBits) -> Vec<u8> {
+    let l = 32i64 - bit_count(b.span).to_i64()
+    let mask = 0x7fffffffu64 >> l.to_u32()
+    let end = (b.val + mask) & (0xffffffffu64 - mask)
+    if (end | mask) >= b.val + b.span { l += 1; mask = mask >> 1; end = (b.val + mask) & (0xffffffffu64 - mask) }
+    while l > 0i64 { b.carry(end >> 23); end = (end << 8) & 0x7fffffff; l -= 8 }
+    if b.rest >= 0i64 || b.ones > 0 { b.carry(0) }
+    if b.held > 0 && b.back < b.size {
+        // The last plain bits may share a byte with the front.
+        let i = b.size - b.back - 1
+        let w = b.window
+        if b.at + b.back >= b.size && (0i64 - l).to_u64() < b.held { w = w & ((1u64 << (0i64 - l).to_u32()) - 1) }
+        b.d[i] = b.d[i] | (w & 255).to_u8()
+    }
+    b.d
+}

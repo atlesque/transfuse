@@ -12,6 +12,9 @@ struct OggSong {
     start: u64 = 0
     last: u64 = 0
     next: u64 = 0
+    /// Whether the packets hold Opus rather than Vorbis, and how many of them come before the sound.
+    opus: bool = false
+    heads: u64 = 3
 }
 
 /// The packets from `from`, up to where another song begins. A file can hold several, such as a recording of a station.
@@ -30,9 +33,10 @@ fn ogg_song(d: [u8], from: u64) -> OggSong {
         let size: u64 = 0
         for i in 0..count { size += d[at + 27 + i].to_u64() }
         if (kind & 2) != 0 {
-            if begun && s.ends.len() > 3 { break }
+            if begun && s.ends.len() > s.heads { break }
             // Pictures can travel along as streams of their own.
             if !begun && starts(d[body..d.len()], b"\x01vorbis") { begun = true; serial = id }
+            if !begun && starts(d[body..d.len()], b"OpusHead") { begun = true; serial = id; s.opus = true; s.heads = 2 }
         }
         if begun && id == serial {
             let p = body
@@ -46,7 +50,7 @@ fn ogg_song(d: [u8], from: u64) -> OggSong {
             }
             let clock = LITTLE.u32(d, at + 6)
             let high = LITTLE.u32(d, at + 10)
-            if high < 65536 && s.ends.len() > 3 {
+            if high < 65536 && s.ends.len() > s.heads {
                 clock = (high << 32) | clock
                 if s.first == 0 { s.first = s.ends.len(); s.start = clock }
                 s.last = clock
@@ -521,11 +525,14 @@ fn read_ogg(d: [u8]) -> flac.Audio fails { Error } {
     while at + 27 <= d.len() {
         let s = ogg_song(d, at)
         at = std.num.max<u64>(s.next, at + 1)
+        if s.opus && s.ends.len() > 2 {
+            if rate == 0 { return read_opus(d)? }
+            break
+        }
         if s.ends.len() < 4 {
             if rate > 0 { break }
             let start = d[0..std.num.min<u64>(d.len(), 200)]
             for i in 0..start.len() {
-                if starts(start[i..start.len()], b"OpusHead") { fail Error { message: "This OGG holds Opus sound, which can't be read yet." } }
                 if starts(start[i..start.len()], b"\x7fFLAC") || starts(start[i..start.len()], b"Speex ") { fail Error { message: "This OGG holds a kind of sound that can't be read yet." } }
                 if starts(start[i..start.len()], b"theora") { fail Error { message: "OGG videos can't be read yet." } }
             }
