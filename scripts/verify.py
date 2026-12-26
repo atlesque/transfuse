@@ -246,20 +246,33 @@ for word, speed in [("small", 128), ("good", 192), ("best", 320)]:
     kbps = os.path.getsize(f"our-{word}.mp3") * 8 / 1000
     check(f"wav -> mp3 ({word})", near > 30 and speed <= kbps < speed * 1.12, f"noise {near:.0f} dB down, same length, {kbps:.0f} kbit/s")
 # M4A and OGG, from other programs and our own.
+def untailed(theirs, size, step):
+    """Older versions of ffmpeg leave the padding at the end of AAC, less than two blocks. Returns the sound without it, and how much there was."""
+    tail = (len(theirs) - size) // step
+    return (theirs[:size], tail) if 0 < tail < 2048 else (theirs, 0)
+
+
 for name, ext, args in [("aac", "m4a", ["-c:a", "aac", "-aac_pns", "0", "-b:a", "128k"]), ("aac-mono", "m4a", ["-ac", "1", "-c:a", "aac", "-aac_pns", "0", "-b:a", "64k"]), ("aac-low", "m4a", ["-ar", "22050", "-c:a", "aac", "-aac_pns", "0", "-b:a", "48k"]), ("alac", "m4a", ["-c:a", "alac"]), ("alac-24", "m4a", ["-c:a", "alac", "-sample_fmt", "s32p"]), ("vorbis", "ogg", ["-c:a", "vorbis", "-strict", "-2"]), ("vorbis-low", "ogg", ["-ar", "22050", "-c:a", "vorbis", "-strict", "-2"])]:
     ffmpeg("-i", "tone.wav", *args, f"in-{name}.{ext}")
     if make(f"in-{name}.{ext}", f"in-{name}.wav"):
         # ffmpeg's faster Vorbis code strays from the standard on some processors.
-        off = furthest(sound(f"in-{name}.wav"), ffmpeg("-cpuflags", "0", "-i", f"in-{name}.{ext}", "-f", "s16le", "-"))
-        check(f"{ext} ({name}) -> wav", off <= (0 if name == "alac" else 2), f"at most {off} of 32768 off")
+        ours, step = sound(f"in-{name}.wav"), 2 if name == "aac-mono" else 4
+        theirs, tail = untailed(ffmpeg("-cpuflags", "0", "-i", f"in-{name}.{ext}", "-f", "s16le", "-"), len(ours), step)
+        off = furthest(ours, theirs)
+        # Our side has to be exactly one second, whatever ffmpeg makes of it.
+        right = ext == "ogg" or len(ours) == (22050 if name == "aac-low" else 44100) * step
+        check(f"{ext} ({name}) -> wav", right and off <= (0 if name == "alac" else 2), f"at most {off} of 32768 off, {len(ours) // step} samples" + (f", ffmpeg {tail} more" if tail else ""))
 for ext in ("m4a", "ogg"):
     for word in ("small", "good", "best"):
         r = run("tone.wav", f"our-{word}.{ext}", word)
         if r.returncode:
             check(f"wav -> {ext} ({word})", False, r.stderr.strip())
             continue
-        near = closeness(sound("tone.wav"), sound(f"our-{word}.{ext}"))
-        check(f"wav -> {ext} ({word})", near > 25, f"noise {near:.0f} dB down, same length, {os.path.getsize(f'our-{word}.{ext}') * 8 / 1000:.0f} kbit/s")
+        whole = sound("tone.wav")
+        heard, tail = untailed(sound(f"our-{word}.{ext}"), len(whole), 4)
+        near = closeness(whole, heard)
+        back = make(f"our-{word}.{ext}", f"our-{word}-{ext}.wav") and len(sound(f"our-{word}-{ext}.wav")) == len(whole)
+        check(f"wav -> {ext} ({word})", back and near > 25 and (tail == 0 or ext == "m4a"), f"noise {near:.0f} dB down, {f'{tail} samples of padding' if tail else 'same length'}, {os.path.getsize(f'our-{word}.{ext}') * 8 / 1000:.0f} kbit/s")
 
 # Titles and covers go along.
 words = {"title": "Één liedje, 日本 🎵", "artist": "Zoë & Co", "album": "Plain", "genre": "Rock", "date": "2020-05-03", "comment": "Hello"}
