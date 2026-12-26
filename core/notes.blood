@@ -150,9 +150,9 @@ fn read_notes(d: [u8], from: Format) -> Notes {
         .Wav => n.chunks(d, false)
         .Aiff => n.chunks(d, true)
         .M4a => n.atoms(d)
-        .Ogg => {
+        .Ogg | .Opus => {
             let s = ogg_song(d[0..std.num.min<u64>(d.len(), 33554432)], 0)
-            if s.ends.len() > 1 { let b = s.data[s.ends[0]..s.ends[1]]; if starts(b, b"\x03vorbis") { n.comments(b[7..b.len()]) } }
+            if s.ends.len() > 1 { let b = s.data[s.ends[0]..s.ends[1]]; if starts(b, b"\x03vorbis") { n.comments(b[7..b.len()]) } else if starts(b, b"OpusTags") { n.comments(b[8..b.len()]) } }
         }
         _ => {}
     }
@@ -292,6 +292,8 @@ priv fn Notes.comments(mut n: Notes, b: [u8]) {
         for i in 0..said.len() { if said[i] == '=' {
             let name = guessed(said[0..i])
             // OGG has no place for pictures, so they are spelled out in letters.
+            // How loud to play an Opus file says nothing about what is made of it.
+            if starts(std.bytes.of_str(upper(name)), b"R128_") { break }
             if upper(name) == "METADATA_BLOCK_PICTURE" { n.sleeve(unspelled(said[i + 1..said.len()])) } else { n.add(name, guessed(said[i + 1..said.len()])) }
             break
         } }
@@ -443,22 +445,25 @@ priv fn Notes.itunes(n: Notes) -> Vec<u8> {
 }
 
 /// The second packet of an OGG, with these notes in it.
-priv fn Notes.vorbis(n: Notes) -> Vec<u8> {
+priv fn Notes.vorbis(n: Notes, opus: bool) -> Vec<u8> {
     let words = n.words.clone()
     if n.cover.len() > 0 { words.push(("METADATA_BLOCK_PICTURE", spelled(n.sleeved()))) }
-    ogg_words(words)
+    if opus { opus_words(words) } else { ogg_words(words) }
 }
 
 /// Puts them in a finished OGG: new pages for the words, and all later ones move up a number.
 priv fn Notes.into_ogg(n: Notes, made: [u8]) -> Vec<u8> {
     let p = OggPages.open()
     let (at, page): (u64, u64) = (0, 0)
+    let opus = is_opus(made)
+    // Opus has no third packet before the sound.
+    let heads: u64 = if opus { 1 } else { 2 }
     let (body, ends): (Vec<u8>, Vec<u64>) = ([], [])
     while at + 27 <= made.len() {
         let count = made[at + 26].to_u64()
         let size = 27 + count
         for i in 0..count { size += made[at + 27 + i].to_u64() }
-        if page == 0 || ends.len() == 2 {
+        if page == 0 || ends.len() == heads {
             let start = p.out.len()
             for i in at..at + size { p.out.push(made[i]) }
             for k in 0..4u64 { p.out[start + 18 + k] = ((p.number >> (k * 8).to_u32()) & 255).to_u8(); p.out[start + 22 + k] = 0 }
@@ -467,7 +472,7 @@ priv fn Notes.into_ogg(n: Notes, made: [u8]) -> Vec<u8> {
         } else {
             let q = at + 27 + count
             for i in 0..count { let l = made[at + 27 + i].to_u64(); for k in q..q + l { body.push(made[k]) }; q += l; if l < 255 { ends.push(body.len()) } }
-            if ends.len() == 2 { p.add(n.vorbis(), 0); p.add(body[ends[0]..ends[1]], 0); p.turn(false) }
+            if ends.len() == heads { p.add(n.vorbis(opus), 0); if !opus { p.add(body[ends[0]..ends[1]], 0) }; p.turn(false) }
         }
         at += size
         page += 1
@@ -536,7 +541,7 @@ priv fn Notes.chunks(mut n: Notes, d: [u8], big: bool) {
 
 /// How many bytes these notes take in a file of this kind. For an OGG that depends a little on what follows.
 fn Notes.size(n: Notes, to: Format) -> u64 {
-    if to == .Ogg { if n.none() { return 0 }; let more = n.vorbis().len() - ogg_words([]).len(); return more + more / 255 + more / 65025 * 27 }
+    if to == .Ogg || to == .Opus { if n.none() { return 0 }; let more = n.vorbis(false).len() - ogg_words([]).len(); return more + more / 255 + more / 65025 * 27 }
     n.part(to).len()
 }
 
@@ -585,7 +590,7 @@ priv fn Notes.part(n: Notes, to: Format) -> Vec<u8> {
 
 /// Adds notes to a finished file.
 fn Notes.onto(n: Notes, move made: Vec<u8>, to: Format) -> Vec<u8> {
-    if to == .Ogg { return if n.none() { made } else { n.into_ogg(made) } }
+    if to == .Ogg || to == .Opus { return if n.none() { made } else { n.into_ogg(made) } }
     let part = n.part(to)
     if part.len() == 0 { return made }
     if to == .M4a { return into_m4a(made, part) }

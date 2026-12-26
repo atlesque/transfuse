@@ -1,4 +1,4 @@
-/// Sound: lossless both ways between WAV, FLAC and AIFF, and MP3.
+/// Sound: lossless both ways between WAV, FLAC and AIFF, and MP3, M4A, OGG and Opus.
 namespace transfuse
 
 const MAX_PCM: u64 = 1073741824u64
@@ -14,6 +14,7 @@ pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
     if from == .Mp3 { return read_mp3(data)? }
     if from == .M4a { return read_m4a(data)? }
     if from == .Ogg { return read_ogg(data)? }
+    if from == .Opus { return read_opus(data)? }
     read_wav(data)?
 }
 
@@ -28,6 +29,7 @@ pub fn write_audio(move a: flac.Audio, to: Format, quality: Quality) -> Vec<u8> 
     if to == .Mp3 { return write_mp3(a, quality)? }
     if to == .M4a { return write_m4a(a, quality)? }
     if to == .Ogg { return write_ogg(a, quality)? }
+    if to == .Opus { return write_opus(a, quality)? }
     write_wav(a)
 }
 

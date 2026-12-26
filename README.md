@@ -15,15 +15,15 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
 | SVG | any of the pictures above, or PDF |
 | CSV, XLSX, JSON, YAML, TOML, TSV | any of the others, or a Markdown table |
-| MP3, M4A (AAC or Apple Lossless), OGG (Vorbis), FLAC, WAV, AIFF | any of the others |
+| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF | any of the others |
 | Markdown, HTML, DOCX | HTML, Markdown or plain text (not DOCX) |
 | PDF | plain text |
 
-HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. All three save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
+HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
-Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, HEIC about 10% too high, WEBP about 12% and GIF about 19%. The size of an MP3 is always exact; for longer M4A and OGG files it was within about 5%.
+Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, HEIC about 10% too high, WEBP about 12% and GIF about 19%. The size of an MP3 is always exact; for longer M4A, OGG and OPUS files it was within about 5%.
 
-## Its own HEIC, MP3, M4A and OGG
+## Its own HEIC, MP3, M4A, OGG and OPUS
 
 Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 
@@ -32,8 +32,11 @@ Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 - **Writing MP3** ([`mp3_write.blood`](core/mp3_write.blood)): on 16 test clips the average noise compared with what the ear can hear was a little lower than LAME's at the same size. That is a calculation, not a listening test. ffmpeg, Apple's software and LAME all play the files, without a gap at the start or end.
 - **Reading M4A and OGG** ([`aac.blood`](core/aac.blood), [`alac.blood`](core/alac.blood), [`m4a.blood`](core/m4a.blood), [`ogg.blood`](core/ogg.blood)): 213 test files from ffmpeg's and Apple's encoders, of which 211 match ffmpeg: Apple Lossless exactly, AAC and Vorbis to within about 1 step in 32,768. Of the other two, one has a speaker layout that is refused and one only has its surround speakers in another order.
 - **Writing M4A and OGG** ([`hearing.blood`](core/hearing.blood), [`aac_write.blood`](core/aac_write.blood), [`ogg_write.blood`](core/ogg_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with Apple's AAC encoder at a similar size. That too is a calculation, not a listening test. The files keep the exact length of the original.
+- **Reading HE-AAC** ([`sbr.blood`](core/sbr.blood), [`ps.blood`](core/ps.blood)): files from Apple's encoder, in both versions, differ from Apple's own decoder by a remainder about 90 dB or more below the sound, from the first sample to the last.
+- **Reading OPUS** ([`opus.blood`](core/opus.blood), [`opus_music.blood`](core/opus_music.blood), [`opus_speech.blood`](core/opus_speech.blood)): speech, music and both together, up to eight channels, within 1 step in 32,768 of the official decoder. The exceptions are peaks above full scale, which the official one rounds off, and frames that were lost or change kind without a bridge, for which the format prescribes no sound.
+- **Writing OPUS** ([`opus_write.blood`](core/opus_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with the official encoder at the same size. A calculation again, not a listening test.
 
-In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A or OGG under one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
+In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A, OGG or OPUS in about one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
 
 ## How it is put together
 

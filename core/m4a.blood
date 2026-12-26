@@ -172,7 +172,7 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
         if frames.len() == 0 { fail Error { message: "This M4A holds no sound." } }
         let pcm: Vec<u8> = []
         let (rate, channels, bits, held): (u64, u64, u64, u64) = (0, 0, 16, 0)
-        let half = false
+        let (half, late): (bool, u64) = (false, 0)
         if starts(kind, b"mp4a") {
             let place = mp4_box(d, inside, end, b"esds")
             if place is .None { place = mp4_path(d, inside, end, "wave esds") }
@@ -194,6 +194,12 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
             pcm = Vec.with_capacity<u8>(frames.len() * 2048 * channels)
             for f in frames { if !a.frame(d[f.0..f.0 + f.1], mut pcm)? { fail bad } }
             held = frames.len() * long
+            // Rebuilding the highs takes time, which these files don't count: one more turn brings out the last of the sound.
+            if half && long == 2048 && (gapless(d) is .Some(_) || !by_ffmpeg(d)) {
+                late = 962
+                let f = frames[frames.len() - 1]
+                if !a.frame(d[f.0..f.0 + f.1], mut pcm)? { fail bad }
+            }
         } else if starts(kind, b"alac") {
             let place = mp4_box(d, inside, end, b"alac")
             if place is .None { place = mp4_path(d, inside, end, "wave alac") }
@@ -208,13 +214,21 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
         let step = channels * bits / 8
         let (front, long) = mp4_margins(d, t, rate, held, half)
         if front >= held || long == 0 { fail Error { message: "This M4A holds no sound." } }
-        let last = std.num.min<u64>(front + long, held)
+        front += late
+        let last = std.num.min<u64>(front + long, held + late)
         pcm.truncate(last * step)
         let format = flac.Format { sample_rate: rate.to_u32(), channels: channels.to_u8(), bits_per_sample: bits.to_u8() }
         if front == 0 { return flac.Audio { format, pcm_le: move pcm } }
         return flac.Audio { format, pcm_le: pcm[front * step..pcm.len()].to_vec() }
     }
     fail Error { message: "This M4A holds no sound." }
+}
+
+/// ffmpeg does count that time.
+priv fn by_ffmpeg(d: [u8]) -> bool {
+    let .Some(w) = mp4_words(d) else { return false }
+    for i in w.0..w.1 { if starts(d[i..w.1], b"Lavf") { return true } }
+    false
 }
 
 /// Where the song starts and how long it is, in samples.

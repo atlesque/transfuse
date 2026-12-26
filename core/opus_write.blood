@@ -1,0 +1,419 @@
+/// Saves sound as Opus: 20 milliseconds at a time, each packet as large as its sound asks for.
+namespace transfuse
+
+/// Samples that come before the sound, for a decoder to warm up on.
+const OPUS_EARLY: u64 = 312
+/// The largest packet.
+const OPUS_MOST: u64 = 1275
+/// Up to how many thousand bits a second each band's channels are told as one.
+const OPUS_MEETS: [u64; 21] = [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134]
+
+struct OpusMaker {
+    q: OpusBands
+    ways: u64, top: u64
+    /// Bits a second, and per frame in eighths.
+    rate: u64, base: i64
+    long: Turns, brief: Turns
+    /// Per channel: 120 samples that the last frame shared with this one, and this frame's 960.
+    wave: Vec<Vec<f32>> = []
+    soft: [f32; 2] = [0.0f32; 2]
+    /// Loudness as the reader knows it.
+    known: Vec<f32> = Vec.filled(42, 0.0f32)
+    tones: Vec<f32> = Vec.filled(1920, 0.0f32)
+    average: u64 = 256, spread: u64 = 2, coded: u64 = 21, bursts: u64 = 0, saving: f32 = 0.0
+    fresh: bool = true
+}
+
+fn OpusMaker.open(ways: u64, top: u64, rate: u64) -> OpusMaker {
+    let m = OpusMaker { q: OpusBands.open(OpusBits {}), ways, top, rate, base: (rate * 8 / 50).to_i64() - ((40 * ways + 20) * 8).to_i64(), long: Turns.of(960), brief: Turns.of(120) }
+    for _ in 0..ways { m.wave.push(Vec.filled(1080, 0.0f32)) }
+    m.q.lm = 3
+    m
+}
+
+/// How suddenly the sound of this frame starts: a yes or no, a measure, and in which channel.
+@overflow(wrap)
+priv fn OpusMaker.sudden(m: OpusMaker) -> (bool, f32, u64) {
+    let (worst, which): (f32, u64) = (0.0, 0)
+    for c in 0..m.ways {
+        let t: [f32; 540] = [0.0f32; 540]
+        let (a, b, mean): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        // Highs only, their power in pairs, and how it lingers.
+        let (hold, pair): (f32, f32) = (0.0, 0.0)
+        for i in 0..1080u64 {
+            let x = m.wave[c][i]
+            let y = a + x
+            a = b + y - 2.0 * x
+            b = x - 0.5 * y
+            let v = if i < 12 { 0.0 } else { y }
+            if (i & 1) == 0 { pair = v * v } else {
+                pair += v * v
+                mean += pair
+                hold = pair + 0.9375 * hold
+                t[i / 2] = 0.0625 * hold
+            }
+        }
+        let (back, most): (f32, f32) = (0.0, 0.0)
+        for k in 0..540u64 { let i = 539 - k; back = t[i] + 0.875 * back; t[i] = 0.125 * back; most = std.num.max<f32>(most, t[i]) }
+        let scale = 540.0 / (1.0e-15 + std.f32.sqrt(mean * most * 270.0))
+        let (sum, i): (f32, u64) = (0.0, 12)
+        while i < 535 {
+            let k = std.f32.floor(std.num.max<f32>(0.0, std.num.min<f32>(127.0, 64.0 * scale * (t[i] + 1.0e-15))))
+            sum += std.num.min<f32>(255.0, 384.0 / (k + 0.5))
+            i += 4
+        }
+        let v = 256.0 * sum / 3138.0
+        if v > worst { worst = v; which = c }
+    }
+    let high = std.num.max<f32>(0.0, std.f32.sqrt(27.0 * worst) - 42.0)
+    (worst > 200.0, std.f32.sqrt(std.num.max<f32>(0.0, 0.0069 * std.num.min<f32>(163.0, high) - 0.139)), which)
+}
+
+/// From samples to tones: one long block, or eight short ones between each other.
+@overflow(wrap)
+priv fn OpusMaker.turn(mut m: OpusMaker, short: bool) {
+    let (blocks, size): (u64, u64) = if short { (8, 120) } else { (1, 960) }
+    let skip = (size - 120) / 2
+    let half = size / 2
+    let scale = 2.0 / size.to_f32()
+    let fold: [f32; 960] = [0.0f32; 960]
+    for c in 0..m.ways { for b in 0..blocks {
+        for i in 0..size { fold[i] = 0.0 }
+        for p in 0..size + 120 {
+            let i = skip + p
+            let v = m.wave[c][b * size + p]
+            if p < 120 { v = v * OPUS_BELL[p] } 
+            if p >= size { v = v * OPUS_BELL[size + 119 - p] }
+            if i < half { fold[half + i] = fold[half + i] + v } else if i < size + half { fold[size + half - 1 - i] = fold[size + half - 1 - i] - v } else { fold[i - size - half] = fold[i - size - half] - v }
+        }
+        if short {
+            for i in 0..size { m.brief.fold[i] = fold[i] }
+            m.brief.spin()
+            for i in 0..size { m.tones[c * OPUS_ROOM + b + i * 8] = m.brief.fold[i] * scale }
+        } else {
+            for i in 0..size { m.long.fold[i] = fold[i] }
+            m.long.spin()
+            for i in 0..size { m.tones[c * OPUS_ROOM + i] = m.long.fold[i] * scale }
+        }
+    } }
+}
+
+/// How strong every band is, and the same in steps of 6 dB from what is usual.
+@overflow(wrap)
+priv fn OpusMaker.loudness(m: OpusMaker) -> (Vec<f32>, Vec<f32>) {
+    let (amp, log): (Vec<f32>, Vec<f32>) = (Vec.filled(42, 0.0f32), Vec.filled(42, -28.0f32))
+    for c in 0..m.ways { for b in 0..m.top {
+        let sum: f32 = 1.0e-27
+        for i in c * OPUS_ROOM + op_edge(b, 3)..c * OPUS_ROOM + op_edge(b + 1, 3) { sum += m.tones[i] * m.tones[i] }
+        amp[c * 21 + b] = std.f32.sqrt(sum)
+        log[c * 21 + b] = std.f32.log2(amp[c * 21 + b]) - OPUS_MEANS[b]
+    } }
+    (move amp, move log)
+}
+
+priv fn op_middle(v: [f32], at: u64, n: u64) -> f32 {
+    let t: [f32; 5] = [0.0f32; 5]
+    for i in 0..n { let k = i; while k > 0 && t[k - 1] > v[at + i] { t[k] = t[k - 1]; k -= 1 }; t[k] = v[at + i] }
+    t[n / 2]
+}
+
+/// Bands that stand out get more bits. Also how far the loudest is above silence.
+priv fn OpusMaker.stand_out(m: OpusMaker, log: [f32], calm: [f32]) -> (Vec<f32>, f32) {
+    let end = m.top
+    let (floor, under, out): (Vec<f32>, Vec<Vec<f32>>, Vec<f32>) = ([], [], [])
+    let deep: f32 = -31.9
+    for i in 0..end {
+        let k = (i + 5).to_f32()
+        floor.push(0.0625 * OPUS_WIDTHS[i].to_f32() + 0.5 - 7.0 - OPUS_MEANS[i] + 0.0062 * k * k)
+        for c in 0..m.ways { deep = std.num.max<f32>(deep, log[c * 21 + i] - floor[i]) }
+    }
+    for c in 0..m.ways {
+        let e = calm[c * 21..c * 21 + end].to_vec()
+        let f: Vec<f32> = [e[0]]
+        let last: u64 = 0
+        for i in 1..end { if e[i] > e[i - 1] + 0.5 { last = i }; f.push(std.num.min<f32>(f[i - 1] + 1.5, e[i])) }
+        for k in 0..last { let i = last - 1 - k; f[i] = std.num.min<f32>(f[i], std.num.min<f32>(f[i + 1] + 2.0, e[i])) }
+        for i in 2..end - 2 { f[i] = std.num.max<f32>(f[i], op_middle(e, i - 2, 5) - 1.0) }
+        let (a, z) = (op_middle(e, 0, 3) - 1.0, op_middle(e, end - 3, 3) - 1.0)
+        for i in 0..2u64 { f[i] = std.num.max<f32>(f[i], a); f[end - 1 - i] = std.num.max<f32>(f[end - 1 - i], z) }
+        for i in 0..end { f[i] = std.num.max<f32>(f[i], floor[i]) }
+        under.push(move f)
+    }
+    for i in 0..end {
+        let v: f32 = 0.0
+        if m.ways == 2 {
+            let (a, b) = (under[0][i], under[1][i])
+            v = 0.5 * (std.num.max<f32>(0.0, log[i] - std.num.max<f32>(a, b - 4.0)) + std.num.max<f32>(0.0, log[21 + i] - std.num.max<f32>(b, a - 4.0)))
+        } else { v = std.num.max<f32>(0.0, log[i] - under[0][i]) }
+        if i < 8 { v = v * 2.0 }
+        if i >= 12 { v = v * 0.5 }
+        out.push(std.num.min<f32>(v, 4.0))
+    }
+    (move out, deep)
+}
+
+@overflow(wrap)
+priv fn op_sum(v: [f32], n: u64, level: f32) -> f32 { let s: f32 = 0.0; for i in 0..n { s += v[i].abs() }; s + level * s }
+
+/// For every band the best meeting of fine in time and fine in tone; leaves the wish in `turns`.
+@overflow(wrap)
+priv fn OpusMaker.wish(mut m: OpusMaker, sudden: bool, level: f32, which: u64) -> u64 {
+    let bias = 0.04 * std.num.max<f32>(-0.25, 0.5 - level)
+    let want: Vec<i64> = []
+    for b in 0..m.top {
+        let at = which * OPUS_ROOM + op_edge(b, 3)
+        let n = op_edge(b + 1, 3) - op_edge(b, 3)
+        let narrow = n == 8
+        let t: Vec<f32> = m.q.x[at..at + n].to_vec()
+        let best = op_sum(t, n, if sudden { 3.0 * bias } else { 0.0 })
+        let pick: i64 = 0
+        if sudden && !narrow {
+            let u = t.clone()
+            op_haar(mut u, 0, n >> 3, 8)
+            let v = op_sum(u, n, 4.0 * bias)
+            if v < best { best = v; pick = -1 }
+        }
+        for k in 0..(if sudden || narrow { 3u64 } else { 4u64 }) {
+            op_haar(mut t, 0, n >> k.to_u32(), 1u64 << k.to_u32())
+            let v = op_sum(t, n, (if sudden { 2.0 - k.to_f32() } else { k.to_f32() + 1.0 }) * bias)
+            if v < best { best = v; pick = k.to_i64() + 1 }
+        }
+        let w = if sudden { 2 * pick } else { -2 * pick }
+        if narrow && (w == 0i64 || w == -6i64) { w -= 1 }
+        want.push(w)
+    }
+    // The cheapest path through both settings; a change costs too.
+    let row: u64 = 24 + (if sudden { 4 } else { 0 })
+    let toll: i64 = 6
+    let (choice, least): (u64, i64) = (0, 0)
+    for s in 0..(if sudden { 2u64 } else { 1u64 }) {
+        let (a, b): (i64, i64) = ((want[0] - 2 * OPUS_TURNS[row + 2 * s]).abs(), (want[0] - 2 * OPUS_TURNS[row + 2 * s + 1]).abs() + (if sudden { 0i64 } else { toll }))
+        let (from_a, from_b): (Vec<i64>, Vec<i64>) = ([0], [1])
+        for i in 1..m.top {
+            let (na, nb) = (std.num.min<i64>(a, b + toll), std.num.min<i64>(a + toll, b))
+            from_a.push(if a <= b + toll { 0 } else { 1 }); from_b.push(if b <= a + toll { 1 } else { 0 })
+            a = na + (want[i] - 2 * OPUS_TURNS[row + 2 * s]).abs()
+            b = nb + (want[i] - 2 * OPUS_TURNS[row + 2 * s + 1]).abs()
+        }
+        let all = std.num.min<i64>(a, b)
+        if s == 0 || all < least {
+            least = all; choice = s
+            let now: i64 = if a <= b { 0 } else { 1 }
+            for k in 0..m.top { let i = m.top - 1 - k; m.q.turns[i] = now; now = if now == 0i64 { from_a[i] } else { from_b[i] } }
+        }
+    }
+    choice
+}
+
+/// How evenly the tones are spread, which says how much pulses may be smeared.
+@overflow(wrap)
+priv fn OpusMaker.evenness(mut m: OpusMaker) {
+    let (sum, count): (u64, u64) = (0, 0)
+    for c in 0..m.ways { for b in 0..m.top {
+        let (from, to) = (c * OPUS_ROOM + op_edge(b, 3), c * OPUS_ROOM + op_edge(b + 1, 3))
+        let n = to - from
+        if n <= 8 { continue }
+        let (x, y, z): (u64, u64, u64) = (0, 0, 0)
+        for i in from..to { let v = m.q.x[i] * m.q.x[i] * n.to_f32(); if v < 0.25 { x += 1 }; if v < 0.0625 { y += 1 }; if v < 0.015625 { z += 1 } }
+        for k in [x, y, z] { if 2 * k >= n { sum += 1 } }
+        count += 1
+    } }
+    let v = (sum * 256 / count + m.average) / 2
+    m.average = v
+    v = (3 * v + (3 - m.spread) * 128 + 66) / 4
+    m.spread = if v < 80 { 3 } else if v < 256 { 2 } else if v < 384 { 1 } else { 0 }
+}
+
+/// Whether left and right are better told apart than as middle and side.
+@overflow(wrap)
+priv fn OpusMaker.apart(m: OpusMaker) -> bool {
+    let (lr, ms): (f32, f32) = (1.0e-15, 1.0e-15)
+    for i in 0..op_edge(13, 3) { let (l, r) = (m.q.x[i], m.q.x[OPUS_ROOM + i]); lr += l.abs() + r.abs(); ms += (l + r).abs() + (l - r).abs() }
+    let n = (op_edge(13, 3) * 2).to_f32()
+    (n + 13.0) * ms * 0.70710678 > n * lr
+}
+
+/// How bits lean between low and high bands. Also learns how alike both channels are.
+@overflow(wrap)
+priv fn OpusMaker.lean(mut m: OpusMaker, log: [f32], level: f32, meet: u64) -> u64 {
+    let lean: f32 = if m.rate < 64000 { 4.0 } else if m.rate < 80000 { 4.0 + (m.rate - 64000).to_f32() / 16000.0 } else { 5.0 }
+    if m.ways == 2 {
+        let (sum, least): (f32, f32) = (0.0, 1.0)
+        for b in 0..std.num.max<u64>(8, meet) {
+            let s: f32 = 0.0
+            for i in op_edge(b, 3)..op_edge(b + 1, 3) { s += m.q.x[i] * m.q.x[OPUS_ROOM + i] }
+            if b < 8 { sum += s / 8.0; if b == 7 { sum = std.num.min<f32>(1.0, sum.abs()); least = sum } } else { least = std.num.min<f32>(least, s.abs()) }
+        }
+        let one = std.f32.log2(1.001 - sum * sum)
+        let two = std.num.max<f32>(0.5 * one, std.f32.log2(1.001 - least * least))
+        lean += std.num.max<f32>(-4.0, 0.75 * one)
+        m.saving = std.num.min<f32>(m.saving + 0.25, -0.5 * two)
+    }
+    let slope: f32 = 0.0
+    for c in 0..m.ways { for i in 0..m.top - 1 { slope += log[c * 21 + i] * (2.0 + 2.0 * i.to_f32() - m.top.to_f32()) } }
+    slope = slope / (m.ways * (m.top - 1)).to_f32()
+    lean -= std.num.max<f32>(-2.0, std.num.min<f32>(2.0, (slope + 1.0) / 6.0))
+    lean -= 2.0 * level
+    std.num.max<f32>(0.0, std.num.min<f32>(10.0, std.f32.floor(0.5 + lean))).to_u64()
+}
+
+/// Cuts a packet that is being written to `size` bytes.
+priv fn OpusBits.cut(mut b: OpusBits, size: u64) {
+    for i in 1..b.back + 1 { b.d[size - i] = b.d[b.size - i]; }
+    b.size = size
+    b.d.truncate(size)
+}
+
+/// One packet from the 960 samples per channel that now stand at the end of `wave`.
+@overflow(wrap)
+fn OpusMaker.packet(mut m: OpusMaker) -> Vec<u8> {
+    let first = ((if m.top == 13 { 19u64 } else if m.top == 17 { 23 } else if m.top == 19 { 27 } else { 31 }) * 8 + (m.ways - 1) * 4).to_u8()
+    let ways = m.ways
+    let most: f32 = 0.0
+    for c in 0..ways { for v in m.wave[c] { most = std.num.max<f32>(most, v.abs()) } }
+    if most < 0.01 {
+        let b = OpusBits.write(2)
+        b.flag(true, 15)
+        for i in 0..42u64 { m.known[i] = -28.0 }
+        let out: Vec<u8> = [first]
+        for c in OpusBits.done(move b) { out.push(c) }
+        return out
+    }
+    let (sudden, level, which) = m.sudden()
+    let calm: Vec<f32> = []
+    if sudden { m.turn(false); calm = m.loudness().1; for i in 0..42u64 { calm[i] = calm[i] + 1.5 } }
+    m.turn(sudden)
+    let (amp, log) = m.loudness()
+    if !sudden { calm = log.clone() }
+    for i in 0..1920u64 { m.q.x[i] = 0.0 }
+    for c in 0..ways { for b in 0..m.top {
+        let g = 1.0 / amp[c * 21 + b]
+        for i in c * OPUS_ROOM + op_edge(b, 3)..c * OPUS_ROOM + op_edge(b + 1, 3) { m.q.x[i] = m.tones[i] * g }
+    } }
+    for i in 0..42u64 { m.q.loud[i] = amp[i] }
+    let choice = m.wish(sudden, level, which)
+    if sudden { m.spread = 2 } else { m.evenness() }
+    let (more, deep) = m.stand_out(log, calm)
+    m.q.bits = OpusBits.write(OPUS_MOST)
+    m.q.bits.flag(false, 15)
+    m.q.bits.flag(false, 1)
+    m.q.bits.flag(sudden, 3)
+    // Loudness as a change from the last frame, or on its own: whichever is shorter.
+    let miss = log.clone()
+    let (bits, known, wants) = (m.q.bits.clone(), m.known.clone(), log.clone())
+    m.q.bits.flag(false, 3)
+    op_loud(mut m.q.bits, mut m.known, mut miss, 0, m.top, ways, 3, false)
+    bits.flag(true, 3)
+    op_loud(mut bits, mut known, mut wants, 0, m.top, ways, 3, true)
+    if m.fresh || bits.told_fine() < m.q.bits.told_fine() { m.q.bits = move bits; m.known = move known; miss = move wants }
+    m.fresh = false
+    m.q.learn_turns(0, m.top, sudden, choice)
+    m.q.spread = m.q.bits.pick(m.spread, OPUS_SPREADS, 0, 5)
+    let rare: u64 = 6
+    let extra: i64 = 0
+    for i in 0..21u64 { m.q.extra[i] = 0i64; m.q.share[i] = 0i64; m.q.plain[i] = 0i64 }
+    for i in 0..m.top {
+        let w = (ways * (op_edge(i + 1, 3) - op_edge(i, 3))).to_i64()
+        let step = std.num.min<i64>(w * 8, std.num.max<i64>(48, w))
+        // Wide bands take an eighth of a bit per tone and step, narrow ones six bits.
+        let times = (if w > 48i64 { more[i] * 8.0 } else { more[i] * w.to_f32() / 6.0 }).to_u64()
+        let (each, got, k, cap) = (rare, 0i64, 0u64, op_cap(i, 3, ways))
+        while got < cap {
+            m.q.bits.flag(k < times, each)
+            if k >= times { break }
+            got += step; each = 1; k += 1
+        }
+        m.q.extra[i] = got
+        extra += got
+        if got > 0i64 { rare = std.num.max<u64>(2, rare - 1) }
+    }
+    let meet: u64 = 0
+    while meet < m.top && OPUS_MEETS[meet] * 1000 * ways / 2 <= m.rate { meet += 1 }
+    let tilt = m.lean(log, level, meet)
+    m.q.bits.pick(tilt, OPUS_TILTS, 0, 7)
+    // How large the packet gets.
+    let bins = op_edge(m.coded, 3) + (if ways == 2 { op_edge(std.num.min<u64>(meet, m.coded), 3) } else { 0 })
+    let want = m.base.to_f32()
+    if ways == 2 {
+        let both = std.num.min<u64>(meet, m.coded)
+        let free = (op_edge(both, 3) - both).to_f32()
+        want -= std.num.min<f32>(0.8 * free / bins.to_f32() * want, (std.num.min<f32>(m.saving, 1.0) - 0.1) * free * 8.0)
+    }
+    want += extra.to_f32() - 152.0
+    want += 2.0 * (level - 0.044) * want
+    // Pure tones hide little.
+    if !sudden { want += bins.to_f32() * 8.0 * 1.2 * std.num.max<f32>(0.0, m.average.to_f32() / 768.0 - 0.1) }
+    want = std.num.min<f32>(want, std.num.max<f32>((ways * op_edge(19, 3) * 8).to_f32() * deep, want / 4.0))
+    want = std.num.min<f32>(want, 2.0 * m.base.to_f32())
+    let told = m.q.bits.told_fine()
+    let least = ((told + extra + 63) >> 6) + 4
+    let size = std.num.min<i64>(OPUS_MOST.to_i64(), std.num.max<i64>(least, (told + want.to_i64() + 32) >> 6)).to_u64()
+    m.q.bits.cut(size)
+    let total = (size * 64).to_i64()
+    let left = total - m.q.bits.told_fine() - 1
+    let kept: i64 = if sudden && left >= 40i64 { 8 } else { 0 }
+    m.q.allot(0, m.top, ways, tilt.to_i64(), left - kept, (meet, ways == 2 && m.apart(), m.coded))
+    m.coded = m.q.coded
+    op_loud_fine(mut m.q.bits, mut m.known, mut miss, m.q.plain, 0, m.top, ways)
+    m.q.shapes(0, m.top, ways, if sudden { 8 } else { 1 }, total - kept)
+    m.bursts = if sudden { m.bursts + 1 } else { 0 }
+    if kept > 0i64 { m.q.bits.plain(if m.bursts < 2 { 1 } else { 0 }, 1) }
+    op_loud_last(mut m.q.bits, mut m.known, mut miss, m.q.plain, m.q.later, 0, m.top, ways)
+    if ways == 1 { for i in 0..21u64 { m.known[21 + i] = m.known[i] } }
+    let out: Vec<u8> = [first]
+    let b = std.mem.replace<OpusBits>(mut m.q.bits, OpusBits {})
+    for c in OpusBits.done(move b) { out.push(c) }
+    out
+}
+
+/// Bits a second for one channel and for two.
+priv fn opus_level(quality: Quality, ways: u64) -> u64 {
+    let two: u64 = match quality { .Small => 80000, .Good => 128000, .Best => 224000 }
+    if ways == 2 { two } else { two * 5 / 8 }
+}
+
+fn opus_words(words: [(str, str)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"OpusTags")
+    ogg_list(mut b, words)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn write_opus(a: flac.Audio, quality: Quality) -> Vec<u8> fails { Error } {
+    let feed = feed_of(a, 48000)
+    let ways = feed.ways
+    let was = a.format.sample_rate
+    let top: u64 = if was <= 8000 { 13 } else if was <= 16000 { 17 } else if was <= 24000 { 19 } else { 21 }
+    let pages = OggPages.open()
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(b"OpusHead\x01"); head.push_byte(ways.to_u8()); head.push_u16_le(OPUS_EARLY.to_u16()); head.push_u32_le(was); head.push_u16_le(0u16); head.push_byte(0u8)
+    pages.add(std.bytes.Bytes.into_vec(move head), 0)
+    pages.turn(false)
+    pages.add(opus_words([]), 0)
+    pages.turn(false)
+    let m = OpusMaker.open(ways, top, opus_level(quality, ways))
+    let end = feed.count + OPUS_EARLY
+    let frames = (end + 959) / 960
+    // A frame also hears the first 120 samples of the next.
+    let next: Vec<f32> = Vec.filled(960, 0.0f32)
+    for c in 0..ways { feed.give(a.pcm_le, c, 0, 0, mut next, 0) }
+    for f in 0..frames {
+        for c in 0..ways {
+            for i in 0..120u64 { m.wave[c][i] = m.wave[c][960 + i] }
+            // The window starts at sample 960 f - 312; what is new starts 120 later.
+            let at = f * 960
+            if at >= 192 { feed.give(a.pcm_le, c, at - 192, 960, mut next, 0) } else {
+                for i in 0..192u64 { next[i] = 0.0 }
+                feed.give(a.pcm_le, c, 0, 768, mut next, 192)
+            }
+            let s = m.soft[c]
+            for i in 0..960u64 { let v = next[i] * 32768.0; m.wave[c][120 + i] = v - 0.8500061035 * s; s = v }
+            m.soft[c] = s
+        }
+        let made = m.packet()
+        if pages.laces.len() > 0 && (pages.page.len() + made.len() > 8192 || pages.laces.len() > 200) { pages.turn(false) }
+        pages.add(made, std.num.min<u64>((f + 1) * 960, end))
+    }
+    pages.turn(true)
+    pages.out
+}

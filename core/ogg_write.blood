@@ -551,10 +551,13 @@ fn OggPages.add(mut p: OggPages, d: [u8], clock: u64) {
 fn ogg_words(words: [(str, str)]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_bytes(b"\x03vorbis")
-    b.push_u32_le(9u32); b.push_str("Transfuse"); b.push_u32_le(words.len().to_u32())
-    for w in words { b.push_u32_le((w.0.len() + 1 + w.1.len()).to_u32()); b.push_str(w.0); b.push_str("="); b.push_str(w.1) }
+    ogg_list(mut b, words)
     b.push_byte(1u8)
     std.bytes.Bytes.into_vec(move b)
+}
+fn ogg_list(mut b: std.bytes.Bytes, words: [(str, str)]) {
+    b.push_u32_le(9u32); b.push_str("Transfuse"); b.push_u32_le(words.len().to_u32())
+    for w in words { b.push_u32_le((w.0.len() + 1 + w.1.len()).to_u32()); b.push_str(w.0); b.push_str("="); b.push_str(w.1) }
 }
 
 pub fn write_ogg(a: flac.Audio, quality: Quality) -> Vec<u8> fails { Error } {

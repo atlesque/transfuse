@@ -1,10 +1,10 @@
 /// One door for every conversion.
 namespace transfuse
 
-/// HEIC, MP3, M4A and OGG take long to read. This is the same picture or sound in a form that takes no time, for
+/// HEIC, MP3, M4A, OGG and Opus take long to read. This is the same picture or sound in a form that takes no time, for
 /// who needs it more than once. None for other formats, and for files that can't be read.
 pub fn quicken(data: [u8], from: Format) -> Option<(Vec<u8>, Format)> {
-    let to: Format = if from == .Heic { .Qoi } else if from == .Mp3 || from == .M4a || from == .Ogg { .Wav } else { return .None }
+    let to: Format = if from == .Heic { .Qoi } else if from == .Mp3 || from == .M4a || from == .Ogg || from == .Opus { .Wav } else { return .None }
     let .Ok(made) = try convert(data, from, to) else { return .None }
     .Some((move made, to))
 }

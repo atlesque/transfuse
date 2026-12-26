@@ -175,6 +175,9 @@ fn OpusStream.frame(mut s: OpusStream, d: [u8], first: u8, n: u64) {
     s.eased = spare && !before
 }
 
+/// Whether an OGG holds Opus.
+fn is_opus(d: [u8]) -> bool { d.len() > 36 && 27 + d[26].to_u64() + 8 <= d.len() && starts(d[27 + d[26].to_u64()..d.len()], b"OpusHead") }
+
 fn read_opus(d: [u8]) -> flac.Audio fails { Error } {
     let pcm: Vec<u8> = []
     let channels: u64 = 0

@@ -3,7 +3,7 @@
 
 Needs ffmpeg and tiffcp (from libtiff). Usage: scripts/verify.py build/transfuse
 """
-import csv, json, math, os, struct, re, subprocess, sys, tempfile, tomllib, wave, zipfile
+import csv, json, math, os, struct, re, shutil, subprocess, sys, tempfile, tomllib, wave, zipfile
 
 tool = os.path.abspath(sys.argv[1])
 work = tempfile.mkdtemp(prefix="transfuse-")
@@ -245,7 +245,7 @@ for word, speed in [("small", 128), ("good", 192), ("best", 320)]:
     near = closeness(sound("tone.wav"), sound(f"our-{word}.mp3"))
     kbps = os.path.getsize(f"our-{word}.mp3") * 8 / 1000
     check(f"wav -> mp3 ({word})", near > 30 and speed <= kbps < speed * 1.12, f"noise {near:.0f} dB down, same length, {kbps:.0f} kbit/s")
-# M4A and OGG, from other programs and our own.
+# M4A, OGG and Opus, from other programs and our own.
 def untailed(theirs, size, step):
     """Older versions of ffmpeg leave the padding at the end of AAC, less than two blocks. Returns the sound without it, and how much there was."""
     tail = (len(theirs) - size) // step
@@ -262,17 +262,34 @@ for name, ext, args in [("aac", "m4a", ["-c:a", "aac", "-aac_pns", "0", "-b:a", 
         # Our side has to be exactly one second, whatever ffmpeg makes of it.
         right = ext == "ogg" or len(ours) == (22050 if name == "aac-low" else 44100) * step
         check(f"{ext} ({name}) -> wav", right and off <= (0 if name == "alac" else 2), f"at most {off} of 32768 off, {len(ours) // step} samples" + (f", ffmpeg {tail} more" if tail else ""))
-for ext in ("m4a", "ogg"):
+for ext in ("m4a", "ogg", "opus"):
     for word in ("small", "good", "best"):
         r = run("tone.wav", f"our-{word}.{ext}", word)
         if r.returncode:
             check(f"wav -> {ext} ({word})", False, r.stderr.strip())
             continue
-        whole = sound("tone.wav")
+        whole = ffmpeg("-i", "tone.wav", "-ar", "48000", "-f", "s16le", "-") if ext == "opus" else sound("tone.wav")
         heard, tail = untailed(sound(f"our-{word}.{ext}"), len(whole), 4)
         near = closeness(whole, heard)
         back = make(f"our-{word}.{ext}", f"our-{word}-{ext}.wav") and len(sound(f"our-{word}-{ext}.wav")) == len(whole)
         check(f"wav -> {ext} ({word})", back and near > 25 and (tail == 0 or ext == "m4a"), f"noise {near:.0f} dB down, {f'{tail} samples of padding' if tail else 'same length'}, {os.path.getsize(f'our-{word}.{ext}') * 8 / 1000:.0f} kbit/s")
+
+# Opus from the official encoder: speech, music and both on top of each other, in short and long packets.
+if "libopus" in subprocess.run(["ffmpeg", "-v", "error", "-encoders"], capture_output=True, text=True).stdout:
+    for name, args in [("music", ["-b:a", "128k"]), ("speech", ["-ac", "1", "-application", "voip", "-b:a", "12k", "-frame_duration", "60"]), ("both", ["-ac", "1", "-application", "voip", "-b:a", "28k"]), ("quick", ["-application", "lowdelay", "-b:a", "96k", "-frame_duration", "5"])]:
+        ffmpeg("-i", "tone.wav", "-c:a", "libopus", *args, f"in-{name}.opus")
+        if make(f"in-{name}.opus", f"in-{name}.wav"):
+            ours, theirs = sound(f"in-{name}.wav"), ffmpeg("-c:a", "libopus", "-i", f"in-{name}.opus", "-f", "s16le", "-")
+            off = furthest(ours, theirs)
+            check(f"opus ({name}) -> wav", len(ours) == len(theirs) and off <= 2, f"at most {off} of 32768 off")
+# HE-AAC, which only Apple's encoder makes here.
+if shutil.which("afconvert"):
+    for name, args in [("he", ["-d", "aach", "-b", "64000"]), ("he-v2", ["-d", "aacp", "-b", "32000"])]:
+        subprocess.run(["afconvert", "-f", "m4af", *args, "tone.wav", f"in-{name}.m4a"], check=True)
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16", f"in-{name}.m4a", f"apple-{name}.wav"], check=True)
+        if make(f"in-{name}.m4a", f"in-{name}.wav"):
+            off = furthest(sound(f"in-{name}.wav"), sound(f"apple-{name}.wav"))
+            check(f"m4a ({name}) -> wav", off <= 3, f"at most {off} of 32768 off from Apple's decoder")
 
 # Titles and covers go along.
 words = {"title": "Één liedje, 日本 🎵", "artist": "Zoë & Co", "album": "Plain", "genre": "Rock", "date": "2020-05-03", "comment": "Hello"}
@@ -290,7 +307,7 @@ def cover(path):
     return ffmpeg("-i", path, "-map", "0:v", "-c", "copy", "-f", "image2pipe", "-")
 
 
-for a, b in [("song.flac", "song.mp3"), ("song.flac", "song.wav"), ("song.flac", "song.aiff"), ("song.mp3", "from-mp3.flac"), ("song.wav", "from-wav.flac"), ("song.aiff", "from-aiff.mp3"), ("song.flac", "song.m4a"), ("song.flac", "song.ogg"), ("song.m4a", "from-m4a.ogg"), ("song.ogg", "from-ogg.m4a")]:
+for a, b in [("song.flac", "song.mp3"), ("song.flac", "song.wav"), ("song.flac", "song.aiff"), ("song.mp3", "from-mp3.flac"), ("song.wav", "from-wav.flac"), ("song.aiff", "from-aiff.mp3"), ("song.flac", "song.m4a"), ("song.flac", "song.ogg"), ("song.m4a", "from-m4a.ogg"), ("song.ogg", "from-ogg.m4a"), ("song.flac", "song.opus"), ("song.opus", "from-opus.mp3")]:
     if make(a, b):
         got = told(b)
         check(f"{a} -> {b} keeps the title and cover", {k: got.get(k) for k in words} == words and cover(b) == open("cover.jpg", "rb").read())

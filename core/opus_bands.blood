@@ -395,7 +395,7 @@ priv fn OpusBands.both(mut q: OpusBands, x: u64, y: u64, n: u64, bits: i64, bloc
 
 /// Sums and differences of neighbours: finer in time, coarser in tone.
 @overflow(wrap)
-priv fn op_haar(mut v: Vec<f32>, at: u64, n: u64, stride: u64) {
+fn op_haar(mut v: Vec<f32>, at: u64, n: u64, stride: u64) {
     for i in 0..stride { for j in 0..n / 2 {
         let (a, b) = (at + stride * 2 * j + i, at + stride * (2 * j + 1) + i)
         let (x, y) = (0.70710678 * v[a], 0.70710678 * v[b])

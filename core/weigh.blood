@@ -101,10 +101,10 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
                 return .Some(Weight { bytes: mp3_size(part.format, total / step, quality) + extra, exact: true })
             }
             if share == 1.0 { return whole(data, from, to, quality) }
-            if to == .M4a || to == .Ogg {
+            if to == .M4a || to == .Ogg || to == .Opus {
                 let .Ok(made) = try write_audio(flac.Audio { format: part.format, pcm_le: part.pcm_le.clone() }, to, quality) else { return .None }
                 // What stands in front of the sound is there once, however long the sound is.
-                let front: u64 = if to == .Ogg { std.num.min<u64>(ogg_front(made), made.len()) } else { 1100 }
+                let front: u64 = if to != .M4a { std.num.min<u64>(ogg_front(made), made.len()) } else { 1100 }
                 return .Some(Weight { bytes: ((made.len() - front).to_f64() / share).to_u64() + front + extra, exact: false })
             }
             if to != .Flac { return .Some(Weight { bytes: total + (total & 1) + extra + (if to == .Wav { 44 } else { 54 }), exact: true }) }
