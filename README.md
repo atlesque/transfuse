@@ -13,6 +13,8 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | From | To |
 |---|---|
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
+| CUR, ANI and XCUR (mouse pointers), HDR (Radiance), PFM (float maps), FITS (astronomy), DDS (game textures), SGI, PCX, FF (Farbfeld), XPM, XBM, WBMP | any of the pictures above and each other, or PDF |
+| EPS, EMF and WMF (drawings), EXR (OpenEXR), DCM (medical scans), XCF (GIMP), KRA (Krita), ORA (OpenRaster), ASEPRITE and PISKEL (pixel art) | any of the pictures above, or PDF |
 | SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
 | XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, a PDF, or a Markdown table |
 | XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, a PDF, or a Markdown table |
@@ -132,6 +134,11 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - A PDF saved here has Latin, Greek, Cyrillic, Armenian and Georgian letters inside. Chinese, Japanese and Korean are drawn with a font of the program that opens it. Arabic, Hebrew, Thai and the scripts of India are refused for now, and an unknown sign such as a rare emoji becomes an empty box.
 - Of a PDF only the text is read, in the order in which the file has it. A locked PDF, a scan, and one that doesn't say which letters its numbers stand for are refused.
 - HEIC files that use tiles inside one picture, or uncompressed blocks, should work but are untested: no encoder here makes them. Pictures over 67 megapixels are refused, and a GIF stops at 32.
+- Pictures with more light than a screen can show (HDR, PFM, EXR, FITS and some DDS) are turned into ordinary ones, and saving as HDR or PFM doesn't bring that light back. EXR with DWA packing or with only separate depth samples is refused.
+- Of a moving pointer, a scan with several slices and pixel art with several frames, the first picture is taken. Scans packed with JPEG 2000 are refused, and a scan is shown with the brightness its file asks for. Don't use the result to judge a scan.
+- An EPS is run as the little program it is, and only its first page is drawn. CMYK colours follow PostScript's own simple rule, not a printer's profile. Letters whose font isn't in the file are drawn with a plain font of ours, at the widths of Times when they ask for that. Fonts in the CFF form and Asian fonts named by an outside table are refused or left out.
+- EMF files with only the newer EMF+ drawing inside are refused. Text in an EMF or WMF has been tested in Latin letters only.
+- Krita and OpenRaster give the finished picture their program stored inside. They were tested with files made by hand after the description, not with ones saved by those programs.
 - FLAC files hold 16 or 24 bits per sample. 8-bit sound becomes 16-bit, and 32-bit whole-number sound is refused.
 
 ## Design

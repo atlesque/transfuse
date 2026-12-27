@@ -5,6 +5,7 @@ Package {
     src: "."
     caps: []
     deps: [
+        Dep { name: "color", source: .Blood }
         Dep { name: "csv", source: .Blood }
         Dep { name: "flac", source: .Blood }
         Dep { name: "image", source: .Blood }

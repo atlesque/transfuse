@@ -95,6 +95,7 @@ priv fn specimen(f: Format) -> Vec<u8> {
             let pages: Vec<Packed> = [Packed { name: "page10.png", data: dot_png() }, Packed { name: "page9.png", data: dot_png() }, Packed { name: "info.xml", data: [65u8] }]
             write_bundle(pages, if f == .Cbt { .Tar } else { .Zip }) ?? []
         }
+        .Dicom | .Xcf | .Kra | .Ora | .Aseprite | .Piskel | .Exr | .Emf | .Wmf | .Eps => picture_samples(f)[0].clone()
         .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
         _ => []
     }
@@ -109,7 +110,7 @@ priv fn unhex(text: str) -> Vec<u8> {
 priv fn words_of_file(data: [u8], f: Format) -> str fails { Error } { utf8(convert(data, f, .Markdown)?)? }
 priv fn words_of(f: Format) -> str fails { Error } { utf8(convert(specimen(f), f, .Markdown)?)? }
 
-test "every row of the table does what it says" {
+test "every kind has one row and names of its own" {
     let names = Set.new<str>()
     for i in 0..FORMATS.len() {
         let k = FORMATS[i]
@@ -119,35 +120,46 @@ test "every row of the table does what it says" {
         if k.also.len() > 0 { for other in k.also.split(" ") { assert names.insert(other.clone()); assert Format.from_name(other) == .Some(k.format) } }
         // Whatever can be opened can become something, and the other way round.
         assert k.opens == (targets(k.format).len() > 0)
-        // A file of this kind: a sample, or made from the first other kind that can become one.
-        let data = specimen(k.format)
-        if data.len() == 0 {
-            assert k.from != .None
-            for source in FORMATS {
-                if data.len() > 0 || source.format == k.format || !targets(source.format).contains(k.format) { continue }
-                let start = match source.family {
-                    .Image => image.png_encode(image.Image { w: 40u32, h: 20u32, pixels: Vec.filled(3200, 200u8) })?
-                    .Data => std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"b\": \" é\"}]")
-                    .Document => std.bytes.of_str("# Title\n\nSome *text*.\n")
-                    .Subtitle => std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHello <i>you</i>\n")
-                    .Archive => write_bundle([Packed { name: "a/b.txt", data: [65u8, 66], time: 1773565200 }], if source.single { .Gz } else { .Zip })?
-                    .Font => specimen(.Ttf)
-                    .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(8000, 9u8) }, .Wav, .Good)?
-                }
-                let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Font => .Ttf, .Archive => if source.single { .Gz } else { .Zip } }
-                data = if known == k.format { move start } else { convert(start, known, k.format)? }
-            }
-        }
-        assert data.len() > 0
-        assert detect("x.${k.ext}", data) == .Some(k.format)
-        // Without its name only text can hide.
-        if !k.by_name { assert detect("x", data) == .Some(k.format) }
-        // It opens, unless this is the PDF without words.
-        if !k.opens || k.format == .Pdf { continue }
-        for to in targets(k.format) { assert convert(data, k.format, to)?.len() > 0 }
-        assert portrait(data, k.format).note.len() > 0
     }
 }
+
+/// Makes a file of this kind, recognises it, and converts it to all that it can become.
+priv fn try_row(k: Kind) needs { std.test.Asserts } fails { Error, image.Error } {
+    // A file of this kind: a sample, or made from the first other kind that can become one.
+    let data = specimen(k.format)
+    if data.len() == 0 {
+        assert k.from != .None
+        for source in FORMATS {
+            if data.len() > 0 || source.format == k.format || !targets(source.format).contains(k.format) { continue }
+            let start = match source.family {
+                .Image => image.png_encode(image.Image { w: 40u32, h: 20u32, pixels: Vec.filled(3200, 200u8) })?
+                .Data => std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"b\": \" é\"}]")
+                .Document => std.bytes.of_str("# Title\n\nSome *text*.\n")
+                .Subtitle => std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHello <i>you</i>\n")
+                .Archive => write_bundle([Packed { name: "a/b.txt", data: [65u8, 66], time: 1773565200 }], if source.single { .Gz } else { .Zip })?
+                .Font => specimen(.Ttf)
+                .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(8000, 9u8) }, .Wav, .Good)?
+            }
+            let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Font => .Ttf, .Archive => if source.single { .Gz } else { .Zip } }
+            data = if known == k.format { move start } else { convert(start, known, k.format)? }
+        }
+    }
+    assert data.len() > 0
+    assert detect("x.${k.ext}", data) == .Some(k.format)
+    // Without its name only text can hide.
+    if !k.by_name { assert detect("x", data) == .Some(k.format) }
+    // It opens, unless this is the PDF without words.
+    if !k.opens || k.format == .Pdf { return }
+    for to in targets(k.format) { assert convert(data, k.format, to)?.len() > 0 }
+    assert portrait(data, k.format).note.len() > 0
+}
+// All rows together would take longer than a test may.
+test "every row of the table does what it says, first part" { for i in 0..FORMATS.len() { if i % 6 == 0 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, second part" { for i in 0..FORMATS.len() { if i % 6 == 1 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, third part" { for i in 0..FORMATS.len() { if i % 6 == 2 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, fourth part" { for i in 0..FORMATS.len() { if i % 6 == 3 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, fifth part" { for i in 0..FORMATS.len() { if i % 6 == 4 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, sixth part" { for i in 0..FORMATS.len() { if i % 6 == 5 { try_row(FORMATS[i])? } } }
 
 test "documents from other programs keep their words and shape" {
     assert words_of(.Odt)? == "## Top\n\nOne **bold** (note)\n\n1. first\n   - deeper\n"
@@ -233,7 +245,7 @@ test "AU keeps every sample and QOA stays close" {
     assert noise / 12000 < 10000
 }
 
-test "damaged files of the new kinds fail instead of trapping" {
+priv fn spoil_kinds(seed: u64) needs { std.test.Asserts } fails { Error, image.Error } {
     let kinds = [Format.Psd, Format.Xls, Format.Rtf, Format.Odt, Format.Odp, Format.Pptx, Format.Epub, Format.Icns, Format.Ods, Format.Ppm, Format.Au, Format.Qoa, Format.Ini, Format.Jsonl]
     let whole: Vec<Vec<u8>> = []
     for f in kinds {
@@ -245,7 +257,7 @@ test "damaged files of the new kinds fail instead of trapping" {
         }
         whole.push(move d)
     }
-    verify.property(seed: 11, trials: 1500) { mut t =>
+    verify.property(seed: seed, trials: 750) { mut t =>
         let n = t.pick(kinds.len())
         let d = whole[n].clone()
         for _ in 0..t.pick(5) + 1 { let at = t.pick(d.len()); d[at] = t.pick(256).to_u8() }
@@ -255,3 +267,5 @@ test "damaged files of the new kinds fail instead of trapping" {
         true
     }
 }
+test "damaged files of the new kinds fail instead of trapping, first half" { spoil_kinds(11)? }
+test "damaged files of the new kinds fail instead of trapping, second half" { spoil_kinds(12)? }

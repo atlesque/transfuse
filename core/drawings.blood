@@ -1,0 +1,858 @@
+/// The drawings of Windows, WMF and EMF: a list of what a program asked the screen to draw.
+namespace transfuse
+
+priv enum Tool {
+    None
+    Line { nib: Quill, colour: [f32; 4], fixed: bool }
+    /// Colour, or a pattern of dots.
+    Brush { colour: [f32; 4], tile: Option<Decal> }
+    Type { high: f64, wide: f64, turn: f64, face: u64, page: u64, signs: u64, under: bool, struck: bool }
+}
+
+/// Everything that a program can set, save and get back.
+priv struct Desk {
+    line: Tool, brush: Tool, letters: Tool
+    ink: [f32; 4] = [0.0, 0.0, 0.0, 1.0], paper: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    solid: bool = true, align: u64 = 0, odd: bool = true, rop: u64 = 13
+    at: (f64, f64)
+    world: Bend = Bend {}
+    mode: u64 = 1
+    wx: f64 = 0.0, wy: f64 = 0.0, ww: f64 = 1.0, wh: f64 = 1.0, vx: f64 = 0.0, vy: f64 = 0.0, vw: f64 = 1.0, vh: f64 = 1.0
+    clip: Option<Fence> = .None, miter: f64 = 10.0, gap: f64 = 0.0, back: bool = false
+}
+
+priv struct Board {
+    c: Canvas
+    t: Type = Type {}
+    s: Desk
+    saved: Vec<Desk> = []
+    tools: Vec<Tool>
+    /// From the dots of the screen it was made for to the sheet.
+    out: Bend
+    /// Dots of that screen per inch.
+    dpi: f64
+    path: Route = Route {}
+    pathing: bool = false
+    drew: u64 = 0
+    /// Where the last tool was put.
+    last: u64 = 0
+    /// Colours by number, from the palettes of the file.
+    lists: Vec<(u64, Vec<[f32; 4]>)> = [], now: Vec<[f32; 4]> = []
+}
+
+priv fn colour_of(v: u64) -> [f32; 4] { [(v & 255).to_f32() / 255.0, ((v >> 8) & 255).to_f32() / 255.0, ((v >> 16) & 255).to_f32() / 255.0, 1.0] }
+
+const STOCK_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+
+priv fn stock(i: u64) -> Tool {
+    match i {
+        0 => .Brush { colour: [1.0, 1.0, 1.0, 1.0], tile: .None }
+        1 => .Brush { colour: [0.75, 0.75, 0.75, 1.0], tile: .None }
+        2 => .Brush { colour: [0.5, 0.5, 0.5, 1.0], tile: .None }
+        3 => .Brush { colour: [0.25, 0.25, 0.25, 1.0], tile: .None }
+        4 | 18 => .Brush { colour: STOCK_BLACK, tile: .None }
+        6 => .Line { nib: Quill { width: 0.0 }, colour: [1.0, 1.0, 1.0, 1.0], fixed: true }
+        7 | 19 => .Line { nib: Quill { width: 0.0 }, colour: STOCK_BLACK, fixed: true }
+        10 | 11 | 12 | 13 | 14 | 16 | 17 => .Type { high: 13.0, wide: 0.0, turn: 0.0, face: if i == 11 || i == 16 { 4 } else { 0 }, page: 1252, signs: 0, under: false, struck: false }
+        _ => .None
+    }
+}
+
+priv fn desk() -> Desk { Desk { line: stock(7), brush: stock(0), letters: stock(13), at: (0.0, 0.0) } }
+
+/// From the numbers in the file to the dots of the screen.
+priv fn Desk.map(s: Desk, dpi: f64) -> Bend {
+    let (kx, ky): (f64, f64) = match s.mode {
+        2 => (dpi / 254.0, -dpi / 254.0)
+        3 => (dpi / 2540.0, -dpi / 2540.0)
+        4 => (dpi / 100.0, -dpi / 100.0)
+        5 => (dpi / 1000.0, -dpi / 1000.0)
+        6 => (dpi / 1440.0, -dpi / 1440.0)
+        7 | 8 => {
+            let (a, b) = (s.vw / if s.ww == 0.0 { 1.0 } else { s.ww }, s.vh / if s.wh == 0.0 { 1.0 } else { s.wh })
+            if s.mode == 7 { let k = std.f64.min(std.f64.abs(a), std.f64.abs(b)); (if a < 0.0 { -k } else { k }, if b < 0.0 { -k } else { k }) } else { (a, b) }
+        }
+        _ => (1.0, 1.0)
+    }
+    s.world.then(Bend { a: kx, d: ky, e: s.vx - s.wx * kx, f: s.vy - s.wy * ky })
+}
+priv fn Board.map(b: Board) -> Bend { b.s.map(b.dpi).then(b.out) }
+
+/// Applies the way in which new dots join old ones. Returns a colour where the way asks for one of its own.
+priv fn Board.way(mut b: Board) -> Option<[f32; 4]> {
+    b.c.way = match b.s.rop { 7 => 3, 9 => 1, 15 => 2, _ => 0 }
+    match b.s.rop { 1 => .Some(STOCK_BLACK), 16 => .Some([1.0, 1.0, 1.0, 1.0]), _ => .None }
+}
+
+priv fn Board.draw(mut b: Board, r: Route, fill: bool, line: bool) {
+    if b.pathing { b.path.add(r); return }
+    b.drew += 1
+    if b.s.rop == 11 { return }
+    let own = b.way()
+    if fill { if b.s.brush is .Brush { colour, tile } {
+        let paint: Paint = if own is .Some(k) { .Flat(k) } else if tile is .Some(s) {
+            // Patterns keep the size they have on the screen.
+            let t = s.clone()
+            if b.out.back() is .Some(m) { t.back = m }
+            .Picture(t)
+        } else { .Flat(colour) }
+        b.c.fill(r, b.s.odd, paint)
+    } }
+    if line { if b.s.line is .Line { nib, colour, fixed } {
+        let n = nib.clone()
+        n.miter = b.s.miter
+        let m = if fixed { b.out } else { b.map() }
+        b.c.stroke(r, n, m, .Flat(if own is .Some(k) { k } else { colour }))
+    } }
+    b.c.way = 0
+}
+
+priv fn Board.lines(mut b: Board, pts: [(f64, f64)], shut: bool, fill: bool) {
+    let (m, r) = (b.map(), Route {})
+    for i in 0..pts.len() { let q = m.to(pts[i].0, pts[i].1); if i == 0 { r.move_to(q.0, q.1) } else { r.line_to(q.0, q.1) } }
+    if shut { r.close() }
+    b.draw(r, fill, true)
+}
+/// Goes on from where the last line ended.
+priv fn Board.onward(mut b: Board, pts: [(f64, f64)], curved: bool) {
+    if pts.len() == 0 { return }
+    let (m, r) = (b.map(), Route {})
+    let from = m.to(b.s.at.0, b.s.at.1)
+    r.move_to(from.0, from.1)
+    if curved { for i in 0..pts.len() / 3 { let (p, q, s) = (m.to(pts[i * 3].0, pts[i * 3].1), m.to(pts[i * 3 + 1].0, pts[i * 3 + 1].1), m.to(pts[i * 3 + 2].0, pts[i * 3 + 2].1)); r.curve_to(p.0, p.1, q.0, q.1, s.0, s.1) } }
+    else { for p in pts { let q = m.to(p.0, p.1); r.line_to(q.0, q.1) } }
+    b.s.at = pts[pts.len() - 1]
+    if !b.pathing { b.draw(r, false, true); return }
+    // In a path the line hangs on to the one before.
+    b.drew += 1
+    let last = b.path.here()
+    let joined = b.path.lines.len() > 0 && !b.path.shut[b.path.lines.len() - 1] && std.f64.abs(last.0 - from.0) + std.f64.abs(last.1 - from.1) < 0.001
+    if !joined { b.path.move_to(from.0, from.1) }
+    for i in 1..r.lines[0].len() { b.path.line_to(r.lines[0][i].0, r.lines[0][i].1) }
+}
+
+/// An ellipse or a part of it. 0 is a line only, 1 closes straight across, 2 through the middle, 3 is all of it.
+priv fn Board.round(mut b: Board, x0: f64, y0: f64, x1: f64, y1: f64, from: (f64, f64), to: (f64, f64), how: u64) {
+    let (m, r) = (b.map(), Route {})
+    let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, std.f64.abs(x1 - x0) / 2.0, std.f64.abs(y1 - y0) / 2.0)
+    if rx <= 0.0 || ry <= 0.0 { return }
+    if how == 3 { r.arc(m, cx, cy, rx, ry, 0.0, 6.283185307179586, true); r.close(); b.draw(r, true, true); return }
+    let a = std.f64.atan2((from.1 - cy) / ry, (from.0 - cx) / rx)
+    let e = std.f64.atan2((to.1 - cy) / ry, (to.0 - cx) / rx)
+    // Against the clock as it looks on the screen, unless said otherwise. Down is larger there.
+    let flip = (m.a * m.d - m.b * m.c < 0.0) != b.s.back
+    if flip { if e <= a { e += 6.283185307179586 } } else if e >= a { e -= 6.283185307179586 }
+    r.arc(m, cx, cy, rx, ry, a, e, true)
+    if how == 2 { let q = m.to(cx, cy); r.line_to(q.0, q.1) }
+    if how > 0 { r.close() }
+    b.draw(r, how > 0, true)
+}
+
+priv fn Board.boxed(mut b: Board, x0: f64, y0: f64, x1: f64, y1: f64, ew: f64, eh: f64) {
+    let (m, r) = (b.map(), Route {})
+    if ew == 0.0 || eh == 0.0 { r.box_(m, x0, y0, x1, y1); b.draw(r, true, true); return }
+    let (left, right, top, bottom) = (std.f64.min(x0, x1), std.f64.max(x0, x1), std.f64.min(y0, y1), std.f64.max(y0, y1))
+    let (rx, ry) = (std.f64.min(std.f64.abs(ew), right - left) / 2.0, std.f64.min(std.f64.abs(eh), bottom - top) / 2.0)
+    let q: f64 = 1.5707963267948966
+    r.arc(m, right - rx, bottom - ry, rx, ry, 0.0, q, true)
+    r.arc(m, left + rx, bottom - ry, rx, ry, q, q * 2.0, false)
+    r.arc(m, left + rx, top + ry, rx, ry, q * 2.0, q * 3.0, false)
+    r.arc(m, right - rx, top + ry, rx, ry, q * 3.0, q * 4.0, false)
+    r.close()
+    b.draw(r, true, true)
+}
+
+/// Only what lies in these boxes is drawn from now on. 1 inside of it as well, 4 everywhere but there, 5 only there.
+priv fn Board.clip(mut b: Board, r: Route, how: u64, odd: bool) {
+    if how == 5 { b.c.uncut() }
+    if how == 4 {
+        let all = Route {}
+        all.box_(Bend {}, 0.0, 0.0, b.c.w.to_f64(), b.c.h.to_f64())
+        all.add(r)
+        b.c.cut(all, true)
+    } else { b.c.cut(r, odd) }
+}
+
+priv fn Board.back_to(mut b: Board, n: i64) {
+    let k = if n < 0 { b.saved.len().to_i64() + n } else { n - 1 }
+    if k < 0 || k >= b.saved.len().to_i64() { return }
+    while b.saved.len().to_i64() > k { if (try b.saved.pop()) is .Ok(s) { b.s = move s } }
+    if b.s.clip is .Some(f) { b.c.clip = f.clone() }
+}
+priv fn Board.keep(mut b: Board) { if b.saved.len() > 200 { return }; let s = b.s.clone(); s.clip = .Some(b.c.clip.clone()); b.saved.push(move s) }
+
+priv fn Board.pick(mut b: Board, i: u64) {
+    let t = if i >= 0x80000000 { stock(i - 0x80000000) } else if i < b.tools.len() { b.tools[i].clone() } else { return }
+    match t {
+        .Line { nib, colour, fixed } => b.s.line = t.clone()
+        .Brush { colour, tile } => b.s.brush = t.clone()
+        .Type { high, wide, turn, face, page, signs, under, struck } => b.s.letters = t.clone()
+        .None => if i == 0x80000005 { b.s.brush = .None } else if i == 0x80000008 { b.s.line = .None }
+    }
+}
+
+/// Pens without a width, dashes and all.
+priv fn drawn_pen(style: u64, width: f64, colour: [f32; 4], old: bool) -> Tool {
+    let kind = style & 15
+    if kind == 5 { return .None }
+    let geometric = old || (style & 0xf0000) == 0x10000 || width > 1.0
+    let nib = Quill { width, cap: match (style >> 8) & 15 { 1 => 2, 2 => 0, _ => 1 }, join: match (style >> 12) & 15 { 1 => 2, 2 => 0, _ => 1 } }
+    let fixed = !geometric || width <= 0.0
+    if fixed { nib.width = 1.0 }
+    // The dashes are as long as the line is wide, some times over.
+    let k = std.f64.max(nib.width, if fixed { 1.0 } else { 0.001 })
+    let steps: Vec<f64> = match kind {
+        1 => if fixed { [18.0, 6.0] } else { [3.0, 1.0] }
+        2 => if fixed { [3.0, 3.0] } else { [1.0, 1.0] }
+        3 => if fixed { [9.0, 6.0, 3.0, 6.0] } else { [3.0, 1.0, 1.0, 1.0] }
+        4 => if fixed { [9.0, 3.0, 3.0, 3.0, 3.0, 3.0] } else { [3.0, 1.0, 1.0, 1.0, 1.0, 1.0] }
+        8 => [1.0, 1.0]
+        _ => []
+    }
+    for v in steps { nib.dash.push(v * k) }
+    if steps.len() > 0 && !fixed { nib.cap = 0 }
+    .Line { nib, colour, fixed }
+}
+
+/// Lines across, each way.
+priv fn Board.hatch(b: Board, kind: u64, ink: [f32; 4]) -> Tool {
+    let px: Vec<u8> = []
+    for y in 0..8u64 { for x in 0..8u64 {
+        let on = match kind { 0 => y == 4, 1 => x == 4, 2 => x == y, 3 => x + y == 7, 4 => x == 4 || y == 4, _ => x == y || x + y == 7 }
+        for c in 0..3u64 { px.push(tone((if on { ink[c] } else { b.s.paper[c] }).to_f64())) }
+        px.push(if on || b.s.solid { 255u8 } else { 0u8 })
+    } }
+    .Brush { colour: ink, tile: .Some(Decal { w: 8, h: 8, px, back: Bend {}, tiled: true }) }
+}
+
+/// A picture without the head that a BMP file has. `bits` begins where the dots do, or is 0 when they follow the colours.
+fn bare_bmp(d: [u8], at: u64, bits: u64, end: u64) -> Option<image.Image> {
+    if at + 16 > end || end > d.len() { return .None }
+    let size = LOW.u32(d, at)
+    if size > end - at || size < 12 { return .None }
+    let deep = if size == 12 { LOW.u16(d, at + 10) } else { LOW.u16(d, at + 14) }
+    let how = if size == 12 { 0 } else { LOW.u32(d, at + 16) }
+    let used = if size == 12 { 0 } else { LOW.u32(d, at + 32) }
+    if used > 256 { used = 0 }
+    let table = if deep <= 8 { (if used > 0 { used } else { 1u64 << deep }) * if size == 12 { 3 } else { 4 } } else { used * 4 } + if how == 3 && size == 40 { 12 } else { 0 }
+    let from = if bits > 0 { bits } else { at + size + table }
+    if from > end { return .None }
+    if how == 4 || how == 5 { let p: Option<image.Image> = try decode_image(d[from..end], if how == 4 { .Jpeg } else { .Png }); return p }
+    let head = std.num.min<u64>(size + table, end - at)
+    let out: Vec<u8> = b"BM".to_vec()
+    push_low(mut out, 14 + head + end - from, 4)
+    push_low(mut out, 0, 4)
+    push_low(mut out, 14 + head, 4)
+    out.push_bytes(d[at..at + head])
+    out.push_bytes(d[from..end])
+    let p: Option<image.Image> = try decode_image(out, .Bmp)
+    let .Some(made) = p else { return .None }
+    // Without a word on it, the fourth byte of a dot means nothing.
+    for i in 0..made.pixels.len() / 4 { made.pixels[i * 4 + 3] = 255u8 }
+    .Some(made)
+}
+
+/// Places a part of a picture. `src` is left, top, width and height in it.
+priv fn Board.place(mut b: Board, p: image.Image, src: [f64; 4], dst: [f64; 4], rop: u64) {
+    if rop == 0x00aa0029 { return }
+    let (w, h) = (p.w.to_f64(), p.h.to_f64())
+    if src[2] == 0.0 || src[3] == 0.0 || dst[2] == 0.0 || dst[3] == 0.0 { return }
+    // Parts can lie turned over on either side.
+    let whole = Bend { a: w * dst[2] / src[2], d: h * dst[3] / src[3], e: dst[0] - src[0] * dst[2] / src[2], f: dst[1] - src[1] * dst[3] / src[3] }
+    b.drew += 1
+    b.c.way = match rop { 0x008800c6 => 1, 0x00ee0086 => 2, 0x00660046 => 3, _ => 0 }
+    let px = p.pixels.clone()
+    if rop == 0x00330008 { for i in 0..px.len() { if i % 4 != 3 { px[i] = 255u8 - px[i] } } }
+    let m = whole.then(b.map())
+    let part = std.f64.abs(src[0]) > 0.001 || std.f64.abs(src[1]) > 0.001 || std.f64.abs(src[2] - w) > 0.001 || std.f64.abs(src[3] - h) > 0.001
+    if part {
+        // Only the part is seen.
+        let r = Route {}
+        r.box_(b.map(), dst[0], dst[1], dst[0] + dst[2], dst[1] + dst[3])
+        let one = Bend { a: 1.0 / w, d: 1.0 / h }.then(m)
+        if one.back() is .Some(back) { b.c.fill(r, false, .Picture(Decal { w: p.w.to_u64(), h: p.h.to_u64(), px: move px, back })) }
+    } else { b.c.picture(p.w.to_u64(), p.h.to_u64(), move px, m) }
+    b.c.way = 0
+}
+
+/// A box in a colour of its own, as programs ask for without a picture.
+priv fn Board.plain(mut b: Board, x: f64, y: f64, w: f64, h: f64, rop: u64) {
+    let r = Route {}
+    r.box_(b.map(), x, y, x + w, y + h)
+    if rop == 0x00000042 || rop == 0x00ff0062 { b.c.fill(r, false, .Flat(if rop == 0x42 { STOCK_BLACK } else { [1.0, 1.0, 1.0, 1.0] })); b.drew += 1; return }
+    if rop == 0x00aa0029 { return }
+    let was = b.s.rop
+    b.s.rop = if rop == 0x005a0049 { 7 } else if rop == 0x00a000c9 { 9 } else { 13 }
+    b.draw(r, true, false)
+    b.s.rop = was
+}
+
+/// The old font of signs, in the order of its codes from 32.
+const SIGN_LETTERS: str = " !\u{2200}#\u{2203}%&\u{220B}()\u{2217}+,\u{2212}./0123456789:;<=>?\u{2245}\u{0391}\u{0392}\u{03A7}\u{0394}\u{0395}\u{03A6}\u{0393}\u{0397}\u{0399}\u{03D1}\u{039A}\u{039B}\u{039C}\u{039D}\u{039F}\u{03A0}\u{0398}\u{03A1}\u{03A3}\u{03A4}\u{03A5}\u{03C2}\u{03A9}\u{039E}\u{03A8}\u{0396}[\u{2234}]\u{22A5}_\u{203E}\u{03B1}\u{03B2}\u{03C7}\u{03B4}\u{03B5}\u{03C6}\u{03B3}\u{03B7}\u{03B9}\u{03D5}\u{03BA}\u{03BB}\u{03BC}\u{03BD}\u{03BF}\u{03C0}\u{03B8}\u{03C1}\u{03C3}\u{03C4}\u{03C5}\u{03D6}\u{03C9}\u{03BE}\u{03C8}\u{03B6}{|}\u{223C}"
+const SIGN_MORE: str = "\u{20AC}\u{03D2}\u{2032}\u{2264}\u{2044}\u{221E}\u{0192}\u{2663}\u{2666}\u{2665}\u{2660}\u{2194}\u{2190}\u{2191}\u{2192}\u{2193}\u{00B0}\u{00B1}\u{2033}\u{2265}\u{00D7}\u{221D}\u{2202}\u{2022}\u{00F7}\u{2260}\u{2261}\u{2248}\u{2026}\u{23D0}\u{23AF}\u{21B5}\u{2135}\u{2111}\u{211C}\u{2118}\u{2297}\u{2295}\u{2205}\u{2229}\u{222A}\u{2283}\u{2287}\u{2284}\u{2282}\u{2286}\u{2208}\u{2209}\u{2220}\u{2207}\u{00AE}\u{00A9}\u{2122}\u{220F}\u{221A}\u{22C5}\u{00AC}\u{2227}\u{2228}\u{21D4}\u{21D0}\u{21D1}\u{21D2}\u{21D3}\u{25CA}\u{2329}\u{00AE}\u{00A9}\u{2122}\u{2211}\u{239B}\u{239C}\u{239D}\u{23A1}\u{23A2}\u{23A3}\u{23A7}\u{23A8}\u{23A9}\u{23AA} \u{232A}\u{222B}\u{2320}\u{23AE}\u{2321}\u{239E}\u{239F}\u{23A0}\u{23A4}\u{23A5}\u{23A6}\u{23AB}\u{23AC}\u{23AD}"
+fn sign_letter(c: u64) -> u64 {
+    let (list, from): (str, u64) = if c >= 160 { (SIGN_MORE, 160) } else { (SIGN_LETTERS, 32) }
+    if c < from { return c }
+    let i = from
+    for r in list.chars() { if i == c { let code: u32 = r; return code.to_u64() }; i += 1 }
+    c
+}
+
+/// Marks of Wingdings that stand in front of lists.
+priv fn mark_letter(c: u64) -> u64 { match c { 0x6c => 0x25cf, 0x6e => 0x25a0, 0x71 | 0x6f => 0x25a1, 0x75 | 0x77 => 0x25c6, 0xa7 => 0x25aa, 0xd8 | 0xe0 | 0xe8 => 0x2192, 0xfc => 0x2713, 0xfb => 0x2717, 0x9f => 0x2022, 0xa8 => 0x25fb, _ => 0x2022 } }
+
+priv fn Board.say(mut b: Board, codes: [u64], steps: [f64], at0: (f64, f64)) {
+    let .Type { high, wide, turn, face, page, signs, under, struck } = b.s.letters else { return }
+    if codes.len() == 0 { return }
+    b.drew += 1
+    // Above zero the height counts the room above and below the letters too.
+    let em = if high < 0.0 { -high } else { high / 1.17 }
+    if em <= 0.0 { em = 12.0 }
+    let list: Vec<(u64, u64, f64)> = []
+    let own: f64 = 0.0
+    for c0 in codes {
+        let c = if signs == 1 { sign_letter(c0 & 255) } else if signs == 2 { mark_letter(c0 & 255) } else { c0 }
+        if c == 10 || c == 13 { list.push((0, 0, 0.0)); continue }
+        let (w, f, g): (f64, u64, u64) = if c == 65533 { (0.5, 0, 0) } else { b.t.width(face, c) }
+        list.push((f, g, w * em))
+        own += w * em
+    }
+    let given: f64 = 0.0
+    for s in steps { given += s }
+    let spaced = steps.len() >= codes.len() && given > 0.0
+    // Another font takes another room, so its letters are drawn narrower or wider.
+    let squeeze = if spaced && own > 0.0 { std.num.clamp<f64>(given / own, 0.6, 1.1) } else if wide != 0.0 { std.num.clamp<f64>(std.f64.abs(wide) / (em * 0.46), 0.4, 2.5) } else { 1.0 }
+    let long = if spaced { given } else { own * squeeze + b.s.gap * codes.len().to_f64() }
+    let m = b.map()
+    let (at, before) = (at0, b.s.align)
+    if (before & 1) != 0 { at = b.s.at }
+    // The angle is against the clock on the screen, and letters stand up there even where numbers grow upwards.
+    let up: f64 = if m.d < 0.0 || (m.d == 0.0 && m.b * m.c > 0.0) { 1.0 } else { -1.0 }
+    let (ca, sa) = (std.f64.cos(turn), std.f64.sin(turn))
+    let own_way = Bend { a: ca, b: sa * up, c: -sa, d: ca * up }
+    let back: f64 = match before & 6 { 2 => long, 6 => long / 2.0, _ => 0.0 }
+    let drop: f64 = match before & 24 { 24 => 0.0, 8 => em * 0.212, _ => -em * 0.905 }
+    let place = own_way.then(Bend { e: at.0, f: at.1 }).then(m)
+    let own_ink = b.way()
+    let ink = if own_ink is .Some(k) { k } else { b.s.ink }
+    if b.s.solid && !b.pathing && b.s.rop == 13 {
+        let r = Route {}
+        r.box_(place, -back, drop - em * 0.212, long - back, drop + em * 0.905)
+        b.c.fill(r, false, .Flat(b.s.paper))
+    }
+    let (r, x) = (Route {}, -back)
+    for i in 0..list.len() {
+        let (f, g, w) = list[i]
+        if g > 0 { b.t.letter(f, g, Bend { a: em * squeeze, d: em, e: x, f: drop }.then(place), mut r) }
+        x += if spaced { steps[i] } else { w * squeeze + b.s.gap }
+    }
+    if under { r.box_(place, -back, drop - em * 0.13, long - back, drop - em * 0.07) }
+    if struck { r.box_(place, -back, drop + em * 0.25, long - back, drop + em * 0.31) }
+    if b.pathing { b.path.add(r) } else { b.c.fill(r, false, .Flat(ink)) }
+    b.c.way = 0
+    if (before & 1) != 0 { let e = own_way.to(if (before & 6) == 2 { -long } else { long }, 0.0); b.s.at = (at.0 + e.0, at.1 + e.1) }
+}
+
+/// The closest of the built-in faces.
+priv fn face_for(name: str, bold: bool, slant: bool) -> u64 {
+    let n = lower(name)
+    if n.contains("courier") || n.contains("mono") || n.contains("consol") || n.contains("fixed") || n.contains("typewriter") || n.contains("terminal") { return 4 }
+    if bold && slant { 3 } else if bold { 1 } else if slant { 2 } else { 0 }
+}
+priv fn signs_for(name: str, set: u64) -> u64 { let n = lower(name); if n.starts_with("symbol") || n.contains("mt extra") { 1 } else if n.contains("wingding") || n.contains("webding") { 2 } else if set == 2 && n.len() == 0 { 1 } else { 0 } }
+
+priv fn page_for(set: u64) -> u64 { match set { 204 => 1251, 238 => 1250, 161 => 1253, 162 => 1254, 177 => 1255, 178 => 1256, 186 => 1257, 163 => 1258, 222 => 874, 128 => 932, 129 => 949, 134 => 936, 136 => 950, _ => 1252 } }
+priv fn old_codes(d: [u8], page: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if page == 932 || page == 936 || page == 949 || page == 950 {
+        // Two bytes make one letter, and the built-in faces don't have it.
+        let second = false
+        for v in d {
+            if second { out.push(65533); second = false; continue }
+            second = v > 128 && !(page == 932 && v >= 0xa0 && v < 0xe0)
+            out.push(if v < 128 { v.to_u64() } else { 65533 })
+        }
+        return out
+    }
+    for v in d { let one = std.bytes.Bytes.new(); letter_of(mut one, v, page); for r in std.text.from_utf8_lossy(one).chars() { let code: u32 = r; out.push(code.to_u64()) } }
+    out
+}
+priv fn wide_codes(d: [u8]) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..d.len() / 2 { out.push(LOW.u16(d, i * 2)) }; out }
+
+priv fn low16(d: [u8], at: u64) -> f64 { signed_of(LOW.u16(d, at), 2).to_f64() }
+priv fn low32(d: [u8], at: u64) -> f64 { signed_of(LOW.u32(d, at), 4).to_f64() }
+
+/// Large enough to see something, and not too large.
+fn fit_sheet(w: f64, h: f64) -> (u64, u64, f64) {
+    let long = std.f64.max(w, h)
+    let k = if long < 1200.0 { std.f64.min(1200.0 / long, 8.0) } else if long > 3000.0 { 3000.0 / long } else { 1.0 }
+    (std.f64.max(std.f64.round(w * k), 1.0).to_u64(), std.f64.max(std.f64.round(h * k), 1.0).to_u64(), k)
+}
+
+// --- WMF ---
+
+pub fn is_wmf(d: [u8]) -> bool {
+    if d.len() < 40 { return false }
+    let at: u64 = if LOW.u32(d, 0) == 0x9ac6cdd7 { 22 } else { 0 }
+    (LOW.u16(d, at) == 1 || LOW.u16(d, at) == 2) && LOW.u16(d, at + 2) == 9 && (LOW.u16(d, at + 4) == 0x300 || LOW.u16(d, at + 4) == 0x100)
+}
+
+pub fn decode_wmf(d: [u8]) -> image.Image fails { Error } {
+    if !is_wmf(d) { fail spoiled("WMF") }
+    let placed = LOW.u32(d, 0) == 0x9ac6cdd7
+    let begin: u64 = if placed { 40 } else { 18 }
+    let (x, y, w, h): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let inch: f64 = 96.0
+    if placed {
+        x = low16(d, 6)
+        y = low16(d, 8)
+        w = low16(d, 10) - x
+        h = low16(d, 12) - y
+        inch = std.f64.max(LOW.u16(d, 14).to_f64(), 1.0)
+    }
+    if w == 0.0 || h == 0.0 {
+        // Without a head the first window says how large it is.
+        let at = begin
+        while at + 6 <= d.len() {
+            let (size, kind) = (LOW.u32(d, at) * 2, LOW.u16(d, at + 4))
+            if size < 6 || kind == 0 { break }
+            if kind == 0x20b { y = low16(d, at + 6); x = low16(d, at + 8) }
+            if kind == 0x20c { h = low16(d, at + 6); w = low16(d, at + 8); break }
+            at += size
+        }
+        // Some say nothing at all. Then it is as large as what is drawn.
+        if w == 0.0 || h == 0.0 {
+            at = begin
+            while at + 6 <= d.len() {
+                let (size, kind) = (LOW.u32(d, at) * 2, LOW.u16(d, at + 4))
+                if size < 6 || kind == 0 || at + size > d.len() { break }
+                if kind == 0x41b || kind == 0x418 { h = std.f64.max(h, std.f64.max(low16(d, at + 6), low16(d, at + 10)) + 1.0); w = std.f64.max(w, std.f64.max(low16(d, at + 8), low16(d, at + 12)) + 1.0) }
+                if kind == 0x213 || kind == 0x214 { h = std.f64.max(h, low16(d, at + 6) + 1.0); w = std.f64.max(w, low16(d, at + 8) + 1.0) }
+                if kind == 0x324 || kind == 0x325 { for i in 0..std.num.min<u64>(LOW.u16(d, at + 6), (size - 8) / 4) { w = std.f64.max(w, low16(d, at + 8 + i * 4) + 1.0); h = std.f64.max(h, low16(d, at + 10 + i * 4) + 1.0) } }
+                at += size
+            }
+        }
+        inch = std.f64.max(std.f64.max(std.f64.abs(w), std.f64.abs(h)) / 8.0, 1.0)
+    }
+    if w == 0.0 || h == 0.0 { fail Error { message: "This WMF doesn't say how large it is." } }
+    let (sw, sh, k) = fit_sheet(std.f64.abs(w) / inch * 96.0, std.f64.abs(h) / inch * 96.0)
+    let c = Canvas.new(sw, sh)
+    let fine = c.fine.to_f64()
+    let b = Board { c: move c, s: desk(), tools: [], out: Bend { a: k * fine, d: k * fine }, dpi: 96.0 }
+    b.s.mode = 8
+    b.s.wx = x
+    b.s.wy = y
+    b.s.ww = w
+    b.s.wh = h
+    b.s.vw = sw.to_f64() / k
+    b.s.vh = sh.to_f64() / k
+    let at = begin
+    while at + 6 <= d.len() {
+        let (size, kind) = (LOW.u32(d, at) * 2, LOW.u16(d, at + 4))
+        if size < 6 || kind == 0 { break }
+        let end = std.num.min<u64>(at + size, d.len())
+        b.old_record(kind, d[at + 6..end])
+        if b.c.spent > MOST_WORK { fail Error { message: "This WMF has too much to draw." } }
+        at += size
+    }
+    if b.drew == 0 { fail Error { message: "Nothing in this WMF could be drawn." } }
+    b.c.done()?
+}
+
+priv fn Board.make(mut b: Board, move t: Tool) {
+    for i in 0..b.tools.len() { if b.tools[i] is .None { b.tools[i] = move t; b.last = i; return } }
+    b.last = b.tools.len()
+    b.tools.push(move t)
+}
+
+/// A colour, or the number of one in the palette.
+priv fn Board.shade(b: Board, v: u64) -> [f32; 4] { if v >> 24 == 1 && (v & 65535) < b.now.len() { b.now[v & 65535] } else { colour_of(v) } }
+
+priv fn Board.old_record(mut b: Board, kind: u64, d: [u8]) {
+    // The last thing said comes first.
+    match kind {
+        0x0201 => b.s.paper = b.shade(LOW.u32(d, 0))
+        0x0102 => b.s.solid = LOW.u16(d, 0) != 1
+        0x0104 => b.s.rop = LOW.u16(d, 0)
+        0x0106 => b.s.odd = LOW.u16(d, 0) != 2
+        0x0108 => b.s.gap = low16(d, 0)
+        0x0209 => b.s.ink = b.shade(LOW.u32(d, 0))
+        0x012e => b.s.align = LOW.u16(d, 0)
+        0x020b => { b.s.wy = low16(d, 0); b.s.wx = low16(d, 2) }
+        0x020c => { let (h, w) = (low16(d, 0), low16(d, 2)); if h != 0.0 && w != 0.0 { b.s.wh = h; b.s.ww = w } }
+        0x020f => { b.s.wy += low16(d, 0); b.s.wx += low16(d, 2) }
+        0x0410 => { if low16(d, 0) != 0.0 && low16(d, 4) != 0.0 && low16(d, 2) != 0.0 && low16(d, 6) != 0.0 { b.s.wh = b.s.wh * low16(d, 2) / low16(d, 0); b.s.ww = b.s.ww * low16(d, 6) / low16(d, 4) } }
+        0x0214 => b.s.at = (low16(d, 2), low16(d, 0))
+        0x0213 => b.onward([(low16(d, 2), low16(d, 0))], false)
+        0x0415 | 0x0416 => { let r = Route {}; r.box_(b.map(), low16(d, 6), low16(d, 4), low16(d, 2), low16(d, 0)); b.clip(r, if kind == 0x415 { 4 } else { 1 }, false) }
+        0x0817 | 0x081a | 0x0830 => b.round(low16(d, 14), low16(d, 12), low16(d, 10), low16(d, 8), (low16(d, 6), low16(d, 4)), (low16(d, 2), low16(d, 0)), if kind == 0x817 { 0 } else if kind == 0x81a { 2 } else { 1 })
+        0x0418 => b.round(low16(d, 6), low16(d, 4), low16(d, 2), low16(d, 0), (0.0, 0.0), (0.0, 0.0), 3)
+        0x041b => b.boxed(low16(d, 6), low16(d, 4), low16(d, 2), low16(d, 0), 0.0, 0.0)
+        0x061c => b.boxed(low16(d, 10), low16(d, 8), low16(d, 6), low16(d, 4), low16(d, 2), low16(d, 0))
+        0x061d => b.plain(low16(d, 10), low16(d, 8), low16(d, 6), low16(d, 4), LOW.u32(d, 0))
+        0x001e => b.keep()
+        0x0127 => b.back_to(signed_of(LOW.u16(d, 0), 2))
+        0x041f => { let (x, y) = (low16(d, 6), low16(d, 4)); let r = Route {}; r.box_(b.map(), x, y, x + 1.0, y + 1.0); b.c.fill(r, false, .Flat(b.shade(LOW.u32(d, 0)))) }
+        0x0324 | 0x0325 => {
+            let count = LOW.u16(d, 0)
+            let pts: Vec<(f64, f64)> = []
+            for i in 0..std.num.min<u64>(count, (std.num.max<u64>(d.len(), 2) - 2) / 4) { pts.push((low16(d, 2 + i * 4), low16(d, 4 + i * 4))) }
+            b.lines(pts, kind == 0x324, kind == 0x324)
+        }
+        0x0538 => {
+            let (many, m, r) = (LOW.u16(d, 0), b.map(), Route {})
+            let p = 2 + many * 2
+            for i in 0..many {
+                for j in 0..LOW.u16(d, 2 + i * 2) { if p + 4 > d.len() { break }; let q = m.to(low16(d, p), low16(d, p + 2)); if j == 0 { r.move_to(q.0, q.1) } else { r.line_to(q.0, q.1) }; p += 4 }
+                r.close()
+            }
+            b.draw(r, true, true)
+        }
+        0x0521 => {
+            let count = LOW.u16(d, 0)
+            let after = 2 + (count + 1) / 2 * 2
+            if after + 4 > d.len() { return }
+            b.say(b.codes(d[2..2 + count]), [], (low16(d, after + 2), low16(d, after)))
+        }
+        0x0a32 => {
+            let (count, how) = (LOW.u16(d, 4), LOW.u16(d, 6))
+            let from: u64 = if (how & 6) != 0 { 16 } else { 8 }
+            if from + count > d.len() { return }
+            if (how & 2) != 0 { let r = Route {}; r.box_(b.map(), low16(d, 8), low16(d, 10), low16(d, 12), low16(d, 14)); b.c.fill(r, false, .Flat(b.s.paper)); b.drew += 1 }
+            let after = from + (count + 1) / 2 * 2
+            let steps: Vec<f64> = []
+            if after + count * 2 <= d.len() { for i in 0..count { steps.push(low16(d, after + i * 2)) } }
+            b.say(b.codes(d[from..from + count]), steps, (low16(d, 2), low16(d, 0)))
+        }
+        0x0940 | 0x0b41 | 0x0f43 => {
+            let at: u64 = if kind == 0xf43 { 6 } else { 4 }
+            let (src, dst): ([f64; 4], [f64; 4]) = ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+            let body: u64 = 0
+            if kind == 0x940 {
+                // Without a picture there is a word too many in front.
+                src = [low16(d, 6), low16(d, 4), low16(d, 10), low16(d, 8)]
+                dst = [low16(d, 14), low16(d, 12), low16(d, 10), low16(d, 8)]
+                body = 16
+                if d.len() < 24 { b.plain(low16(d, 16), low16(d, 14), low16(d, 12), low16(d, 10), LOW.u32(d, 0)); return }
+            } else {
+                src = [low16(d, at + 6), low16(d, at + 4), low16(d, at + 2), low16(d, at)]
+                dst = [low16(d, at + 14), low16(d, at + 12), low16(d, at + 10), low16(d, at + 8)]
+                body = at + 16
+            }
+            if bare_bmp(d, body, 0, d.len()) is .Some(p) {
+                // The rows are counted from below.
+                if kind == 0xf43 { src[1] = p.h.to_f64() - src[1] - src[3] }
+                b.place(p, src, dst, LOW.u32(d, 0))
+            }
+        }
+        0x0142 => { let t: Tool = if bare_bmp(d, 4, 0, d.len()) is .Some(p) { .Brush { colour: STOCK_BLACK, tile: .Some(Decal { w: p.w.to_u64(), h: p.h.to_u64(), px: b.two_tone(p, LOW.u16(d, 0) == 3 && LOW.u16(d, 18) == 1), back: Bend {}, tiled: true }) } } else { .Brush { colour: STOCK_BLACK, tile: .None } }; b.make(t) }
+        0x00f7 => {
+            let list: Vec<[f32; 4]> = []
+            for k in 0..LOW.u16(d, 2) { if 8 + k * 4 > d.len() { break }; list.push(colour_of(LOW.u32(d, 4 + k * 4))) }
+            b.make(nothing_drawn())
+            b.lists.push((b.last, move list))
+        }
+        0x0234 => { let i = LOW.u16(d, 0); for l in b.lists { if l.0 == i { b.now = l.1.clone() } } }
+        0x01f9 | 0x00f8 | 0x06ff => b.make(.Line { nib: Quill {}, colour: [0.0, 0.0, 0.0, 0.0], fixed: true })
+        0x02fa => { let t = drawn_pen(LOW.u16(d, 0), std.f64.abs(low16(d, 2)), b.shade(LOW.u32(d, 6)), true); b.make(if t is .None { .Line { nib: Quill {}, colour: [0.0, 0.0, 0.0, 0.0], fixed: true } } else { t }) }
+        0x02fc => b.make(match LOW.u16(d, 0) { 0 => .Brush { colour: b.shade(LOW.u32(d, 2)), tile: .None }, 2 => b.hatch(LOW.u16(d, 6), b.shade(LOW.u32(d, 2))), _ => .Brush { colour: [0.0, 0.0, 0.0, 0.0], tile: .None } })
+        0x02fb => {
+            if d.len() < 18 { return }
+            let end: u64 = 18
+            while end < d.len() && end < 50 && d[end] != 0 { end += 1 }
+            let name = std.text.from_utf8_lossy(d[18..end])
+            b.make(.Type { high: low16(d, 0), wide: low16(d, 2), turn: low16(d, 4) * 0.0017453292519943296, face: face_for(name, low16(d, 8) >= 600.0, d[10] != 0), page: page_for(d[13].to_u64()), signs: signs_for(name, d[13].to_u64()), under: d[11] != 0, struck: d[12] != 0 })
+        }
+        0x012d => b.pick(LOW.u16(d, 0))
+        0x01f0 => { let i = LOW.u16(d, 0); if i < b.tools.len() { b.tools[i] = .None } }
+        _ => {}
+    }
+}
+priv fn Board.codes(b: Board, d: [u8]) -> Vec<u64> {
+    if b.s.letters is .Type { high, wide, turn, face, page, signs, under, struck } { if signs > 0 { let out: Vec<u64> = []; for v in d { out.push(v.to_u64()) }; return out }; return old_codes(d, page) }
+    []
+}
+
+// --- EMF ---
+
+pub fn is_emf(d: [u8]) -> bool { d.len() >= 88 && LOW.u32(d, 0) == 1 && LOW.u32(d, 40) == 0x464d4520 }
+
+pub fn decode_emf(d: [u8]) -> image.Image fails { Error } {
+    if !is_emf(d) { fail spoiled("EMF") }
+    let (dots, mm) = ((low32(d, 72), low32(d, 76)), (low32(d, 80), low32(d, 84)))
+    if dots.0 <= 0.0 || dots.1 <= 0.0 || mm.0 <= 0.0 || mm.1 <= 0.0 { dots = (1920.0, 1080.0); mm = (508.0, 285.75) }
+    // The frame is in hundredths of a millimetre, the bounds in dots.
+    let f = [low32(d, 24) * dots.0 / mm.0 / 100.0, low32(d, 28) * dots.1 / mm.1 / 100.0, low32(d, 32) * dots.0 / mm.0 / 100.0, low32(d, 36) * dots.1 / mm.1 / 100.0]
+    if f[2] - f[0] < 1.0 || f[3] - f[1] < 1.0 { f = [low32(d, 8), low32(d, 12), low32(d, 16) + 1.0, low32(d, 20) + 1.0] }
+    let (w, h) = (f[2] - f[0], f[3] - f[1])
+    if w < 1.0 || h < 1.0 || w > 1.0e6 || h > 1.0e6 { fail Error { message: "This EMF doesn't say how large it is." } }
+    let (sw, sh, _) = fit_sheet(w, h)
+    let c = Canvas.new(sw, sh)
+    let (kx, ky) = (c.w.to_f64() / w, c.h.to_f64() / h)
+    let b = Board { c: move c, s: desk(), tools: [], out: Bend { a: kx, d: ky, e: -f[0] * kx, f: -f[1] * ky }, dpi: dots.0 / mm.0 * 25.4 }
+    let at: u64 = 0
+    let newer = false
+    while at + 8 <= d.len() {
+        let (kind, size) = (LOW.u32(d, at), LOW.u32(d, at + 4))
+        if size < 8 || kind == 14 { break }
+        if at + size > d.len() { break }
+        let r = d[at..at + size]
+        if kind == 70 && size >= 20 && LOW.u32(r, 12) == 0x2b464d45 { newer = true }
+        b.record(kind, r)
+        if b.c.spent > MOST_WORK { fail Error { message: "This EMF has too much to draw." } }
+        at += size
+    }
+    if b.drew == 0 { fail Error { message: if newer { "This EMF holds only the newer kind of drawing, EMF+, which isn't supported." } else { "Nothing in this EMF could be drawn." } } }
+    b.c.done()?
+}
+
+/// Points of 32 or 16 bits.
+priv fn emf_points(d: [u8], at: u64, n: u64, small: bool) -> Vec<(f64, f64)> {
+    let step: u64 = if small { 4 } else { 8 }
+    let out: Vec<(f64, f64)> = []
+    if at > d.len() { return out }
+    for i in 0..std.num.min<u64>(n, (d.len() - at) / step) { out.push(if small { (low16(d, at + i * 4), low16(d, at + i * 4 + 2)) } else { (low32(d, at + i * 8), low32(d, at + i * 8 + 4)) }) }
+    out
+}
+priv fn bend_at(d: [u8], at: u64) -> Bend { Bend { a: f32_of(LOW.u32(d, at)), b: f32_of(LOW.u32(d, at + 4)), c: f32_of(LOW.u32(d, at + 8)), d: f32_of(LOW.u32(d, at + 12)), e: f32_of(LOW.u32(d, at + 16)), f: f32_of(LOW.u32(d, at + 20)) } }
+
+priv fn Board.put(mut b: Board, i: u64, move t: Tool) {
+    if i > 65535 { return }
+    while b.tools.len() <= i { b.tools.push(.None) }
+    b.tools[i] = move t
+}
+
+priv fn Board.record(mut b: Board, kind: u64, d: [u8]) {
+    let small = kind >= 85 && kind <= 92
+    match kind {
+        2 | 85 => { let p = emf_points(d, 28, LOW.u32(d, 24), small); if p.len() > 3 { let was = b.s.at; b.s.at = p[0]; b.onward(p[1..p.len()], true); b.s.at = was } }
+        3 | 86 => { let p = emf_points(d, 28, LOW.u32(d, 24), small); b.lines(p, true, true) }
+        4 | 87 => { let p = emf_points(d, 28, LOW.u32(d, 24), small); b.lines(p, false, false) }
+        5 | 88 => { let p = emf_points(d, 28, LOW.u32(d, 24), small); b.onward(p, true) }
+        6 | 89 => { let p = emf_points(d, 28, LOW.u32(d, 24), small); b.onward(p, false) }
+        7 | 8 | 90 | 91 => {
+            let many = LOW.u32(d, 24)
+            if many > d.len() / 4 { return }
+            let (m, r, at) = (b.map(), Route {}, 32 + many * 4)
+            let shut = kind == 8 || kind == 91
+            for i in 0..many {
+                let n = LOW.u32(d, 32 + i * 4)
+                let p = emf_points(d, at, n, small)
+                for j in 0..p.len() { let q = m.to(p[j].0, p[j].1); if j == 0 { r.move_to(q.0, q.1) } else { r.line_to(q.0, q.1) } }
+                if shut && p.len() > 0 { r.close() }
+                at += std.num.min<u64>(n, d.len()) * if small { 4 } else { 8 }
+            }
+            b.draw(r, shut, true)
+        }
+        9 => { b.s.ww = low32(d, 8); b.s.wh = low32(d, 12) }
+        10 => { b.s.wx = low32(d, 8); b.s.wy = low32(d, 12) }
+        11 => { b.s.vw = low32(d, 8); b.s.vh = low32(d, 12) }
+        12 => { b.s.vx = low32(d, 8); b.s.vy = low32(d, 12) }
+        15 => { let (x, y) = (low32(d, 8), low32(d, 12)); let r = Route {}; r.box_(b.map(), x, y, x + 1.0, y + 1.0); b.c.fill(r, false, .Flat(colour_of(LOW.u32(d, 16)))); b.drew += 1 }
+        17 => b.s.mode = LOW.u32(d, 8)
+        18 => b.s.solid = LOW.u32(d, 8) != 1
+        19 => b.s.odd = LOW.u32(d, 8) != 2
+        20 => b.s.rop = LOW.u32(d, 8)
+        22 => b.s.align = LOW.u32(d, 8)
+        24 => b.s.ink = colour_of(LOW.u32(d, 8))
+        25 => b.s.paper = colour_of(LOW.u32(d, 8))
+        27 => b.s.at = (low32(d, 8), low32(d, 12))
+        29 | 30 => { let r = Route {}; r.box_(b.map(), low32(d, 8), low32(d, 12), low32(d, 16), low32(d, 20)); b.clip(r, if kind == 29 { 4 } else { 1 }, false) }
+        31 => { if low32(d, 12) != 0.0 && low32(d, 20) != 0.0 { b.s.vw = b.s.vw * low32(d, 8) / low32(d, 12); b.s.vh = b.s.vh * low32(d, 16) / low32(d, 20) } }
+        32 => { if low32(d, 12) != 0.0 && low32(d, 20) != 0.0 { b.s.ww = b.s.ww * low32(d, 8) / low32(d, 12); b.s.wh = b.s.wh * low32(d, 16) / low32(d, 20) } }
+        33 => b.keep()
+        34 => b.back_to(signed_of(LOW.u32(d, 8), 4))
+        35 => b.s.world = bend_at(d, 8)
+        36 => { let m = bend_at(d, 8); b.s.world = match LOW.u32(d, 32) { 1 => Bend {}, 2 => m.then(b.s.world), 3 => b.s.world.then(m), _ => m } }
+        37 => b.pick(LOW.u32(d, 8))
+        38 => b.put(LOW.u32(d, 8), if (LOW.u32(d, 12) & 15) == 5 { nothing_drawn() } else { drawn_pen(LOW.u32(d, 12), std.f64.abs(low32(d, 16)), colour_of(LOW.u32(d, 24)), true) })
+        39 => b.put(LOW.u32(d, 8), match LOW.u32(d, 12) { 0 => .Brush { colour: colour_of(LOW.u32(d, 16)), tile: .None }, 2 => b.hatch(LOW.u32(d, 20), colour_of(LOW.u32(d, 16))), _ => .Brush { colour: [0.0, 0.0, 0.0, 0.0], tile: .None } })
+        40 => { let i = LOW.u32(d, 8); if i < b.tools.len() { b.tools[i] = .None } }
+        41 => {
+            let (x, y, radius) = (low32(d, 8), low32(d, 12), LOW.u32(d, 16).to_f64())
+            let (from, sweep) = (f32_of(LOW.u32(d, 20)) * 0.017453292519943295, f32_of(LOW.u32(d, 24)) * 0.017453292519943295)
+            if !(std.f64.abs(sweep) < 1000.0) || !(std.f64.abs(from) < 1000.0) { return }
+            b.onward([(x + radius * std.f64.cos(from), y - radius * std.f64.sin(from))], false)
+            let r = Route {}
+            r.arc(b.map(), x, y, radius, radius, -from, -from - sweep, true)
+            b.draw(r, false, true)
+            b.s.at = (x + radius * std.f64.cos(from + sweep), y - radius * std.f64.sin(from + sweep))
+        }
+        42 => b.round(low32(d, 8), low32(d, 12), low32(d, 16), low32(d, 20), (0.0, 0.0), (0.0, 0.0), 3)
+        43 => b.boxed(low32(d, 8), low32(d, 12), low32(d, 16), low32(d, 20), 0.0, 0.0)
+        44 => b.boxed(low32(d, 8), low32(d, 12), low32(d, 16), low32(d, 20), low32(d, 24), low32(d, 28))
+        45 | 46 | 47 | 55 => {
+            let (x0, y0, x1, y1, p, q) = (low32(d, 8), low32(d, 12), low32(d, 16), low32(d, 20), (low32(d, 24), low32(d, 28)), (low32(d, 32), low32(d, 36)))
+            let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, std.f64.abs(x1 - x0) / 2.0, std.f64.abs(y1 - y0) / 2.0)
+            if kind == 55 && rx > 0.0 && ry > 0.0 { let a = std.f64.atan2((p.1 - cy) / ry, (p.0 - cx) / rx); b.onward([(cx + rx * std.f64.cos(a), cy + ry * std.f64.sin(a))], false) }
+            b.round(x0, y0, x1, y1, p, q, match kind { 46 => 1, 47 => 2, _ => 0 })
+            if kind == 55 && rx > 0.0 && ry > 0.0 { let a = std.f64.atan2((q.1 - cy) / ry, (q.0 - cx) / rx); b.s.at = (cx + rx * std.f64.cos(a), cy + ry * std.f64.sin(a)) }
+        }
+        54 => b.onward([(low32(d, 8), low32(d, 12))], false)
+        56 | 92 => {
+            let n = LOW.u32(d, 24)
+            let p = emf_points(d, 28, n, small)
+            let ways = 28 + n * if small { 4 } else { 8 }
+            let i: u64 = 0
+            while i < p.len() && ways + i < d.len() {
+                let way = d[ways + i] & 6u8
+                if way == 6 { b.s.at = p[i] } else if way == 4 && i + 2 < p.len() { b.onward(p[i..i + 3], true); i += 2 } else { b.onward([p[i]], false) }
+                if ways + i < d.len() && (d[ways + i] & 1u8) == 1u8 { b.path.close() }
+                i += 1
+            }
+        }
+        57 => b.s.back = LOW.u32(d, 8) == 2
+        58 => b.s.miter = std.f64.max(LOW.u32(d, 8).to_f64(), 1.0)
+        59 => { b.path = Route {}; b.pathing = true }
+        60 => b.pathing = false
+        61 => b.path.close()
+        62 | 63 | 64 => {
+            let r = b.path.clone()
+            b.path = Route {}
+            b.pathing = false
+            if kind != 64 { for i in 0..r.shut.len() { if kind == 62 { r.shut[i] = true } } }
+            b.draw(r, kind != 64, kind != 62)
+        }
+        67 => { let r = b.path.clone(); b.path = Route {}; b.clip(r, LOW.u32(d, 8), b.s.odd) }
+        68 => { b.path = Route {}; b.pathing = false }
+        75 => {
+            let how = LOW.u32(d, 12)
+            if LOW.u32(d, 8) == 0 { b.c.uncut(); return }
+            // The boxes of a region are in dots of the screen.
+            b.clip(boxes_at(d, 16, b.out), how, false)
+        }
+        71 | 74 => {
+            let was = b.s.brush.clone()
+            if kind == 71 { b.pick(LOW.u32(d, 28)) }
+            b.draw(boxes_at(d, if kind == 71 { 32 } else { 28 }, b.map()), true, false)
+            b.s.brush = move was
+        }
+        76 | 77 | 78 | 114 | 116 => b.blit(kind, d)
+        80 | 81 => {
+            let (x, y, sx, sy, sw, sh) = (low32(d, 24), low32(d, 28), low32(d, 32), low32(d, 36), low32(d, 40), low32(d, 44))
+            let (head, bits, long) = (LOW.u32(d, 48), LOW.u32(d, 56), LOW.u32(d, 60))
+            let (dw, dh, rop): (f64, f64, u64) = if kind == 81 { (low32(d, 72), low32(d, 76), LOW.u32(d, 68)) } else { (sw, sh, 0x00cc0020) }
+            if head == 0 || bits + long > d.len() { b.plain(x, y, dw, dh, rop); return }
+            if bare_bmp(d, head, bits, bits + long) is .Some(p) {
+                let up = signed_of(LOW.u32(d, head + 8), 4) > 0
+                b.place(p, [sx, if up { p.h.to_f64() - sy - sh } else { sy }, sw, sh], [x, y, dw, dh], rop)
+            }
+        }
+        82 => {
+            if d.len() < 104 { return }
+            let name = std.bytes.Bytes.new()
+            for c in wide_codes(d[40..104]) { if c == 0 { break }; push_rune(mut name, c.to_u32()) }
+            let n = std.text.from_utf8_lossy(name)
+            b.put(LOW.u32(d, 8), .Type { high: low32(d, 12), wide: low32(d, 16), turn: low32(d, 20) * 0.0017453292519943296, face: face_for(n, LOW.u32(d, 28) >= 600, d[32] != 0), page: page_for(d[35].to_u64()), signs: signs_for(n, d[35].to_u64()), under: d[33] != 0, struck: d[34] != 0 })
+        }
+        83 | 84 => {
+            if d.len() < 76 { return }
+            let (n, from, how, dx) = (LOW.u32(d, 44), LOW.u32(d, 48), LOW.u32(d, 52), LOW.u32(d, 72))
+            if (how & 2) != 0 { let r = Route {}; r.box_(b.map(), low32(d, 56), low32(d, 60), low32(d, 64), low32(d, 68)); b.c.fill(r, false, .Flat(b.s.paper)); b.drew += 1 }
+            let size: u64 = if kind == 84 { 2 } else { 1 }
+            // The numbers of letters in a font that isn't here say nothing.
+            if (how & 0x10) != 0 || n == 0 || n > d.len() || from + n * size > d.len() { return }
+            let codes = if kind == 84 { wide_codes(d[from..from + n * 2]) } else { b.codes(d[from..from + n]) }
+            let steps: Vec<f64> = []
+            let wide: u64 = if (how & 0x2000) != 0 { 8 } else { 4 }
+            if dx > 0 && dx + n * wide <= d.len() { for i in 0..n { steps.push(low32(d, dx + i * wide)) } }
+            b.say(codes, steps, (low32(d, 36), low32(d, 40)))
+        }
+        93 | 94 => {
+            let (i, head, long, bits, more) = (LOW.u32(d, 8), LOW.u32(d, 16), LOW.u32(d, 20), LOW.u32(d, 24), LOW.u32(d, 28))
+            if bits + more <= d.len() && bare_bmp(d, head, bits, bits + more) is .Some(p) { b.put(i, .Brush { colour: STOCK_BLACK, tile: .Some(Decal { w: p.w.to_u64(), h: p.h.to_u64(), px: b.two_tone(p, kind == 93), back: Bend {}, tiled: true }) }) }
+        }
+        95 => {
+            if d.len() < 52 { return }
+            let style = LOW.u32(d, 28)
+            let t: Tool = if (style & 15) == 5 { nothing_drawn() } else { drawn_pen(style, LOW.u32(d, 32).to_f64(), colour_of(LOW.u32(d, 40)), false) }
+            if t is .Line { nib, colour, fixed } { if (style & 15) == 7 {
+                let own = nib.clone()
+                own.dash = []
+                for i in 0..std.num.min<u64>(LOW.u32(d, 48), (d.len() - 52) / 4) { own.dash.push(LOW.u32(d, 52 + i * 4).to_f64()) }
+                t = .Line { nib: own, colour, fixed }
+            } }
+            b.put(LOW.u32(d, 8), t)
+        }
+        118 => b.slide(d)
+        _ => {}
+    }
+}
+/// Boxes, after a head of 32 bytes that begins with how long it is.
+priv fn boxes_at(d: [u8], at: u64, m: Bend) -> Route {
+    let r = Route {}
+    for i in 0..std.num.min<u64>(LOW.u32(d, at + 8), (std.num.max<u64>(d.len(), at + 32) - at - 32) / 16) { let o = at + 32 + i * 16; r.box_(m, low32(d, o), low32(d, o + 4), low32(d, o + 8), low32(d, o + 12)) }
+    r
+}
+/// Patterns of two colours take the ones that letters have at that moment.
+priv fn Board.two_tone(b: Board, p: image.Image, two: bool) -> Vec<u8> {
+    let px = p.pixels.clone()
+    if two { for i in 0..px.len() / 4 { let k = if px[i * 4] < 128 { b.s.ink } else { b.s.paper }; for c in 0..3u64 { px[i * 4 + c] = tone(k[c].to_f64()) } } }
+    px
+}
+priv fn nothing_drawn() -> Tool { .Line { nib: Quill {}, colour: [0.0, 0.0, 0.0, 0.0], fixed: true } }
+
+priv fn Board.blit(mut b: Board, kind: u64, d: [u8]) {
+    if d.len() < 100 { return }
+    let (x, y, w, h, rop) = (low32(d, 24), low32(d, 28), low32(d, 32), low32(d, 36), LOW.u32(d, 40))
+    let (sx, sy) = (low32(d, 44), low32(d, 48))
+    let (head, bits, long) = (LOW.u32(d, 84), LOW.u32(d, 92), LOW.u32(d, 96))
+    if head == 0 || long == 0 || bits + long > d.len() { if kind != 114 && kind != 116 { b.plain(x, y, w, h, rop) }; return }
+    let (sw, sh) = if kind == 76 || kind == 78 || d.len() < 108 { (w, h) } else { (low32(d, 100), low32(d, 104)) }
+    let .Some(p) = bare_bmp(d, head, bits, bits + long) else { return }
+    let made = p.clone()
+    if kind == 114 {
+        // How strong all of it is, and whether each dot says so too.
+        let (all, own) = (d[42].to_u32(), d[43] == 1)
+        let up = signed_of(LOW.u32(d, head + 8), 4) > 0
+        let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+        for i in 0..made.pixels.len() / 4 {
+            let a: u32 = 255
+            if own && LOW.u16(d, head + 14) == 32 && pw * ph * 4 <= long {
+                let line = i / pw
+                a = d[bits + ((if up { ph - 1 - line } else { line }) * pw + i % pw) * 4 + 3].to_u32()
+                if a > 0 { for c in 0..3u64 { made.pixels[i * 4 + c] = std.num.min<u32>(made.pixels[i * 4 + c].to_u32() * 255 / a, 255).to_u8() } }
+            }
+            made.pixels[i * 4 + 3] = (a * all / 255).to_u8()
+        }
+        rop = 0x00cc0020
+    }
+    if kind == 116 {
+        // One colour is meant to be seen through.
+        for i in 0..made.pixels.len() / 4 { if made.pixels[i * 4].to_u64() | (made.pixels[i * 4 + 1].to_u64() << 8) | (made.pixels[i * 4 + 2].to_u64() << 16) == rop & 0xffffff { made.pixels[i * 4 + 3] = 0u8 } }
+        rop = 0x00cc0020
+    }
+    b.place(made, [sx, sy, sw, sh], [x, y, w, h], rop)
+}
+
+/// Boxes and triangles whose colours run from corner to corner.
+priv fn Board.slide(mut b: Board, d: [u8]) {
+    let (corners, count, how) = (LOW.u32(d, 24), LOW.u32(d, 28), LOW.u32(d, 32))
+    let at = 36 + corners * 16
+    if at > d.len() || how > 2 { return }
+    let m = b.map()
+    for i in 0..count {
+        let o = at + i * if how == 2 { 12 } else { 8 }
+        if o + 8 > d.len() || b.c.spent > MOST_WORK { return }
+        let (p, q) = (36 + LOW.u32(d, o) * 16, 36 + LOW.u32(d, o + 4) * 16)
+        if p + 16 > at || q + 16 > at { return }
+        let one = corner_colour(d, p)
+        let two = corner_colour(d, q)
+        b.drew += 1
+        let r = Route {}
+        if how < 2 {
+            let (x0, y0, x1, y1) = (low32(d, p), low32(d, p + 4), low32(d, q), low32(d, q + 4))
+            r.box_(m, x0, y0, x1, y1)
+            let steps: Vec<[f32; 4]> = []
+            for k in 0..256u64 { let t = k.to_f32() / 255.0; steps.push([one[0] + (two[0] - one[0]) * t, one[1] + (two[1] - one[1]) * t, one[2] + (two[2] - one[2]) * t, 1.0]) }
+            if m.back() is .Some(back) { b.c.fill(r, false, .Slide(Shade { round: false, x0, y0, r0: 0.0, x1: if how == 0 { x1 } else { x0 }, y1: if how == 0 { y0 } else { y1 }, r1: 0.0, before: true, after: true, colours: steps, back })) }
+        } else {
+            let s = 36 + LOW.u32(d, o + 8) * 16
+            if s + 16 > at { return }
+            let three = corner_colour(d, s)
+            let (a, e, g) = (m.to(low32(d, p), low32(d, p + 4)), m.to(low32(d, q), low32(d, q + 4)), m.to(low32(d, s), low32(d, s + 4)))
+            b.c.corners([a, e, g], [one, two, three])
+        }
+    }
+}
+priv fn corner_colour(d: [u8], at: u64) -> [f32; 4] { [d[at + 9].to_f32() / 255.0, d[at + 11].to_f32() / 255.0, d[at + 13].to_f32() / 255.0, 1.0] }

@@ -1,3 +1,4 @@
+astropy==8.0.3
 brotli==1.2.1
 dbf==0.99.11
 dbfread==2.0.7
@@ -7,9 +8,17 @@ freetype-py==2.5.1
 icalendar==7.3.3
 json5==0.17.3
 nbtlib==2.0.4
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+OpenEXR==3.5.5
 osmium==4.4.0
 pikepdf==10.19.0
+pillow==13.0.0
 pycaption==2.3.17
+pydicom==3.0.2
+pyjpegls==1.5.1
+pylibjpeg-libjpeg==2.5.0
+pylibjpeg==2.1.0
 pymongo==4.20.3
 pypdfium2==5.16.1
 pysubs2==1.9.1

@@ -124,6 +124,8 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             if to == .Ppm { return .Some(Weight { bytes: w * h * 3, exact: false }) }
             if to == .Bmp { return .Some(Weight { bytes: w * h * 4, exact: false }) }
             if to == .Ico { return if icon > 0 { .Some(Weight { bytes: icon, exact: true }) } else { .None } }
+            if to == .Cur || to == .Ani { return .Some(Weight { bytes: pointer_weight(w, h) + (if to == .Ani { 76 } else { 0 }), exact: true }) }
+            if to == .Xcur { let sum: u64 = 16; for side in [24u64, 32, 48, 64, 96] { if side <= w || side <= h || side == 24 { sum += 48 + side * side * 4 } }; return .Some(Weight { bytes: sum, exact: true }) }
             if to == .Icns { return if mac > 0 { .Some(Weight { bytes: mac, exact: true }) } else { .None } }
             let .Ok(made) = try encode_image(image.Image { w: part.w, h: part.h, pixels: part.pixels.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })

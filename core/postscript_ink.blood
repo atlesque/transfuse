@@ -1,0 +1,937 @@
+/// The words of PostScript that draw: shapes, colours, pictures, patterns and colours that run into each other.
+namespace transfuse
+
+/// How numbers become a colour.
+enum Hue { Grey, Light, Ink, Tiles, Table { under: u64, top: u64, d: Vec<u8> }, Mixed { n: u64, under: u64, how: Thing } }
+
+fn Easel.gsave(mut e: Easel, saved: bool) {
+    let g = e.g.clone()
+    g.saved = saved
+    e.held += 300 + g.path.lines.len() * 32
+    e.looks.push(move g)
+}
+/// Takes over how things were, and what may be drawn on.
+fn Easel.back_to(mut e: Easel, move g: Look) {
+    e.g = move g
+    e.g.saved = false
+    e.fenced()
+    let most = e.g.fence
+    for l in e.aside { most = std.num.max<u64>(most, l.fence) }
+    for l in e.looks { most = std.num.max<u64>(most, l.fence) }
+    e.fences.truncate(most + 1)
+}
+priv fn Easel.fenced(mut e: Easel) { if e.shown != e.g.fence { e.c.clip = e.fences[e.g.fence].clone(); e.shown = e.g.fence } }
+fn Easel.grestore(mut e: Easel) {
+    let n = e.looks.len()
+    if n == 0 { return }
+    if e.looks[n - 1].saved { let g = e.looks[n - 1].clone(); e.back_to(move g); return }
+    if e.looks.try_pop() is .Some(g) { e.back_to(move g) }
+}
+priv fn Easel.cut(mut e: Easel, r: Route, odd: bool) {
+    e.fenced()
+    e.c.cut(r, odd)
+    e.fences.push(e.c.clip.clone())
+    e.g.fence = e.fences.len() - 1
+    e.shown = e.g.fence
+    e.c.spent += e.c.clip.a.len() / 4
+}
+
+/// The place the pen is at, on the sheet.
+fn Easel.spot(e: Easel) -> (f64, f64) fails { Error } { if e.g.path.lines.len() == 0 { fail ps_bad("it draws on from nowhere") }; e.g.path.here() }
+priv fn Easel.pair(mut e: Easel) -> (f64, f64) fails { Error } { let y = e.num()?; let x = e.num()?; (x, y) }
+/// A step from where the pen is.
+priv fn Easel.far(e: Easel, p: (f64, f64), x: f64, y: f64) -> (f64, f64) { (p.0 + e.g.m.a * x + e.g.m.c * y, p.1 + e.g.m.b * x + e.g.m.d * y) }
+
+// --- Colours ---
+
+fn ink_light(c: f64, m: f64, y: f64, k: f64) -> [f32; 4] { [less_ink(c, k), less_ink(m, k), less_ink(y, k), 1.0] }
+priv fn less_ink(v: f64, k: f64) -> f32 { (1.0 - std.f64.min(std.num.clamp<f64>(v, 0.0, 1.0) + std.num.clamp<f64>(k, 0.0, 1.0), 1.0)).to_f32() }
+priv fn sane_part(v: f64) -> f32 { if v == v { std.num.clamp<f64>(v, 0.0, 1.0).to_f32() } else { 0.0 } }
+
+priv fn Easel.hue_size(e: Easel, h: u64) -> u64 { match e.hues.get_view(h) { .Some(.Light) => 3, .Some(.Ink) => 4, .Some(.Tiles) => 0, .Some(.Mixed { n, .. }) => n, _ => 1 } }
+
+priv fn Easel.light(mut e: Easel, h: u64, v: [f64], depth: u64) -> [f32; 4] fails { Error } {
+    if depth > 6 { fail ps_bad("its colours are nested too deeply") }
+    let at: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..std.num.min<u64>(v.len(), 4) { at[i] = v[i] }
+    let next: (u64, Vec<f64>) = (0, [])
+    let run: Option<(Thing, u64)> = .None
+    match e.hues.get_view(h) {
+        .Some(.Light) => return [sane_part(at[0]), sane_part(at[1]), sane_part(at[2]), 1.0]
+        .Some(.Ink) => return ink_light(at[0], at[1], at[2], at[3])
+        .Some(.Table { under, top, d }) => {
+            let n = e.hue_size(under)
+            let i = std.num.clamp<f64>(at[0], 0.0, top.to_f64()).to_u64()
+            let parts: Vec<f64> = []
+            for k in 0..n { parts.push(if i * n + k < d.len() { d[i * n + k].to_f64() / 255.0 } else { 0.0 }) }
+            next = (under, move parts)
+        }
+        .Some(.Mixed { under, how, .. }) => run = .Some((how, under))
+        _ => { let g = sane_part(at[0]); return [g, g, g, 1.0] }
+    }
+    if run is .Some(r) {
+        let made = e.reckon_with(r.0, v)?
+        next = (r.1, move made)
+    }
+    e.light(next.0, next.1, depth + 1)?
+}
+
+priv fn Easel.set_ink(mut e: Easel, h: u64, move v: Vec<f64>) fails { Error } {
+    if e.g.fixed { return }
+    let ink = e.light(h, v, 0)?
+    if e.g.bent.len() == 256 { for k in 0..3u64 { ink[k] = e.g.bent[(ink[k] * 255.0 + 0.5).to_u64()] } }
+    e.g.ink = ink
+    e.g.hue = h
+    e.g.parts = move v
+    e.g.pattern = .Nought
+}
+
+/// Reads what a colour space says about itself.
+priv fn Easel.hue_of(mut e: Easel, t: Thing, depth: u64) -> u64 fails { Error } {
+    if depth > 6 { fail ps_bad("its colours are nested too deeply") }
+    let list: Vec<Thing> = if t is .List(s) { e.things(s) } else if t is .Steps(s) { e.things(s) } else { [t] }
+    if list.len() == 0 { fail ps_bad("a colour space is empty") }
+    while list.len() < 4 { list.push(.Nought) }
+    match e.named(list[0]) {
+        "DeviceGray" | "CIEBasedA" | "CalGray" => 0
+        "DeviceRGB" | "CIEBasedABC" | "CIEBasedDEF" | "CalRGB" => 1
+        "DeviceCMYK" | "CIEBasedDEFG" => 2
+        "ICCBased" => { let .Book(b) = list[1] else { fail ps_bad("a colour space is damaged") }; match e.look(b, "N") { .Whole(1) => 0, .Whole(4) => 2, _ => 1 } }
+        "Pattern" => 3
+        "Indexed" => {
+            let under = e.hue_of(list[1], depth + 1)?
+            let .Whole(top) = list[2] else { fail ps_bad("a colour space is damaged") }
+            if top < 0 || top > 4095 { fail ps_bad("a colour space is damaged") }
+            let n = e.hue_size(under)
+            let d: Vec<u8> = []
+            if list[3] is .Text(s) { d = e.bytes(s) }
+            else if list[3] is .Steps(b) { for i in 0..top.to_u64() + 1 { e.give(.Whole(i.to_i64())); e.nested(b)?; let parts: Vec<f64> = []; for _ in 0..n { parts.push(e.num()?) }; parts.reverse(); for v in parts { d.push((std.num.clamp<f64>(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()) } } }
+            e.hues.push(.Table { under, top: top.to_u64(), d: move d })
+            e.hues.len() - 1
+        }
+        "Separation" | "DeviceN" => {
+            let n: u64 = if list[1] is .List(s) { s.len } else { 1 }
+            let under = e.hue_of(list[2], depth + 1)?
+            if n == 0 || n > 32 { fail ps_bad("a colour space is damaged") }
+            e.hues.push(.Mixed { n, under, how: list[3] })
+            e.hues.len() - 1
+        }
+        w => fail ps_bad("it uses the colour space ${w}, which isn't supported")
+    }
+}
+
+/// Numbers through a function: a program, or a table, curve or row of them.
+priv fn Easel.reckon_with(mut e: Easel, how: Thing, v: [f64]) -> Vec<f64> fails { Error } {
+    match how {
+        .Steps(b) => {
+            let from = e.stack.len()
+            for x in v { e.give_real(x) }
+            e.nested(b)?
+            let out: Vec<f64> = []
+            while e.stack.len() > from { out.push(e.num()?) }
+            out.reverse()
+            out
+        }
+        .List(s) => { let out: Vec<f64> = []; for f in e.things(s) { for x in e.reckon_with(f, v)? { out.push(x) } }; out }
+        .Book(b) => e.curve(b, v, 0)?
+        _ => v.to_vec()
+    }
+}
+priv fn held_in(domain: [f64], x: f64, i: u64) -> f64 { if domain.len() > i * 2 + 1 { std.f64.min(std.f64.max(x, domain[i * 2]), domain[i * 2 + 1]) } else { x } }
+priv fn Easel.curve(mut e: Easel, b: u64, v: [f64], depth: u64) -> Vec<f64> fails { Error } {
+    if depth > 8 || v.len() == 0 { fail ps_bad("a function in it is damaged") }
+    e.steps += 4
+    let domain = e.numbers(e.look(b, "Domain"))
+    let range = e.numbers(e.look(b, "Range"))
+    let x = held_in(domain, v[0], 0)
+    let out: Vec<f64> = []
+    match e.look(b, "FunctionType") {
+        .Whole(2) => {
+            let (c0, c1) = (e.numbers(e.look(b, "C0")), e.numbers(e.look(b, "C1")))
+            if c0.len() == 0 { c0 = [0.0] }
+            if c1.len() == 0 { c1 = [1.0] }
+            let n: f64 = match e.look(b, "N") { .Whole(i) => i.to_f64(), .Real(r) => r, _ => 1.0 }
+            let t = if n == 1.0 { x } else { std.f64.pow(x, n) }
+            for i in 0..std.num.min<u64>(c0.len(), c1.len()) { out.push(c0[i] + (c1[i] - c0[i]) * t) }
+        }
+        .Whole(3) => {
+            let .List(s) = e.look(b, "Functions") else { fail ps_bad("a function in it is damaged") }
+            let parts = e.things(s)
+            let (bounds, encode) = (e.numbers(e.look(b, "Bounds")), e.numbers(e.look(b, "Encode")))
+            if parts.len() == 0 || bounds.len() + 1 < parts.len() || encode.len() < parts.len() * 2 || domain.len() < 2 { fail ps_bad("a function in it is damaged") }
+            let k: u64 = 0
+            while k + 1 < parts.len() && x >= bounds[k] { k += 1 }
+            let lo = if k == 0 { domain[0] } else { bounds[k - 1] }
+            let hi = if k + 1 == parts.len() { domain[1] } else { bounds[k] }
+            let t = if hi > lo { encode[k * 2] + (x - lo) / (hi - lo) * (encode[k * 2 + 1] - encode[k * 2]) } else { encode[k * 2] }
+            let .Book(f) = parts[k] else { fail ps_bad("a function in it is damaged") }
+            out = e.curve(f, [t], depth + 1)?
+        }
+        .Whole(0) => {
+            let size = e.numbers(e.look(b, "Size"))
+            let bits: u64 = if e.look(b, "BitsPerSample") is .Whole(i) { std.num.clamp<i64>(i, 1, 32).to_u64() } else { 8 }
+            let (encode, decode) = (e.numbers(e.look(b, "Encode")), e.numbers(e.look(b, "Decode")))
+            let n = range.len() / 2
+            if size.len() == 0 || size.len() > 4 || size.len() > v.len() || n == 0 { fail ps_bad("a function in it is damaged") }
+            let need: f64 = (n * bits).to_f64()
+            for s in size { if s < 1.0 { fail ps_bad("a function in it is damaged") }; need *= s }
+            if need > 8.0e7 { fail ps_bad("a function in it is damaged") }
+            let src = e.look(b, "DataSource")
+            if src is .Duct(p) {
+                // A file can only be read once, so it is kept as a text.
+                let all = e.pull(src, ((need + 7.0) / 8.0).to_u64())?
+                let kept = e.text(move all)
+                let _ = p
+                e.set(b, "DataSource", .Text(kept))
+                src = .Text(kept)
+            }
+            let .Text(s) = src else { fail ps_bad("a function in it is damaged") }
+            // Between the closest entries in every direction.
+            let m = size.len()
+            let low: Vec<(u64, f64)> = []
+            for i in 0..m {
+                let y = held_in(domain, v[i], i)
+                let (d0, d1): (f64, f64) = if domain.len() > i * 2 + 1 { (domain[i * 2], domain[i * 2 + 1]) } else { (0.0, 1.0) }
+                let (e0, e1): (f64, f64) = if encode.len() > i * 2 + 1 { (encode[i * 2], encode[i * 2 + 1]) } else { (0.0, size[i] - 1.0) }
+                let t = std.num.clamp<f64>(if d1 > d0 { e0 + (y - d0) / (d1 - d0) * (e1 - e0) } else { e0 }, 0.0, size[i] - 1.0)
+                let f = std.f64.min(std.f64.floor(t), std.f64.max(size[i] - 2.0, 0.0))
+                low.push((f.to_u64(), t - f))
+            }
+            let most = std.f64.pow(2.0, bits.to_f64()) - 1.0
+            for j in 0..n {
+                let sum: f64 = 0.0
+                for corner in 0..1u64 << m {
+                    let (k, at, step): (f64, u64, u64) = (1.0, 0, 1)
+                    for i in 0..m {
+                        let up = ((corner >> i) & 1) == 1
+                        k *= if up { low[i].1 } else { 1.0 - low[i].1 }
+                        at += std.num.min<u64>(low[i].0 + (if up { 1 } else { 0 }), size[i].to_u64() - 1) * step
+                        step *= size[i].to_u64()
+                    }
+                    if k > 0.0 { sum += k * bits_at(e.texts[s.store][s.at..s.at + s.len], (at * n + j) * bits, bits).to_f64() }
+                }
+                let (d0, d1): (f64, f64) = if decode.len() > j * 2 + 1 { (decode[j * 2], decode[j * 2 + 1]) } else { (range[j * 2], range[j * 2 + 1]) }
+                out.push(d0 + sum / most * (d1 - d0))
+            }
+        }
+        _ => fail ps_bad("a function in it is of an unknown kind")
+    }
+    for i in 0..out.len() { if range.len() > i * 2 + 1 { out[i] = std.f64.min(std.f64.max(out[i], range[i * 2]), range[i * 2 + 1]) } }
+    out
+}
+/// A number of up to 32 bits, somewhere in a row of bits.
+priv fn bits_at(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let p = at
+    let left = n
+    while left > 0 {
+        let room = 8 - p % 8
+        let take = std.num.min<u64>(room, left)
+        let b = if p / 8 < d.len() { d[p / 8].to_u64() } else { 0 }
+        v = (v << take) | ((b >> (room - take)) & ((1u64 << take) - 1))
+        p += take
+        left -= take
+    }
+    v
+}
+
+/// A number that a dictionary has.
+priv fn Easel.amount(e: Easel, b: u64, w: str) -> f64 { match e.look(b, w) { .Whole(i) => i.to_f64(), .Real(v) => v, _ => 0.0 } }
+priv fn Easel.size(e: Easel, b: u64, w: str) -> u64 { std.f64.max(std.f64.min(e.amount(b, w), 1.0e7), 0.0).to_u64() }
+
+// --- Filling ---
+
+priv fn Easel.paint(mut e: Easel, r: Route, odd: bool) fails { Error } {
+    e.fenced()
+    if e.g.pattern is .Book(b) { e.tile(b, r, odd)?; return }
+    e.c.fill(r, odd, .Flat(e.g.ink))
+}
+
+/// Fills a shape with something that repeats, or with running colours.
+priv fn Easel.tile(mut e: Easel, b: u64, r: Route, odd: bool) fails { Error } {
+    let place = bend_of(e.numbers(e.look(b, "PatternPlace")))?
+    if e.deep > 8 { fail ps_bad("its patterns are nested too deeply") }
+    e.gsave(false)
+    let depth = e.looks.len()
+    e.cut(r, odd)
+    e.g.pattern = .Nought
+    e.g.m = place
+    if e.look(b, "Shading") is .Book(s) { e.shade(s, true)?; e.grestore(); return }
+    let (sx, sy) = (std.f64.abs(e.amount(b, "XStep")), std.f64.abs(e.amount(b, "YStep")))
+    let coloured = !(e.look(b, "PaintType") is .Whole(2))
+    let edge = e.numbers(e.look(b, "BBox"))
+    let clip = e.c.clip.clone()
+    if place.back() is .Some(back) { if clip.x1 > clip.x0 && clip.y1 > clip.y0 && edge.len() >= 4 && sx > 0.0 && sy > 0.0 {
+        let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+        for p in [back.to(clip.x0.to_f64(), clip.y0.to_f64()), back.to(clip.x1.to_f64(), clip.y0.to_f64()), back.to(clip.x0.to_f64(), clip.y1.to_f64()), back.to(clip.x1.to_f64(), clip.y1.to_f64())] { x0 = std.f64.min(x0, p.0); x1 = std.f64.max(x1, p.0); y0 = std.f64.min(y0, p.1); y1 = std.f64.max(y1, p.1) }
+        let (i0, i1) = (std.f64.floor((x0 - edge[2]) / sx), std.f64.ceil((x1 - edge[0]) / sx))
+        let (j0, j1) = (std.f64.floor((y0 - edge[3]) / sy), std.f64.ceil((y1 - edge[1]) / sy))
+        if (i1 - i0 + 1.0) * (j1 - j0 + 1.0) > 250000.0 { fail ps_bad("a pattern in it is too fine") }
+        let paint = e.body_of(e.look(b, "PaintProc"))?
+        let base = e.g.clone()
+        for j in 0..(j1 - j0 + 1.0).to_u64() { for i in 0..(i1 - i0 + 1.0).to_u64() {
+            let g = base.clone()
+            g.m = Bend { e: (i0 + i.to_f64()) * sx, f: (j0 + j.to_f64()) * sy }.then(place)
+            g.path = Route {}
+            g.pen = Quill {}
+            g.fixed = !coloured
+            if coloured { g.ink = [0.0, 0.0, 0.0, 1.0]; g.hue = 0; g.parts = [0.0] }
+            e.gsave(false)
+            e.g = move g
+            let level = e.looks.len()
+            let frame = Route {}
+            frame.box_(e.g.m, edge[0], edge[1], edge[2], edge[3])
+            e.cut(frame, false)
+            e.give(.Book(b))
+            e.nested(paint)?
+            while e.looks.len() > level { let _ = e.looks.try_pop() }
+            e.grestore()
+        } }
+    } }
+    while e.looks.len() > depth { let _ = e.looks.try_pop() }
+    e.grestore()
+}
+fn Easel.body_of(e: Easel, t: Thing) -> Strip fails { Error } { match t { .Steps(s) => s, .List(s) => s, _ => fail ps_bad("a program inside of it is missing") } }
+
+/// Colours that run: along a line, between circles, or from corner to corner.
+priv fn Easel.shade(mut e: Easel, b: u64, whole: bool) fails { Error } {
+    let hue = e.hue_of(e.look(b, "ColorSpace"), 0)?
+    let kind: i64 = if e.look(b, "ShadingType") is .Whole(i) { i } else { 0 }
+    let how = e.look(b, "Function")
+    let m = e.g.m
+    let .Some(back) = m.back() else { return }
+    e.fenced()
+    let all = Route {}
+    all.box_(Bend {}, 0.0, 0.0, e.c.w.to_f64(), e.c.h.to_f64())
+    let ground = e.numbers(e.look(b, "Background"))
+    if whole && ground.len() > 0 { let ink = e.light(hue, ground, 0)?; e.c.fill(all, false, .Flat(ink)) }
+    let edge = e.numbers(e.look(b, "BBox"))
+    if edge.len() >= 4 { let r = Route {}; r.box_(m, edge[0], edge[1], edge[2], edge[3]); e.cut(r, false) }
+    let coords = e.numbers(e.look(b, "Coords"))
+    let domain = e.numbers(e.look(b, "Domain"))
+    if kind == 2 || kind == 3 {
+        if coords.len() < (if kind == 2 { 4 } else { 6 }) { fail ps_bad("its running colours are damaged") }
+        let (t0, t1): (f64, f64) = if domain.len() >= 2 { (domain[0], domain[1]) } else { (0.0, 1.0) }
+        let colours: Vec<[f32; 4]> = []
+        for i in 0..512u64 { let v = e.reckon_with(how, [t0 + (t1 - t0) * i.to_f64() / 511.0])?; colours.push(e.light(hue, v, 0)?) }
+        let (before, after) = (false, false)
+        if e.look(b, "Extend") is .List(s) { let l = e.things(s); if l.len() >= 2 { before = l[0] is .Truth(true); after = l[1] is .Truth(true) } }
+        let s = if kind == 2 { Shade { round: false, x0: coords[0], y0: coords[1], r0: 0.0, x1: coords[2], y1: coords[3], r1: 0.0, before, after, colours: move colours, back } }
+            else { Shade { round: true, x0: coords[0], y0: coords[1], r0: coords[2], x1: coords[3], y1: coords[4], r1: coords[5], before, after, colours: move colours, back } }
+        e.c.fill(all, false, .Slide(move s))
+        return
+    }
+    if kind == 1 {
+        let place = e.numbers(e.look(b, "Matrix"))
+        let own = if place.len() >= 6 { bend_of(place)? } else { Bend {} }
+        let d: Vec<f64> = if domain.len() >= 4 { domain.clone() } else { [0.0, 1.0, 0.0, 1.0] }
+        let px: Vec<u8> = []
+        for j in 0..128u64 { for i in 0..128u64 {
+            let v = e.reckon_with(how, [d[0] + (d[1] - d[0]) * (i.to_f64() + 0.5) / 128.0, d[2] + (d[3] - d[2]) * (j.to_f64() + 0.5) / 128.0])?
+            let k = e.light(hue, v, 0)?
+            for c in 0..4u64 { px.push((k[c] * 255.0 + 0.5).to_u8()) }
+        } }
+        e.c.picture(128, 128, move px, Bend { a: d[1] - d[0], d: d[3] - d[2], e: d[0], f: d[2] }.then(own).then(m))
+        return
+    }
+    if kind < 4 || kind > 7 { fail ps_bad("its running colours are of an unknown kind") }
+    e.net(b, kind, hue, how, m)?
+}
+
+/// A corner of a net of colours.
+struct Knot { x: f64, y: f64, v: Vec<f64> }
+/// Numbers for a net, either as a list or packed as bits.
+priv struct Feed { list: Vec<f64>, d: Vec<u8>, at: u64 = 0, place: u64 = 0, part: u64 = 0, flag: u64 = 0, range: Vec<f64> = [], packed: bool = false }
+priv fn Feed.left(f: Feed, bits: u64) -> bool { if f.packed { f.at + bits <= f.d.len() * 8 } else { f.at < f.list.len() } }
+priv fn Feed.next(mut f: Feed, bits: u64, i: u64) -> f64 {
+    if !f.packed { f.at += 1; return if f.at <= f.list.len() { f.list[f.at - 1] } else { 0.0 } }
+    let v = bits_at(f.d, f.at, bits).to_f64()
+    f.at += bits
+    if i * 2 + 1 >= f.range.len() { return v }
+    f.range[i * 2] + v / (std.f64.pow(2.0, bits.to_f64()) - 1.0) * (f.range[i * 2 + 1] - f.range[i * 2])
+}
+priv fn Feed.which(mut f: Feed) -> u64 { if f.packed { let v = bits_at(f.d, f.at, f.flag); f.at += f.flag; v & 3 } else { std.num.clamp<f64>(f.next(0, 0), 0.0, 3.0).to_u64() } }
+priv fn Feed.spot(mut f: Feed, m: Bend) -> (f64, f64) { let x = f.next(f.place, 0); let y = f.next(f.place, 1); m.to(x, y) }
+priv fn Feed.shades(mut f: Feed, n: u64) -> Vec<f64> { let out: Vec<f64> = []; for i in 0..n { out.push(f.next(f.part, 2 + i)) }; out }
+priv fn Feed.whole(mut f: Feed) { if f.packed { f.at = (f.at + 7) / 8 * 8 } }
+
+priv fn Easel.net(mut e: Easel, b: u64, kind: i64, hue: u64, how: Thing, m: Bend) fails { Error } {
+    let n: u64 = if how is .Nought { e.hue_size(hue) } else { 1 }
+    let f = Feed { list: [], d: [], place: std.num.clamp<u64>(e.size(b, "BitsPerCoordinate"), 1, 32), part: std.num.clamp<u64>(e.size(b, "BitsPerComponent"), 1, 16), flag: std.num.clamp<u64>(e.size(b, "BitsPerFlag"), 1, 8), range: e.numbers(e.look(b, "Decode")) }
+    let wide = e.size(b, "VerticesPerRow")
+    let src = e.look(b, "DataSource")
+    if src is .List(_) { f.list = e.numbers(src) } else { f.d = e.pull(src, 200000000)?; f.packed = true }
+    let budget: u64 = 4000000
+    if kind == 4 {
+        let last: Vec<Knot> = []
+        while f.left(f.flag + f.place * 2 + f.part * n) {
+            let which = f.which()
+            let p = f.spot(m)
+            let k = Knot { x: p.0, y: p.1, v: f.shades(n) }
+            f.whole()
+            if last.len() == 3 {
+                if which == 0 { last = [] } else if which == 1 { let _ = try last.remove(0) } else { let _ = try last.remove(1) }
+            }
+            last.push(move k)
+            if last.len() == 3 { e.corner(last, hue, how, mut budget)? }
+        }
+        return
+    }
+    if kind == 5 {
+        if wide < 2 { fail ps_bad("its running colours are damaged") }
+        let before: Vec<Knot> = []
+        while f.left(f.place * 2 + f.part * n) {
+            let row: Vec<Knot> = []
+            while row.len() < wide && f.left(f.place * 2 + f.part * n) { let p = f.spot(m); row.push(Knot { x: p.0, y: p.1, v: f.shades(n) }); f.whole() }
+            if row.len() < wide { break }
+            if before.len() == wide { for i in 0..wide - 1 { e.corner([before[i].clone(), before[i + 1].clone(), row[i].clone()], hue, how, mut budget)?; e.corner([before[i + 1].clone(), row[i].clone(), row[i + 1].clone()], hue, how, mut budget)? } }
+            before = move row
+        }
+        return
+    }
+    // Patches with bent sides: twelve points around, and four inside that the simpler kind leaves out.
+    let all: u64 = if kind == 6 { 12 } else { 16 }
+    let (p, c): (Vec<(f64, f64)>, Vec<Vec<f64>>) = ([], [])
+    while f.left(f.flag + f.place * 2 * (all - 4) + f.part * n * 2) {
+        let which = f.which()
+        if which > 0 && p.len() >= 12 && c.len() == 4 {
+            let k = which * 3
+            p = [p[k], p[k + 1], p[k + 2], p[(k + 3) % 12]]
+            c = [c[which].clone(), c[(which + 1) % 4].clone()]
+        } else { p = []; c = [] }
+        while p.len() < all { p.push(f.spot(m)) }
+        while c.len() < 4 { c.push(f.shades(n)) }
+        f.whole()
+        // From the order around to rows and columns.
+        let g: [(f64, f64); 16] = [(0.0f64, 0.0f64); 16]
+        let order: [u64; 16] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9]
+        for i in 0..all { g[order[i]] = p[i] }
+        if all == 12 {
+            let (a, b_, c_, d) = (inner(g, 0, 1, 4, 3, 12, 13, 7, 15), inner(g, 3, 2, 7, 0, 15, 14, 4, 12), inner(g, 12, 8, 13, 0, 15, 1, 11, 3), inner(g, 15, 11, 14, 12, 3, 2, 8, 0))
+            g[5] = a
+            g[6] = b_
+            g[9] = c_
+            g[10] = d
+        }
+        let cut: u64 = 10
+        let grid: Vec<Knot> = []
+        for i in 0..cut + 1 { for j in 0..cut + 1 {
+            let (u, v) = (i.to_f64() / cut.to_f64(), j.to_f64() / cut.to_f64())
+            let (bu, bv) = (weights(u), weights(v))
+            let (x, y): (f64, f64) = (0.0, 0.0)
+            for r in 0..4u64 { for s in 0..4u64 { x += bu[r] * bv[s] * g[r * 4 + s].0; y += bu[r] * bv[s] * g[r * 4 + s].1 } }
+            // The colours stand at the corners in the order of the way around.
+            let parts: Vec<f64> = []
+            for k in 0..n { parts.push((c[0][k] * (1.0 - v) + c[1][k] * v) * (1.0 - u) + (c[3][k] * (1.0 - v) + c[2][k] * v) * u) }
+            grid.push(Knot { x, y, v: move parts })
+        } }
+        for i in 0..cut { for j in 0..cut {
+            let o = i * (cut + 1) + j
+            e.corner([grid[o].clone(), grid[o + 1].clone(), grid[o + cut + 1].clone()], hue, how, mut budget)?
+            e.corner([grid[o + 1].clone(), grid[o + cut + 1].clone(), grid[o + cut + 2].clone()], hue, how, mut budget)?
+        } }
+    }
+}
+/// The points inside that make a patch as smooth as its sides.
+priv fn inner(g: [(f64, f64); 16], a: u64, s1: u64, s2: u64, f1: u64, f2: u64, t1: u64, t2: u64, z: u64) -> (f64, f64) {
+    ((-4.0 * g[a].0 + 6.0 * (g[s1].0 + g[s2].0) - 2.0 * (g[f1].0 + g[f2].0) + 3.0 * (g[t1].0 + g[t2].0) - g[z].0) / 9.0, (-4.0 * g[a].1 + 6.0 * (g[s1].1 + g[s2].1) - 2.0 * (g[f1].1 + g[f2].1) + 3.0 * (g[t1].1 + g[t2].1) - g[z].1) / 9.0)
+}
+priv fn weights(t: f64) -> [f64; 4] { let s = 1.0 - t; [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t] }
+
+/// A place inside of a triangle, `i` and `j` of `cut` steps along two of its sides.
+priv fn knot_in(k: [Knot], i: u64, j: u64, cut: u64) -> Knot {
+    let (u, v) = (i.to_f64() / cut.to_f64(), j.to_f64() / cut.to_f64())
+    let parts: Vec<f64> = []
+    for q in 0..k[0].v.len() { parts.push(k[0].v[q] + (k[1].v[q] - k[0].v[q]) * u + (k[2].v[q] - k[0].v[q]) * v) }
+    Knot { x: k[0].x + (k[1].x - k[0].x) * u + (k[2].x - k[0].x) * v, y: k[0].y + (k[1].y - k[0].y) * u + (k[2].y - k[0].y) * v, v: move parts }
+}
+/// One triangle. With a function, the number runs and not the colour, so it is cut into smaller ones.
+priv fn Easel.corner(mut e: Easel, k: [Knot], hue: u64, how: Thing, mut budget: u64) fails { Error } {
+    let cut: u64 = if how is .Nought { 1 } else {
+        let size = std.f64.max(std.f64.abs(k[1].x - k[0].x) + std.f64.abs(k[1].y - k[0].y), std.f64.abs(k[2].x - k[0].x) + std.f64.abs(k[2].y - k[0].y))
+        std.num.clamp<f64>(size / 12.0, 1.0, 16.0).to_u64()
+    }
+    if budget < cut * cut { fail ps_bad("it takes too long") }
+    budget -= cut * cut
+    for i in 0..cut { for j in 0..cut - i {
+        let three: Vec<Knot> = [knot_in(k, i, j, cut), knot_in(k, i + 1, j, cut), knot_in(k, i, j + 1, cut)]
+        e.triangle(three, hue, how)?
+        if i + j + 2 <= cut { let more: Vec<Knot> = [knot_in(k, i + 1, j, cut), knot_in(k, i, j + 1, cut), knot_in(k, i + 1, j + 1, cut)]; e.triangle(more, hue, how)? }
+    } }
+}
+priv fn Easel.triangle(mut e: Easel, k: [Knot], hue: u64, how: Thing) fails { Error } {
+    let ink: [[f32; 4]; 3] = [[0.0f32; 4]; 3]
+    for i in 0..3u64 { let v = if how is .Nought { k[i].v.clone() } else { e.reckon_with(how, k[i].v)? }; ink[i] = e.light(hue, v, 0)? }
+    e.c.corners([(k[0].x, k[0].y), (k[1].x, k[1].y), (k[2].x, k[2].y)], ink)
+}
+
+// --- Pictures ---
+
+/// Samples of a picture, 0 to 1 or as they are for a palette, with colours looked up once.
+struct Plate { w: u64, h: u64, bits: u64, n: u64, hue: u64, decode: Vec<f64>, planes: Vec<Vec<u8>> }
+
+priv fn Easel.plate_light(mut e: Easel, p: Plate, raw: [u64], mut seen: Map<u64, [f32; 4]>) -> [f32; 4] fails { Error } {
+    let key: u64 = 0
+    for v in raw { key = ((key * 65599) ^ v) & 0xffffffffffff }
+    if p.n <= 4 { key = 0; for v in raw { key = (key << 16) | v }; if seen.get_cloned(key) is .Some(c) { return c } }
+    let most = ((1u64 << p.bits) - 1).to_f64()
+    let v: Vec<f64> = []
+    for i in 0..p.n { v.push(p.decode[i * 2] + raw[i].to_f64() * (p.decode[i * 2 + 1] - p.decode[i * 2]) / most) }
+    let c = e.light(p.hue, v, 0)?
+    if e.g.bent.len() == 256 { for k in 0..3u64 { c[k] = e.g.bent[(c[k] * 255.0 + 0.5).to_u64()] } }
+    if p.n <= 4 && seen.len() < 1000000 { seen.insert(key, c) }
+    c
+}
+
+/// The pixels of a picture. `keyed` are samples that stay open.
+priv fn Easel.plate(mut e: Easel, p: Plate, keyed: [f64]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(p.w * p.h * 4)
+    let seen: Map<u64, [f32; 4]> = Map.new<u64, [f32; 4]>()
+    let raw: Vec<u64> = Vec.filled(p.n, 0u64)
+    let split = p.planes.len() > 1
+    let stride = (p.w * p.bits * (if split { 1 } else { p.n }) + 7) / 8
+    for y in 0..p.h { for x in 0..p.w {
+        for i in 0..p.n {
+            raw[i] = if split { bits_at(p.planes[i], y * stride * 8 + x * p.bits, p.bits) } else if p.bits == 8 { let o = y * stride + x * p.n + i; if o < p.planes[0].len() { p.planes[0][o].to_u64() } else { 0 } } else { bits_at(p.planes[0], y * stride * 8 + (x * p.n + i) * p.bits, p.bits) }
+        }
+        let c = e.plate_light(p, raw, mut seen)?
+        for k in 0..3u64 { out.push((c[k] * 255.0 + 0.5).to_u8()) }
+        let open = keyed.len() > 0
+        if open { for i in 0..p.n { let (lo, hi): (f64, f64) = if keyed.len() >= p.n * 2 { (keyed[i * 2], keyed[i * 2 + 1]) } else if i < keyed.len() { (keyed[i], keyed[i]) } else { (0.0, -1.0) }; if raw[i].to_f64() < lo || raw[i].to_f64() > hi { open = false } } }
+        out.push(if open { 0u8 } else { 255u8 })
+    } }
+    e.steps += p.w * p.h / 8
+    out
+}
+
+priv fn picture_size(w: i64, h: i64) -> (u64, u64) fails { Error } {
+    if w < 0 || h < 0 || w > 100000 || h > 100000 || w * h > 100000000 { fail ps_bad("a picture in it is too large") }
+    (w.to_u64(), h.to_u64())
+}
+/// Puts pixels where the program wants them. `own` goes from the square of the page to the dots of the picture.
+priv fn Easel.press_on(mut e: Easel, w: u64, h: u64, move px: Vec<u8>, own: Bend) {
+    if w == 0 || h == 0 { return }
+    e.fenced()
+    let .Some(back) = own.back() else { return }
+    e.c.picture(w, h, move px, Bend { a: w.to_f64(), d: h.to_f64() }.then(back).then(e.g.m))
+}
+
+/// Reads the samples of a picture: from one source, or from one for each colour.
+priv fn Easel.samples(mut e: Easel, from: [Thing], w: u64, h: u64, bits: u64, n: u64) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    if from.len() > 1 && from[0] is .Steps(_) {
+        // The sources take turns, since they often read from the same file.
+        let need = (w * bits + 7) / 8 * h
+        for _ in from { out.push([]) }
+        loop {
+            let gone = false
+            for i in 0..from.len() {
+                if from[i] is .Steps(b) { e.nested(b)?; if e.over { return out }; let s = e.words()?; if s.len == 0 { gone = true } else { out[i].push_bytes(e.texts[s.store][s.at..s.at + s.len]) } }
+            }
+            if gone || out[from.len() - 1].len() >= need { break }
+        }
+        return out
+    }
+    for t in from { out.push(e.pull(t, (w * bits * (if from.len() > 1 { 1 } else { n }) + 7) / 8 * h)?) }
+    out
+}
+
+priv fn Easel.old_image(mut e: Easel, move from: Vec<Thing>, n: u64) fails { Error } {
+    let own = e.bend()?
+    let bits = e.count()?
+    let (h0, w0) = (e.whole()?, e.whole()?)
+    let (w, h) = picture_size(w0, h0)?
+    if !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 12 || bits == 16) { fail ps_bad("a picture in it is damaged") }
+    let planes = e.samples(from, w, h, bits, n)?
+    let decode: Vec<f64> = []
+    for _ in 0..n { decode.push(0.0); decode.push(1.0) }
+    let px = e.plate(Plate { w, h, bits, n, hue: if n == 1 { 0 } else if n == 3 { 1 } else { 2 }, decode: move decode, planes: move planes }, [])?
+    e.press_on(w, h, move px, own)
+}
+
+/// A picture of one bit per dot through which the colour runs.
+priv fn Easel.mask_dots(e: Easel, d: [u8], w: u64, h: u64, ones: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    let ink = e.g.ink
+    let (r, g, b) = ((ink[0] * 255.0 + 0.5).to_u8(), (ink[1] * 255.0 + 0.5).to_u8(), (ink[2] * 255.0 + 0.5).to_u8())
+    let stride = (w + 7) / 8
+    for y in 0..h { for x in 0..w {
+        let o = y * stride + x / 8
+        let on = o < d.len() && (((d[o].to_u64() >> (7 - x % 8)) & 1) == 1) == ones
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(if on { 255u8 } else { 0u8 })
+    } }
+    out
+}
+
+/// What a picture's dictionary says.
+priv fn Easel.plate_of(mut e: Easel, b: u64, hue: u64, move from: Vec<Thing>) -> Plate fails { Error } {
+    let (w, h) = picture_size(e.size(b, "Width").to_i64(), e.size(b, "Height").to_i64())?
+    let bits = std.num.clamp<u64>(e.size(b, "BitsPerComponent"), 1, 16)
+    let n = e.hue_size(hue)
+    if n == 0 { fail ps_bad("a picture in it has no colours") }
+    let decode = e.numbers(e.look(b, "Decode"))
+    if decode.len() < n * 2 { decode = []; let top: f64 = if e.hues.get_view(hue) is .Some(.Table { .. }) { ((1u64 << bits) - 1).to_f64() } else { 1.0 }; for _ in 0..n { decode.push(0.0); decode.push(top) } }
+    let planes = if from.len() > 0 { e.samples(from, w, h, bits, n)? } else { [] }
+    Plate { w, h, bits, n, hue, decode: move decode, planes: move planes }
+}
+priv fn Easel.sources(e: Easel, b: u64) -> Vec<Thing> {
+    let src = e.look(b, "DataSource")
+    if e.look(b, "MultipleDataSources") is .Truth(true) { if src is .List(s) { return e.things(s) }; if src is .Steps(s) { return e.things(s) } }
+    [if src is .Script(s) { .Text(s) } else { src }]
+}
+
+priv fn Easel.image(mut e: Easel) fails { Error } {
+    if !(e.on_top() is .Book(_)) { let from = e.take()?; if from is .Script(s) { from = .Text(s) }; e.old_image([from], 1)?; return }
+    let b = e.book()?
+    let hue = e.g.hue
+    if hue == 3 { hue = 0 }
+    if e.look(b, "ImageType") is .Whole(3) {
+        let .Book(data) = e.look(b, "DataDict") else { fail ps_bad("a picture in it is damaged") }
+        let .Book(mask) = e.look(b, "MaskDict") else { fail ps_bad("a picture in it is damaged") }
+        let own = bend_of(e.numbers(e.look(data, "ImageMatrix")))?
+        let ones = e.numbers(e.look(mask, "Decode"))
+        let open_is_one = !(ones.len() > 0 && ones[0] == 1.0)
+        let way: i64 = if e.look(b, "InterleaveType") is .Whole(i) { i } else { 3 }
+        let p = e.plate_of(data, hue, if way == 3 { e.sources(data) } else { [] })?
+        let m = e.plate_of(mask, 0, if way == 3 { e.sources(mask) } else { [] })?
+        let gate: Vec<u8> = []
+        if way == 1 {
+            // The mask is one more sample in front of each dot.
+            let all = e.samples(e.sources(data), p.w, p.h, p.bits, p.n + 1)?
+            let q = Plate { w: p.w, h: p.h, bits: p.bits, n: p.n, hue: p.hue, decode: p.decode.clone(), planes: [] }
+            let stride = (p.w * p.bits * (p.n + 1) + 7) / 8
+            let raw: Vec<u64> = Vec.filled(p.n, 0u64)
+            let seen: Map<u64, [f32; 4]> = Map.new<u64, [f32; 4]>()
+            let px: Vec<u8> = []
+            for y in 0..p.h { for x in 0..p.w {
+                let at = y * stride * 8 + x * p.bits * (p.n + 1)
+                let shut = (bits_at(all[0], at, p.bits) != 0) == open_is_one
+                for i in 0..p.n { raw[i] = bits_at(all[0], at + p.bits * (i + 1), p.bits) }
+                let c = e.plate_light(q, raw, mut seen)?
+                for k in 0..3u64 { px.push((c[k] * 255.0 + 0.5).to_u8()) }
+                px.push(if shut { 0u8 } else { 255u8 })
+            } }
+            e.press_on(p.w, p.h, move px, own)
+            return
+        }
+        if way == 2 {
+            // The rows of the mask and of the picture take turns in the same place.
+            if p.h == 0 || m.h == 0 { return }
+            let (long, thin) = ((p.w * p.bits * p.n + 7) / 8, (m.w * m.bits + 7) / 8)
+            let all = e.samples(e.sources(data), long * p.h + thin * m.h, 1, 8, 1)?
+            let (own_rows, at): (Vec<u8>, u64) = ([], 0)
+            let most = std.num.max<u64>(p.h, m.h)
+            for y in 0..most {
+                for _ in 0..(y + 1) * m.h / most - y * m.h / most { let end = std.num.min<u64>(at + thin, all[0].len()); if at < end { gate.push_bytes(all[0][at..end]) }; at += thin }
+                for _ in 0..(y + 1) * p.h / most - y * p.h / most { let end = std.num.min<u64>(at + long, all[0].len()); if at < end { own_rows.push_bytes(all[0][at..end]) }; at += long }
+            }
+            p.planes = [move own_rows]
+        } else { gate = m.planes[0].clone() }
+        let px = e.plate(p, [])?
+        let stride = (m.w * m.bits + 7) / 8
+        if m.w == 0 || m.h == 0 || p.w == 0 || p.h == 0 { return }
+        // The mask can be finer than the picture, so both get as many dots as the finer one has.
+        let (w, h) = (std.num.max<u64>(p.w, m.w), std.num.max<u64>(p.h, m.h))
+        if w * h > 100000000 { fail ps_bad("a picture in it is too large") }
+        if w != p.w || h != p.h {
+            let more: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+            for y in 0..h { for x in 0..w { let o = ((y * p.h / h) * p.w + x * p.w / w) * 4; for k in 0..4u64 { more.push(px[o + k]) } } }
+            px = move more
+            own = own.then(Bend { a: w.to_f64() / p.w.to_f64(), d: h.to_f64() / p.h.to_f64() })
+        }
+        for y in 0..h { for x in 0..w { if (bits_at(gate, (y * m.h / h) * stride * 8 + (x * m.w / w) * m.bits, m.bits) != 0) == open_is_one { px[(y * w + x) * 4 + 3] = 0u8 } } }
+        e.press_on(w, h, move px, own)
+        return
+    }
+    let own = bend_of(e.numbers(e.look(b, "ImageMatrix")))?
+    let p = e.plate_of(b, hue, e.sources(b))?
+    let keyed: Vec<f64> = if e.look(b, "ImageType") is .Whole(4) { match e.look(b, "MaskColor") { .Whole(i) => [i.to_f64()], t => e.numbers(t) } } else { [] }
+    let px = e.plate(p, keyed)?
+    e.press_on(p.w, p.h, move px, own)
+}
+
+priv fn Easel.image_mask(mut e: Easel) fails { Error } {
+    if e.on_top() is .Book(_) {
+        let b = e.book()?
+        let own = bend_of(e.numbers(e.look(b, "ImageMatrix")))?
+        let p = e.plate_of(b, 0, e.sources(b))?
+        let decode = e.numbers(e.look(b, "Decode"))
+        let px = e.mask_dots(p.planes[0], p.w, p.h, decode.len() > 0 && decode[0] == 1.0)
+        e.press_on(p.w, p.h, move px, own)
+        return
+    }
+    let from = e.take()?
+    if from is .Script(s) { from = .Text(s) }
+    let own = e.bend()?
+    let ones = e.truth()?
+    let (h0, w0) = (e.whole()?, e.whole()?)
+    let (w, h) = picture_size(w0, h0)?
+    let d = e.pull(from, (w + 7) / 8 * h)?
+    let px = e.mask_dots(d, w, h, ones)
+    e.press_on(w, h, move px, own)
+}
+
+// --- The words ---
+
+priv fn hsb_light(h: f64, s: f64, v: f64) -> Vec<f64> {
+    let t = (h - std.f64.floor(h)) * 6.0
+    let i = std.f64.floor(t)
+    let f = t - i
+    let (p, q, r) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)))
+    match i.to_u64() { 0 => [v, r, p], 1 => [q, v, p], 2 => [p, v, r], 3 => [p, q, v], 4 => [r, p, v], _ => [v, p, q] }
+}
+
+/// An arc between two lines that meet in a corner.
+priv fn Easel.rounded_corner(mut e: Easel) -> [f64; 4] fails { Error } {
+    let radius = e.num()?
+    let (x2, y2) = e.pair()?
+    let (x1, y1) = e.pair()?
+    let p = e.spot()?
+    let .Some(back) = e.g.m.back() else { fail ps_bad("everything falls onto a line") }
+    let (x0, y0) = back.to(p.0, p.1)
+    let (ax, ay, bx, by) = (x0 - x1, y0 - y1, x2 - x1, y2 - y1)
+    let (la, lb) = (std.f64.hypot(ax, ay), std.f64.hypot(bx, by))
+    let turn = ax * by - ay * bx
+    if la == 0.0 || lb == 0.0 || std.f64.abs(turn) < 1.0e-12 * la * lb { let q = e.g.m.to(x1, y1); e.g.path.line_to(q.0, q.1); return [x1, y1, x1, y1] }
+    let half_ = std.f64.acos(std.num.clamp<f64>((ax * bx + ay * by) / la / lb, -1.0, 1.0)) / 2.0
+    let d = std.f64.abs(radius) / std.f64.tan(half_)
+    let (sx, sy, tx, ty) = (x1 + ax / la * d, y1 + ay / la * d, x1 + bx / lb * d, y1 + by / lb * d)
+    let mid = std.f64.hypot(ax / la + bx / lb, ay / la + by / lb)
+    let far_ = std.f64.abs(radius) / std.f64.sin(half_)
+    let (cx, cy) = (x1 + (ax / la + bx / lb) / mid * far_, y1 + (ay / la + by / lb) / mid * far_)
+    let (from, to) = (std.f64.atan2(sy - cy, sx - cx), std.f64.atan2(ty - cy, tx - cx))
+    let whole = 6.283185307179586
+    if turn > 0.0 { while to > from { to -= whole } } else { while to < from { to += whole } }
+    e.g.path.arc(e.g.m, cx, cy, std.f64.abs(radius), std.f64.abs(radius), from, to, false)
+    [sx, sy, tx, ty]
+}
+
+/// The boxes that `rectfill` and its kin take: four numbers, or a list of them.
+priv fn Easel.boxes(mut e: Easel) -> Route fails { Error } {
+    let v: Vec<f64> = []
+    if e.on_top() is .List(_) || e.on_top() is .Steps(_) { let s = e.list_taken()?; v = e.numbers(.List(s)) }
+    else if e.on_top() is .Text(_) { fail ps_bad("it writes its boxes as packed numbers, which isn't supported") }
+    else { let (h, w, y, x) = (e.num()?, e.num()?, e.num()?, e.num()?); v = [x, y, w, h] }
+    let r = Route {}
+    for i in 0..v.len() / 4 { r.box_(e.g.m, v[i * 4], v[i * 4 + 1], v[i * 4] + v[i * 4 + 2], v[i * 4 + 1] + v[i * 4 + 3]) }
+    r
+}
+
+priv fn Easel.traced(e: Easel, r: Route, m: Bend) -> Route {
+    let pen = e.g.pen.clone()
+    r.traced(pen, m, e.c.fine.to_f64() / 2.0)
+}
+
+/// Something done to the way of measuring, or to a matrix that lies on the stack.
+priv fn Easel.changed(mut e: Easel, n: u64, how: u64) fails { Error } {
+    let own = e.on_top() is .List(_)
+    let t = if own { e.take()? } else { Thing.Nought }
+    let y = if n == 2 { e.num()? } else { 0.0 }
+    let x = e.num()?
+    let t_ = x * 0.017453292519943295
+    let m = match how { 0 => Bend { e: x, f: y }, 1 => Bend { a: x, d: y }, _ => Bend { a: std.f64.cos(t_), b: std.f64.sin(t_), c: -std.f64.sin(t_), d: std.f64.cos(t_) } }
+    if own { e.give(t); e.fill_bend(m)? } else { e.g.m = m.then(e.g.m) }
+}
+
+fn Easel.draw(mut e: Easel, a: Act) fails { Error } {
+    match a {
+        // Measuring.
+        .Translate => e.changed(2, 0)?
+        .Scale => e.changed(2, 1)?
+        .Rotate => e.changed(1, 2)?
+        .Concat => { let m = e.bend()?; e.g.m = m.then(e.g.m) }
+        .ConcatMatrix => { let t = e.take()?; let n = e.bend()?; let m = e.bend()?; e.give(t); e.fill_bend(m.then(n))? }
+        .InvertMatrix => { let t = e.take()?; let m = e.bend()?; let .Some(b) = m.back() else { fail ps_bad("everything falls onto a line") }; e.give(t); e.fill_bend(b)? }
+        .MatrixOf => { let m = e.number_list([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]); e.give(m) }
+        .IdentMatrix => e.fill_bend(Bend {})?
+        .CurrentMatrix => e.fill_bend(e.g.m)?
+        .DefaultMatrix => e.fill_bend(e.home)?
+        .SetMatrix => { e.g.m = e.bend()? }
+        .InitMatrix => e.g.m = e.home
+        .Transform | .Dtransform | .Itransform | .Idtransform => {
+            let m = if e.on_top() is .List(_) { e.bend()? } else { e.g.m }
+            let (x, y) = e.pair()?
+            if a == .Dtransform || a == .Idtransform { m.e = 0.0; m.f = 0.0 }
+            if a == .Itransform || a == .Idtransform { let .Some(b) = m.back() else { fail ps_bad("everything falls onto a line") }; m = b }
+            let p = m.to(x, y)
+            e.give_real(p.0)
+            e.give_real(p.1)
+        }
+        // Shapes.
+        .NewPath => e.g.path = Route {}
+        .MoveTo => { let (x, y) = e.pair()?; let p = e.g.m.to(x, y); e.g.path.move_to(p.0, p.1) }
+        .RmoveTo => { let (x, y) = e.pair()?; let p = e.far(e.spot()?, x, y); e.g.path.move_to(p.0, p.1) }
+        .LineTo => { let (x, y) = e.pair()?; let _ = e.spot()?; let p = e.g.m.to(x, y); e.g.path.line_to(p.0, p.1) }
+        .RlineTo => { let (x, y) = e.pair()?; let p = e.far(e.spot()?, x, y); e.g.path.line_to(p.0, p.1) }
+        .CurveTo => { let (x3, y3) = e.pair()?; let (x2, y2) = e.pair()?; let (x1, y1) = e.pair()?; let _ = e.spot()?; let (p, q, r) = (e.g.m.to(x1, y1), e.g.m.to(x2, y2), e.g.m.to(x3, y3)); e.g.path.curve_to(p.0, p.1, q.0, q.1, r.0, r.1) }
+        .RcurveTo => { let (x3, y3) = e.pair()?; let (x2, y2) = e.pair()?; let (x1, y1) = e.pair()?; let o = e.spot()?; let (p, q, r) = (e.far(o, x1, y1), e.far(o, x2, y2), e.far(o, x3, y3)); e.g.path.curve_to(p.0, p.1, q.0, q.1, r.0, r.1) }
+        .Arc | .Arcn => {
+            let (to, from, radius) = (e.num()?, e.num()?, e.num()?)
+            let (x, y) = e.pair()?
+            // The end lies after the start, in the direction it turns.
+            if a == .Arc { if to < from { to += std.f64.ceil((from - to) / 360.0) * 360.0 } } else if to > from { to -= std.f64.ceil((to - from) / 360.0) * 360.0 }
+            e.g.path.arc(e.g.m, x, y, radius, radius, from * 0.017453292519943295, to * 0.017453292519943295, e.g.path.lines.len() == 0)
+        }
+        .Arct => { let _ = e.rounded_corner()? }
+        .Arcto => { let v = e.rounded_corner()?; for x in v { e.give_real(x) } }
+        .ClosePath => e.g.path.close()
+        .CurrentPoint => { let p = e.spot()?; let .Some(b) = e.g.m.back() else { fail ps_bad("everything falls onto a line") }; let q = b.to(p.0, p.1); e.give_real(q.0); e.give_real(q.1) }
+        .FlattenPath => {}
+        .ReversePath => for i in 0..e.g.path.lines.len() { e.g.path.lines[i].reverse() }
+        .StrokePath => e.g.path = e.traced(e.g.path, e.g.m)
+        .ClipPath => { e.fenced(); let r = Route {}; r.box_(Bend {}, e.c.clip.x0.to_f64(), e.c.clip.y0.to_f64(), e.c.clip.x1.to_f64(), e.c.clip.y1.to_f64()); e.g.path = move r }
+        .PathBbox => {
+            let _ = e.spot()?
+            let .Some(b) = e.g.m.back() else { fail ps_bad("everything falls onto a line") }
+            let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+            for l in e.g.path.lines { for p in l { let q = b.to(p.0, p.1); x0 = std.f64.min(x0, q.0); x1 = std.f64.max(x1, q.0); y0 = std.f64.min(y0, q.1); y1 = std.f64.max(y1, q.1) } }
+            for v in [x0, y0, x1, y1] { e.give_real(v) }
+        }
+        .PathForall => {
+            let (shut, _) = (e.body()?, e.body()?)
+            let (line, start) = (e.body()?, e.body()?)
+            let .Some(b) = e.g.m.back() else { fail ps_bad("everything falls onto a line") }
+            let todo: Vec<Thing> = []
+            for i in 0..e.g.path.lines.len() {
+                for k in 0..e.g.path.lines[i].len() {
+                    let p = e.g.path.lines[i][k]
+                    let q = b.to(p.0, p.1)
+                    todo.push(.Real(q.0))
+                    todo.push(.Real(q.1))
+                    todo.push(.Steps(if k == 0 { start } else { line }))
+                    todo.push(.Act(.Exec))
+                }
+                if e.g.path.shut[i] { todo.push(.Steps(shut)); todo.push(.Act(.Exec)) }
+            }
+            // Leaving it early counts as leaving a loop.
+            let s = e.list(move todo)
+            e.frames.push(.Times { left: 0, body: s })
+            e.frames.push(.Body(s))
+        }
+        // Drawing.
+        .Fill => { let r = std.mem.replace(mut e.g.path, Route {}); e.paint(r, false)? }
+        .Eofill => { let r = std.mem.replace(mut e.g.path, Route {}); e.paint(r, true)? }
+        .Stroke => { let r = e.traced(e.g.path, e.g.m); e.g.path = Route {}; e.paint(r, false)? }
+        .Clip => { let r = e.g.path.clone(); e.cut(r, false) }
+        .Eoclip => { let r = e.g.path.clone(); e.cut(r, true) }
+        .InitClip => { e.g.fence = 0; e.fenced() }
+        .RectFill => { let r = e.boxes()?; e.paint(r, false)? }
+        .RectClip => { let r = e.boxes()?; e.cut(r, false); e.g.path = Route {} }
+        .RectStroke => {
+            let own: Option<Bend> = .None
+            if e.on_top() is .List(s) { if s.len == 6 { own = .Some(e.bend()?) } }
+            let r = e.boxes()?
+            let t = e.traced(r, if own is .Some(m) { m.then(e.g.m) } else { e.g.m })
+            e.paint(t, false)?
+        }
+        .ErasePage => { let r = Route {}; r.box_(Bend {}, 0.0, 0.0, e.c.w.to_f64(), e.c.h.to_f64()); e.c.uncut(); e.shown = 0; e.c.fill(r, false, .Flat([1.0, 1.0, 1.0, 1.0])); e.fenced() }
+        // How things are drawn.
+        .Gsave => { if e.looks.len() > 5000 { fail ps_bad("it is nested too deeply") }; e.gsave(false) }
+        .Grestore => e.grestore()
+        .Gstate => { if e.aside.len() > 1000 { fail ps_bad("it needs too much memory") }; e.aside.push(e.g.clone()); e.give(.Kept(e.aside.len() - 1)) }
+        .CurrentGstate => { let .Kept(i) = e.take()? else { fail ps_bad("a way of drawing was expected") }; e.aside[i] = e.g.clone(); e.give(.Kept(i)) }
+        .SetGstate => { let .Kept(i) = e.take()? else { fail ps_bad("a way of drawing was expected") }; let g = e.aside[i].clone(); e.back_to(move g) }
+        .GrestoreAll => { while e.looks.len() > 1 && !e.looks[e.looks.len() - 1].saved { let _ = e.looks.try_pop() }; if e.looks.len() > 0 { let g = e.looks[e.looks.len() - 1].clone(); e.back_to(move g) } }
+        .InitGraphics => { let (font, saved) = (e.g.font, e.g.saved); e.g = Look { m: e.home, font, saved }; e.fenced() }
+        .SetLineWidth => { e.g.pen.width = std.f64.abs(e.num()?) }
+        .SetLineCap => { e.g.pen.cap = std.num.min<u64>(e.count()?, 2) }
+        .SetLineJoin => { e.g.pen.join = std.num.min<u64>(e.count()?, 2) }
+        .SetMiter => { e.g.pen.miter = std.f64.max(e.num()?, 1.0) }
+        .SetFlat => { e.g.flat = e.num()? }
+        .SetDash => { let from = e.num()?; let s = e.list_taken()?; e.g.pen.dash = e.numbers(.List(s)); e.g.pen.from = from }
+        .CurrentLineWidth => e.give_real(e.g.pen.width)
+        .CurrentLineCap => e.give(.Whole(e.g.pen.cap.to_i64()))
+        .CurrentLineJoin => e.give(.Whole(e.g.pen.join.to_i64()))
+        .CurrentMiter => e.give_real(e.g.pen.miter)
+        .CurrentFlat => e.give_real(e.g.flat)
+        .CurrentDash => { let t = e.number_list(e.g.pen.dash.clone()); e.give(t); e.give_real(e.g.pen.from) }
+        .CurrentScreen => { e.give_real(60.0); e.give_real(45.0); let s = e.list([]); e.give(.Steps(s)) }
+        .CurrentTransfer => { if e.g.curve is .Nought { let s = e.list([]); e.give(.Steps(s)) } else { e.give(e.g.curve) } }
+        .SetTransfer => {
+            let body = e.body()?
+            e.g.curve = .Steps(body)
+            e.g.bent = []
+            if body.len > 0 {
+                let made: Vec<f32> = []
+                for i in 0..256u64 { let v = e.reckon_with(.Steps(body), [i.to_f64() / 255.0])?; made.push(if v.len() > 0 { sane_part(v[0]) } else { 0.0 }) }
+                e.g.bent = move made
+            }
+        }
+        // Colours.
+        .SetGray => { let v = e.num()?; e.set_ink(0, [v])? }
+        .SetRgb => { let b = e.num()?; let (r, g) = e.pair()?; e.set_ink(1, [r, g, b])? }
+        .SetHsb => { let v = std.num.clamp<f64>(e.num()?, 0.0, 1.0); let (h, s) = e.pair()?; e.set_ink(1, hsb_light(h, std.num.clamp<f64>(s, 0.0, 1.0), v))? }
+        .SetCmyk => { let (y, k) = e.pair()?; let (c, m) = e.pair()?; e.set_ink(2, [c, m, y, k])? }
+        .SetColorSpace => {
+            let t = e.take()?
+            let h = e.hue_of(t, 0)?
+            if e.g.fixed { return }
+            if h == 3 { e.g.hue = 3; return }
+            let n = e.hue_size(h)
+            let start: Vec<f64> = Vec.filled(n, if e.hues.get_view(h) is .Some(.Mixed { .. }) { 1.0 } else { 0.0 })
+            if h == 2 { start = [0.0, 0.0, 0.0, 1.0] }
+            e.set_ink(h, move start)?
+        }
+        .SetColor => {
+            if e.g.hue == 3 || e.on_top() is .Book(_) { e.act(.SetPattern)?; return }
+            let v: Vec<f64> = []
+            for _ in 0..e.hue_size(e.g.hue) { v.push(e.num()?) }
+            v.reverse()
+            e.set_ink(e.g.hue, move v)?
+        }
+        .CurrentColor => { let v = e.g.parts.clone(); for x in v { e.give_real(x) }; if e.g.pattern is .Book(_) { e.give(e.g.pattern) } }
+        .CurrentColorSpace => { let w = e.id(match e.g.hue { 0 => "DeviceGray", 2 => "DeviceCMYK", 3 => "Pattern", _ => "DeviceRGB" }); let s = e.list([.Named(w)]); e.give(.List(s)) }
+        .CurrentGray => { let c = e.g.ink; e.give_real((c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11).to_f64()) }
+        .CurrentRgb => { let c = e.g.ink; for k in 0..3u64 { e.give_real(c[k].to_f64()) } }
+        .CurrentCmyk => { if e.g.hue == 2 && e.g.parts.len() == 4 { let v = e.g.parts.clone(); for x in v { e.give_real(x) } } else { let c = e.g.ink; let k = 1.0 - std.f32.max(c[0], std.f32.max(c[1], c[2])); for i in 0..3u64 { e.give_real((1.0 - c[i] - k).to_f64()) }; e.give_real(k.to_f64()) } }
+        .CurrentHsb => {
+            let c = e.g.ink
+            let (r, g, b) = (c[0].to_f64(), c[1].to_f64(), c[2].to_f64())
+            let (hi, lo) = (std.f64.max(r, std.f64.max(g, b)), std.f64.min(r, std.f64.min(g, b)))
+            let d = hi - lo
+            let h = if d == 0.0 { 0.0 } else if hi == r { (g - b) / d } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+            e.give_real(if h < 0.0 { h / 6.0 + 1.0 } else { h / 6.0 })
+            e.give_real(if hi > 0.0 { d / hi } else { 0.0 })
+            e.give_real(hi)
+        }
+        .MakePattern => {
+            let m = e.bend()?
+            let b = e.book()?
+            let made = e.copy_book(b)
+            let p = m.then(e.g.m)
+            let place = e.number_list([p.a, p.b, p.c, p.d, p.e, p.f])
+            e.set(made, "PatternPlace", place)
+            e.give(.Book(made))
+        }
+        .SetPattern => {
+            let b = e.book()?
+            // Shapes without a colour of their own take the numbers in front.
+            if e.look(b, "PaintType") is .Whole(2) {
+                let v: Vec<f64> = []
+                while v.len() < 4 { if !(e.on_top() is .Whole(_) || e.on_top() is .Real(_)) { break }; v.push(e.num()?) }
+                v.reverse()
+                if v.len() == 1 { e.set_ink(0, move v)? } else if v.len() == 3 { e.set_ink(1, move v)? } else if v.len() == 4 { e.set_ink(2, move v)? }
+            }
+            if !e.g.fixed { e.g.pattern = .Book(b); e.g.hue = 3 }
+        }
+        .ShFill => { let b = e.book()?; e.gsave(false); e.shade(b, false)?; e.grestore() }
+        .Image => e.image()?
+        .ImageMask => e.image_mask()?
+        .ColorImage => {
+            let n = e.count()?
+            let split = e.truth()?
+            if n != 1 && n != 3 && n != 4 { fail ps_bad("a picture in it is damaged") }
+            let from: Vec<Thing> = []
+            for _ in 0..(if split { n } else { 1 }) { let t = e.take()?; from.push(if t is .Script(s) { .Text(s) } else { t }) }
+            from.reverse()
+            e.old_image(move from, n)?
+        }
+        _ => e.speak(a)?
+    }
+}
+
+/// Fills or draws around letters.
+fn Easel.ink_letters(mut e: Easel, r: Route) fails { Error } { e.paint(r, false)? }

@@ -17,6 +17,7 @@ pub const FAMILIES: [Family; 7] = [.Image, .Data, .Document, .Audio, .Subtitle, 
 @derive(Copy, Eq, Show)
 pub enum Format {
     Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg, Svgz,
+    Pcx, Farbfeld, Xbm, Xpm, Wbmp, Sgi, Pfm, Hdr, Fits, Cur, Ani, Xcur, Dds, Dicom, Xcf, Kra, Ora, Aseprite, Piskel, Exr, Emf, Wmf, Eps,
     Csv, Tsv, Xlsx, Xls, Ods, Fods, Json, Jsonl, Json5, Yaml, Toml, Ini, Xml, Toon, Vcf, Ics,
     Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
     Markdown, Html, Docx, Odt, Rtf, Epub, Pptx, Odp, Pdf, Text,
@@ -56,7 +57,7 @@ struct Kind {
     single: bool = false
 }
 
-const FORMATS: [Kind; 95] = [
+const FORMATS: [Kind; 118] = [
     Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image) }
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
@@ -64,7 +65,15 @@ const FORMATS: [Kind; 95] = [
     Kind { format: .Pdf, family: .Document, code: "PDF", ext: "pdf", sign: "255044462d", from: .Some(.Image), and_from: .Some(.Document), or_from: .Some(.Data) }
     Kind { format: .Svg, family: .Image, code: "SVG", ext: "svg", by_name: true }
     Kind { format: .Svgz, family: .Image, code: "SVGZ", ext: "svgz" }
+    Kind { format: .Emf, family: .Image, code: "EMF", ext: "emf" }
+    Kind { format: .Wmf, family: .Image, code: "WMF", ext: "wmf" }
+    Kind { format: .Eps, family: .Image, code: "EPS", ext: "eps", also: "epsf epsi eps2 eps3" }
     Kind { format: .Psd, family: .Image, code: "PSD", ext: "psd", also: "psb", sign: "38425053", slow: true }
+    Kind { format: .Xcf, family: .Image, code: "XCF", ext: "xcf", sign: "67696d702078636620", slow: true }
+    Kind { format: .Kra, family: .Image, code: "KRA", ext: "kra", also: "krz" }
+    Kind { format: .Ora, family: .Image, code: "ORA", ext: "ora" }
+    Kind { format: .Aseprite, family: .Image, code: "ASE", ext: "aseprite", also: "ase" }
+    Kind { format: .Piskel, family: .Image, code: "PISKEL", ext: "piskel", by_name: true }
     Kind { format: .Tiff, family: .Image, code: "TIFF", ext: "tiff", also: "tif", sign: "49492a00 4d4d002a 49492b00 4d4d002b", from: .Some(.Image) }
     Kind { format: .Gif, family: .Image, code: "GIF", ext: "gif", sign: "47494638", from: .Some(.Image) }
     Kind { format: .Ico, family: .Image, code: "ICO", ext: "ico", sign: "00000100", from: .Some(.Image) }
@@ -73,6 +82,21 @@ const FORMATS: [Kind; 95] = [
     Kind { format: .Tga, family: .Image, code: "TGA", ext: "tga", from: .Some(.Image), by_name: true }
     Kind { format: .Qoi, family: .Image, code: "QOI", ext: "qoi", sign: "716f6966", from: .Some(.Image) }
     Kind { format: .Ppm, family: .Image, code: "PPM", ext: "ppm", also: "pnm pgm pbm pam", from: .Some(.Image) }
+    Kind { format: .Cur, family: .Image, code: "CUR", ext: "cur", from: .Some(.Image) }
+    Kind { format: .Ani, family: .Image, code: "ANI", ext: "ani", from: .Some(.Image) }
+    Kind { format: .Xcur, family: .Image, code: "XCUR", ext: "xcur", sign: "58637572", from: .Some(.Image) }
+    Kind { format: .Hdr, family: .Image, code: "HDR", ext: "hdr", also: "rgbe", sign: "233f52", from: .Some(.Image) }
+    Kind { format: .Exr, family: .Image, code: "EXR", ext: "exr", sign: "762f3101", slow: true }
+    Kind { format: .Pfm, family: .Image, code: "PFM", ext: "pfm", also: "phm", sign: "50460a 50660a 50480a 50680a", from: .Some(.Image) }
+    Kind { format: .Fits, family: .Image, code: "FITS", ext: "fits", also: "fit fts", sign: "53494d504c4520", from: .Some(.Image) }
+    Kind { format: .Dds, family: .Image, code: "DDS", ext: "dds", also: "dxt1 dxt5", sign: "44445320", from: .Some(.Image) }
+    Kind { format: .Dicom, family: .Image, code: "DCM", ext: "dcm", also: "dicom", sign: "4449434d", at: 128 }
+    Kind { format: .Sgi, family: .Image, code: "SGI", ext: "sgi", also: "rgb rgba", sign: "01da", from: .Some(.Image) }
+    Kind { format: .Pcx, family: .Image, code: "PCX", ext: "pcx", also: "dcx", sign: "0a0501 0a0301 0a0201 0a0001 b168de3a", from: .Some(.Image) }
+    Kind { format: .Farbfeld, family: .Image, code: "FARBFELD", ext: "ff", also: "farbfeld", sign: "6661726266656c64", from: .Some(.Image) }
+    Kind { format: .Xpm, family: .Image, code: "XPM", ext: "xpm", also: "picon", from: .Some(.Image) }
+    Kind { format: .Xbm, family: .Image, code: "XBM", ext: "xbm", from: .Some(.Image) }
+    Kind { format: .Wbmp, family: .Image, code: "WBMP", ext: "wbmp", from: .Some(.Image), by_name: true }
     Kind { format: .Xlsx, family: .Data, code: "XLSX", ext: "xlsx", also: "xlsm xltx xltm", from: .Some(.Data) }
     Kind { format: .Xls, family: .Data, code: "XLS", ext: "xls", also: "xlt" }
     Kind { format: .Ods, family: .Data, code: "ODS", ext: "ods", also: "ots", from: .Some(.Data) }

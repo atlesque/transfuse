@@ -72,7 +72,7 @@ fn press(d: [u8], how: Packer, name: str) -> Vec<u8> {
     }
 }
 
-priv fn push_low(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push(((v >> (i * 8)) & 255).to_u8()) } }
+fn push_low(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push(((v >> (i * 8)) & 255).to_u8()) } }
 
 priv fn gzip_name(d: [u8]) -> str {
     if d.len() < 12 || (d[3] & 8u8) == 0u8 { return "" }

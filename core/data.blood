@@ -178,7 +178,7 @@ priv fn put_ini_line(mut out: std.bytes.Bytes, p: Pair) {
     out.push_str(if odd { " = \"${said}\"\n" } else { " = ${said}\n" })
 }
 
-priv fn from_json(v: std.json.Value) -> Node {
+fn from_json(v: std.json.Value) -> Node {
     match v {
         .Null => .Null
         .Bool { value } => .Bool(value)

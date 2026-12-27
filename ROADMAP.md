@@ -12,12 +12,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Names |
 |---|---|
-| Transfuse knows them | 172 |
-| New in stage 1 or 2 below | 238 |
-| Rare, to look at later | 621 |
+| Transfuse knows them | 212 |
+| New in stage 1 or 2 below | 200 |
+| Rare, to look at later | 619 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA and font collections can only be opened, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF and the files of GIMP, Krita, OpenRaster, Aseprite and Piskel can only be opened, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,13 +28,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. More pictures
-2. 3D models
-3. More sound
-4. Markup and references
-5. Word and PowerPoint from before 2007, e-books, e-mail
-6. AVIF, JPEG XL, JPEG 2000 and camera raw
-7. Video
+1. 3D models
+2. More sound
+3. Markup and references
+4. Word and PowerPoint from before 2007, e-books, e-mail
+5. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
+6. Video
 
 ## Stage 1: what people use every day
 
@@ -111,27 +110,27 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | Radiance HDR | hdr rgbe | open, save | S | ConvertX |
-| ☐ | OpenEXR | exr | open | L | ConvertX |
-| ☐ | Game textures | dds dxt1 dxt5 | open, save | M | ConvertX |
-| ☐ | PC Paintbrush | pcx dcx | open, save | S | ConvertX |
+| ☑ | Radiance HDR | hdr rgbe | open, save | S | ConvertX |
+| ☑ | OpenEXR | exr | open | L | ConvertX |
+| ☑ | Game textures | dds dxt1 dxt5 | open, save | M | ConvertX |
+| ☑ | PC Paintbrush | pcx dcx | open, save | S | ConvertX |
 | ☐ | JPEG 2000 | jp2 j2k j2c jpc jpx jpf jpt jpm | open | L | ConvertX |
 | ☐ | Camera raw: first the photo inside it, then the sensor data | dng cr2 nef arw orf rw2 raf pef srw cr3 crw nrw 3fr erf kdc dcr dcraw mrw x3f raw iiq rwl sr2 srf mef mos fff k25 | open | L | ConvertX |
-| ☐ | PostScript picture | eps epsf epsi eps2 eps3 | open | L | ConvertX |
-| ☐ | Windows drawings | emf wmf | open | M | ConvertX |
-| ☐ | Mouse pointers | cur ani xcur | open, save | S | both |
-| ☐ | Farbfeld | farbfeld ff | open, save | S | ConvertX |
-| ☐ | X icons | xbm xpm picon | open, save | S | ConvertX |
-| ☐ | Old phone pictures | wbmp | open, save | S | ConvertX |
-| ☐ | Silicon Graphics | sgi rgb rgba | open, save | S | both |
-| ☐ | Float maps | pfm phm | open, save | S | ConvertX |
-| ☐ | Astronomy | fits fit fts | open, save | M | ConvertX |
-| ☐ | Medical scans | dcm | open | L | ConvertX |
+| ☑ | PostScript picture | eps epsf epsi eps2 eps3 | open | L | ConvertX |
+| ☑ | Windows drawings | emf wmf | open | M | ConvertX |
+| ☑ | Mouse pointers | cur ani xcur | open, save | S | both |
+| ☑ | Farbfeld | farbfeld ff | open, save | S | ConvertX |
+| ☑ | X icons | xbm xpm picon | open, save | S | ConvertX |
+| ☑ | Old phone pictures | wbmp | open, save | S | ConvertX |
+| ☑ | Silicon Graphics | sgi rgb rgba | open, save | S | both |
+| ☑ | Float maps | pfm phm | open, save | S | ConvertX |
+| ☑ | Astronomy | fits fit fts | open, save | M | ConvertX |
+| ☑ | Medical scans | dcm | open | L | ConvertX |
 | ☐ | JPEG XR | jxr | open | L | convert |
-| ☐ | GIMP | xcf | open | M | both |
-| ☐ | Krita, the picture inside | kra | open | S | convert |
-| ☐ | OpenRaster | ora | open | S | ConvertX |
-| ☐ | Pixel art | aseprite piskel | open | M | convert |
+| ☑ | GIMP | xcf | open | M | both |
+| ☑ | Krita, the picture inside | kra | open | S | convert |
+| ☑ | OpenRaster | ora | open | S | ConvertX |
+| ☑ | Pixel art | aseprite piskel | open | M | convert |
 
 ### Tables and data
 
@@ -253,7 +252,7 @@ Everything else that the two projects name. Mostly game files, old recorders, la
 
 <details><summary>All 621 names</summary>
 
-`` `266` `302` `3d` `3dostr` `4xm` `602` `667` `722` `a64` `aa3` `aai` `ac` `ac3d` `ac4` `acc` `ace` `acm` `act` `adf` `adp` `ads` `adx` `aea` `afc` `ai` `aix` `alp` `amj` `ams` `amv` `anm` `ans` `apac` `apc` `apf` `apl` `apm` `app` `apworld` `aqt` `aqtitle` `argo_asf` `argo_brp` `art` `asc` `ase` `asf_o` `ashlar` `ask` `assbin` `assjson` `assxml` `ast` `aud` `av1.mkv` `av1.mp4` `avci` `avcs` `avr` `avs` `avs2` `avs3` `b3d` `bbcode` `bbmodel` `bcstm` `beamer` `bethsoftvid` `bfi` `bfstm` `bie` `bif` `bink` `binka` `bit` `bits` `blend` `bmv` `boa` `bonk` `brarchive` `brf` `brstm` `bruh` `bsor` `bsp` `bunlevel` `bvh` `c2` `c67` `c93` `cal` `cals` `cavs` `cavsvideo` `cba` `cdata` `cdg` `cdxl` `cgbi-png` `cgi` `cgp` `chk` `cif` `cin` `cine` `cip` `clip` `cmap` `cob` `codec2` `codec2raw` `context` `cpk` `creole` `cri` `csm` `cube` `cut` `cvd` `cvg` `cwk` `daud` `dav` `dbm` `dcstr` `dem` `derf` `dfa` `dfont` `dfpwm` `dhav` `digi` `dirac` `diz` `djot` `djv` `dks` `dmf` `dnxhd` `dnxhr` `dpic` `dpx` `drc` `dsicin` `dsm` `dss` `dsym` `dtk` `dtm` `dts` `dtshd` `dv` `dvbsub` `dvbtxt` `dvf` `dvi` `dxa` `dxf` `dzi` `dzslides` `ea` `ea_cdata` `ecmap` `enff` `epaf` `epi` `etx` `evc` `fap` `fax` `fc` `fc13` `fc14` `fen` `file` `film_cpk` `filmstrip` `fl32` `flic` `flif` `flm` `flo` `flp` `fmt` `frm` `fsb` `fst` `ftm` `fwse` `g3` `g4` `g722` `g723_1` `g726` `g726le` `g729` `gdlvl` `gdm` `gdv` `genh` `gmc` `gmd` `gmd2` `goldsrc-bmp` `gpl` `group4` `gt2` `gtk` `gxf` `h261` `h263` `h264.mkv` `h264.mp4` `h265.mkv` `h265.mp4` `h266` `h266.mkv` `h26l` `haddock` `hca` `hcom` `hdr.gz` `hmb` `hmp` `hnm` `hpgl` `hrz` `htlz` `htmlz` `iac` `ic` `icb` `ice` `icml` `idcin` `idx` `ifczip` `ifv` `ilbc` `im1` `im24` `im8` `imf` `img` `img.gz` `ims` `imx` `ingenient` `ipl` `ipmovie` `ipu` `iqm` `ircam` `irr` `irrmesh` `ism` `isma` `ismv` `isobrl` `isobrl6` `iss` `itdb` `itp` `iv8` `ivr` `j2b` `jacosub` `jats` `jats_archiving` `jats_articleauthoring` `jats_publishing` `jb2` `jbg` `jbig` `jbig2` `jls` `jng` `jnx` `jpegls` `jps` `jss` `jv` `kepub.epub` `krz` `kss` `kux` `kvag` `laf` `lang` `lbc` `level` `ljpg` `lmlm4` `love` `lrf` `luodat` `lvf` `lwo` `lwp` `lws` `lxf` `lxo` `m15` `m3d` `m3u8` `mac` `markua` `mca` `mcc` `mcmap` `mcmap_grid` `mcw` `md3` `md5anim` `md5camera` `md5mesh` `mdc` `mdl` `mesh` `mesh.xml` `miff` `minecraft-lang` `mj2` `mjpeg` `mjpg` `mks` `mlp` `mlv` `mm` `mmcmp` `mmf` `mms` `mng` `mo3` `mods` `moflex` `molecule` `mot` `mpc8` `mpd` `mpo` `mrxs` `ms3d` `msf` `msnwctcp` `msp` `mt2` `mtaf` `mtv` `muse` `musicxml` `musx` `mv` `mvi` `mw` `mwd` `mxf` `mxg` `mxl` `n64` `nc` `ndo` `ndpi` `nff` `nfo` `nia` `nia.gz` `nii` `nii.gz` `nist` `nistsphere` `nsp` `nst` `nsv` `nut` `nuv` `odg` `oeb` `ogex` `oma` `omg` `osk` `osq` `osz` `ota` `otb` `oxm` `paf` `palm` `pandoc native` `pango` `pbrt` `pcds` `pct` `pdb` `pdfa` `pdv` `pes` `pfa` `pfb` `pgn` `pgx` `photocd` `pic` `pict` `pictor` `pix` `pjs` `pk3` `pkm` `plm` `pml` `pmp` `pmx` `pod` `postscript` `pov` `pp` `prj` `ps` `ps2` `ps3` `psm` `psp` `psw` `psxstr` `pt36` `ptm` `ptx` `puma` `puzzle` `pva` `pvf` `pwp` `q3o` `q3s` `qcif` `qcp` `qdraw` `r3d` `ra` `rak` `ras` `rb` `rco` `rcv` `realtext` `redspark` `revealjs` `rgf` `rka` `rl2` `rla` `rle` `rm` `rmf` `roq` `rpl` `rsd` `rso` `rt` `rtm` `s337m` `s5` `sb3` `sbg` `scale the image up or down` `scn` `scr` `sct` `sdns` `sdr2` `sds` `sdw` `sdx` `ser` `sf` `sfw` `sfx` `sfx2` `sga` `shn` `sib` `sif` `siff` `six` `sixel` `slideous` `slidy` `smd` `smk` `smod` `smush` `snb` `sol` `son` `sox` `sph` `ss2` `st26` `sti` `stk` `str` `stx` `subviewer1` `sun` `sunras` `sup` `svag` `svs` `svslide` `swf` `symmod` `szi` `t2t` `tak` `tcb` `tco` `tcr` `tedcaptions` `tei` `ter` `texinfo` `thd` `thp` `tiertexseq` `tikiwiki` `tm2` `tmv` `topol` `truehd` `tun` `twiki` `txd` `txt2tags` `txtz` `ty` `ty+` `ubrl` `ubrl6` `uc` `umx` `unic` `usm` `utf-1` `utf-32 be` `utf-32 le` `utf-7` `utf-8-mod` `utf-ebcdic` `v` `v64` `vag` `vb` `vbn` `vc1` `vc1test` `vc2` `vda` `vectordrawable` `vicar` `vidc` `viff` `vimwiki` `vips` `viv` `vividas` `vivo` `vmd` `vms` `vmu` `vobsub` `vpk` `vplayer` `vqe` `vqf` `vql` `vta` `vtf` `vvc` `wa` `wad` `way` `wc3movie` `wld` `wn` `wow` `wpd` `wpg` `wps` `wpt` `wri` `wsaud` `wsd` `wsvqa` `wtv` `wve` `xa` `xbin` `xc` `xdv` `xface` `xfig` `xgl` `xl` `xmd` `xmf` `xmv` `xpk` `xv` `xvag` `xwd` `xwiki` `xwma` `yop` `z64` `zae` `zgl` `zimwiki`
+`` `266` `302` `3d` `3dostr` `4xm` `602` `667` `722` `a64` `aa3` `aai` `ac` `ac3d` `ac4` `acc` `ace` `acm` `act` `adf` `adp` `ads` `adx` `aea` `afc` `ai` `aix` `alp` `amj` `ams` `amv` `anm` `ans` `apac` `apc` `apf` `apl` `apm` `app` `apworld` `aqt` `aqtitle` `argo_asf` `argo_brp` `art` `asc` `asf_o` `ashlar` `ask` `assbin` `assjson` `assxml` `ast` `aud` `av1.mkv` `av1.mp4` `avci` `avcs` `avr` `avs` `avs2` `avs3` `b3d` `bbcode` `bbmodel` `bcstm` `beamer` `bethsoftvid` `bfi` `bfstm` `bie` `bif` `bink` `binka` `bit` `bits` `blend` `bmv` `boa` `bonk` `brarchive` `brf` `brstm` `bruh` `bsor` `bsp` `bunlevel` `bvh` `c2` `c67` `c93` `cal` `cals` `cavs` `cavsvideo` `cba` `cdata` `cdg` `cdxl` `cgbi-png` `cgi` `cgp` `chk` `cif` `cin` `cine` `cip` `clip` `cmap` `cob` `codec2` `codec2raw` `context` `cpk` `creole` `cri` `csm` `cube` `cut` `cvd` `cvg` `cwk` `daud` `dav` `dbm` `dcstr` `dem` `derf` `dfa` `dfont` `dfpwm` `dhav` `digi` `dirac` `diz` `djot` `djv` `dks` `dmf` `dnxhd` `dnxhr` `dpic` `dpx` `drc` `dsicin` `dsm` `dss` `dsym` `dtk` `dtm` `dts` `dtshd` `dv` `dvbsub` `dvbtxt` `dvf` `dvi` `dxa` `dxf` `dzi` `dzslides` `ea` `ea_cdata` `ecmap` `enff` `epaf` `epi` `etx` `evc` `fap` `fax` `fc` `fc13` `fc14` `fen` `file` `film_cpk` `filmstrip` `fl32` `flic` `flif` `flm` `flo` `flp` `fmt` `frm` `fsb` `fst` `ftm` `fwse` `g3` `g4` `g722` `g723_1` `g726` `g726le` `g729` `gdlvl` `gdm` `gdv` `genh` `gmc` `gmd` `gmd2` `goldsrc-bmp` `gpl` `group4` `gt2` `gtk` `gxf` `h261` `h263` `h264.mkv` `h264.mp4` `h265.mkv` `h265.mp4` `h266` `h266.mkv` `h26l` `haddock` `hca` `hcom` `hdr.gz` `hmb` `hmp` `hnm` `hpgl` `hrz` `htlz` `htmlz` `iac` `ic` `icb` `ice` `icml` `idcin` `idx` `ifczip` `ifv` `ilbc` `im1` `im24` `im8` `imf` `img` `img.gz` `ims` `imx` `ingenient` `ipl` `ipmovie` `ipu` `iqm` `ircam` `irr` `irrmesh` `ism` `isma` `ismv` `isobrl` `isobrl6` `iss` `itdb` `itp` `iv8` `ivr` `j2b` `jacosub` `jats` `jats_archiving` `jats_articleauthoring` `jats_publishing` `jb2` `jbg` `jbig` `jbig2` `jls` `jng` `jnx` `jpegls` `jps` `jss` `jv` `kepub.epub` `kss` `kux` `kvag` `laf` `lang` `lbc` `level` `ljpg` `lmlm4` `love` `lrf` `luodat` `lvf` `lwo` `lwp` `lws` `lxf` `lxo` `m15` `m3d` `m3u8` `mac` `markua` `mca` `mcc` `mcmap` `mcmap_grid` `mcw` `md3` `md5anim` `md5camera` `md5mesh` `mdc` `mdl` `mesh` `mesh.xml` `miff` `minecraft-lang` `mj2` `mjpeg` `mjpg` `mks` `mlp` `mlv` `mm` `mmcmp` `mmf` `mms` `mng` `mo3` `mods` `moflex` `molecule` `mot` `mpc8` `mpd` `mpo` `mrxs` `ms3d` `msf` `msnwctcp` `msp` `mt2` `mtaf` `mtv` `muse` `musicxml` `musx` `mv` `mvi` `mw` `mwd` `mxf` `mxg` `mxl` `n64` `nc` `ndo` `ndpi` `nff` `nfo` `nia` `nia.gz` `nii` `nii.gz` `nist` `nistsphere` `nsp` `nst` `nsv` `nut` `nuv` `odg` `oeb` `ogex` `oma` `omg` `osk` `osq` `osz` `ota` `otb` `oxm` `paf` `palm` `pandoc native` `pango` `pbrt` `pcds` `pct` `pdb` `pdfa` `pdv` `pes` `pfa` `pfb` `pgn` `pgx` `photocd` `pic` `pict` `pictor` `pix` `pjs` `pk3` `pkm` `plm` `pml` `pmp` `pmx` `pod` `postscript` `pov` `pp` `prj` `ps` `ps2` `ps3` `psm` `psp` `psw` `psxstr` `pt36` `ptm` `ptx` `puma` `puzzle` `pva` `pvf` `pwp` `q3o` `q3s` `qcif` `qcp` `qdraw` `r3d` `ra` `rak` `ras` `rb` `rco` `rcv` `realtext` `redspark` `revealjs` `rgf` `rka` `rl2` `rla` `rle` `rm` `rmf` `roq` `rpl` `rsd` `rso` `rt` `rtm` `s337m` `s5` `sb3` `sbg` `scale the image up or down` `scn` `scr` `sct` `sdns` `sdr2` `sds` `sdw` `sdx` `ser` `sf` `sfw` `sfx` `sfx2` `sga` `shn` `sib` `sif` `siff` `six` `sixel` `slideous` `slidy` `smd` `smk` `smod` `smush` `snb` `sol` `son` `sox` `sph` `ss2` `st26` `sti` `stk` `str` `stx` `subviewer1` `sun` `sunras` `sup` `svag` `svs` `svslide` `swf` `symmod` `szi` `t2t` `tak` `tcb` `tco` `tcr` `tedcaptions` `tei` `ter` `texinfo` `thd` `thp` `tiertexseq` `tikiwiki` `tm2` `tmv` `topol` `truehd` `tun` `twiki` `txd` `txt2tags` `txtz` `ty` `ty+` `ubrl` `ubrl6` `uc` `umx` `unic` `usm` `utf-1` `utf-32 be` `utf-32 le` `utf-7` `utf-8-mod` `utf-ebcdic` `v` `v64` `vag` `vb` `vbn` `vc1` `vc1test` `vc2` `vda` `vectordrawable` `vicar` `vidc` `viff` `vimwiki` `vips` `viv` `vividas` `vivo` `vmd` `vms` `vmu` `vobsub` `vpk` `vplayer` `vqe` `vqf` `vql` `vta` `vtf` `vvc` `wa` `wad` `way` `wc3movie` `wld` `wn` `wow` `wpd` `wpg` `wps` `wpt` `wri` `wsaud` `wsd` `wsvqa` `wtv` `wve` `xa` `xbin` `xc` `xdv` `xface` `xfig` `xgl` `xl` `xmd` `xmf` `xmv` `xpk` `xv` `xvag` `xwd` `xwiki` `xwma` `yop` `z64` `zae` `zgl` `zimwiki`
 
 </details>
 

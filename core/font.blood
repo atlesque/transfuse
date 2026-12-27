@@ -57,7 +57,7 @@ priv fn tag_at(d: [u8], at: u64) -> str {
     out.to_str() ?? "????"
 }
 
-priv fn read_sfnt(d: [u8], from: u64) -> Font fails { Error } {
+fn read_sfnt(d: [u8], from: u64) -> Font fails { Error } {
     let f = Font { otto: false, tables: [] }
     let n = HIGH.u16(d, from + 4)
     if n == 0 || from + 12 + n * 16 > d.len() { fail font_bad() }

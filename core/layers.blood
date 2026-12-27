@@ -1,0 +1,638 @@
+/// Pictures that are kept in layers: GIMP, Krita, OpenRaster, Aseprite and Piskel. What shows is worked out here,
+/// except for Krita and OpenRaster, which carry the finished picture along.
+namespace transfuse
+
+/// One layer, or a group of them. The numbers of the modes are GIMP's.
+priv struct Coat {
+    x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0
+    /// Colours with their cover. For a group only its mask, when it has one.
+    px: Vec<u8> = []
+    alpha: f32 = 1.0
+    mode: u64 = 28
+    /// 6 is Aseprite's way, 5 GIMP's old one. 1 both shapes together, 2 only where there is something below, 3 only the shape of this layer, 4 where both are.
+    join: u64 = 1
+    /// Whether the colours are blended, and then mixed, as light and not as numbers for the screen.
+    blend_light: bool = false, mix_light: bool = false
+    group: bool = false
+    /// Topmost first.
+    kids: Vec<Coat> = []
+}
+
+const PASS_THROUGH: u64 = 61
+
+/// How GIMP joins each mode, and whether it blends and mixes as light.
+priv fn mode_ways(mode: u64) -> (u64, bool, bool) {
+    if mode < 23 { return (if mode == 0 || mode == 1 { 1 } else { 5 }, false, false) }
+    (if mode == 28 || mode == PASS_THROUGH || mode == 59 { 1 } else { 2 }, mode == 30 || mode == 33 || mode == 34 || mode == 41 || mode == 56, true)
+}
+
+priv fn luma(r: f32, g: f32, b: f32) -> f32 { r * 0.22248840 + g * 0.71690369 + b * 0.06060791 }
+
+/// Hue, how colourful and how bright, each 0 to 1.
+priv fn to_hsv(c: [f32; 3]) -> [f32; 3] {
+    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    let gap = high - std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    [hue_of(c, high, gap), if high > 0.0 { gap / high } else { 0.0 }, high]
+}
+priv fn hue_of(c: [f32; 3], high: f32, gap: f32) -> f32 {
+    if gap < 0.000001 { return 0.0 }
+    let h: f32 = if c[0] >= high { (c[1] - c[2]) / gap } else if c[1] >= high { 2.0 + (c[2] - c[0]) / gap } else { 4.0 + (c[0] - c[1]) / gap }
+    h = h / 6.0
+    if h < 0.0 { h + 1.0 } else { h }
+}
+priv fn from_hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let k = h * 6.0
+    let step = std.f32.floor(k)
+    let f = k - step
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)))
+    match step.to_u64() % 6 { 0 => [v, t, p], 1 => [q, v, p], 2 => [p, v, t], 3 => [p, q, v], 4 => [t, p, v], _ => [v, p, q] }
+}
+
+/// The lightness, and then how colourful in two directions, of a colour as light (CIE Lab).
+priv fn to_lab(c: [f32; 3]) -> [f32; 3] {
+    let (x, y, z) = (c[0] * 0.4360747 + c[1] * 0.3850649 + c[2] * 0.1430804, c[0] * 0.2225045 + c[1] * 0.7168786 + c[2] * 0.0606169, c[0] * 0.0139322 + c[1] * 0.0971045 + c[2] * 0.7141733)
+    let (a, b, d) = (lab_bend(x / 0.9642200), lab_bend(y), lab_bend(z / 0.8252100))
+    [b * 116.0 - 16.0, (a - b) * 500.0, (b - d) * 200.0]
+}
+priv fn lab_bend(v: f32) -> f32 { if v > 0.008856452 { std.f32.pow(v, 0.33333334) } else { v * 7.787037 + 0.13793103 } }
+priv fn lab_back(v: f32) -> f32 { if v > 0.20689656 { v * v * v } else { (v - 0.13793103) / 7.787037 } }
+priv fn from_lab(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let m = (l + 16.0) / 116.0
+    let (x, y, z) = (lab_back(m + a / 500.0) * 0.9642200, lab_back(m), lab_back(m - b / 200.0) * 0.8252100)
+    [x * 3.1338561 - y * 1.6168667 - z * 0.4906146, x * -0.9787684 + y * 1.9161415 + z * 0.0334540, x * 0.0719453 - y * 0.2289914 + z * 1.4052427]
+}
+
+priv fn safe_over(a: f32, b: f32) -> f32 { if std.f32.abs(a) > 0.000001 { if b == 0.0 { 1000000.0 } else { std.num.clamp<f32>(a / b, -1000000.0, 1000000.0) } } else { 0.0 } }
+
+/// One channel of a layer on top of what is below it.
+priv fn blend_one(mode: u64, b: f32, l: f32) -> f32 {
+    match mode {
+        3 | 30 => b * l
+        4 | 31 => 1.0 - (1.0 - b) * (1.0 - l)
+        6 | 32 => std.f32.abs(b - l)
+        7 | 33 => b + l
+        8 | 34 => b - l
+        9 | 35 => std.f32.min(b, l)
+        10 | 36 => std.f32.max(b, l)
+        41 => safe_over(b, l)
+        42 => safe_over(b, 1.0 - l)
+        43 => 1.0 - safe_over(1.0 - b, l)
+        15 => if l > 0.00001 { b / l } else if b <= 0.00001 { 0.0 } else { 1.0 }
+        16 => if b <= 0.0 { 0.0 } else if l >= 1.0 { 1.0 } else { std.f32.min(b / (1.0 - l), 1.0) }
+        17 => if b >= 1.0 { 1.0 } else if l <= 0.0 { 0.0 } else { std.f32.max(1.0 - (1.0 - b) / l, 0.0) }
+        18 | 44 => if l > 0.5 { 1.0 - (1.0 - b) * (2.0 - l * 2.0) } else { b * l * 2.0 }
+        5 | 19 | 45 => { let many = b * l; (1.0 - b) * many + b * (1.0 - (1.0 - b) * (1.0 - l)) }
+        23 => if b < 0.5 { b * l * 2.0 } else { 1.0 - (1.0 - l) * (1.0 - b) * 2.0 }
+        20 => b - l + 0.5019608
+        21 => b + l - 0.5019608
+        46 => b - l + 0.5
+        47 => b + l - 0.5
+        48 => if l <= 0.5 { if l <= 0.0 { if b >= 1.0 { 1.0 } else { 0.0 } } else { std.f32.max(1.0 - (1.0 - b) / (l * 2.0), 0.0) } } else if l >= 1.0 { if b <= 0.0 { 0.0 } else { 1.0 } } else { std.f32.min(b / ((1.0 - l) * 2.0), 1.0) }
+        49 => if l > 0.5 { std.f32.max(b, l * 2.0 - 1.0) } else { std.f32.min(b, l * 2.0) }
+        50 => b + l * 2.0 - 1.0
+        51 => if b + l < 1.0 { 0.0 } else { 1.0 }
+        52 => 0.5 - (b - 0.5) * (l - 0.5) * 2.0
+        53 => b + l - 1.0
+        // The soft light of the web, which Aseprite uses.
+        90 => if l <= 0.5 { b - (1.0 - l * 2.0) * b * (1.0 - b) } else { b + (l * 2.0 - 1.0) * ((if b <= 0.25 { ((b * 16.0 - 12.0) * b + 4.0) * b } else { std.f32.sqrt(b) }) - b) }
+        _ => l
+    }
+}
+
+/// Lightness as the web counts it, and colours brought back into range around it.
+priv fn web_light(c: [f32; 3]) -> f32 { c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11 }
+priv fn web_spread(c: [f32; 3]) -> f32 { std.f32.max(c[0], std.f32.max(c[1], c[2])) - std.f32.min(c[0], std.f32.min(c[1], c[2])) }
+priv fn with_light(c0: [f32; 3], light: f32) -> [f32; 3] {
+    let c = c0
+    let d = light - web_light(c)
+    for i in 0..3u64 { c[i] += d }
+    let l = web_light(c)
+    let (low, high) = (std.f32.min(c[0], std.f32.min(c[1], c[2])), std.f32.max(c[0], std.f32.max(c[1], c[2])))
+    if low < 0.0 { for i in 0..3u64 { c[i] = l + (c[i] - l) * l / (l - low) } }
+    if high > 1.0 { for i in 0..3u64 { c[i] = l + (c[i] - l) * (1.0 - l) / (high - l) } }
+    c
+}
+priv fn with_spread(c: [f32; 3], s: f32) -> [f32; 3] {
+    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    let gap = web_spread(c)
+    if gap <= 0.0 { return [0.0, 0.0, 0.0] }
+    [(c[0] - low) * s / gap, (c[1] - low) * s / gap, (c[2] - low) * s / gap]
+}
+
+priv fn blend_all(mode: u64, b: [f32; 3], l: [f32; 3]) -> [f32; 3] {
+    match mode {
+        11 | 37 => { let (x, y) = (to_hsv(b), to_hsv(l)); if y[1] <= 0.0 { from_hsv(x[0], if mode == 11 { x[1] } else { 0.0 }, x[2]) } else { from_hsv(y[0], x[1], x[2]) } }
+        12 | 38 => { let (x, y) = (to_hsv(b), to_hsv(l)); from_hsv(x[0], if mode == 38 && x[1] <= 0.0 { 0.0 } else { y[1] }, x[2]) }
+        14 | 40 => { let (x, y) = (to_hsv(b), to_hsv(l)); from_hsv(x[0], x[1], y[2]) }
+        13 | 39 => {
+            // The colour of the layer with the lightness of what is below.
+            let (lh, ll) = (std.f32.max(l[0], std.f32.max(l[1], l[2])), std.f32.min(l[0], std.f32.min(l[1], l[2])))
+            let (bh, bl) = (std.f32.max(b[0], std.f32.max(b[1], b[2])), std.f32.min(b[0], std.f32.min(b[1], b[2])))
+            let (from, want) = ((lh + ll) / 2.0, (bh + bl) / 2.0)
+            let room = std.f32.min(from, 1.0 - from)
+            let k: f32 = if room > 0.000001 { std.f32.min(want, 1.0 - want) / room } else { 0.0 }
+            [want + (l[0] - from) * k, want + (l[1] - from) * k, want + (l[2] - from) * k]
+        }
+        24 | 25 | 26 | 27 => {
+            let (x, y) = (to_lab(b), to_lab(l))
+            let (cx, cy) = (std.f32.sqrt(x[1] * x[1] + x[2] * x[2]), std.f32.sqrt(y[1] * y[1] + y[2] * y[2]))
+            if mode == 24 { if cy < 0.0002 { b } else { from_lab(x[0], y[1] * cx / cy, y[2] * cx / cy) } }
+            else if mode == 25 { if cx < 0.0002 { b } else { from_lab(x[0], x[1] * cy / cx, x[2] * cy / cx) } }
+            else if mode == 26 { from_lab(x[0], y[1], y[2]) }
+            else { from_lab(y[0], x[1], x[2]) }
+        }
+        54 => if luma(b[0], b[1], b[2]) <= luma(l[0], l[1], l[2]) { b } else { l }
+        55 => if luma(b[0], b[1], b[2]) >= luma(l[0], l[1], l[2]) { b } else { l }
+        56 => { let k = luma(l[0], l[1], l[2]) / std.f32.max(luma(b[0], b[1], b[2]), 0.0000001); [b[0] * k, b[1] * k, b[2] * k] }
+        91 => with_light(with_spread(l, web_spread(b)), web_light(b))
+        92 => with_light(with_spread(b, web_spread(l)), web_light(b))
+        93 => with_light(l, web_light(b))
+        94 => with_light(b, web_light(l))
+        _ => [blend_one(mode, b[0], l[0]), blend_one(mode, b[1], l[1]), blend_one(mode, b[2], l[2])]
+    }
+}
+
+priv fn as_light(c: [f32; 3]) -> [f32; 3] { [from_screen(c[0].to_f64()).to_f32(), from_screen(c[1].to_f64()).to_f32(), from_screen(c[2].to_f64()).to_f32()] }
+priv fn as_screen(c: [f32; 3]) -> [f32; 3] { [to_screen(c[0].to_f64()).to_f32(), to_screen(c[1].to_f64()).to_f32(), to_screen(c[2].to_f64()).to_f32()] }
+
+/// Lays the colour `l` with cover `a` onto one dot of a row.
+priv fn lay_dot(s: Coat, mut row: Vec<f32>, o: u64, l: [f32; 3], a: f32) {
+    let below = row[o + 3]
+    let mode = s.mode
+    if mode == 58 { row[o + 3] = below * (1.0 - a); return }
+    let plain = mode == 0 || mode == 1 || mode == 28 || mode == 2 || mode == 29 || mode >= 57 && mode < 90 || mode == 22
+    if plain && s.join == 1 && (a >= 1.0 || below <= 0.0) { for c in 0..3u64 { row[o + c] = l[c] }; row[o + 3] = a; return }
+    if below <= 0.0 && s.join == 6 { for c in 0..3u64 { row[o + c] = l[c] }; row[o + 3] = a; return }
+    if below <= 0.0 && s.join != 1 && s.join != 3 { return }
+    let b = [row[o], row[o + 1], row[o + 2]]
+    let lab = mode >= 24 && mode <= 27
+    // Where the blend was made of light, it stays that until it is mixed.
+    let lit = !plain && (s.blend_light || lab)
+    let both = if plain { l } else if lit { blend_all(mode, as_light(b), as_light(l)) } else { blend_all(mode, b, l) }
+    if lit && !s.mix_light { both = as_screen(both) }
+    if s.join == 5 {
+        // As GIMP did it before version 2.10.
+        let some = std.f32.min(below * s.alpha, a)
+        let k = some / (below + (1.0 - below) * some)
+        for c in 0..3u64 { row[o + c] = std.num.clamp<f32>(std.num.clamp<f32>(both[c], 0.0, 1.0) * k + b[c] * (1.0 - k), 0.0, 1.0) }
+        return
+    }
+    if s.join == 6 {
+        // Aseprite goes from the plain colour to the blended one twice, the more there is below.
+        let cover = a + below * (1.0 - a)
+        for c in 0..3u64 {
+            let normal = b[c] + (l[c] - b[c]) * a / cover
+            let mixed = b[c] + (std.num.clamp<f32>(both[c], 0.0, 1.0) - b[c]) * a / cover
+            let some = normal + (mixed - normal) * below
+            row[o + c] = std.num.clamp<f32>(some + (mixed - some) * below * a, 0.0, 1.0)
+        }
+        row[o + 3] = cover
+        return
+    }
+    let (x, y, z): (f32, f32, f32) = match s.join { 1 => (a * (1.0 - below), below * (1.0 - a), a * below), 2 => (0.0, below * (1.0 - a), a * below), 3 => (a * (1.0 - below), 0.0, a * below), _ => (0.0, 0.0, a * below) }
+    let cover = x + y + z
+    row[o + 3] = cover
+    if cover <= 0.0 { return }
+    let (lm, bm, zm) = if s.mix_light { (as_light(l), as_light(b), if lit { both } else { as_light(both) }) } else { (l, b, both) }
+    let sum = [(lm[0] * x + bm[0] * y + zm[0] * z) / cover, (lm[1] * x + bm[1] * y + zm[1] * z) / cover, (lm[2] * x + bm[2] * y + zm[2] * z) / cover]
+    if s.mix_light { sum = as_screen(sum) }
+    for c in 0..3u64 { row[o + c] = std.num.clamp<f32>(sum[c], 0.0, 1.0) }
+}
+
+/// Lays the layers onto one row of the picture.
+priv fn lay_row(list: Vec<Coat>, y: i64, w: u64, mut row: Vec<f32>) {
+    for back in 0..list.len() {
+        let .Some(s) = list.get_view(list.len() - 1 - back) else { continue }
+        if s.alpha <= 0.0 { continue }
+        let inside = y >= s.y && y < s.y + s.h.to_i64()
+        if s.group {
+            if s.mode == PASS_THROUGH && s.alpha >= 1.0 && s.px.len() == 0 { lay_row(s.kids, y, w, mut row); continue }
+            if s.px.len() > 0 && !inside { continue }
+            let own: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+            lay_row(s.kids, y, w, mut own)
+            for x in 0..w {
+                let a = own[x * 4 + 3] * s.alpha
+                if s.px.len() > 0 {
+                    let at = x.to_i64() - s.x
+                    a = if at < 0 || at >= s.w.to_i64() { 0.0 } else { a * s.px[(((y - s.y).to_u64() * s.w) + at.to_u64()) * 4 + 3].to_f32() / 255.0 }
+                }
+                if a > 0.0 { lay_dot(s, mut row, x * 4, [own[x * 4], own[x * 4 + 1], own[x * 4 + 2]], a) }
+                else if s.join > 2 && s.join < 5 { row[x * 4 + 3] = 0.0 }
+            }
+            continue
+        }
+        if !inside { if s.join == 3 || s.join == 4 { for x in 0..w { row[x * 4 + 3] = 0.0 } }; continue }
+        let line = (y - s.y).to_u64() * s.w
+        for x in 0..w {
+            let at = x.to_i64() - s.x
+            let a: f32 = 0.0
+            let p: u64 = 0
+            if at >= 0 && at < s.w.to_i64() { p = (line + at.to_u64()) * 4; a = s.px[p + 3].to_f32() / 255.0 * s.alpha }
+            if a > 0.0 { lay_dot(s, mut row, x * 4, [s.px[p].to_f32() / 255.0, s.px[p + 1].to_f32() / 255.0, s.px[p + 2].to_f32() / 255.0], a) }
+            else if s.join == 3 || s.join == 4 { row[x * 4 + 3] = 0.0 }
+        }
+    }
+}
+
+priv fn lay_all(list: Vec<Coat>, w: u64, h: u64) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let row: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+        lay_row(list, y.to_i64(), w, mut row)
+        for v in row { out.push(tone(v.to_f64())) }
+    }
+    framed(w, h, move out)
+}
+
+// --- GIMP ---
+
+/// Where a layer stands among groups, by number.
+priv struct Hung { path: Vec<u64>, sheet: Coat }
+
+priv struct Gimp { d: Vec<u8>, version: u64 = 0, wide: bool = false, press: u64 = 1, kind: u64 = 0, map: Vec<u8> = [], size: u64 = 1, light: bool = false, real: bool = false, big: bool = true, spent: u64 = 0 }
+priv fn Gimp.pointer(g: Gimp, at: u64) -> u64 { if g.wide { HIGH.u64(g.d, at) } else { HIGH.u32(g.d, at) } }
+
+/// Bytes per number, whether it is a real one, and whether it counts light.
+priv fn gimp_depth(version: u64, code: u64) -> (u64, bool, bool) {
+    if version < 4 { return (1, false, false) }
+    if version == 4 { return match code { 0 => (1, false, false), 1 => (2, false, false), 2 => (4, false, true), 3 => (2, true, true), _ => (4, true, true) } }
+    let light = code % 100 == 0
+    let k = code / 100
+    if version < 7 { return match k { 1 => (1, false, light), 2 => (2, false, light), 3 => (4, false, light), 4 => (2, true, light), _ => (4, true, light) } }
+    match k { 1 => (1, false, light), 2 => (2, false, light), 3 => (4, false, light), 5 => (2, true, light), 6 => (4, true, light), _ => (8, true, light) }
+}
+
+pub fn decode_xcf(d: [u8]) -> image.Image fails { Error } {
+    if !starts(d, b"gimp xcf ") || d.len() < 30 { fail spoiled("GIMP picture") }
+    let g = Gimp { d: d.to_vec() }
+    if starts(d[9..14], b"v") { g.version = (std.num.parse_i64(std.text.from_utf8_lossy(d[10..13])) ?? 0).to_u64() }
+    if g.version > 25 { fail Error { message: "This GIMP picture comes from a version that is too new." } }
+    g.wide = g.version >= 11
+    let (w, h) = (HIGH.u32(d, 14), HIGH.u32(d, 18))
+    sized(w, h, "GIMP picture")?
+    g.kind = HIGH.u32(d, 22)
+    let at: u64 = 26
+    if g.version >= 4 { let (size, real, light) = gimp_depth(g.version, HIGH.u32(d, 26)); g.size = size; g.real = real; g.light = light; at = 30 }
+    // Before version 12 wide numbers were written as they stood in the memory of a PC.
+    g.big = g.version >= 12
+    loop {
+        let (id, size) = (HIGH.u32(d, at), HIGH.u32(d, at + 4))
+        at += 8
+        if id == 0 { break }
+        if at + size > d.len() { fail spoiled("GIMP picture") }
+        if id == 1 { let n = HIGH.u32(d, at); if at + 4 + n * 3 <= d.len() && n <= 256 { g.map = d[at + 4..at + 4 + n * 3].to_vec() } }
+        if id == 17 { g.press = d[at].to_u64() }
+        at += size
+    }
+    let hung: Vec<Hung> = []
+    for _ in 0..5000u64 {
+        let p = g.pointer(at)
+        at += if g.wide { 8 } else { 4 }
+        if p == 0 { break }
+        if at > d.len() { fail spoiled("GIMP picture") }
+        if gimp_layer(mut g, p, hung.len())? is .Some(one) { hung.push(one) }
+    }
+    if hung.len() == 0 { fail Error { message: "This GIMP picture has no layers that show." } }
+    let top: Vec<Coat> = []
+    let i: u64 = 0
+    while i < hung.len() { top.push(gather(hung, mut i, 1)) }
+    lay_all(top, w, h)
+}
+
+/// A layer with everything that hangs below it.
+priv fn gather(hung: Vec<Hung>, mut i: u64, depth: u64) -> Coat {
+    let s = hung[i].sheet.clone()
+    let path = hung[i].path.clone()
+    i += 1
+    while i < hung.len() && depth < 50 && s.group && hung[i].path.len() > path.len() {
+        let same = true
+        for k in 0..path.len() { if hung[i].path[k] != path[k] { same = false } }
+        if !same { break }
+        s.kids.push(gather(hung, mut i, depth + 1))
+    }
+    s
+}
+
+priv fn gimp_layer(mut g: Gimp, at0: u64, number: u64) -> Option<Hung> fails { Error } {
+    let at = at0
+    if at + 20 > g.d.len() { fail spoiled("GIMP picture") }
+    let (w, h, kind) = (HIGH.u32(g.d, at), HIGH.u32(g.d, at + 4), HIGH.u32(g.d, at + 8))
+    at += 16 + HIGH.u32(g.d, at + 12)
+    let s = Coat { w, h, mode: 0 }
+    let (shown, masked_, path): (bool, bool, Vec<u64>) = (true, true, [number])
+    let (join, blend, mix): (i64, i64, i64) = (0, 0, 0)
+    loop {
+        let (id, size) = (HIGH.u32(g.d, at), HIGH.u32(g.d, at + 4))
+        at += 8
+        if id == 0 { break }
+        if at + size > g.d.len() { fail spoiled("GIMP picture") }
+        let v = HIGH.u32(g.d, at)
+        match id {
+            6 => s.alpha = v.to_f32() / 255.0
+            7 => s.mode = v
+            8 => shown = v != 0
+            11 => masked_ = v != 0
+            15 => { s.x = std.num.clamp<i64>(signed_of(v, 4), -1000000, 1000000); s.y = std.num.clamp<i64>(signed_of(HIGH.u32(g.d, at + 4), 4), -1000000, 1000000) }
+            29 => s.group = true
+            30 => { path = []; for k in 0..size / 4 { path.push(HIGH.u32(g.d, at + k * 4)) } }
+            33 => s.alpha = std.num.clamp<f64>(f32_of(v), 0.0, 1.0).to_f32()
+            35 => join = signed_of(v, 4)
+            36 => mix = signed_of(v, 4)
+            37 => blend = signed_of(v, 4)
+            _ => {}
+        }
+        at += size
+    }
+    if s.alpha != s.alpha { s.alpha = 1.0 }
+    let (a, b, c) = mode_ways(s.mode)
+    s.join = a
+    s.blend_light = b
+    s.mix_light = c
+    // Below zero the program chose by itself, and the number says what.
+    if s.mode >= 23 {
+        if join != 0 && std.i64.abs(join) < 5 { s.join = std.i64.abs(join).to_u64() }
+        if mix != 0 { s.mix_light = std.i64.abs(mix) == 1 }
+        if blend != 0 { s.blend_light = std.i64.abs(blend) == 1 }
+    }
+    if !shown { s.alpha = 0.0; return .Some(Hung { path: move path, sheet: move s }) }
+    sized(w, h, "GIMP picture")?
+    let (pixels, mask) = (g.pointer(at), g.pointer(at + if g.wide { 8 } else { 4 }))
+    if s.group { if mask != 0 && masked_ { s.px = Vec.filled(w * h * 4, 255u8) } } else { s.px = gimp_dots(mut g, pixels, w, h, kind)? }
+    if mask != 0 && masked_ {
+        let m = mask + 8
+        m += 4 + HIGH.u32(g.d, m)
+        loop {
+            let (id, size) = (HIGH.u32(g.d, m), HIGH.u32(g.d, m + 4))
+            m += 8
+            if id == 0 { break }
+            if m + size > g.d.len() { fail spoiled("GIMP picture") }
+            m += size
+        }
+        let cover = gimp_dots(mut g, g.pointer(m), w, h, 9)?
+        for i in 0..w * h { let v = s.px[i * 4 + 3].to_u32() * cover[i * 4].to_u32(); s.px[i * 4 + 3] = ((v + 127) / 255).to_u8() }
+    }
+    .Some(Hung { path: move path, sheet: move s })
+}
+
+/// The dots of a layer, from tiles of 64 by 64. Kind 9 is a mask, which has one number per dot and counts light.
+priv fn gimp_dots(mut g: Gimp, at: u64, w: u64, h: u64, kind: u64) -> Vec<u8> fails { Error } {
+    let bpp = HIGH.u32(g.d, at + 8)
+    let ways: u64 = match kind { 0 => 3, 1 => 4, 2 => 1, 3 => 2, 4 => 1, 5 => 2, 9 => 1, _ => 0 }
+    if at == 0 || at + 16 > g.d.len() || HIGH.u32(g.d, at) != w || HIGH.u32(g.d, at + 4) != h || ways == 0 || bpp != ways * g.size { fail spoiled("GIMP picture") }
+    g.spent += w * h * 4
+    if g.spent > MOST_PAGE * 32 { fail Error { message: "This GIMP picture has too many layers to open at once." } }
+    let level = g.pointer(at + 12) + 8
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let k: u64 = 0
+    let step: u64 = if g.wide { 8 } else { 4 }
+    for ty in 0..(h + 63) / 64 { for tx in 0..(w + 63) / 64 {
+        let from = g.pointer(level + k * step)
+        k += 1
+        let (tw, th) = (std.num.min<u64>(64, w - tx * 64), std.num.min<u64>(64, h - ty * 64))
+        if from == 0 || from >= g.d.len() { fail spoiled("GIMP picture") }
+        let n = tw * th
+        let tile: Vec<u8> = []
+        // Packed tiles keep the first bytes of all dots, then the second ones.
+        let planes = g.press == 1
+        match g.press {
+            0 => tile = g.d[from..std.num.min<u64>(from + n * bpp, g.d.len())].to_vec()
+            1 => tile = gimp_runs(g.d, from, n, bpp)?
+            2 => tile = std.compress.deflate.inflate_zlib(g.d[from..std.num.min<u64>(from + n * bpp * 2 + 1000, g.d.len())], std.compress.deflate.Options { max_out: n * bpp }) ?? []
+            _ => fail Error { message: "This GIMP picture is packed in a way that isn't supported." }
+        }
+        if tile.len() < n * bpp { fail spoiled("GIMP picture") }
+        for i in 0..n {
+            let v: [u8; 4] = [255u8; 4]
+            for c in 0..ways {
+                if g.size == 1 && !(g.light && kind != 9 && kind < 4) { v[c] = if planes { tile[c * n + i] } else { tile[i * bpp + c] }; continue }
+                let raw: u64 = 0
+                for b in 0..g.size { let one = (if planes { tile[(c * g.size + b) * n + i] } else { tile[i * bpp + c * g.size + b] }).to_u64(); raw |= one << ((if g.big { g.size - 1 - b } else { b }) * 8) }
+                let real: f64 = if g.real { match g.size { 2 => half_of(raw), 4 => f32_of(raw), _ => std.f64.from_bits(raw) } } else { raw.to_f64() / match g.size { 1 => 255.0, 2 => 65535.0, _ => 4294967295.0 } }
+                let cover = kind == 9 || ((kind == 1 || kind == 3) && c == ways - 1)
+                v[c] = tone(if g.light && !cover { to_screen(real) } else { real })
+            }
+            let o = ((ty * 64 + i / tw) * w + tx * 64 + i % tw) * 4
+            if kind == 4 || kind == 5 {
+                let p = v[0].to_u64() * 3
+                if p + 3 <= g.map.len() { for c in 0..3u64 { out[o + c] = g.map[p + c] } }
+                if kind == 5 { out[o + 3] = v[1] }
+            } else if ways < 3 { for c in 0..3u64 { out[o + c] = v[0] }; if ways == 2 { out[o + 3] = v[1] } }
+            else { for c in 0..ways { out[o + c] = v[c] } }
+        }
+    } }
+    out
+}
+
+priv fn gimp_runs(d: [u8], from: u64, n: u64, bpp: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * bpp)
+    let at = from
+    for p in 0..bpp {
+        let end = (p + 1) * n
+        while out.len() < end {
+            if at + 1 >= d.len() { fail spoiled("GIMP picture") }
+            let code = d[at].to_u64()
+            at += 1
+            let (long, run) = if code < 128 { (code + 1, true) } else { (256 - code, false) }
+            if code == 127 || code == 128 { long = HIGH.u16(d, at); at += 2 }
+            if long == 0 || out.len() + long > end || at + (if run { 1 } else { long }) > d.len() { fail spoiled("GIMP picture") }
+            if run { for _ in 0..long { out.push(d[at]) }; at += 1 } else { out.push_bytes(d[at..at + long]); at += long }
+        }
+    }
+    out
+}
+
+// --- Krita and OpenRaster ---
+
+pub fn decode_merged(d: [u8], kind: str) -> image.Image fails { Error } {
+    let .Ok(z) = try zip.Archive.from_bytes(d) else { fail spoiled(kind) }
+    let png = entry(z, "mergedimage.png")
+    if png.len() == 0 { fail Error { message: "This ${kind} was saved without its finished picture. Save it again with a newer version of the program." } }
+    decode_image(png, .Png)?
+}
+
+// --- Aseprite ---
+
+priv struct Tiles { id: u64, w: u64, h: u64, dots: Vec<u8> }
+
+/// The dots of a sprite as colours. `clear` is the colour that shows nothing in layers that aren't the background.
+priv fn sprite_dots(d: [u8], n: u64, depth: u64, map: [u8], clear: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        if depth == 32 { for c in 0..4u64 { out.push(d[i * 4 + c]) } }
+        else if depth == 16 { for _ in 0..3u64 { out.push(d[i * 2]) }; out.push(d[i * 2 + 1]) }
+        else {
+            let p = d[i].to_u64()
+            if p == clear || p * 4 + 4 > map.len() { for _ in 0..4u64 { out.push(0u8) } } else { for c in 0..4u64 { out.push(map[p * 4 + c]) } }
+        }
+    }
+    out
+}
+
+const SPRITE_MODES: [u64; 19] = [0, 3, 4, 23, 9, 10, 16, 17, 18, 90, 6, 52, 91, 92, 93, 94, 7, 8, 15]
+
+priv struct Cel { layer: u64, order: i64, sheet: Coat }
+
+pub fn is_aseprite(d: [u8]) -> bool { d.len() > 144 && LOW.u16(d, 4) == 0xa5e0 && LOW.u16(d, 132) == 0xf1fa }
+
+/// The first moment of a sprite.
+pub fn decode_aseprite(d: [u8]) -> image.Image fails { Error } {
+    if !is_aseprite(d) { fail spoiled("Aseprite") }
+    let (w, h, depth, flags, clear) = (LOW.u16(d, 8), LOW.u16(d, 10), LOW.u16(d, 12), LOW.u32(d, 14), d[28].to_u64())
+    sized(w, h, "Aseprite")?
+    if depth != 8 && depth != 16 && depth != 32 { fail spoiled("Aseprite") }
+    let size = depth / 8
+    let map: Vec<u8> = Vec.filled(1024, 0u8)
+    // For each layer: whether it shows, how much, its mode, whether it is the background, and its tiles.
+    let layers: Vec<(bool, f32, u64, bool, u64)> = []
+    let shown: Vec<bool> = []
+    let sets: Vec<Tiles> = []
+    let cels: Vec<Cel> = []
+    // Files carry the colours in the old way as well.
+    let newer = false
+    let end = std.num.min<u64>(128 + LOW.u32(d, 128), d.len())
+    let at: u64 = 144
+    let spent: u64 = 0
+    while at + 6 <= end {
+        let (long, kind) = (LOW.u32(d, at), LOW.u16(d, at + 4))
+        if long < 6 || at + long > end { break }
+        let c = d[at + 6..at + long]
+        at += long
+        if kind == 0x2019 && c.len() >= 20 {
+            newer = true
+            let p: u64 = 20
+            for i in LOW.u32(c, 4)..LOW.u32(c, 8) + 1 {
+                if p + 6 > c.len() || i > 255 { break }
+                for k in 0..4u64 { map[i * 4 + k] = c[p + 2 + k] }
+                p += 6 + if (c[p] & 1u8) == 1u8 { 2 + LOW.u16(c, p + 6) } else { 0 }
+            }
+        } else if !newer && (kind == 4 || kind == 0x11) && c.len() > 2 {
+            let (p, i): (u64, u64) = (2, 0)
+            for _ in 0..LOW.u16(c, 0) {
+                if p + 2 > c.len() { break }
+                i += c[p].to_u64()
+                let n: u64 = if c[p + 1] == 0 { 256 } else { c[p + 1].to_u64() }
+                p += 2
+                for _ in 0..n {
+                    if p + 3 > c.len() || i > 255 { break }
+                    for k in 0..3u64 { map[i * 4 + k] = if kind == 4 { c[p + k] } else { ((c[p + k] & 63u8).to_u64() * 255 / 63).to_u8() } }
+                    map[i * 4 + 3] = 255u8
+                    i += 1
+                    p += 3
+                }
+            }
+        } else if kind == 0x2004 && c.len() >= 16 {
+            let (f, level) = (LOW.u16(c, 0), LOW.u16(c, 4))
+            // What stands in a group that is hidden, is hidden too.
+            let mine = (f & 1) != 0 && (level == 0 || (level <= shown.len() && shown[level - 1]))
+            while shown.len() > level { let _ = try shown.pop() }
+            while shown.len() < level { shown.push(mine) }
+            shown.push(mine)
+            let alpha: f32 = if (flags & 1) != 0 { c[12].to_f32() / 255.0 } else { 1.0 }
+            let mode = LOW.u16(c, 10)
+            let set = if LOW.u16(c, 2) == 2 { LOW.u32(c, 18 + LOW.u16(c, 16)) } else { 0 }
+            layers.push((mine && LOW.u16(c, 2) != 1, alpha, if mode < 19 { SPRITE_MODES[mode] } else { 0 }, (f & 8) != 0, set))
+        } else if kind == 0x2023 && c.len() >= 34 {
+            let (what, n, tw, th) = (LOW.u32(c, 4), LOW.u32(c, 8), LOW.u16(c, 12), LOW.u16(c, 14))
+            let p = 34 + LOW.u16(c, 32) + if (what & 1) != 0 { 8 } else { 0 }
+            if (what & 2) != 0 && p + 4 <= c.len() && n < 65536 && tw * th * n * size < MOST_PAGE {
+                let raw = std.compress.deflate.inflate_zlib(c[p + 4..c.len()], std.compress.deflate.Options { max_out: tw * th * n * size }) ?? []
+                if raw.len() == tw * th * n * size { sets.push(Tiles { id: LOW.u32(c, 0), w: tw, h: th, dots: move raw }) }
+            }
+        } else if kind == 0x2005 && c.len() >= 16 {
+            let (layer, x, y, way) = (LOW.u16(c, 0), signed_of(LOW.u16(c, 2), 2), signed_of(LOW.u16(c, 4), 2), LOW.u16(c, 7))
+            if layer >= layers.len() || !layers[layer].0 || way == 1 || c.len() < 20 { continue }
+            let l = layers[layer]
+            let (cw, ch) = (LOW.u16(c, 16), LOW.u16(c, 18))
+            spent += cw * ch
+            if cw == 0 || ch == 0 || spent > MOST_PAGE { continue }
+            let see: u64 = if l.3 { 999 } else { clear }
+            let s = Coat { x, y, w: cw, h: ch, alpha: l.1 * c[6].to_f32() / 255.0, mode: l.2, join: if l.2 == 0 { 1 } else { 6 } }
+            if way == 0 || way == 2 {
+                let raw = if way == 0 { c[20..c.len()].to_vec() } else { std.compress.deflate.inflate_zlib(c[20..c.len()], std.compress.deflate.Options { max_out: cw * ch * size }) ?? [] }
+                if raw.len() < cw * ch * size { fail spoiled("Aseprite") }
+                s.px = sprite_dots(raw, cw * ch, depth, map, see)
+            } else if way == 3 && c.len() >= 48 && LOW.u16(c, 20) == 32 {
+                let raw = std.compress.deflate.inflate_zlib(c[48..c.len()], std.compress.deflate.Options { max_out: cw * ch * 4 }) ?? []
+                if raw.len() < cw * ch * 4 { fail spoiled("Aseprite") }
+                let set: Option<Tiles> = .None
+                for t in sets { if t.id == l.4 { set = .Some(t.clone()) } }
+                let .Some(t) = set else { continue }
+                sized(cw * t.w, ch * t.h, "Aseprite")?
+                s.w = cw * t.w
+                s.h = ch * t.h
+                let dots = sprite_dots(t.dots, t.dots.len() / size, depth, map, see)
+                s.px = Vec.filled(s.w * s.h * 4, 0u8)
+                let (ids, fx, fy, fd) = (LOW.u32(c, 22), LOW.u32(c, 26), LOW.u32(c, 30), LOW.u32(c, 34))
+                for ty in 0..ch { for tx in 0..cw {
+                    let v = LOW.u32(raw, (ty * cw + tx) * 4)
+                    let id = v & ids
+                    if (id + 1) * t.w * t.h * 4 > dots.len() { continue }
+                    for py in 0..t.h { for px in 0..t.w {
+                        let (sx, sy) = (if (v & fx) != 0 { t.w - 1 - px } else { px }, if (v & fy) != 0 { t.h - 1 - py } else { py })
+                        if (v & fd) != 0 && t.w == t.h { let k = sx; sx = sy; sy = k }
+                        for k in 0..4u64 { s.px[((ty * t.h + py) * s.w + tx * t.w + px) * 4 + k] = dots[(id * t.w * t.h + sy * t.w + sx) * 4 + k] }
+                    } }
+                } }
+            } else { continue }
+            cels.push(Cel { layer, order: layer.to_i64() + signed_of(LOW.u16(c, 9), 2), sheet: move s })
+        }
+    }
+    if layers.len() == 0 { fail spoiled("Aseprite") }
+    // Topmost first. A cel can say that it stands higher or lower than its layer.
+    cels.sort_by(|a, b| if a.order != b.order { b.order.cmp(a.order) } else { b.layer.cmp(a.layer) })
+    let list: Vec<Coat> = []
+    for c in cels { list.push(c.sheet.clone()) }
+    lay_all(list, w, h)
+}
+
+// --- Piskel ---
+
+pub fn is_piskel(d: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(d[0..std.num.min<u64>(d.len(), 400)])
+    head.trim().starts_with("{") && head.contains("\"piskel\"") && head.contains("\"modelVersion\"")
+}
+
+/// The first moment of a sprite.
+pub fn decode_piskel(d: [u8]) -> image.Image fails { Error } {
+    let p = piskel_part(piskel_text(std.text.from_utf8_lossy(d))?, "piskel")
+    let (w, h) = (piskel_number(p, "width", 0.0).to_u64(), piskel_number(p, "height", 0.0).to_u64())
+    sized(w, h, "Piskel")?
+    let list: Vec<Coat> = []
+    let .List(layers) = piskel_part(p, "layers") else { fail spoiled("Piskel") }
+    for back in 0..layers.len() {
+        // Each layer is JSON inside of the JSON.
+        let .Str(text) = layers[layers.len() - 1 - back].clone() else { fail spoiled("Piskel") }
+        let l = piskel_text(text)?
+        let s = Coat { w, h, mode: 0, alpha: std.num.clamp<f64>(piskel_number(l, "opacity", 1.0), 0.0, 1.0).to_f32() }
+        let (col, row): (u64, u64) = (0, 0)
+        let png = piskel_part(l, "base64PNG")
+        if piskel_part(l, "chunks") is .List(chunks) {
+            for c in chunks {
+                if piskel_part(c, "layout") is .List(layout) { for i in 0..layout.len() { if layout[i].clone() is .List(cells) { for j in 0..cells.len() {
+                    if cells[j].clone() is .Num(n) { if n == "0" { col = i; row = j; png = piskel_part(c, "base64PNG") } }
+                } } } }
+            }
+        }
+        let .Str(code) = png else { continue }
+        let from = code.find("base64,") ?? 0
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(code)[std.num.min<u64>(from + 7, code.len())..code.len()], .Standard) ?? []
+        let sheet = decode_image(raw, .Png)?
+        let (sw, sh) = (sheet.w.to_u64(), sheet.h.to_u64())
+        if (col + 1) * w > sw || (row + 1) * h > sh { fail spoiled("Piskel") }
+        for y in 0..h { let o = ((row * h + y) * sw + col * w) * 4; s.px.push_bytes(sheet.pixels[o..o + w * 4]) }
+        list.push(move s)
+    }
+    lay_all(list, w, h)
+}
+priv fn piskel_text(text: str) -> Node fails { Error } {
+    let .Ok(v) = try std.json.Value.parse(text) else { fail spoiled("Piskel") }
+    from_json(v)
+}
+priv fn piskel_part(v: Node, name: str) -> Node {
+    if v is .Map(pairs) { for p in pairs { if p.key == name { return p.value.clone() } } }
+    .Null
+}
+priv fn piskel_number(v: Node, name: str, or: f64) -> f64 {
+    if piskel_part(v, name) is .Num(text) { let n = std.num.parse_f64(text) ?? or; if n >= 0.0 && n < 100000.0 { return n } }
+    or
+}

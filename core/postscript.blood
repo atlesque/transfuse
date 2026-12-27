@@ -1,0 +1,1345 @@
+/// PostScript, as far as pictures (EPS) need it: a small language with a stack, whose programs draw.
+/// This file reads and runs the programs; postscript_ink.blood draws and postscript_type.blood sets text.
+namespace transfuse
+
+/// A stretch of a stored text or list. Stretches can share what they point at.
+@derive(Copy)
+struct Strip { store: u64, at: u64, len: u64 }
+fn Strip.part(s: Strip, i: u64, n: u64) -> Strip { Strip { store: s.store, at: s.at + i, len: n } }
+
+@derive(Copy)
+enum Thing {
+    Nought, Mark, Truth(bool), Whole(i64), Real(f64)
+    /// A name as a value, and a name that is looked up and run.
+    Named(u64), Call(u64)
+    /// Texts and lists, each also in the form that is run.
+    Text(Strip), Script(Strip), List(Strip), Steps(Strip)
+    Book(u64), Act(Act), Duct(u64), Inlet(u64), Saved(u64), Kept(u64)
+    /// A word without use here. It takes this many things off the stack.
+    Drop(u64)
+}
+
+fn Thing.is_word(t: Thing) -> bool { t is .Named(_) || t is .Call(_) || t is .Text(_) || t is .Script(_) }
+
+/// The words that PostScript itself knows.
+@derive(Copy, Eq)
+enum Act {
+    Abs, Add, Aload, AnchorSearch, And, Arc, Arcn, Arct, Arcto, Array, Ashow, Astore, Atan, Awidthshow, Begin, Bind, BitShift, BytesAvailable, Ceiling, CharPath, Clear
+    ClearDictStack, ClearToMark, Clip, ClipPath, CloseFile, ClosePath, ColorImage, ComposeFont, Concat, ConcatMatrix, Copy, Cos, Count, CountDictStack, CountToMark, CurrentCmyk
+    CurrentColor, CurrentColorSpace, CurrentDash, CurrentDict, CurrentFile, CurrentFlat, CurrentFont, CurrentGlobal, CurrentGray, CurrentGstate, CurrentHsb, CurrentLineCap, CurrentLineJoin
+    CurrentLineWidth, CurrentMatrix, CurrentMiter, CurrentPoint, CurrentRgb, CurrentScreen, CurrentTransfer, CurveTo, Cvi, Cvlit, Cvn, Cvr, Cvrs, Cvs, Cvx, Def, DefineFont
+    DefineResource, DefaultMatrix, Dict, DictStack, Div, Dtransform, Dup, Eexec, End, Eoclip, Eofill, Eq, ErasePage, Exch, Exec, Exit, Exp, FileOf, Fill, Filter, FindFont
+    FindResource, FlattenPath, Floor, FlushFile, For, Forall, Ge, Get, GetInterval, GlyphShow, Grestore, GrestoreAll, Gsave, Gstate, Gt, IdentMatrix, Idiv, Idtransform, If, IfElse, Image
+    ImageMask, Index, InitClip, InitGraphics, InitMatrix, InternalDict, InvertMatrix, Itransform, Known, KShow, Le, Length, LineTo, Ln, Load, Log, Loop, Lt, MakeFont, MakePattern
+    MatrixOf, MaxLength, Mod, MoveTo, Mul, Ne, Neg, NewPath, Not, Or, PathBbox, PathForall, Pop, Put, PutInterval, Quit, Rand, RcurveTo, Read, ReadHexString, ReadLine, ReadString
+    RectClip, RectFill, RectStroke, Repeat, ResourceStatus, Restore, ReversePath, RlineTo, RmoveTo, Roll, RootFont, Rotate, Round, Rrand, Save, Scale, ScaleFont, Search, SelectFont
+    SetCacheDevice, SetCacheDevice2, SetCharWidth, SetCmyk, SetColor, SetColorSpace, SetDash, SetFlat, SetFont, SetGlobal, SetGstate, SetGray, SetHsb, SetLineCap, SetLineJoin, SetLineWidth
+    SetMatrix, SetMiter, SetPattern, SetRgb, SetTransfer, ShFill, Show, ShowPage, Sin, Sqrt, Srand, Status, Stop, Stopped, Store, StringOf, StringWidth, Stroke, StrokePath, Sub
+    Token, Transform, Translate, Truncate, TypeOf, Undef, UndefineFont, VmStatus, Where, WidthShow, Xcheck, Xor, XShow, XyShow, YShow
+    MakeList, MakeBook, CountParams
+}
+const ACTS: [(str, Act); 228] = [
+    ("abs", .Abs), ("add", .Add), ("aload", .Aload), ("anchorsearch", .AnchorSearch), ("and", .And), ("arc", .Arc), ("arcn", .Arcn), ("arct", .Arct), ("arcto", .Arcto),
+    ("array", .Array), ("ashow", .Ashow), ("astore", .Astore), ("atan", .Atan), ("awidthshow", .Awidthshow), ("begin", .Begin), ("bind", .Bind), ("bitshift", .BitShift),
+    ("bytesavailable", .BytesAvailable), ("ceiling", .Ceiling), ("charpath", .CharPath), ("clear", .Clear), ("cleardictstack", .ClearDictStack), ("cleartomark", .ClearToMark),
+    ("clip", .Clip), ("clippath", .ClipPath), ("closefile", .CloseFile), ("closepath", .ClosePath), ("colorimage", .ColorImage), ("composefont", .ComposeFont), ("concat", .Concat),
+    ("concatmatrix", .ConcatMatrix), ("copy", .Copy), ("cos", .Cos), ("count", .Count), ("countdictstack", .CountDictStack), ("counttomark", .CountToMark),
+    ("currentcmykcolor", .CurrentCmyk), ("currentcolor", .CurrentColor), ("currentcolorspace", .CurrentColorSpace), ("currentdash", .CurrentDash), ("currentdict", .CurrentDict),
+    ("currentfile", .CurrentFile), ("currentflat", .CurrentFlat), ("currentfont", .CurrentFont), ("currentglobal", .CurrentGlobal), ("currentgstate", .CurrentGstate), ("currentgray", .CurrentGray),
+    ("currenthsbcolor", .CurrentHsb), ("currentlinecap", .CurrentLineCap), ("currentlinejoin", .CurrentLineJoin), ("currentlinewidth", .CurrentLineWidth),
+    ("currentmatrix", .CurrentMatrix), ("currentmiterlimit", .CurrentMiter), ("currentpoint", .CurrentPoint), ("currentrgbcolor", .CurrentRgb), ("currentscreen", .CurrentScreen),
+    ("currenttransfer", .CurrentTransfer), ("curveto", .CurveTo), ("cvi", .Cvi), ("cvlit", .Cvlit), ("cvn", .Cvn), ("cvr", .Cvr), ("cvrs", .Cvrs), ("cvs", .Cvs), ("cvx", .Cvx),
+    ("def", .Def), ("definefont", .DefineFont), ("defineresource", .DefineResource), ("defaultmatrix", .DefaultMatrix), ("dict", .Dict), ("dictstack", .DictStack), ("div", .Div),
+    ("dtransform", .Dtransform), ("dup", .Dup), ("eexec", .Eexec), ("end", .End), ("eoclip", .Eoclip), ("eofill", .Eofill), ("eq", .Eq), ("erasepage", .ErasePage), ("exch", .Exch),
+    ("exec", .Exec), ("exit", .Exit), ("exp", .Exp), ("file", .FileOf), ("fill", .Fill), ("filter", .Filter), ("findfont", .FindFont), ("findresource", .FindResource),
+    ("flattenpath", .FlattenPath), ("floor", .Floor), ("flushfile", .FlushFile), ("for", .For), ("forall", .Forall), ("ge", .Ge), ("get", .Get), ("getinterval", .GetInterval),
+    ("glyphshow", .GlyphShow), ("grestore", .Grestore), ("grestoreall", .GrestoreAll), ("gsave", .Gsave), ("gstate", .Gstate), ("gt", .Gt), ("identmatrix", .IdentMatrix), ("idiv", .Idiv),
+    ("idtransform", .Idtransform), ("if", .If), ("ifelse", .IfElse), ("image", .Image), ("imagemask", .ImageMask), ("index", .Index), ("initclip", .InitClip),
+    ("initgraphics", .InitGraphics), ("initmatrix", .InitMatrix), ("internaldict", .InternalDict), ("invertmatrix", .InvertMatrix), ("itransform", .Itransform), ("known", .Known),
+    ("kshow", .KShow), ("le", .Le), ("length", .Length), ("lineto", .LineTo), ("ln", .Ln), ("load", .Load), ("log", .Log), ("loop", .Loop), ("lt", .Lt), ("makefont", .MakeFont),
+    ("makepattern", .MakePattern), ("matrix", .MatrixOf), ("maxlength", .MaxLength), ("mod", .Mod), ("moveto", .MoveTo), ("mul", .Mul), ("ne", .Ne), ("neg", .Neg),
+    ("newpath", .NewPath), ("not", .Not), ("or", .Or), ("pathbbox", .PathBbox), ("pathforall", .PathForall), ("pop", .Pop), ("put", .Put), ("putinterval", .PutInterval),
+    ("quit", .Quit), ("rand", .Rand), ("rcurveto", .RcurveTo), ("read", .Read), ("readhexstring", .ReadHexString), ("readline", .ReadLine), ("readstring", .ReadString),
+    ("rectclip", .RectClip), ("rectfill", .RectFill), ("rectstroke", .RectStroke), ("repeat", .Repeat), ("resourcestatus", .ResourceStatus), ("restore", .Restore),
+    ("reversepath", .ReversePath), ("rlineto", .RlineTo), ("rmoveto", .RmoveTo), ("roll", .Roll), ("rootfont", .RootFont), ("rotate", .Rotate), ("round", .Round), ("rrand", .Rrand),
+    ("save", .Save), ("scale", .Scale), ("scalefont", .ScaleFont), ("search", .Search), ("selectfont", .SelectFont), ("setcachedevice", .SetCacheDevice),
+    ("setcachedevice2", .SetCacheDevice2), ("setcharwidth", .SetCharWidth), ("setcmykcolor", .SetCmyk), ("setcolor", .SetColor), ("setcolorspace", .SetColorSpace),
+    ("setdash", .SetDash), ("setflat", .SetFlat), ("setfont", .SetFont), ("setglobal", .SetGlobal), ("setgstate", .SetGstate), ("setgray", .SetGray), ("sethsbcolor", .SetHsb), ("setlinecap", .SetLineCap),
+    ("setlinejoin", .SetLineJoin), ("setlinewidth", .SetLineWidth), ("setmatrix", .SetMatrix), ("setmiterlimit", .SetMiter), ("setpattern", .SetPattern), ("setrgbcolor", .SetRgb),
+    ("settransfer", .SetTransfer), ("shfill", .ShFill), ("show", .Show), ("showpage", .ShowPage), ("sin", .Sin), ("sqrt", .Sqrt), ("srand", .Srand), ("status", .Status),
+    ("stop", .Stop), ("stopped", .Stopped), ("store", .Store), ("string", .StringOf), ("stringwidth", .StringWidth), ("stroke", .Stroke), ("strokepath", .StrokePath), ("sub", .Sub),
+    ("token", .Token), ("transform", .Transform), ("translate", .Translate), ("truncate", .Truncate), ("type", .TypeOf), ("undef", .Undef), ("undefinefont", .UndefineFont),
+    ("vmstatus", .VmStatus), ("where", .Where), ("widthshow", .WidthShow), ("xcheck", .Xcheck), ("xor", .Xor), ("xshow", .XShow), ("xyshow", .XyShow), ("yshow", .YShow),
+    ("]", .MakeList), (">>", .MakeBook), ("copypage", .ShowPage), ("currentcacheparams", .CountParams), ("==", .Pop), ("=", .Pop), ("print", .Pop)
+]
+/// Words about printers, that change nothing here, with how many things they take.
+const DROPS: [(str, u64); 39] = [
+    ("executeonly", 0), ("noaccess", 0), ("readonly", 0), ("setoverprint", 1), ("setscreen", 3), ("setcolorscreen", 12), ("sethalftone", 1), ("setcolortransfer", 4), ("setblackgeneration", 1), ("setundercolorremoval", 1)
+    ("setpacking", 1), ("setstrokeadjust", 1), ("setpagedevice", 1), ("setcolorrendering", 1), ("setvmthreshold", 1), ("vmreclaim", 1), ("setcachelimit", 1), ("setcacheparams", 1), ("flush", 0), ("pstack", 0), ("stack", 0), ("start", 0), ("resetfile", 1), ("setobjectformat", 1)
+    ("setsystemparams", 1), ("setuserparams", 1), ("letter", 0), ("legal", 0), ("a4", 0), ("a3", 0), ("b5", 0), ("lettersmall", 0), ("a4small", 0), ("setoverprintmode", 1), ("setsmoothness", 1), ("setbbox", 4), ("ucache", 0), ("setrenderingintent", 1), ("setmaxlength", 1)
+]
+
+/// Words that can be said in other words, some of which Ghostscript added.
+const MORE_WORDS: str = "/bdf { bind def } bind def /min { 2 copy gt { exch } if pop } bdf /max { 2 copy lt { exch } if pop } bdf /.min { min } bdf /.max { max } bdf /pdfmark { cleartomark } bdf /setdistillerparams { pop } bdf /currentdistillerparams { 1 dict } bdf /packedarray { array astore } bdf /rcheck { pop true } bdf /wcheck { pop true } bdf /gcheck { pop true } bdf /currentblackgeneration { { } } bdf /currentundercolorremoval { { pop 0 } } bdf /currentcolortransfer { { } { } { } { } } bdf /currentcolorscreen { 4 { 60 45 { pop } } repeat } bdf /currenthalftone { << /HalftoneType 1 /Frequency 60 /Angle 45 /SpotFunction { pop } >> } bdf /currentcolorrendering { 1 dict } bdf /currentrenderingintent { /RelativeColorimetric } bdf /findcolorrendering { false } bdf /countexecstack { 1 } bdf /execstack { 0 0 getinterval } bdf /undefineresource { pop pop } bdf /begincmap { } bdf /endcmap { } bdf /usefont { pop } bdf /usecmap { pop } bdf /begincodespacerange { pop mark } bdf /endcodespacerange { cleartomark } bdf /begincidrange { pop mark } bdf /endcidrange { cleartomark } bdf /begincidchar { pop mark } bdf /endcidchar { cleartomark } bdf /beginnotdefrange { pop mark } bdf /endnotdefrange { cleartomark } bdf /beginbfrange { pop mark } bdf /endbfrange { cleartomark } bdf /beginbfchar { pop mark } bdf /endbfchar { cleartomark } bdf /.setopacityalpha { pop } bdf /.setshapealpha { pop } bdf /.setblendmode { pop } bdf"
+
+/// What is known by a name: a dictionary. A `lasting` one isn't touched by `restore`.
+struct Shelf { map: Map<u64, Thing>, lasting: bool }
+
+/// Something that was changed since `save`, as it was.
+@derive(Copy)
+enum Past { InBook { book: u64, key: u64, was: Option<Thing> }, InList { list: u64, at: u64, was: Thing } }
+
+/// What is being run.
+@derive(Copy)
+enum Chore { Body(Strip), Source(u64), Guard, Again(Strip), Times { left: u64, body: Strip }, Upto { at: f64, step: f64, to: f64, whole: bool, body: Strip }, Each { list: Strip, stride: u64, body: Strip }, EachByte { text: Strip, body: Strip } }
+
+/// Bytes that are read one after the other. A filter unpacks them when the first one is asked for.
+struct Pipe { d: Vec<u8>, at: u64 = 0, from: Thing = .Nought, how: str = "", with_: Thing = .Nought, ready: bool = true, hidden: Option<(u64, bool)> = .None }
+
+/// Everything that `gsave` keeps.
+struct Look {
+    m: Bend
+    path: Route = Route {}
+    ink: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    hue: u64 = 0
+    parts: Vec<f64> = [0.0]
+    pattern: Thing = .Nought
+    pen: Quill = Quill {}
+    fence: u64 = 0
+    font: Thing = .Nought
+    curve: Thing = .Nought
+    bent: Vec<f32> = []
+    flat: f64 = 1.0
+    /// Kept by `save` rather than `gsave`.
+    saved: bool = false
+    /// Letters that say only their shape keep the colour of the text.
+    fixed: bool = false
+}
+
+struct Easel {
+    c: Canvas
+    home: Bend
+    g: Look
+    looks: Vec<Look> = []
+    /// Ways of drawing that a program put aside itself.
+    aside: Vec<Look> = []
+    fences: Vec<Fence> = []
+    shown: u64 = 0
+    names: Vec<str> = []
+    ids: Map<str, u64>
+    texts: Vec<Vec<u8>> = []
+    lists: Vec<Vec<Thing>> = []
+    lasts: Vec<bool> = []
+    /// Programs whose words were looked up already.
+    bound: Map<u64, bool>
+    books: Vec<Shelf> = []
+    pipes: Vec<Pipe> = []
+    stack: Vec<Thing> = []
+    scopes: Vec<u64> = []
+    frames: Vec<Chore> = []
+    /// Below this frame other work waits, which `exit` may not end.
+    floor: u64 = 0
+    log: Vec<Past> = []
+    saves: Vec<(u64, u64)> = []
+    lasting: bool = false
+    /// Set when the page is done.
+    over: bool = false
+    steps: u64 = 0
+    most: u64
+    held: u64 = 0
+    seed: u64 = 1
+    deep: u64 = 0
+    hues: Vec<Hue> = []
+    type_: Typesetter
+}
+
+const MOST_STEPS: u64 = 60000000
+const MOST_HELD: u64 = 400000000
+
+fn ps_bad(why: str) -> Error { Error { message: "This PostScript can't be drawn: ${why}." } }
+
+pub fn is_eps(d: [u8]) -> bool {
+    if starts(d, b"\xc5\xd0\xd3\xc6") { return true }
+    starts(d, b"%!") || starts(d, b"\x04%!") || starts(d, b"\xef\xbb\xbf%!")
+}
+
+/// The line that a program begins with.
+fn first_line(d: [u8]) -> str { let n: u64 = 0; while n < d.len() && n < 80 && d[n] != 10u8 && d[n] != 13u8 { n += 1 }; std.text.from_utf8_lossy(d[0..n]) }
+
+pub fn decode_eps(d: [u8]) -> image.Image fails { Error } { draw_program(d, MOST_STEPS)? }
+/// Draws a program that may take this many steps.
+fn draw_program(d0: [u8], most: u64) -> image.Image fails { Error } {
+    if !is_eps(d0) { fail spoiled("EPS") }
+    let d = d0
+    // Files made for Windows hold a small picture beside the program, for programs that can't run it.
+    if d0[0] == 0xc5 {
+        let (at, size) = (LOW.u32(d0, 4), LOW.u32(d0, 8))
+        if at >= d0.len() { fail spoiled("EPS") }
+        d = d0[at..std.num.min<u64>(at + size, d0.len())]
+    }
+    let b = eps_box(d)
+    let (w, h, k0) = fit_sheet((b[2] - b[0]) * 96.0 / 72.0, (b[3] - b[1]) * 96.0 / 72.0)
+    let c = Canvas.new(w, h)
+    let k = k0 * 96.0 / 72.0 * c.fine.to_f64()
+    let home = Bend { a: k, d: -k, e: -b[0] * k, f: b[3] * k }
+    let e = Easel { c: move c, most, home, g: Look { m: home }, ids: Map.new<str, u64>(), bound: Map.new<u64, bool>(), type_: Typesetter { shapes: Map.new<u64, Outline>(), fonts: Map.new<u64, u64>() } }
+    e.fences.push(e.c.clip.clone())
+    e.furnish()
+    e.scopes = [0]
+    e.pipes.push(Pipe { d: std.bytes.of_str(MORE_WORDS) })
+    e.frames.push(.Source(0))
+    e.run(0)?
+    e.pipes = []
+    e.scopes = [0, 1]
+    e.pipes.push(Pipe { d: d.to_vec() })
+    e.frames.push(.Source(0))
+    e.run(0)?
+    e.c.done()?
+}
+
+/// Which part of the page the picture is on. The end of the file can say it when the start doesn't.
+priv fn eps_box(d: [u8]) -> [f64; 4] {
+    let best: [f64; 4] = [0.0, 0.0, 612.0, 792.0]
+    let (found, fine) = (false, false)
+    for word_ in ["%%HiResBoundingBox:", "%%BoundingBox:"] {
+        let word = std.bytes.of_str(word_)
+        if fine { break }
+        let at: u64 = 0
+        while at + word.len() < d.len() {
+            if d[at] == '%' && starts(d[at..d.len()], word) {
+                let end = at + word.len()
+                while end < d.len() && d[end] != 10u8 && d[end] != 13u8 && end < at + 200 { end += 1 }
+                let v: Vec<f64> = []
+                for s in std.text.from_utf8_lossy(d[at + word.len()..end]).split(" ") { for t in s.split("\t") { if (try std.num.parse_f64(t.trim())) is .Ok(n) { v.push(n) } } }
+                if v.len() >= 4 && v[2] > v[0] && v[3] > v[1] && std.f64.abs(v[0]) < 1.0e6 && std.f64.abs(v[1]) < 1.0e6 && v[2] - v[0] < 1.0e6 && v[3] - v[1] < 1.0e6 {
+                    best = [v[0], v[1], v[2], v[3]]
+                    found = true
+                    fine = true
+                    break
+                }
+            }
+            at += 1
+        }
+    }
+    best
+}
+
+// --- Things and where they are kept ---
+
+/// The number of a word.
+fn Easel.id(mut e: Easel, s: str) -> u64 {
+    if e.ids.get_cloned_str(s) is .Some(i) { return i }
+    let i = e.names.len()
+    e.names.push(s.clone())
+    e.ids.insert(s.clone(), i)
+    i
+}
+fn Easel.text(mut e: Easel, move d: Vec<u8>) -> Strip { let len = d.len(); e.held += len + 32; e.texts.push(move d); Strip { store: e.texts.len() - 1, at: 0, len } }
+fn Easel.list(mut e: Easel, move d: Vec<Thing>) -> Strip { let len = d.len(); e.held += len * 32 + 32; e.lists.push(move d); e.lasts.push(e.lasting); Strip { store: e.lists.len() - 1, at: 0, len } }
+fn Easel.shelf(mut e: Easel) -> u64 { e.held += 200; e.books.push(Shelf { map: Map.new<u64, Thing>(), lasting: e.lasting }); e.books.len() - 1 }
+fn Easel.bytes(e: Easel, s: Strip) -> Vec<u8> { e.texts[s.store][s.at..s.at + s.len].to_vec() }
+fn Easel.things(e: Easel, s: Strip) -> Vec<Thing> { e.lists[s.store][s.at..s.at + s.len].to_vec() }
+fn Easel.numbers(e: Easel, t: Thing) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .List(s) = t else { return out }
+    for x in e.lists[s.store][s.at..s.at + s.len] { out.push(match x { .Whole(i) => i.to_f64(), .Real(v) => v, _ => 0.0 }) }
+    out
+}
+fn Easel.number_list(mut e: Easel, v: [f64]) -> Thing { let out: Vec<Thing> = []; for x in v { out.push(.Real(x)) }; .List(e.list(move out)) }
+fn Easel.named(e: Easel, t: Thing) -> str { match t { .Named(i) => e.names[i].clone(), .Call(i) => e.names[i].clone(), .Text(s) => std.text.from_utf8_lossy(e.texts[s.store][s.at..s.at + s.len]), _ => "" } }
+
+const KEY_NAME: u64 = 1152921504606846976
+const KEY_WHOLE: u64 = 2305843009213693952
+const KEY_OTHER: u64 = 4611686018427387904
+/// Every thing can be a key. Numbers that are equal are the same key, and a text counts as a name.
+fn Easel.key(mut e: Easel, t: Thing) -> u64 {
+    match t {
+        .Named(i) => i | KEY_NAME
+        .Call(i) => i | KEY_NAME
+        .Text(s) => { let n = std.text.from_utf8_lossy(e.texts[s.store][s.at..s.at + s.len]); e.id(n) | KEY_NAME }
+        .Whole(i) => KEY_WHOLE + (i + 1000000000000000).to_u64()
+        .Real(v) => if v == std.f64.floor(v) && std.f64.abs(v) < 1.0e9 { KEY_WHOLE + (v.to_i64() + 1000000000000000).to_u64() } else { KEY_OTHER | (std.f64.to_bits(v) >> 3) }
+        .Truth(b) => KEY_OTHER | (if b { 1 } else { 2 })
+        .Book(i) => KEY_OTHER | (i * 16 + 3)
+        .List(s) => KEY_OTHER | (s.store * 16 + 4)
+        .Steps(s) => KEY_OTHER | (s.store * 16 + 5)
+        _ => KEY_OTHER
+    }
+}
+priv fn thing_of(k: u64) -> Thing { if k >= KEY_OTHER { .Truth((k & 3) == 1) } else if k >= KEY_WHOLE { .Whole((k - KEY_WHOLE).to_i64() - 1000000000000000) } else { .Named(k - KEY_NAME) } }
+
+fn Easel.at(e: Easel, book: u64, key: u64) -> Option<Thing> { e.books[book].map.get_cloned(key) }
+/// What a dictionary has under a name, or nothing.
+fn Easel.look(e: Easel, book: u64, name: str) -> Thing { if e.ids.get_cloned_str(name) is .Some(i) { e.at(book, i | KEY_NAME) ?? .Nought } else { .Nought } }
+fn Easel.put(mut e: Easel, book: u64, key: u64, v: Thing) {
+    if e.saves.len() > 0 && !e.books[book].lasting { let was = e.at(book, key); e.log.push(.InBook { book, key, was }) }
+    e.held += 40
+    e.books[book].map.insert(key, v)
+}
+fn Easel.set(mut e: Easel, book: u64, name: str, v: Thing) { let k = e.id(name) | KEY_NAME; e.put(book, k, v) }
+fn Easel.put_at(mut e: Easel, s: Strip, i: u64, v: Thing) {
+    let at = s.at + i
+    if e.saves.len() > 0 && !e.lasts[s.store] { e.log.push(.InList { list: s.store, at, was: e.lists[s.store][at] }) }
+    e.lists[s.store][at] = v
+}
+fn Easel.copy_book(mut e: Easel, from: u64) -> u64 {
+    let to = e.shelf()
+    let all: Vec<(u64, Thing)> = []
+    for k in e.books[from].map.keys() { if e.at(from, k) is .Some(v) { all.push((k, v)) } }
+    for p in all { e.books[to].map.insert(p.0, p.1) }
+    e.held += all.len() * 40
+    to
+}
+
+// --- The stack ---
+
+fn Easel.give(mut e: Easel, t: Thing) { e.stack.push(t) }
+fn Easel.give_real(mut e: Easel, v: f64) { e.stack.push(.Real(v)) }
+fn Easel.take(mut e: Easel) -> Thing fails { Error } { let .Some(t) = e.stack.try_pop() else { fail ps_bad("something is missing on its stack") }; t }
+fn Easel.num(mut e: Easel) -> f64 fails { Error } { match e.take()? { .Whole(i) => i.to_f64(), .Real(v) => v, _ => fail ps_bad("a number was expected") } }
+fn Easel.whole(mut e: Easel) -> i64 fails { Error } { match e.take()? { .Whole(i) => i, .Real(v) => if std.f64.abs(v) < 1.0e15 { v.to_i64() } else { fail ps_bad("a number is too large") }, _ => fail ps_bad("a number was expected") } }
+fn Easel.count(mut e: Easel) -> u64 fails { Error } { let v = e.whole()?; if v < 0 || v > 100000000 { fail ps_bad("a number is out of range") }; v.to_u64() }
+fn Easel.truth(mut e: Easel) -> bool fails { Error } { match e.take()? { .Truth(b) => b, _ => fail ps_bad("true or false was expected") } }
+fn Easel.book(mut e: Easel) -> u64 fails { Error } { match e.take()? { .Book(b) => b, _ => fail ps_bad("a dictionary was expected") } }
+fn Easel.list_taken(mut e: Easel) -> Strip fails { Error } { match e.take()? { .List(s) => s, .Steps(s) => s, _ => fail ps_bad("a list was expected") } }
+fn Easel.words(mut e: Easel) -> Strip fails { Error } { match e.take()? { .Text(s) => s, .Script(s) => s, _ => fail ps_bad("a text was expected") } }
+fn Easel.body(mut e: Easel) -> Strip fails { Error } {
+    match e.take()? { .Steps(s) => s, .List(s) => s, t => { let one = e.list([t]); one } }
+}
+/// The matrix on top, if there is one.
+fn bend_of(v: [f64]) -> Bend fails { Error } { if v.len() < 6 { fail ps_bad("a matrix needs six numbers") }; Bend { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] } }
+fn Easel.bend(mut e: Easel) -> Bend fails { Error } { let s = e.list_taken()?; bend_of(e.numbers(.List(s)))? }
+fn Easel.on_top(e: Easel) -> Thing { if e.stack.len() > 0 { e.stack[e.stack.len() - 1] } else { .Nought } }
+fn Easel.fill_bend(mut e: Easel, m: Bend) fails { Error } {
+    let t = e.on_top()
+    let s = e.list_taken()?
+    if s.len < 6 { fail ps_bad("a matrix needs six numbers") }
+    let v = [m.a, m.b, m.c, m.d, m.e, m.f]
+    for i in 0..6u64 { e.put_at(s, i, .Real(v[i])) }
+    e.give(t)
+}
+
+// --- Reading the program ---
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == 10u8 || c == 13u8 || c == 9u8 || c == 0u8 || c == 12u8 }
+priv fn is_edge(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+
+/// A number the way PostScript writes them, 16#FF included.
+fn ps_number(d: [u8]) -> Option<Thing> {
+    if d.len() == 0 || d.len() > 300 { return .None }
+    let (at, minus): (u64, bool) = (0, false)
+    if d[0] == '-' || d[0] == '+' { minus = d[0] == '-'; at = 1 }
+    let (v, digits, small, whole): (f64, u64, f64, bool) = (0.0, 0, 1.0, true)
+    while at < d.len() {
+        let c = d[at]
+        if c >= '0' && c <= '9' { digits += 1; if whole { v = v * 10.0 + (c - '0').to_f64() } else { small *= 10.0; v = v * 10.0 + (c - '0').to_f64() } }
+        else if c == '.' && whole { whole = false }
+        else if (c == 'e' || c == 'E') && digits > 0 {
+            if (try std.num.parse_f64(std.text.from_utf8_lossy(d))) is .Ok(n) { return .Some(.Real(n)) }
+            return .None
+        }
+        else if c == '#' && whole && at < 3 && !minus && v >= 2.0 && v <= 36.0 && at + 1 < d.len() {
+            let n: u64 = 0
+            for k in at + 1..d.len() {
+                let x = d[k]
+                let one: u64 = if x >= '0' && x <= '9' { (x - '0').to_u64() } else if x >= 'a' && x <= 'z' { (x - 'a').to_u64() + 10 } else if x >= 'A' && x <= 'Z' { (x - 'A').to_u64() + 10 } else { 99 }
+                if one >= v.to_u64() || n > 0xffffffffff { return .None }
+                n = n * v.to_u64() + one
+            }
+            return .Some(.Whole(if n >= 0x80000000 && n <= 0xffffffff { n.to_i64() - 0x100000000 } else { n.to_i64() }))
+        }
+        else { return .None }
+        at += 1
+    }
+    if digits == 0 { return .None }
+    if !whole { return .Some(.Real((if minus { -v } else { v }) / small)) }
+    if v > 2147483647.0 { return .Some(.Real(if minus { -v } else { v })) }
+    .Some(.Whole(if minus { -v.to_i64() } else { v.to_i64() }))
+}
+
+/// The next thing in a program. Lists in braces come as a whole.
+fn Easel.token(mut e: Easel, p: u64) -> Option<Thing> fails { Error } {
+    e.open(p)?
+    let open: Vec<Vec<Thing>> = []
+    loop {
+        // Everything up to the end of a line after a % is a remark.
+        while e.pipes[p].at < e.pipes[p].d.len() {
+            let c = e.pipes[p].d[e.pipes[p].at]
+            if is_blank(c) { e.pipes[p].at += 1; continue }
+            if c != '%' { break }
+            while e.pipes[p].at < e.pipes[p].d.len() && e.pipes[p].d[e.pipes[p].at] != 10u8 && e.pipes[p].d[e.pipes[p].at] != 13u8 { e.pipes[p].at += 1 }
+        }
+        let at = e.pipes[p].at
+        if at >= e.pipes[p].d.len() { if open.len() > 0 { fail ps_bad("it ends in the middle") }; return .None }
+        let c = e.pipes[p].d[at]
+        let next: u8 = if at + 1 < e.pipes[p].d.len() { e.pipes[p].d[at + 1] } else { 0 }
+        let got: Thing = .Nought
+        if c == '{' { if open.len() > 200 { fail ps_bad("it is nested too deeply") }; open.push([]); e.pipes[p].at = at + 1; continue }
+        if c == '}' {
+            e.pipes[p].at = at + 1
+            let .Some(done) = open.try_pop() else { fail ps_bad("a brace closes nothing") }
+            got = .Steps(e.list(move done))
+        }
+        else if c == '(' { let t = e.quoted(p); got = .Text(e.text(move t)) }
+        else if c == '<' && next == '<' { e.pipes[p].at = at + 2; got = .Call(e.id("<<")) }
+        else if c == '>' && next == '>' { e.pipes[p].at = at + 2; got = .Call(e.id(">>")) }
+        else if c == '<' {
+            let (end, begin): (u64, u64) = (at + 1, at + 1)
+            let n = e.pipes[p].d.len()
+            while end < n && e.pipes[p].d[end] != '>' { end += 1 }
+            let made = if next == '~' { un85(e.pipes[p].d[begin + 1..end]) } else { hex_bytes(e.pipes[p].d[begin..end]) }
+            e.pipes[p].at = std.num.min<u64>(end + 1, n)
+            got = .Text(e.text(move made))
+        }
+        else if c == '[' || c == ']' || c == ')' || c == '>' { e.pipes[p].at = at + 1; got = .Call(e.id(if c == '[' { "[" } else { "]" })); if c == ')' || c == '>' { continue } }
+        else {
+            // A name or a number. `/` makes a name a value, and `//` looks it up at once.
+            let from = at
+            let slashes: u64 = 0
+            if c == '/' { from += 1; slashes = 1; if next == '/' { from += 1; slashes = 2 } }
+            let end = from
+            let n = e.pipes[p].d.len()
+            while end < n && !is_blank(e.pipes[p].d[end]) && !is_edge(e.pipes[p].d[end]) { end += 1 }
+            let number = if slashes == 0 { ps_number(e.pipes[p].d[from..end]) } else { Option<Thing>.None }
+            if number is .Some(v) { got = v } else {
+                let word = std.text.from_utf8_lossy(e.pipes[p].d[from..end])
+                let i = e.id(word)
+                got = if slashes == 0 { .Call(i) } else if slashes == 1 { .Named(i) } else { e.find(i)? }
+            }
+            // One gap belongs to the word, so that what follows can be bytes of any kind.
+            if end < n && is_blank(e.pipes[p].d[end]) { end += if e.pipes[p].d[end] == 13u8 && end + 1 < n && e.pipes[p].d[end + 1] == 10u8 { 2 } else { 1 } }
+            e.pipes[p].at = end
+        }
+        let depth = open.len()
+        if depth == 0 { return .Some(got) }
+        open[depth - 1].push(got)
+        e.steps += 1
+    }
+}
+
+fn hex_bytes(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (v, half_): (u8, bool) = (0, false)
+    for c in d {
+        let one: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }
+        if one > 15 { continue }
+        if half_ { out.push(v * 16 + one) } else { v = one }
+        half_ = !half_
+    }
+    if half_ { out.push(v * 16) }
+    out
+}
+
+/// A text in brackets.
+priv fn Easel.quoted(mut e: Easel, p: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (at, depth): (u64, u64) = (e.pipes[p].at + 1, 1)
+    let n = e.pipes[p].d.len()
+    while at < n {
+        let c = e.pipes[p].d[at]
+        at += 1
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1; if depth == 0 { break } }
+        if c == 13u8 { if at < n && e.pipes[p].d[at] == 10u8 { at += 1 }; out.push(10u8); continue }
+        if c != '\\' { out.push(c); continue }
+        if at >= n { break }
+        let x = e.pipes[p].d[at]
+        at += 1
+        if x >= '0' && x <= '7' {
+            let v = (x - '0').to_u64()
+            for _ in 0..2u64 { if at < n && e.pipes[p].d[at] >= '0' && e.pipes[p].d[at] <= '7' { v = v * 8 + (e.pipes[p].d[at] - '0').to_u64(); at += 1 } }
+            out.push((v & 255).to_u8())
+        }
+        else if x == 13u8 { if at < n && e.pipes[p].d[at] == 10u8 { at += 1 } }
+        else if x == 10u8 {}
+        else { out.push(match x { 'n' => 10u8, 'r' => 13u8, 't' => 9u8, 'b' => 8u8, 'f' => 12u8, _ => x }) }
+    }
+    e.pipes[p].at = at
+    out
+}
+
+// --- Bytes and filters ---
+
+/// Unpacks a filter when it is used for the first time: often its bytes only come after the word that reads them.
+fn Easel.open(mut e: Easel, p: u64) fails { Error } {
+    if e.pipes[p].ready { return }
+    e.pipes[p].ready = true
+    let (from, how, with_) = (e.pipes[p].from, e.pipes[p].how.clone(), e.pipes[p].with_)
+    let raw: Vec<u8> = []
+    if from is .Duct(q) {
+        if q >= p { fail ps_bad("a filter reads itself") }
+        e.open(q)?
+        let at = e.pipes[q].at
+        let (made, used) = e.unfilter(how, with_, e.pipes[q].d[at..e.pipes[q].d.len()].to_vec())?
+        e.pipes[q].at = std.num.min<u64>(at + used, e.pipes[q].d.len())
+        e.held += made.len()
+        e.pipes[p].d = move made
+        return
+    }
+    if from is .Text(s) { raw = e.bytes(s) }
+    else if from is .Steps(_) { raw = e.pull(from, 200000000)? }
+    let (made, _) = e.unfilter(how, with_, move raw)?
+    e.held += made.len()
+    e.pipes[p].d = move made
+}
+
+/// Takes up to `need` bytes from a text, a file or a program that gives them piece by piece.
+fn Easel.pull(mut e: Easel, from: Thing, need: u64) -> Vec<u8> fails { Error } {
+    match from {
+        .Text(s) => {
+            // A text that is too short begins again.
+            let one = e.bytes(s)
+            if one.len() == 0 || one.len() >= need || need > 100000000 { return one }
+            let out: Vec<u8> = []
+            while out.len() < need { out.push_bytes(one) }
+            out
+        }
+        .Duct(p) => {
+            e.open(p)?
+            let at = e.pipes[p].at
+            let end = std.num.min<u64>(at + need, e.pipes[p].d.len())
+            e.pipes[p].at = end
+            e.pipes[p].d[at..end].to_vec()
+        }
+        .Steps(b) => {
+            let out: Vec<u8> = []
+            while out.len() < need {
+                e.nested(b)?
+                if e.over { break }
+                let s = e.words()?
+                if s.len == 0 { break }
+                out.push_bytes(e.texts[s.store][s.at..s.at + s.len])
+                if out.len() > MOST_HELD { fail ps_bad("it needs too much memory") }
+            }
+            out
+        }
+        _ => fail ps_bad("bytes were expected")
+    }
+}
+
+/// A number that a filter was given, or the usual one.
+priv fn Easel.ask(e: Easel, with_: Thing, name: str, other: i64) -> i64 {
+    let .Book(b) = with_ else { return other }
+    match e.look(b, name) { .Whole(i) => i, .Truth(t) => if t { 1 } else { 0 }, .Real(v) => v.to_i64(), _ => other }
+}
+/// What a filter makes of these bytes, and how many of them were its own.
+priv fn Easel.unfilter(e: Easel, how: str, with_: Thing, move d: Vec<u8>) -> (Vec<u8>, u64) fails { Error } {
+    let used = d.len()
+    match how {
+        "ASCII85Decode" => {
+            let end: u64 = 0
+            while end < d.len() && d[end] != '~' { end += 1 }
+            (un85(d[0..end]), std.num.min<u64>(end + 2, d.len()))
+        }
+        "ASCIIHexDecode" => {
+            let end: u64 = 0
+            while end < d.len() && d[end] != '>' { end += 1 }
+            (hex_bytes(d[0..end]), std.num.min<u64>(end + 1, d.len()))
+        }
+        "RunLengthDecode" => {
+            let at: u64 = 0
+            while at < d.len() && d[at] != 128u8 { at += if d[at] < 128u8 { d[at].to_u64() + 2 } else { 2 } }
+            (unrun(d), std.num.min<u64>(at + 1, d.len()))
+        }
+        "LZWDecode" => {
+            let made: Vec<u8> = []
+            if e.ask(with_, "EarlyChange", 1) == 0 { fail ps_bad("it packs in a way (LZW with late changes) that isn't supported") }
+            let end = lzw_end(d)
+            unlzw(d[0..end], MOST_PAGE * 4, mut made)
+            (unguess(move made, e.ask(with_, "Predictor", 1), e.ask(with_, "Colors", 1), e.ask(with_, "BitsPerComponent", 8), e.ask(with_, "Columns", 1)), end)
+        }
+        "FlateDecode" => {
+            if d.len() < 6 { return ([], used) }
+            let got: Option<std.compress.deflate.Inflated> = try std.compress.deflate.inflate_consumed(d[2..d.len()], std.compress.deflate.Options { max_out: MOST_PAGE * 4 }, 32768)
+            let .Some(g) = got else { fail ps_bad("packed data in it is damaged") }
+            let n = std.num.min<u64>(g.consumed + 6, used)
+            (unguess(g.bytes.clone(), e.ask(with_, "Predictor", 1), e.ask(with_, "Colors", 1), e.ask(with_, "BitsPerComponent", 8), e.ask(with_, "Columns", 1)), n)
+        }
+        "DCTDecode" => {
+            let end = jpeg_end(d)
+            let img = try { image.decode(d[0..end], image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? } catch { _ => fail ps_bad("a photo in it is damaged") }
+            let h = try { image.inspect(d[0..end], image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? } catch { _ => fail ps_bad("a photo in it is damaged") }
+            let grey = h.channels == 1u8
+            let out: Vec<u8> = []
+            for i in 0..img.pixels.len() / 4 { out.push(img.pixels[i * 4]); if !grey { out.push(img.pixels[i * 4 + 1]); out.push(img.pixels[i * 4 + 2]) } }
+            // Ink is mixed into light already, so it is turned back for whoever expects ink.
+            if h.channels == 4u8 { let ink: Vec<u8> = []; for i in 0..out.len() / 3 { for k in 0..3u64 { ink.push(255 - out[i * 3 + k]) }; ink.push(0u8) }; return (move ink, end) }
+            (move out, end)
+        }
+        "CCITTFaxDecode" => {
+            let (w, rows) = (std.num.clamp<i64>(e.ask(with_, "Columns", 1728), 1, 65535).to_u64(), std.num.clamp<i64>(e.ask(with_, "Rows", 0), 0, 65535).to_u64())
+            if e.ask(with_, "K", 0) >= 0 || rows == 0 { fail ps_bad("it holds a kind of fax that isn't supported") }
+            let made = fax_rows(d, w, rows, false)
+            if e.ask(with_, "BlackIs1", 0) == 0 { for i in 0..made.len() { made[i] = 255 - made[i] } }
+            (move made, used)
+        }
+        "SubFileDecode" => {
+            let count = std.num.max<i64>(e.ask(with_, "EODCount", 0), 0).to_u64()
+            let mark: Vec<u8> = []
+            if with_ is .Book(b) { if e.look(b, "EODString") is .Text(s) { mark = e.bytes(s) } }
+            if mark.len() == 0 { let n = if count == 0 { used } else { std.num.min<u64>(count, used) }; return (d[0..n].to_vec(), n) }
+            let (at, left) = (0u64, count)
+            while at + mark.len() <= used {
+                if d[at] == mark[0] && starts(d[at..used], mark) {
+                    if left <= 1 { let end = if count == 0 { at } else { at + mark.len() }; return (d[0..end].to_vec(), at + mark.len()) }
+                    left -= 1
+                    at += mark.len()
+                } else { at += 1 }
+            }
+            (move d, used)
+        }
+        "ReusableStreamDecode" => (move d, used)
+        "" => (move d, used)
+        _ => fail ps_bad("it uses the filter ${how}, which isn't supported")
+    }
+}
+
+/// How many bytes belong to LZW data, whose end is a code of its own.
+priv fn lzw_end(d: [u8]) -> u64 {
+    let (bit, width, next): (u64, u64, u64) = (0, 9, 258)
+    while bit + width <= d.len() * 8 {
+        let p = bit / 8
+        let code: u64 = 0
+        for k in 0..3u64 { code = (code << 8) | (if p + k < d.len() { d[p + k].to_u64() } else { 0 }) }
+        code = (code >> (24 - bit % 8 - width)) & ((1u64 << width) - 1)
+        bit += width
+        if code == 257 { return (bit + 7) / 8 }
+        if code == 256 { next = 258; width = 9; continue }
+        if next < 4096 { next += 1 }
+        width = if next >= 2048 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
+    }
+    d.len()
+}
+
+/// Where a JPEG ends.
+priv fn jpeg_end(d: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 1 < d.len() {
+        if d[at] != 255u8 { at += 1; continue }
+        let m = d[at + 1]
+        if m == 0xd9u8 { return at + 2 }
+        if m >= 0xc0u8 && !(m >= 0xd0u8 && m <= 0xd8u8) && m != 255u8 && at + 4 <= d.len() { at += 2 + HIGH.u16(d, at + 2) } else { at += if m == 255u8 { 1 } else { 2 } }
+    }
+    d.len()
+}
+
+/// Undoes "store the difference with what is next to it", in the ways of PNG and TIFF.
+priv fn unguess(move d: Vec<u8>, how: i64, colours: i64, bits: i64, columns: i64) -> Vec<u8> {
+    if how < 2 || colours < 1 || colours > 32 || bits < 1 || bits > 16 || columns < 1 || columns > 1000000 { return d }
+    let step = std.num.max<u64>((colours * bits / 8).to_u64(), 1)
+    let wide = ((colours * bits * columns + 7) / 8).to_u64()
+    if how == 2 {
+        if bits == 8 { for y in 0..d.len() / wide { for x in step..wide { d[y * wide + x] = ((d[y * wide + x].to_u64() + d[y * wide + x - step].to_u64()) & 255).to_u8() } } }
+        return d
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let rows = (d.len() + wide) / (wide + 1)
+    for y in 0..rows {
+        let from = y * (wide + 1)
+        let kind = d[from]
+        for x in 0..wide {
+            if from + 1 + x >= d.len() { break }
+            let o = y * wide + x
+            let left: i64 = if x >= step { out[o - step].to_i64() } else { 0 }
+            let above: i64 = if y > 0 { out[o - wide].to_i64() } else { 0 }
+            let corner: i64 = if y > 0 && x >= step { out[o - wide - step].to_i64() } else { 0 }
+            let guess: i64 = match kind {
+                1 => left
+                2 => above
+                3 => (left + above) / 2
+                4 => { let v = left + above - corner; let (a, b, c) = (std.i64.abs(v - left), std.i64.abs(v - above), std.i64.abs(v - corner)); if a <= b && a <= c { left } else if b <= c { above } else { corner } }
+                _ => 0
+            }
+            out.push(((d[from + 1 + x].to_i64() + guess) & 255).to_u8())
+        }
+    }
+    out
+}
+
+/// The old lock on fonts, which only keeps curious eyes out.
+fn unlock(d: [u8], key: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let r = key
+    for c in d { out.push(((c.to_u64() ^ (r >> 8)) & 255).to_u8()); r = ((c.to_u64() + r) * 52845 + 22719) & 65535 }
+    out
+}
+
+// --- Running ---
+
+/// Runs until only `base` pieces of work are left.
+fn Easel.run(mut e: Easel, base: u64) fails { Error } {
+    let floor = e.floor
+    e.floor = base
+    while e.frames.len() > base && !e.over {
+        e.steps += 1
+        if e.steps > e.most || e.c.spent > MOST_WORK { e.over = true; fail ps_bad("it takes too long") }
+        if e.held > MOST_HELD || e.stack.len() > 1000000 { e.over = true; fail ps_bad("it needs too much memory") }
+        let failed: Option<Error> = .None
+        if (try e.step()) is .Err(x) { failed = .Some(x) }
+        if failed is .Some(x) {
+            if e.over { fail x.clone() }
+            // Programs can catch what goes wrong, and many try things out that way.
+            let caught = false
+            while e.frames.len() > base && !caught { if e.frames.try_pop() is .Some(.Guard) { caught = true } }
+            if !caught { fail x.clone() }
+            e.give(.Truth(true))
+        }
+    }
+    e.floor = floor
+}
+/// Runs a list to its end before going on.
+fn Easel.nested(mut e: Easel, body: Strip) fails { Error } {
+    if e.deep > 12 { fail ps_bad("it is nested too deeply") }
+    e.deep += 1
+    let base = e.frames.len()
+    e.frames.push(.Body(body))
+    let floor = e.floor
+    if (try e.run(base)) is .Err(x) { e.deep -= 1; e.floor = floor; while e.frames.len() > base { let _ = e.frames.try_pop() }; fail x }
+    e.deep -= 1
+}
+
+priv fn Easel.step(mut e: Easel) fails { Error } {
+    let n = e.frames.len() - 1
+    if n > 3000 { fail ps_bad("it is nested too deeply") }
+    match e.frames[n] {
+        .Body(s) => {
+            if s.len <= 1 { e.frames.truncate(n) } else { e.frames[n] = .Body(Strip { store: s.store, at: s.at + 1, len: s.len - 1 }) }
+            if s.len > 0 { e.obey(e.lists[s.store][s.at])? }
+        }
+        .Source(p) => { if e.token(p)? is .Some(t) { e.obey(t)? } else if e.frames.len() > n { e.frames.truncate(n) } }
+        .Guard => { e.frames.truncate(n); e.give(.Truth(false)) }
+        .Again(b) => e.frames.push(.Body(b))
+        .Times { left, body } => { if left == 0 { e.frames.truncate(n) } else { e.frames[n] = .Times { left: left - 1, body }; e.frames.push(.Body(body)) } }
+        .Upto { at, step, to, whole, body } => {
+            if (step > 0.0 && at > to) || (step < 0.0 && at < to) { e.frames.truncate(n); return }
+            e.frames[n] = .Upto { at: at + step, step, to, whole, body }
+            e.give(if whole { .Whole(at.to_i64()) } else { .Real(at) })
+            e.frames.push(.Body(body))
+        }
+        .Each { list, stride, body } => {
+            if list.len < stride { e.frames.truncate(n); return }
+            for i in 0..stride { e.give(e.lists[list.store][list.at + i]) }
+            e.frames[n] = .Each { list: Strip { store: list.store, at: list.at + stride, len: list.len - stride }, stride, body }
+            e.frames.push(.Body(body))
+        }
+        .EachByte { text, body } => {
+            if text.len == 0 { e.frames.truncate(n); return }
+            e.give(.Whole(e.texts[text.store][text.at].to_i64()))
+            e.frames[n] = .EachByte { text: Strip { store: text.store, at: text.at + 1, len: text.len - 1 }, body }
+            e.frames.push(.Body(body))
+        }
+    }
+}
+
+/// What a word stands for.
+fn Easel.find(e: Easel, i: u64) -> Thing fails { Error } {
+    let k = e.scopes.len()
+    while k > 0 { k -= 1; if e.at(e.scopes[k], i | KEY_NAME) is .Some(v) { return v } }
+    fail ps_bad("it uses \"${e.names[i]}\" without saying what that is")
+}
+/// A thing as it comes along in a program: names are run, and all else is kept.
+priv fn Easel.obey(mut e: Easel, t: Thing) fails { Error } {
+    match t {
+        .Call(i) => { let v = e.find(i)?; e.perform(v)? }
+        .Act(a) => e.act(a)?
+        .Drop(_) => e.perform(t)?
+        _ => e.stack.push(t)
+    }
+}
+/// Runs a thing.
+fn Easel.perform(mut e: Easel, t: Thing) fails { Error } {
+    match t {
+        .Steps(s) => e.frames.push(.Body(s))
+        .Act(a) => e.act(a)?
+        .Drop(n) => for _ in 0..n { let _ = e.take()? }
+        .Call(i) => { let v = e.find(i)?; if v is .Call(_) { fail ps_bad("a name stands for itself") }; e.perform(v)? }
+        .Script(s) => { let d = e.bytes(s); e.pipes.push(Pipe { d: move d }); e.frames.push(.Source(e.pipes.len() - 1)) }
+        .Inlet(p) => e.frames.push(.Source(p))
+        _ => e.stack.push(t)
+    }
+}
+
+/// The dictionaries that are there from the start.
+priv fn Easel.furnish(mut e: Easel) {
+    e.lasting = true
+    let system = e.shelf()
+    e.lasting = false
+    let user = e.shelf()
+    e.lasting = true
+    e.scopes = [system, user]
+    for a in ACTS { e.set(system, a.0, .Act(a.1)) }
+    for a in DROPS { e.set(system, a.0, .Drop(a.1)) }
+    for w in ["[", "<<", "mark"] { e.set(system, w, .Mark) }
+    e.set(system, "true", .Truth(true))
+    e.set(system, "false", .Truth(false))
+    e.set(system, "null", .Nought)
+    e.set(system, "systemdict", .Book(system))
+    e.set(system, "userdict", .Book(user))
+    for w in ["globaldict", "statusdict", "errordict", "$$error", "FontDirectory", "GlobalFontDirectory", "currentpagedevice", "currentsystemparams", "currentuserparams", "resources", "shareddict", "serverdict"] { let b = e.shelf(); e.set(system, w, .Book(b)) }
+    if e.look(system, "currentpagedevice") is .Book(b) { let size = e.number_list([612.0, 792.0]); e.set(b, "PageSize", size); let res = e.number_list([300.0, 300.0]); e.set(b, "HWResolution", res) }
+    if e.look(system, "errordict") is .Book(b) { let nothing = e.list([]); e.set(b, "handleerror", .Steps(nothing)) }
+    let nothing = e.list([])
+    e.set(system, "handleerror", .Steps(nothing))
+    e.set(system, "languagelevel", .Whole(3))
+    e.set(system, "revision", .Whole(1))
+    e.set(system, "serialnumber", .Whole(0))
+    for w in ["realtime", "usertime", "currentvmthreshold", "currentobjectformat", "currentsmoothness"] { e.set(system, w, .Whole(0)) }
+    for w in ["currentpacking", "currentoverprint", "currentstrokeadjust"] { e.set(system, w, .Truth(false)) }
+    let product = e.text(b"Transfuse".to_vec())
+    e.set(system, "product", .Text(product))
+    let version = e.text(b"3010".to_vec())
+    e.set(system, "version", .Text(version))
+    let codes = standard_names()
+    let all: Vec<Thing> = []
+    for w in codes { all.push(.Named(e.id(w))) }
+    let list = e.list(move all)
+    e.set(system, "StandardEncoding", .List(list))
+    let latin: Vec<Thing> = []
+    for w in latin_names() { latin.push(.Named(e.id(w))) }
+    let list2 = e.list(move latin)
+    e.set(system, "ISOLatin1Encoding", .List(list2))
+    let _ = e.id("resources")
+    e.lasting = false
+    e.hues = [.Grey, .Light, .Ink, .Tiles]
+}
+
+/// Whether two things are the same.
+priv fn Easel.same(e: Easel, a: Thing, b: Thing) -> bool {
+    let one: Option<f64> = match a { .Whole(i) => .Some(i.to_f64()), .Real(v) => .Some(v), _ => .None }
+    let two: Option<f64> = match b { .Whole(i) => .Some(i.to_f64()), .Real(v) => .Some(v), _ => .None }
+    if one is .Some(x) { if two is .Some(y) { return x == y }; return false }
+    if a.is_word() && b.is_word() { return e.letters(a) == e.letters(b) }
+    match a {
+        .Nought => b is .Nought
+        .Mark => b is .Mark
+        .Act(x) => if b is .Act(y) { x == y } else { false }
+        .Inlet(x) => if b is .Inlet(y) { x == y } else { false }
+        .Truth(x) => if b is .Truth(y) { x == y } else { false }
+        .Book(x) => if b is .Book(y) { x == y } else { false }
+        .Duct(x) => if b is .Duct(y) { x == y } else { false }
+        .List(x) => match b { .List(y) => x.store == y.store && x.at == y.at && x.len == y.len, .Steps(y) => x.store == y.store && x.at == y.at && x.len == y.len, _ => false }
+        .Steps(x) => match b { .List(y) => x.store == y.store && x.at == y.at && x.len == y.len, .Steps(y) => x.store == y.store && x.at == y.at && x.len == y.len, _ => false }
+        _ => false
+    }
+}
+/// The bytes of a name or a text.
+fn Easel.letters(e: Easel, t: Thing) -> Vec<u8> { match t { .Named(i) => std.bytes.of_str(e.names[i]), .Call(i) => std.bytes.of_str(e.names[i]), .Text(s) => e.bytes(s), .Script(s) => e.bytes(s), _ => [] } }
+
+/// A thing as text, as `cvs` writes it.
+priv fn Easel.written(e: Easel, t: Thing) -> Vec<u8> {
+    match t {
+        .Whole(i) => std.bytes.of_str("${i}")
+        .Real(v) => std.bytes.of_str(if v == std.f64.floor(v) && std.f64.abs(v) < 1.0e9 { "${v.to_i64()}.0" } else { "${std.f64.round(v * 1.0e6) / 1.0e6}" })
+        .Truth(b) => std.bytes.of_str(if b { "true" } else { "false" })
+        .Act(a) => { for x in ACTS { if x.1 == a { return std.bytes.of_str(x.0) } }; [] }
+        .Named(_) | .Call(_) | .Text(_) | .Script(_) => e.letters(t)
+        _ => b"--nostringval--".to_vec()
+    }
+}
+
+priv fn Easel.compared(mut e: Easel) -> std.Ordering fails { Error } {
+    let (b, a) = (e.take()?, e.take()?)
+    if a is .Text(_) { let (x, y) = (e.letters(a), e.letters(b)); let n = std.num.min<u64>(x.len(), y.len()); for i in 0..n { if x[i] != y[i] { return if x[i] < y[i] { .Less } else { .Greater } } }; return if x.len() < y.len() { .Less } else if x.len() > y.len() { .Greater } else { .Equal } }
+    e.give(a)
+    let x = e.num()?
+    e.give(b)
+    let y = e.num()?
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// Where the last mark is.
+priv fn Easel.mark_at(e: Easel) -> u64 fails { Error } {
+    let i = e.stack.len()
+    while i > 0 { i -= 1; if e.stack[i] is .Mark { return i } }
+    fail ps_bad("a mark is missing on its stack")
+}
+priv fn put_whole(v: f64) -> Thing { if std.f64.abs(v) <= 2147483648.0 { .Whole(v.to_i64()) } else { .Real(v) } }
+
+/// Adds, takes off or multiplies: whole numbers stay whole.
+priv fn Easel.sum(mut e: Easel, how: u64) fails { Error } {
+    let (b, a) = (e.take()?, e.take()?)
+    let whole = a is .Whole(_) && b is .Whole(_)
+    e.give(a)
+    let x = e.num()?
+    e.give(b)
+    let y = e.num()?
+    let v = match how { 0 => x + y, 1 => x - y, _ => x * y }
+    e.give(if whole { put_whole(v) } else { .Real(v) })
+}
+priv fn Easel.rounded(mut e: Easel, how: u64) fails { Error } {
+    let t = e.take()?
+    if t is .Whole(i) { e.give(.Whole(if how == 4 { std.i64.abs(i) } else if how == 5 { -i } else { i })); return }
+    e.give(t)
+    let v = e.num()?
+    e.give_real(match how { 0 => std.f64.ceil(v), 1 => std.f64.floor(v), 2 => std.f64.floor(v + 0.5), 3 => std.f64.trunc(v), 4 => std.f64.abs(v), _ => -v })
+}
+priv fn Easel.bits(mut e: Easel, how: u64) fails { Error } {
+    let (b, a) = (e.take()?, e.take()?)
+    if a is .Truth(x) { if b is .Truth(y) { e.give(.Truth(match how { 0 => x && y, 1 => x || y, _ => x != y })); return } }
+    if a is .Whole(x) { if b is .Whole(y) { e.give(.Whole(match how { 0 => x & y, 1 => x | y, _ => x ^ y })); return } }
+    fail ps_bad("numbers and truths don't mix")
+}
+
+/// The number in a text such as "12.5".
+priv fn Easel.as_number(mut e: Easel) -> f64 fails { Error } {
+    let t = e.take()?
+    if t is .Text(s) {
+        let d = e.bytes(s)
+        let word = std.text.from_utf8_lossy(d).trim().clone()
+        if ps_number(std.bytes.of_str(word)) is .Some(v) { e.give(v) } else { fail ps_bad("a text isn't a number") }
+    } else { e.give(t) }
+    e.num()?
+}
+
+/// Puts bytes into a text that is there already, and gives the part that was used.
+priv fn Easel.pour(mut e: Easel, s: Strip, d: [u8]) -> Strip fails { Error } {
+    if d.len() > s.len { fail ps_bad("a text doesn't fit where it should go") }
+    for i in 0..d.len() { e.texts[s.store][s.at + i] = d[i] }
+    Strip { store: s.store, at: s.at, len: d.len() }
+}
+
+fn Easel.act(mut e: Easel, a: Act) fails { Error } {
+    match a {
+        // The stack.
+        .Pop => { let _ = e.take()? }
+        .Exch => { let (b, a_) = (e.take()?, e.take()?); e.give(b); e.give(a_) }
+        .Dup => { let t = e.take()?; e.give(t); e.give(t) }
+        .Copy => e.copied()?
+        .Index => { let i = e.count()?; if i >= e.stack.len() { fail ps_bad("something is missing on its stack") }; e.give(e.stack[e.stack.len() - 1 - i]) }
+        .Roll => {
+            let j = e.whole()?
+            let n = e.count()?
+            if n > e.stack.len() { fail ps_bad("something is missing on its stack") }
+            if n < 2 { return }
+            let by = ((j % n.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+            if by == 0 { return }
+            let from = e.stack.len() - n
+            let part = e.stack[from..from + n].to_vec()
+            for i in 0..n { e.stack[from + (i + by) % n] = part[i] }
+            e.steps += n / 8
+        }
+        .Clear => e.stack.truncate(0)
+        .Count => e.give(.Whole(e.stack.len().to_i64()))
+        .CountToMark => { let m = e.mark_at()?; e.give(.Whole((e.stack.len() - 1 - m).to_i64())) }
+        .ClearToMark => { let m = e.mark_at()?; e.stack.truncate(m) }
+        .MakeList => { let m = e.mark_at()?; let part = e.stack[m + 1..e.stack.len()].to_vec(); e.stack.truncate(m); let s = e.list(move part); e.give(.List(s)) }
+        .MakeBook => {
+            let m = e.mark_at()?
+            let part = e.stack[m + 1..e.stack.len()].to_vec()
+            e.stack.truncate(m)
+            let b = e.shelf()
+            for i in 0..part.len() / 2 { let k = e.key(part[i * 2]); e.put(b, k, part[i * 2 + 1]) }
+            e.give(.Book(b))
+        }
+        // Numbers.
+        .Add => e.sum(0)?
+        .Sub => e.sum(1)?
+        .Mul => e.sum(2)?
+        .Div => { let (y, x) = (e.num()?, e.num()?); if y == 0.0 { fail ps_bad("it divides by zero") }; e.give_real(x / y) }
+        .Idiv => { let (y, x) = (e.whole()?, e.whole()?); if y == 0 { fail ps_bad("it divides by zero") }; e.give(.Whole(x / y)) }
+        .Mod => { let (y, x) = (e.whole()?, e.whole()?); if y == 0 { fail ps_bad("it divides by zero") }; e.give(.Whole(x % y)) }
+        .Ceiling => e.rounded(0)?
+        .Floor => e.rounded(1)?
+        .Round => e.rounded(2)?
+        .Truncate => e.rounded(3)?
+        .Abs => e.rounded(4)?
+        .Neg => e.rounded(5)?
+        .Sqrt => { let v = e.num()?; if v < 0.0 { fail ps_bad("it asks the root of a negative number") }; e.give_real(std.f64.sqrt(v)) }
+        .Sin => { let v = e.num()?; e.give_real(std.f64.sin(right_angle(v))) }
+        .Cos => { let v = e.num()?; e.give_real(std.f64.cos(right_angle(v))) }
+        .Atan => { let (x, y) = (e.num()?, e.num()?); let v = std.f64.atan2(y, x) * 57.29577951308232; e.give_real(if v < 0.0 { v + 360.0 } else { v }) }
+        .Exp => { let (y, x) = (e.num()?, e.num()?); let v = std.f64.pow(x, y); if !std.f64.is_finite(v) { fail ps_bad("a number is too large") }; e.give_real(v) }
+        .Ln => { let v = e.num()?; if v <= 0.0 { fail ps_bad("it asks the logarithm of a negative number") }; e.give_real(std.f64.ln(v)) }
+        .Log => { let v = e.num()?; if v <= 0.0 { fail ps_bad("it asks the logarithm of a negative number") }; e.give_real(std.f64.log10(v)) }
+        .Rand => { e.seed = (e.seed * 16807) % 2147483647; e.give(.Whole(e.seed.to_i64())) }
+        .Srand => { e.seed = std.num.max<u64>((e.whole()? & 0x7fffffff).to_u64() % 2147483647, 1) }
+        .Rrand => e.give(.Whole(e.seed.to_i64()))
+        // Choices.
+        .Eq => { let (b, a_) = (e.take()?, e.take()?); e.give(.Truth(e.same(a_, b))) }
+        .Ne => { let (b, a_) = (e.take()?, e.take()?); e.give(.Truth(!e.same(a_, b))) }
+        .Lt => { let o = e.compared()?; e.give(.Truth(o == .Less)) }
+        .Le => { let o = e.compared()?; e.give(.Truth(o != .Greater)) }
+        .Gt => { let o = e.compared()?; e.give(.Truth(o == .Greater)) }
+        .Ge => { let o = e.compared()?; e.give(.Truth(o != .Less)) }
+        .And => e.bits(0)?
+        .Or => e.bits(1)?
+        .Xor => e.bits(2)?
+        .Not => match e.take()? { .Truth(b) => e.give(.Truth(!b)), .Whole(i) => e.give(.Whole(-1 - i)), _ => fail ps_bad("true or false was expected") }
+        .BitShift => { let (n, v) = (e.whole()?, e.whole()?); let one = (v & 0xffffffff).to_u64(); let out = if n >= 32 || n <= -32 { 0 } else if n >= 0 { (one << n.to_u64()) & 0xffffffff } else { one >> (-n).to_u64() }; e.give(.Whole(signed_of(out, 4))) }
+        .If => { let b = e.body()?; if e.truth()? { e.frames.push(.Body(b)) } }
+        .IfElse => { let (b, a_) = (e.body()?, e.body()?); let yes = e.truth()?; e.frames.push(.Body(if yes { a_ } else { b })) }
+        // Loops.
+        .Exec => { let t = e.take()?; e.perform(t)? }
+        .For => {
+            let body = e.body()?
+            let (to, by, from) = (e.take()?, e.take()?, e.take()?)
+            let whole = from is .Whole(_) && by is .Whole(_)
+            e.give(from)
+            let at = e.num()?
+            e.give(by)
+            let step = e.num()?
+            e.give(to)
+            let end = e.num()?
+            if step == 0.0 { fail ps_bad("a loop in it never ends") }
+            e.frames.push(.Upto { at, step, to: end, whole, body })
+        }
+        .Repeat => { let body = e.body()?; let left = e.count()?; e.frames.push(.Times { left, body }) }
+        .Loop => { let b = e.body()?; e.frames.push(.Again(b)) }
+        .Exit => {
+            loop {
+                if e.frames.len() <= e.floor { fail ps_bad("it leaves a loop that isn't there") }
+                match e.frames.try_pop() ?? .Guard { .Guard => fail ps_bad("it leaves a loop that isn't there"), .Body(_) => {}, .Source(_) => {}, _ => break }
+            }
+        }
+        .Stop => fail ps_bad("it stops by itself")
+        .Stopped => { let t = e.take()?; e.frames.push(.Guard); e.perform(t)? }
+        .Quit => e.over = true
+        .Forall => {
+            let body = e.body()?
+            match e.take()? {
+                .List(list) => e.frames.push(.Each { list, stride: 1, body })
+                .Steps(list) => e.frames.push(.Each { list, stride: 1, body })
+                .Text(text) => e.frames.push(.EachByte { text, body })
+                .Book(b) => {
+                    let all: Vec<Thing> = []
+                    for k in e.books[b].map.keys() { if e.at(b, k) is .Some(v) { all.push(thing_of(k)); all.push(v) } }
+                    let list = e.list(move all)
+                    e.frames.push(.Each { list, stride: 2, body })
+                }
+                _ => fail ps_bad("a list was expected")
+            }
+        }
+        .Bind => { let t = e.on_top(); if t is .Steps(s) { e.bind(s, 0) } }
+        // Lists, texts and dictionaries.
+        .Array => { let n = e.count()?; if n > 5000000 { fail ps_bad("it needs too much memory") }; let s = e.list(Vec.filled(n, Thing.Nought)); e.give(.List(s)) }
+        .StringOf => { let n = e.count()?; let s = e.text(Vec.filled(n, 0u8)); e.give(.Text(s)) }
+        .Dict => { let _ = e.count()?; let b = e.shelf(); e.give(.Book(b)) }
+        .Length => { let n: u64 = match e.take()? { .Text(s) => s.len, .Script(s) => s.len, .List(s) => s.len, .Steps(s) => s.len, .Book(b) => e.books[b].map.len(), .Named(i) => e.names[i].len(), .Call(i) => e.names[i].len(), _ => fail ps_bad("a list was expected") }; e.give(.Whole(n.to_i64())) }
+        .MaxLength => { let b = e.book()?; e.give(.Whole(e.books[b].map.len().to_i64() + 100)) }
+        .Get => {
+            let k = e.take()?
+            match e.take()? {
+                .Book(b) => { let key = e.key(k); if e.at(b, key) is .Some(v) { e.give(v) } else { { let w = std.text.from_utf8_lossy(e.written(k)); fail ps_bad("\"${w}\" isn't in a dictionary") } } }
+                .Text(s) => { let i = place_in(k, s.len)?; e.give(.Whole(e.texts[s.store][s.at + i].to_i64())) }
+                .Script(s) => { let i = place_in(k, s.len)?; e.give(.Whole(e.texts[s.store][s.at + i].to_i64())) }
+                .List(s) => { let i = place_in(k, s.len)?; e.give(e.lists[s.store][s.at + i]) }
+                .Steps(s) => { let i = place_in(k, s.len)?; e.give(e.lists[s.store][s.at + i]) }
+                _ => fail ps_bad("a list was expected")
+            }
+        }
+        .Put => {
+            let (v, k) = (e.take()?, e.take()?)
+            match e.take()? {
+                .Book(b) => { let key = e.key(k); e.put(b, key, v) }
+                .Text(s) => { let i = place_in(k, s.len)?; e.give(v); let n = e.whole()?; e.texts[s.store][s.at + i] = (n & 255).to_u8() }
+                .List(s) => { let i = place_in(k, s.len)?; e.put_at(s, i, v) }
+                .Steps(s) => { let i = place_in(k, s.len)?; e.put_at(s, i, v) }
+                _ => fail ps_bad("a list was expected")
+            }
+        }
+        .GetInterval => {
+            let (n, i) = (e.count()?, e.count()?)
+            let t = e.take()?
+            let len: u64 = match t { .Text(s) => s.len, .Script(s) => s.len, .List(s) => s.len, .Steps(s) => s.len, _ => 0 }
+            if i + n > len { fail ps_bad("a place in a list doesn't exist") }
+            e.give(match t { .Text(s) => .Text(s.part(i, n)), .Script(s) => .Script(s.part(i, n)), .List(s) => .List(s.part(i, n)), .Steps(s) => .Steps(s.part(i, n)), _ => t })
+        }
+        .PutInterval => {
+            let from = e.take()?
+            let i = e.count()?
+            let to = e.take()?
+            if to is .Text(s) {
+                let d = e.letters(from)
+                if i + d.len() > s.len { fail ps_bad("a place in a text doesn't exist") }
+                for k in 0..d.len() { e.texts[s.store][s.at + i + k] = d[k] }
+                return
+            }
+            e.give(to)
+            let s = e.list_taken()?
+            e.give(from)
+            let f = e.list_taken()?
+            if i + f.len > s.len { fail ps_bad("a place in a list doesn't exist") }
+            let part = e.things(f)
+            for k in 0..part.len() { e.put_at(s, i + k, part[k]) }
+        }
+        .Aload => { let t = e.take()?; e.give(t); let s = e.list_taken()?; let part = e.things(s); for x in part { e.give(x) }; e.give(t); e.steps += part.len() / 8 }
+        .Astore => { let t = e.take()?; e.give(t); let s = e.list_taken()?; if s.len > e.stack.len() { fail ps_bad("something is missing on its stack") }; for k in 0..s.len { let v = e.take()?; e.put_at(s, s.len - 1 - k, v) }; e.give(t) }
+        .Begin => { let b = e.book()?; if e.scopes.len() > 1000 { fail ps_bad("it opens too many dictionaries") }; e.scopes.push(b) }
+        .End => { if e.scopes.len() <= 2 { fail ps_bad("it closes a dictionary that isn't open") }; let _ = e.scopes.try_pop() }
+        .Def => { let (v, k) = (e.take()?, e.take()?); let key = e.key(k); e.put(e.scopes[e.scopes.len() - 1], key, v) }
+        .Load => { let k = e.take()?; let key = e.key(k); let n = e.scopes.len(); while n > 0 { n -= 1; if e.at(e.scopes[n], key) is .Some(v) { e.give(v); return } }; fail ps_bad("it uses \"${e.named(k)}\" without saying what that is") }
+        .Store => { let (v, k) = (e.take()?, e.take()?); let key = e.key(k); let n = e.scopes.len(); while n > 0 { n -= 1; if e.at(e.scopes[n], key) is .Some(_) { e.put(e.scopes[n], key, v); return } }; e.put(e.scopes[e.scopes.len() - 1], key, v) }
+        .Known => { let k = e.take()?; let b = e.book()?; let key = e.key(k); e.give(.Truth(e.at(b, key) is .Some(_))) }
+        .Where => { let k = e.take()?; let key = e.key(k); let n = e.scopes.len(); while n > 0 { n -= 1; if e.at(e.scopes[n], key) is .Some(_) { e.give(.Book(e.scopes[n])); e.give(.Truth(true)); return } }; e.give(.Truth(false)) }
+        .Undef => { let k = e.take()?; let b = e.book()?; let key = e.key(k); if e.at(b, key) is .Some(v) { if e.saves.len() > 0 && !e.books[b].lasting { e.log.push(.InBook { book: b, key, was: .Some(v) }) }; let _ = e.books[b].map.remove(key) } }
+        .CurrentDict => e.give(.Book(e.scopes[e.scopes.len() - 1]))
+        .CountDictStack => e.give(.Whole(e.scopes.len().to_i64()))
+        .ClearDictStack => e.scopes.truncate(2)
+        .DictStack => { let s = e.list_taken()?; if s.len < e.scopes.len() { fail ps_bad("a list is too short") }; for i in 0..e.scopes.len() { e.put_at(s, i, .Book(e.scopes[i])) }; e.give(.List(Strip { store: s.store, at: s.at, len: e.scopes.len() })) }
+        .InternalDict => { let _ = e.take()?; e.act_word("statusdict")? }
+        // Kinds of things.
+        .TypeOf => {
+            let w = match e.take()? { .Nought => "nulltype", .Mark => "marktype", .Truth(_) => "booleantype", .Whole(_) => "integertype", .Real(_) => "realtype", .Named(_) | .Call(_) => "nametype", .Text(_) | .Script(_) => "stringtype", .List(_) | .Steps(_) => "arraytype", .Book(_) => "dicttype", .Act(_) | .Drop(_) => "operatortype", .Duct(_) | .Inlet(_) => "filetype", .Saved(_) => "savetype", .Kept(_) => "gstatetype" }
+            let i = e.id(w)
+            e.give(.Call(i))
+        }
+        .Xcheck => { let t = e.take()?; e.give(.Truth(t is .Call(_) || t is .Steps(_) || t is .Script(_) || t is .Inlet(_) || t is .Act(_) || t is .Drop(_))) }
+        .Cvx => { let t = e.take()?; e.give(match t { .Named(i) => .Call(i), .Text(s) => .Script(s), .List(s) => .Steps(s), .Duct(p) => .Inlet(p), _ => t }) }
+        .Cvlit => { let t = e.take()?; e.give(match t { .Call(i) => .Named(i), .Script(s) => .Text(s), .Steps(s) => .List(s), .Inlet(p) => .Duct(p), _ => t }) }
+        .Cvn => { let t = e.take()?; let i = e.id(e.named(match t { .Script(s) => .Text(s), _ => t })); e.give(if t is .Script(_) { .Call(i) } else { .Named(i) }) }
+        .Cvi => { let v = e.as_number()?; if !(std.f64.abs(v) < 2147483649.0) { fail ps_bad("a number is too large") }; e.give(.Whole(v.to_i64())) }
+        .Cvr => { let v = e.as_number()?; e.give_real(v) }
+        .Cvs => { let s = e.words()?; let t = e.take()?; let d = e.written(t); let part = e.pour(s, d)?; e.give(.Text(part)) }
+        .Cvrs => {
+            let s = e.words()?
+            let base = e.count()?
+            let t = e.take()?
+            if base == 10 || base < 2 || base > 36 { let d = e.written(t); let part = e.pour(s, d)?; e.give(.Text(part)); return }
+            e.give(t)
+            let v = (e.whole()? & 0xffffffff).to_u64()
+            let d: Vec<u8> = []
+            loop { let one = v % base; d.push(if one < 10 { '0' + one.to_u8() } else { 'A' + (one - 10).to_u8() }); v = v / base; if v == 0 { break } }
+            d.reverse()
+            let part = e.pour(s, d)?
+            e.give(.Text(part))
+        }
+        .Search => {
+            let (seek, s) = (e.words()?, e.words()?)
+            let n = seek.len
+            for i in 0..s.len + 1 {
+                if i + n > s.len { break }
+                let hit = true
+                for k in 0..n { if e.texts[s.store][s.at + i + k] != e.texts[seek.store][seek.at + k] { hit = false; break } }
+                if hit {
+                    e.give(.Text(Strip { store: s.store, at: s.at + i + n, len: s.len - i - n }))
+                    e.give(.Text(Strip { store: s.store, at: s.at + i, len: n }))
+                    e.give(.Text(Strip { store: s.store, at: s.at, len: i }))
+                    e.give(.Truth(true))
+                    return
+                }
+            }
+            e.give(.Text(s))
+            e.give(.Truth(false))
+        }
+        .AnchorSearch => {
+            let (seek, s) = (e.words()?, e.words()?)
+            let hit = seek.len <= s.len
+            if hit { for k in 0..seek.len { if e.texts[s.store][s.at + k] != e.texts[seek.store][seek.at + k] { hit = false; break } } }
+            if hit { e.give(.Text(Strip { store: s.store, at: s.at + seek.len, len: s.len - seek.len })); e.give(.Text(Strip { store: s.store, at: s.at, len: seek.len })) } else { e.give(.Text(s)) }
+            e.give(.Truth(hit))
+        }
+        .Token => {
+            match e.take()? {
+                .Duct(p) => { if e.token(p)? is .Some(t) { e.give(t); e.give(.Truth(true)) } else { e.give(.Truth(false)) } }
+                .Text(s) => {
+                    let d = e.bytes(s)
+                    e.pipes.push(Pipe { d: move d })
+                    let p = e.pipes.len() - 1
+                    if e.token(p)? is .Some(t) {
+                        let at = std.num.min<u64>(e.pipes[p].at, s.len)
+                        e.give(.Text(Strip { store: s.store, at: s.at + at, len: s.len - at }))
+                        e.give(t)
+                        e.give(.Truth(true))
+                    } else { e.give(.Truth(false)) }
+                    e.pipes.truncate(p)
+                }
+                _ => fail ps_bad("a text was expected")
+            }
+        }
+        // Files, of which there is only this one.
+        .CurrentFile => { let i = e.frames.len(); while i > 0 { i -= 1; if e.frames[i] is .Source(p) { e.give(.Duct(p)); return } }; e.give(.Duct(0)) }
+        .FileOf => { let _ = e.take()?; let t = e.take()?; if e.named(t) == "%stdin" { e.act(.CurrentFile)? } else { fail ps_bad("it needs another file") } }
+        .Filter => {
+            let how = e.take()?
+            let name = e.named(how)
+            let with_: Thing = .Nought
+            if name == "SubFileDecode" && !(e.on_top() is .Book(_)) {
+                let mark = e.take()?
+                let count = e.take()?
+                let b = e.shelf()
+                e.set(b, "EODString", mark)
+                e.set(b, "EODCount", count)
+                with_ = .Book(b)
+            }
+            if e.on_top() is .Book(_) { with_ = e.take()? }
+            let from = e.take()?
+            if from is .Script(s) { from = .Text(s) }
+            if name == "ReusableStreamDecode" { if with_ is .Book(b) {
+                // It can name filters of its own.
+                let one = e.look(b, "Filter")
+                let more: Vec<Thing> = if one is .List(l) { e.things(l) } else if one is .Named(_) { [one] } else { [] }
+                let extra = e.look(b, "DecodeParms")
+                let extras: Vec<Thing> = if extra is .List(l) { e.things(l) } else { [extra] }
+                for i in 0..more.len() { e.pipes.push(Pipe { d: [], from, how: e.named(more[i]), with_: if i < extras.len() { extras[i] } else { .Nought }, ready: false }); from = .Duct(e.pipes.len() - 1) }
+            } }
+            if name.ends_with("Encode") { fail ps_bad("it packs data itself, which isn't supported") }
+            e.pipes.push(Pipe { d: [], from, how: name.clone(), with_, ready: false })
+            if name == "ReusableStreamDecode" { e.open(e.pipes.len() - 1)? }
+            e.give(.Duct(e.pipes.len() - 1))
+        }
+        .Read => { let p = e.duct()?; if e.pipes[p].at < e.pipes[p].d.len() { let v = e.pipes[p].d[e.pipes[p].at]; e.pipes[p].at += 1; e.give(.Whole(v.to_i64())); e.give(.Truth(true)) } else { e.give(.Truth(false)) } }
+        .ReadString => {
+            let s = e.words()?
+            let p = e.duct()?
+            let n = std.num.min<u64>(s.len, e.pipes[p].d.len() - e.pipes[p].at)
+            for i in 0..n { e.texts[s.store][s.at + i] = e.pipes[p].d[e.pipes[p].at + i] }
+            e.pipes[p].at += n
+            e.steps += n / 16
+            e.give(.Text(Strip { store: s.store, at: s.at, len: n }))
+            e.give(.Truth(n == s.len))
+        }
+        .ReadHexString => {
+            let s = e.words()?
+            let p = e.duct()?
+            let (at, n, v, half_): (u64, u64, u8, bool) = (e.pipes[p].at, 0, 0, false)
+            while at < e.pipes[p].d.len() && n < s.len {
+                let c = e.pipes[p].d[at]
+                at += 1
+                let one: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }
+                if one > 15 { continue }
+                if half_ { e.texts[s.store][s.at + n] = v * 16 + one; n += 1 } else { v = one }
+                half_ = !half_
+            }
+            e.pipes[p].at = at
+            e.steps += n / 16
+            e.give(.Text(Strip { store: s.store, at: s.at, len: n }))
+            e.give(.Truth(n == s.len))
+        }
+        .ReadLine => {
+            let s = e.words()?
+            let p = e.duct()?
+            let (n, ended): (u64, bool) = (0, false)
+            while e.pipes[p].at < e.pipes[p].d.len() {
+                let c = e.pipes[p].d[e.pipes[p].at]
+                e.pipes[p].at += 1
+                if c == 13u8 && e.pipes[p].at < e.pipes[p].d.len() && e.pipes[p].d[e.pipes[p].at] == 10u8 { e.pipes[p].at += 1 }
+                if c == 10u8 || c == 13u8 { ended = true; break }
+                if n >= s.len { fail ps_bad("a line doesn't fit where it should go") }
+                e.texts[s.store][s.at + n] = c
+                n += 1
+            }
+            e.give(.Text(Strip { store: s.store, at: s.at, len: n }))
+            e.give(.Truth(ended))
+        }
+        .FlushFile => { let p = e.duct()?; if p > 0 { e.pipes[p].at = e.pipes[p].d.len() } }
+        .CloseFile => { let p = e.duct()?; e.close(p) }
+        .Status => { let t = e.take()?; e.give(.Truth(if t is .Duct(p) { !e.pipes[p].ready || e.pipes[p].at < e.pipes[p].d.len() } else { false })) }
+        .BytesAvailable => { let p = e.duct()?; e.give(.Whole((e.pipes[p].d.len() - e.pipes[p].at).to_i64())) }
+        .Eexec => e.eexec()?
+        // Keeping and going back.
+        .Save => { e.gsave(true); e.saves.push((e.log.len(), e.looks.len())); e.give(.Saved(e.saves.len())) }
+        .Restore => {
+            let .Saved(n) = e.take()? else { fail ps_bad("it goes back to nowhere") }
+            if n == 0 || n > e.saves.len() { fail ps_bad("it goes back to nowhere") }
+            let (log, looks) = e.saves[n - 1]
+            while e.log.len() > log {
+                if e.log.try_pop() is .Some(p) {
+                    match p {
+                        .InBook { book, key, was } => { if was is .Some(v) { e.books[book].map.insert(key, v) } else { let _ = e.books[book].map.remove(key) } }
+                        .InList { list, at, was } => { e.lists[list][at] = was }
+                    }
+                }
+            }
+            e.saves.truncate(n - 1)
+            while e.looks.len() > looks { let _ = e.looks.try_pop() }
+            if e.looks.try_pop() is .Some(g) { e.back_to(move g) }
+        }
+        .VmStatus => { e.give(.Whole(e.saves.len().to_i64())); e.give(.Whole(1000000)); e.give(.Whole(100000000)) }
+        .CountParams => { e.give(.Mark); for _ in 0..3u64 { e.give(.Whole(1000000)) } }
+        .SetGlobal => { e.lasting = e.truth()? }
+        .CurrentGlobal => e.give(.Truth(e.lasting))
+        .ShowPage => e.over = true
+        _ => e.draw(a)?
+    }
+}
+
+priv fn right_angle(v: f64) -> f64 { (v - std.f64.floor(v / 360.0) * 360.0) * 0.017453292519943295 }
+priv fn place_in(k: Thing, len: u64) -> u64 fails { Error } {
+    let i: i64 = match k { .Whole(i) => i, .Real(v) => if v >= 0.0 && v < 1.0e9 { v.to_i64() } else { -1 }, _ => -1 }
+    if i < 0 || i.to_u64() >= len { fail ps_bad("a place in a list doesn't exist") }
+    i.to_u64()
+}
+fn Easel.act_word(mut e: Easel, w: str) fails { Error } { let i = e.id(w); let v = e.find(i)?; e.perform(v)? }
+fn Easel.duct(mut e: Easel) -> u64 fails { Error } { let .Duct(p) = e.take()? else { fail ps_bad("a file was expected") }; e.open(p)?; p }
+
+/// Looks up the words of a program once and for all, as far as PostScript itself has them.
+priv fn Easel.bind(mut e: Easel, s: Strip, depth: u64) {
+    if depth > 100 || e.bound.get_view(s.store * 0x100000 + s.at) is .Some(_) { return }
+    e.bound.insert(s.store * 0x100000 + s.at, true)
+    for i in 0..s.len {
+        match e.lists[s.store][s.at + i] {
+            .Call(w) => { let k = e.scopes.len(); while k > 0 { k -= 1; if e.at(e.scopes[k], w | KEY_NAME) is .Some(v) { if v is .Act(_) || v is .Drop(_) { e.lists[s.store][s.at + i] = v }; break } } }
+            .Steps(t) => if t.store != s.store { e.bind(t, depth + 1) }
+            _ => {}
+        }
+        e.steps += 1
+    }
+}
+
+priv fn Easel.copied(mut e: Easel) fails { Error } {
+    let t = e.take()?
+    match t {
+        .Whole(i) => {
+            if i < 0 || i.to_u64() > e.stack.len() { fail ps_bad("something is missing on its stack") }
+            let n = i.to_u64()
+            for _ in 0..n { e.give(e.stack[e.stack.len() - n]) }
+            e.steps += n / 8
+        }
+        .Book(to) => {
+            let from = e.book()?
+            let all: Vec<(u64, Thing)> = []
+            for k in e.books[from].map.keys() { if e.at(from, k) is .Some(v) { all.push((k, v)) } }
+            for p in all { e.put(to, p.0, p.1) }
+            e.give(t)
+        }
+        .Text(to) => { let from = e.words()?; let d = e.bytes(from); let part = e.pour(to, d)?; e.give(.Text(part)) }
+        _ => {
+            e.give(t)
+            let to = e.list_taken()?
+            let from = e.list_taken()?
+            if from.len > to.len { fail ps_bad("a list doesn't fit where it should go") }
+            let part = e.things(from)
+            for k in 0..part.len() { e.put_at(to, k, part[k]) }
+            e.give(.List(Strip { store: to.store, at: to.at, len: from.len }))
+        }
+    }
+}
+
+/// Runs the locked part of a font.
+priv fn Easel.eexec(mut e: Easel) fails { Error } {
+    let t = e.take()?
+    if t is .Text(s) { let d = unlock(e.bytes(s), 55665); e.pipes.push(Pipe { d: if d.len() > 4 { d[4..d.len()].to_vec() } else { [] } }); e.frames.push(.Source(e.pipes.len() - 1)); return }
+    e.give(t)
+    let p = e.duct()?
+    let at = e.pipes[p].at
+    let end = e.pipes[p].d.len()
+    while at < end && is_blank(e.pipes[p].d[at]) && at < e.pipes[p].at + 4 { at += 1 }
+    let hex = end >= at + 4
+    if hex { for i in 0..4u64 { let c = e.pipes[p].d[at + i]; if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || is_blank(c)) { hex = false } } }
+    // The end shows itself: 512 zeros. More than a font can hold is not looked at.
+    let stop = at
+    let zeros: u64 = 0
+    while stop < end && zeros < 400 { let c = e.pipes[p].d[stop]; if c == '0' { zeros += 1 } else if !is_blank(c) { zeros = 0 }; stop += 1 }
+    let part = e.pipes[p].d[at..stop].to_vec()
+    let d = unlock(if hex { hex_bytes(part) } else { move part }, 55665)
+    e.held += d.len()
+    e.pipes.push(Pipe { d: if d.len() > 4 { d[4..d.len()].to_vec() } else { [] }, from: .Duct(p), hidden: .Some((at, hex)) })
+    e.pipes[p].at = stop
+    // Such a program can define things in systemdict.
+    e.frames.push(.Source(e.pipes.len() - 1))
+}
+
+/// Ends a file. After the locked part of a font, reading goes on right behind it.
+priv fn Easel.close(mut e: Easel, p: u64) {
+    if e.pipes[p].hidden is .Some(h) {
+        if e.pipes[p].from is .Duct(q) {
+            let used = e.pipes[p].at + 4
+            let at = h.0
+            if h.1 { let left = used * 2; while left > 0 && at < e.pipes[q].d.len() { if !is_blank(e.pipes[q].d[at]) { left -= 1 }; at += 1 } } else { at += used }
+            e.pipes[q].at = std.num.min<u64>(at, e.pipes[q].d.len())
+        }
+    }
+    e.pipes[p].hidden = .None
+    if p == 0 { e.over = true }
+    e.pipes[p].at = e.pipes[p].d.len()
+}

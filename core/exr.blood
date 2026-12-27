@@ -1,0 +1,469 @@
+/// OpenEXR, the pictures of film studios: numbers for light, in as many channels as wanted.
+namespace transfuse
+
+priv struct Lane { name: str, kind: u64, curved: bool, sx: i64, sy: i64 }
+
+priv struct Slab {
+    lanes: Vec<Lane> = []
+    how: u64 = 0
+    /// What there is, and what is meant to be seen: left, top, right and bottom, all of them inside.
+    data: [i64; 4] = [0, 0, -1, -1], show: [i64; 4] = [0, 0, -1, -1]
+    tw: u64 = 0, th: u64 = 0, levels: u64 = 0
+    kind: str = ""
+    chunks: u64 = 0
+}
+
+priv fn Lane.size(l: Lane) -> u64 { if l.kind == 1 { 2 } else { 4 } }
+/// How many of the places from a to b have a value.
+priv fn stops(step: i64, a: i64, b: i64) -> u64 { if b < a { 0 } else { (std.i64.div_floor(b, step) - std.i64.div_floor(a - 1, step)).to_u64() } }
+
+priv fn text_at(d: [u8], mut at: u64) -> str {
+    let from = std.num.min<u64>(at, d.len())
+    at = from
+    while at < d.len() && d[at] != 0 { at += 1 }
+    let s = std.text.from_utf8_lossy(d[from..at])
+    at += 1
+    s
+}
+
+pub fn decode_exr(d: [u8]) -> image.Image fails { Error } {
+    if LOW.u32(d, 0) != 20000630 || d.len() < 20 { fail spoiled("OpenEXR") }
+    let flags = LOW.u32(d, 4)
+    let many = (flags & 0x1000) != 0
+    let at: u64 = 8
+    let parts: Vec<Slab> = []
+    loop {
+        if at >= d.len() { fail spoiled("OpenEXR") }
+        if many && d[at] == 0 { at += 1; break }
+        let p = Slab {}
+        loop {
+            let name = text_at(d, mut at)
+            if name.len() == 0 { break }
+            let _ = text_at(d, mut at)
+            let size = LOW.u32(d, at)
+            at += 4
+            if at + size > d.len() || parts.len() > 1000 { fail spoiled("OpenEXR") }
+            let v = d[at..at + size]
+            match name {
+                "channels" => {
+                    let k: u64 = 0
+                    while k < v.len() && v[k] != 0 {
+                        let lane = text_at(v, mut k)
+                        let l = Lane { name: lane, kind: LOW.u32(v, k), curved: k + 4 < v.len() && v[k + 4] != 0, sx: LOW.u32(v, k + 8).to_i64(), sy: LOW.u32(v, k + 12).to_i64() }
+                        k += 16
+                        if l.kind > 2 || l.sx < 1 || l.sy < 1 || l.sx > 64 || l.sy > 64 { fail spoiled("OpenEXR") }
+                        p.lanes.push(move l)
+                    }
+                }
+                "compression" => p.how = if v.len() > 0 { v[0].to_u64() } else { 0 }
+                "dataWindow" => for i in 0..4u64 { p.data[i] = signed_of(LOW.u32(v, i * 4), 4) }
+                "displayWindow" => for i in 0..4u64 { p.show[i] = signed_of(LOW.u32(v, i * 4), 4) }
+                "tiles" => { p.tw = LOW.u32(v, 0); p.th = LOW.u32(v, 4); p.levels = if v.len() > 8 { v[8].to_u64() } else { 0 } }
+                "type" => p.kind = std.text.from_utf8_lossy(v)
+                "chunkCount" => p.chunks = LOW.u32(v, 0)
+                _ => {}
+            }
+            at += size
+        }
+        parts.push(move p)
+        if !many { break }
+    }
+    let number: u64 = 0
+    while number < parts.len() && parts[number].kind.starts_with("deep") { at += parts[number].chunks * 8; number += 1 }
+    if (flags & 0x800) != 0 && !many || number >= parts.len() { fail Error { message: "This OpenEXR keeps depth and not a picture, which isn't supported." } }
+    let p = parts[number].clone()
+    let tiled = if many { p.kind.starts_with("tiled") } else { (flags & 0x200) != 0 }
+    if p.show[2] < p.show[0] || p.show[3] < p.show[1] || p.data[2] < p.data[0] || p.data[3] < p.data[1] || p.lanes.len() == 0 || p.lanes.len() > 1000 { fail spoiled("OpenEXR") }
+    let (w, h) = ((p.show[2] - p.show[0] + 1).to_u64(), (p.show[3] - p.show[1] + 1).to_u64())
+    sized(w, h, "OpenEXR")?
+    let (dw, dh) = ((p.data[2] - p.data[0] + 1).to_u64(), (p.data[3] - p.data[1] + 1).to_u64())
+    sized(dw, dh, "OpenEXR")?
+    if p.how > 7 { fail Error { message: "This OpenEXR is packed with ${if p.how < 10 { "DWA" } else { "JPEG 2000" }}, which can't be read yet. ZIP, PIZ and the others can." } }
+
+    // Which channels are the colours. In a file with only named layers, the first one with colours counts.
+    let front = ""
+    if lane_at(p.lanes, "R") + lane_at(p.lanes, "G") + lane_at(p.lanes, "B") + lane_at(p.lanes, "Y") == p.lanes.len() * 4 {
+        for l in p.lanes { for end in [".R", ".Y"] { if front.len() == 0 && l.name.ends_with(end) { front = l.name[0..l.name.len() - 1].clone() } } }
+    }
+    let use_: Vec<u64> = []
+    let grey = lane_at(p.lanes, "${front}R") == p.lanes.len() && lane_at(p.lanes, "${front}G") == p.lanes.len() && lane_at(p.lanes, "${front}B") == p.lanes.len()
+    for n in if grey { ["Y", "RY", "BY", "A"] } else { ["R", "G", "B", "A"] } { use_.push(lane_at(p.lanes, "${front}${n}")) }
+    // Something without colours at all is shown by its first channel.
+    if grey && use_[0] == p.lanes.len() { use_[0] = 0; use_[1] = p.lanes.len(); use_[2] = p.lanes.len() }
+    let planes: Vec<Vec<f32>> = []
+    for u in use_ { planes.push(if u < p.lanes.len() { Vec.filled(stops(p.lanes[u].sx, p.data[0], p.data[2]) * stops(p.lanes[u].sy, p.data[1], p.data[3]), 0.0f32) } else { [] }) }
+    let halves: Vec<f32> = Vec.with_capacity<f32>(65536)
+    for i in 0..65536u64 { halves.push(half_of(i).to_f32()) }
+
+    let deep: u64 = match p.how { 3 | 5 => 16, 4 | 6 | 7 => 32, _ => 1 }
+    if tiled && (p.tw == 0 || p.th == 0) { fail spoiled("OpenEXR") }
+    let across = if tiled { (dw + p.tw - 1) / p.tw } else { 1 }
+    let down = if tiled { (dh + p.th - 1) / p.th } else { (dh + deep - 1) / deep }
+    if at + across * down * 8 > d.len() { fail spoiled("OpenEXR") }
+    for k in 0..across * down {
+        let from = LOW.u64(d, at + k * 8) + if many { 4 } else { 0 }
+        // A picture that was cut off shows what there is.
+        if from + 20 > d.len() || from < 8 { continue }
+        let (x0, y0, x1, y1, body): (i64, i64, i64, i64, u64) = (0, 0, 0, 0, 0)
+        if tiled {
+            let (tx, ty) = (LOW.u32(d, from), LOW.u32(d, from + 4))
+            if tx >= across || ty >= down || LOW.u32(d, from + 8) != 0 || LOW.u32(d, from + 12) != 0 { fail spoiled("OpenEXR") }
+            x0 = p.data[0] + (tx * p.tw).to_i64()
+            y0 = p.data[1] + (ty * p.th).to_i64()
+            x1 = std.num.min<i64>(x0 + p.tw.to_i64() - 1, p.data[2])
+            y1 = std.num.min<i64>(y0 + p.th.to_i64() - 1, p.data[3])
+            body = from + 16
+        } else {
+            x0 = p.data[0]
+            x1 = p.data[2]
+            y0 = signed_of(LOW.u32(d, from), 4)
+            if y0 < p.data[1] || y0 > p.data[3] { fail spoiled("OpenEXR") }
+            y1 = std.num.min<i64>(y0 + deep.to_i64() - 1, p.data[3])
+            body = from + 4
+        }
+        let size = LOW.u32(d, body)
+        body += 4
+        if body + size > d.len() { continue }
+        let full: u64 = 0
+        for l in p.lanes { full += stops(l.sx, x0, x1) * stops(l.sy, y0, y1) * l.size() }
+        if full > MOST_PAGE * 4 { fail spoiled("OpenEXR") }
+        let raw = if size >= full { d[body..body + size].to_vec() } else { exr_open(p, d[body..body + size], full, x0, y0, x1, y1)? }
+        if raw.len() < full { fail spoiled("OpenEXR") }
+        // Line by line, and in each line channel by channel.
+        let o: u64 = 0
+        for y in y0..y1 + 1 { for i in 0..p.lanes.len() {
+            let l = p.lanes[i].clone()
+            if off_line(y, l.sy) { continue }
+            let n = stops(l.sx, x0, x1)
+            for c in 0..4u64 {
+                if use_[c] != i { continue }
+                let to = (stops(l.sy, p.data[1], y) - 1) * stops(l.sx, p.data[0], p.data[2]) + stops(l.sx, p.data[0], x0 - 1)
+                for x in 0..n { planes[c][to + x] = if l.kind == 1 { halves[LOW.u16(raw, o + x * 2)] } else if l.kind == 2 { f32_of(LOW.u32(raw, o + x * 4)).to_f32() } else { LOW.u32(raw, o + x * 4).to_f32() } }
+            }
+            o += n * l.size()
+        } }
+    }
+    let light: Vec<f32> = Vec.filled(w * h * 4, 0.0f32)
+    let covered = planes[3].len() > 0
+    let full = p.show[0] == p.data[0] && p.show[1] == p.data[1] && w == dw && h == dh
+    for y in 0..h { for x in 0..w {
+        let (px, py) = (x.to_i64() + p.show[0], y.to_i64() + p.show[1])
+        let o = (y * w + x) * 4
+        if !full && (px < p.data[0] || px > p.data[2] || py < p.data[1] || py > p.data[3]) { continue }
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        for c in 0..4u64 {
+            if planes[c].len() == 0 { continue }
+            let (sx, sy) = (p.lanes[use_[c]].sx, p.lanes[use_[c]].sy)
+            let wide = stops(sx, p.data[0], p.data[2])
+            let (a, b) = (stops(sx, p.data[0], px), stops(sy, p.data[1], py))
+            let one = planes[c][(if b > 0 { b - 1 } else { 0 }) * wide + if a > 0 { a - 1 } else { 0 }]
+            v[c] = if one == one { std.num.clamp<f32>(one, -1.0e30, 1.0e30) } else { 0.0 }
+        }
+        if grey {
+            let l = v[0]
+            if planes[1].len() > 0 && planes[2].len() > 0 {
+                let (r, b) = ((v[1] + 1.0) * l, (v[2] + 1.0) * l)
+                v[0] = r
+                v[2] = b
+                v[1] = (l - r * 0.2126 - b * 0.0722) / 0.7152
+            } else { v[1] = l; v[2] = l }
+        }
+        // Colours are stored as seen through their cover.
+        let cover = if covered { std.num.clamp<f32>(v[3], 0.0, 1.0) } else { 1.0 }
+        for c in 0..3u64 { light[o + c] = if cover > 0.0 && cover < 1.0 { v[c] / cover } else { v[c] } }
+        light[o + 3] = cover
+    } }
+    from_light(w, h, light)
+}
+
+priv fn lane_at(lanes: Vec<Lane>, name: str) -> u64 {
+    for i in 0..lanes.len() { if lanes[i].name == name { return i } }
+    lanes.len()
+}
+
+/// The same bytes, unpacked.
+priv fn exr_open(p: Slab, d: [u8], full: u64, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> fails { Error } {
+    match p.how {
+        1 => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(full)
+            let at: u64 = 0
+            while at + 1 < d.len() && out.len() < full {
+                let n = d[at].to_u64()
+                at += 1
+                if n > 127 { let end = std.num.min<u64>(at + 256 - n, d.len()); out.push_bytes(d[at..end]); at = end } else { for _ in 0..n + 1 { out.push(d[at]) }; at += 1 }
+            }
+            exr_woven(out)
+        }
+        2 | 3 => exr_woven(std.compress.deflate.inflate_zlib(d, std.compress.deflate.Options { max_out: full }) ?? [])
+        4 => exr_waves(p, d, full, x0, y0, x1, y1)?
+        5 => exr_less(p, std.compress.deflate.inflate_zlib(d, std.compress.deflate.Options { max_out: full }) ?? [], full, x0, y0, x1, y1)?
+        6 | 7 => exr_blocks(p, d, full, x0, y0, x1, y1)?
+        _ => fail spoiled("OpenEXR")
+    }
+}
+
+/// Undoes the differences, and puts the halves of each number side by side.
+priv fn exr_woven(d0: Vec<u8>) -> Vec<u8> {
+    let d = d0.clone()
+    for i in 1..d.len() { d[i] = ((d[i - 1].to_u32() + d[i].to_u32() + 128) & 255).to_u8() }
+    let half_way = (d.len() + 1) / 2
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    for i in 0..d.len() { out.push(d[if i % 2 == 0 { i / 2 } else { half_way + i / 2 }]) }
+    out
+}
+
+/// Pixar's way: real numbers lose their last byte, and each line is stored byte by byte as differences.
+priv fn exr_less(p: Slab, d: Vec<u8>, full: u64, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(full)
+    let at: u64 = 0
+    for y in y0..y1 + 1 { for l in p.lanes {
+        if off_line(y, l.sy) { continue }
+        let n = stops(l.sx, x0, x1)
+        let bytes: u64 = match l.kind { 1 => 2, 2 => 3, _ => 4 }
+        if at + n * bytes > d.len() { fail spoiled("OpenEXR") }
+        let sum: u64 = 0
+        for i in 0..n {
+            let v: u64 = 0
+            for b in 0..bytes { v = (v << 8) | d[at + b * n + i].to_u64() }
+            if l.kind == 2 { v = v << 8 }
+            sum = (sum + v) & if l.kind == 1 { 65535 } else { 4294967295 }
+            push_low(mut out, sum, l.size())
+        }
+        at += n * bytes
+    } }
+    out
+}
+
+/// Takes channels that each stand in one piece, and lays them out line by line.
+priv fn exr_lines(p: Slab, whole: Vec<u8>, starts_: Vec<u64>, full: u64, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(full)
+    let at = starts_.clone()
+    for y in y0..y1 + 1 { for i in 0..p.lanes.len() {
+        let l = p.lanes[i].clone()
+        if off_line(y, l.sy) { continue }
+        let n = stops(l.sx, x0, x1) * l.size()
+        out.push_bytes(whole[at[i]..at[i] + n])
+        at[i] += n
+    } }
+    out
+}
+
+/// Blocks of 4 by 4 with steps between neighbours, for cards that draw.
+priv fn exr_blocks(p: Slab, d: [u8], full: u64, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> fails { Error } {
+    let whole: Vec<u8> = Vec.filled(full, 0u8)
+    let places: Vec<u64> = []
+    let (start, at): (u64, u64) = (0, 0)
+    for l in p.lanes {
+        places.push(start)
+        let (nx, ny) = (stops(l.sx, x0, x1), stops(l.sy, y0, y1))
+        let n = nx * ny * l.size()
+        if l.kind != 1 {
+            if at + n > d.len() { fail spoiled("OpenEXR") }
+            for i in 0..n { whole[start + i] = d[at + i] }
+            at += n
+            start += n
+            continue
+        }
+        for by in 0..(ny + 3) / 4 { for bx in 0..(nx + 3) / 4 {
+            if at + 3 > d.len() { fail spoiled("OpenEXR") }
+            let s: [u32; 16] = [0u32; 16]
+            s[0] = (d[at + 0].to_u32() << 8) | d[at + 1].to_u32()
+            if d[at + 2] == 0xfc {
+                for i in 1..16u64 { s[i] = s[0] }
+                at += 3
+            } else {
+                if at + 14 > d.len() { fail spoiled("OpenEXR") }
+                let shift = d[at + 2].to_u32() >> 2
+                if shift > 12 { shift = 12 }
+                // Fifteen steps of six bits. First down the left side, then each column from the one before.
+                let steps: [u32; 16] = [0u32; 16]
+                for k in 0..4u64 {
+                    let three = (d[at + 2 + k * 3].to_u32() << 16) | (d[at + 3 + k * 3].to_u32() << 8) | d[at + 4 + k * 3].to_u32()
+                    for j in 0..4u64 { steps[k * 4 + j] = (three >> (18 - j * 6).to_u32()) & 63 }
+                }
+                let order: [u64; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+                for k in 1..16u64 { let from = if k < 4 { order[k - 1] } else { order[k] - 1 }; s[order[k]] = (s[from] + (steps[k] << shift) + 0x20000 - (32u32 << shift)) & 0xffff }
+                at += 14
+            }
+            for i in 0..16u64 {
+                let v = (if (s[i] & 0x8000) != 0 { s[i] & 0x7fff } else { s[i] ^ 0xffff }).to_u64()
+                if l.curved { v = exr_curve(v) }
+                let (x, y) = (bx * 4 + i % 4, by * 4 + i / 4)
+                if x < nx && y < ny { let o = start + (y * nx + x) * 2; whole[o] = (v & 255).to_u8(); whole[o + 1] = (v >> 8).to_u8() }
+            }
+        } }
+        start += n
+    }
+    exr_lines(p, whole, places, full, x0, y0, x1, y1)
+}
+/// Some channels are packed as the logarithm of what they hold.
+priv fn exr_curve(v: u64) -> u64 {
+    if (v & 0x7c00) == 0x7c00 { return 0 }
+    let x = half_of(v)
+    if x >= 88.72 { 0x7bff } else { bits_of_half(std.f64.exp(x / 8.0)) }
+}
+
+// --- PIZ: waves and Huffman's codes ---
+
+priv struct Knots { d: Vec<u8>, at: u64, hold: u64 = 0, have: u64 = 0 }
+priv fn Knots.take(mut k: Knots, n: u64) -> u64 {
+    while k.have < n { k.hold = ((k.hold & 0xffffffffffff) << 8) | if k.at < k.d.len() { k.d[k.at].to_u64() } else { 0 }; k.at += 1; k.have += 8 }
+    k.have -= n
+    (k.hold >> k.have) & ((1u64 << n) - 1)
+}
+
+priv fn exr_codes(d: [u8], count: u64) -> Vec<u32> fails { Error } {
+    if d.len() < 20 { fail spoiled("OpenEXR") }
+    let (low, high, bits) = (LOW.u32(d, 0), LOW.u32(d, 4), LOW.u32(d, 12))
+    if low > 65536 || high > 65536 || low > high { fail spoiled("OpenEXR") }
+    let k = Knots { d: d.to_vec(), at: 20 }
+    // How long the code of each number is.
+    let long: Vec<u8> = Vec.filled(65537, 0u8)
+    let i = low
+    while i <= high {
+        if k.at > k.d.len() + 8 { fail spoiled("OpenEXR") }
+        let l = k.take(6)
+        if l < 59 { long[i] = l.to_u8(); i += 1 } else { i += if l == 63 { k.take(8) + 6 } else { l - 57 } }
+    }
+    let tally: Vec<u64> = Vec.filled(60, 0u64)
+    for l in long { tally[l.to_u64()] += 1 }
+    tally[0] = 0
+    // The longest codes come first.
+    let first: Vec<u64> = Vec.filled(60, 0u64)
+    let c: u64 = 0
+    for back in 1..59u64 { let l = 59 - back; first[l] = c; c = (c + tally[l]) >> 1 }
+    let begin: Vec<u64> = Vec.filled(61, 0u64)
+    for l in 1..60u64 { begin[l + 1] = begin[l] + tally[l] }
+    let next = begin.clone()
+    let sorted: Vec<u32> = Vec.filled(begin[60] + 1, 0u32)
+    let fast: Vec<u32> = Vec.filled(4096, 0u32)
+    for s in 0..65537u64 {
+        let l = long[s].to_u64()
+        if l == 0 { continue }
+        let at = next[l]
+        next[l] += 1
+        sorted[at] = s.to_u32()
+        if l <= 12 {
+            let code = first[l] + at - begin[l]
+            if code >> l != 0 { fail spoiled("OpenEXR") }
+            for j in 0..1u64 << (12 - l) { fast[(code << (12 - l)) + j] = (s.to_u32() << 4) | l.to_u32() }
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    // The codes start on a new byte.
+    let r = Knots { d: d[0..std.num.min<u64>(d.len(), k.at + (bits + 7) / 8)].to_vec(), at: k.at }
+    while out.len() < count {
+        if r.at > r.d.len() + 8 { fail spoiled("OpenEXR") }
+        while r.have < 48 { r.hold = (r.hold << 8) | if r.at < r.d.len() { r.d[r.at].to_u64() } else { 0 }; r.at += 1; r.have += 8 }
+        let quick = fast[(r.hold >> (r.have - 12)) & 4095].to_u64()
+        let s: u64 = 65537
+        if quick != 0 { s = quick >> 4; r.have -= quick & 15 }
+        else {
+            let code: u64 = 0
+            for l in 1..59u64 {
+                code = (code << 1) | r.take(1)
+                if l > 12 && code >= first[l] && code - first[l] < tally[l] { s = sorted[begin[l] + code - first[l]].to_u64(); break }
+            }
+            if s == 65537 { fail spoiled("OpenEXR") }
+        }
+        // The last number stands for a run of the one before.
+        if s == high {
+            let n = r.take(8)
+            if out.len() == 0 || out.len() + n > count { fail spoiled("OpenEXR") }
+            let v = out[out.len() - 1]
+            for _ in 0..n { out.push(v) }
+        } else { out.push(s.to_u32()) }
+    }
+    out
+}
+
+/// A sum and a difference back to two numbers.
+priv fn unwave(small: bool, l: u32, h: u32) -> (u32, u32) {
+    if small {
+        let hi = (h.to_i32() << 16) >> 16
+        let a = ((l.to_i32() << 16) >> 16) + (hi & 1) + (hi >> 1)
+        ((a & 65535).to_u32(), ((a - hi) & 65535).to_u32())
+    } else {
+        let b = (l + 65536 - (h >> 1)) & 65535
+        ((h + b + 32768) & 65535, b)
+    }
+}
+
+priv fn unwave_all(mut v: Vec<u32>, start: u64, nx: u64, ox: u64, ny: u64, oy: u64, small: bool) {
+    let n = std.num.min<u64>(nx, ny)
+    let p: u64 = 1
+    while p <= n { p = p << 1 }
+    p = p >> 1
+    let p2 = p
+    p = p >> 1
+    while p >= 1 {
+        let y: u64 = 0
+        while y + p2 <= ny {
+            let x: u64 = 0
+            while x + p2 <= nx {
+                let at = start + y * oy + x * ox
+                let (a, b, c, e) = (at, at + p * ox, at + p * oy, at + p * oy + p * ox)
+                let (i00, i10) = unwave(small, v[a], v[c])
+                let (i01, i11) = unwave(small, v[b], v[e])
+                let (r0, r1) = unwave(small, i00, i01)
+                let (s0, s1) = unwave(small, i10, i11)
+                v[a] = r0
+                v[b] = r1
+                v[c] = s0
+                v[e] = s1
+                x += p2
+            }
+            if (nx & p) != 0 { let at = start + y * oy + x * ox; let (r, s) = unwave(small, v[at], v[at + p * oy]); v[at] = r; v[at + p * oy] = s }
+            y += p2
+        }
+        if (ny & p) != 0 {
+            let x: u64 = 0
+            while x + p2 <= nx { let at = start + y * oy + x * ox; let (r, s) = unwave(small, v[at], v[at + p * ox]); v[at] = r; v[at + p * ox] = s; x += p2 }
+        }
+        p2 = p
+        p = p >> 1
+    }
+}
+
+priv fn exr_waves(p: Slab, d: [u8], full: u64, x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<u8> fails { Error } {
+    if d.len() < 8 { fail spoiled("OpenEXR") }
+    // Which numbers occur at all.
+    let (low, high) = (LOW.u16(d, 0), LOW.u16(d, 2))
+    let at: u64 = 4
+    if high >= 8192 { fail spoiled("OpenEXR") }
+    let known: Vec<u8> = Vec.filled(8192, 0u8)
+    if low <= high {
+        if at + high - low + 1 > d.len() { fail spoiled("OpenEXR") }
+        for i in low..high + 1 { known[i] = d[at + i - low] }
+        at += high - low + 1
+    }
+    let back: Vec<u32> = []
+    for i in 0..65536u64 { if i == 0 || ((known[i >> 3] >> (i & 7).to_u8()) & 1u8) != 0 { back.push(i.to_u32()) } }
+    let most = back.len() - 1
+    let size = LOW.u32(d, at)
+    at += 4
+    if at + size > d.len() { fail spoiled("OpenEXR") }
+    let v = exr_codes(d[at..at + size], full / 2)?
+    let start: u64 = 0
+    let places: Vec<u64> = []
+    for l in p.lanes {
+        places.push(start * 2)
+        let (nx, ny, words) = (stops(l.sx, x0, x1), stops(l.sy, y0, y1), l.size() / 2)
+        for j in 0..words { unwave_all(mut v, start + j, nx, words, ny, nx * words, most < 16384) }
+        start += nx * ny * words
+    }
+    let whole: Vec<u8> = Vec.with_capacity<u8>(full)
+    for one in v { let k = one.to_u64(); push_low(mut whole, if k < back.len() { back[k].to_u64() } else { 0 }, 2) }
+    exr_lines(p, whole, places, full, x0, y0, x1, y1)
+}
+/// A number that isn't below zero in sixteen bits.
+priv fn bits_of_half(v: f64) -> u64 {
+    if v < 6.103515625e-5 { return std.f64.round(v * 16777216.0).to_u64() }
+    let e: u64 = 15
+    let m = v
+    while m >= 2.0 && e < 31 { m /= 2.0; e += 1 }
+    while m < 1.0 { m *= 2.0; e -= 1 }
+    (e << 10) + std.f64.round((m - 1.0) * 1024.0).to_u64()
+}
+/// Whether a channel with fewer lines leaves this one out.
+priv fn off_line(y: i64, step: i64) -> bool { std.i64.div_floor(y, step) * step != y }
