@@ -1,0 +1,209 @@
+/// Maps (GeoJSON and OpenStreetMap) and the web traffic that browsers save (HAR), as rows for a table.
+namespace transfuse
+
+priv fn field(n: Node, key: str) -> Node { if n is .Map(pairs) { for p in pairs { if p.key == key { return p.value.clone() } } }; .Null }
+
+/// A row for every place, with what is known about it and where it is.
+fn map_rows(n: Node) -> Node {
+    let places: Vec<Node> = []
+    if field(n, "features") is .List(all) { places = all.clone() } else { places.push(n.clone()) }
+    let out: Vec<Node> = []
+    for f in places {
+        let row: Vec<Pair> = []
+        let id = field(f, "id")
+        if id != Node.Null { row.push(Pair { key: "id", value: move id }) }
+        if field(f, "properties") is .Map(known) { for p in known { row.push(p.clone()) } }
+        // A bare shape has no properties around it.
+        let shape = if field(f, "type") == Node.Str("Feature") { field(f, "geometry") } else { f.clone() }
+        let kind = field(shape, "type")
+        row.push(Pair { key: "shape", value: kind.clone() })
+        let where_ = field(shape, "coordinates")
+        let point_ = false
+        if kind == Node.Str("Point") { if where_ is .List(c) { if c.len() >= 2 {
+            row.push(Pair { key: "longitude", value: c[0].clone() })
+            row.push(Pair { key: "latitude", value: c[1].clone() })
+            point_ = true
+        } } }
+        if !point_ { row.push(Pair { key: "coordinates", value: if where_ == Node.Null { field(shape, "geometries") } else { move where_ } }) }
+        out.push(.Map(move row))
+    }
+    .List(move out)
+}
+
+/// A row for every request.
+fn web_rows(n: Node) -> Node {
+    let .List(all) = field(field(n, "log"), "entries") else { return n.clone() }
+    let out: Vec<Node> = []
+    for e in all {
+        let (asked, got) = (field(e, "request"), field(e, "response"))
+        let content = field(got, "content")
+        out.push(.Map([
+            Pair { key: "started", value: field(e, "startedDateTime") }, Pair { key: "method", value: field(asked, "method") }, Pair { key: "url", value: field(asked, "url") }
+            Pair { key: "status", value: field(got, "status") }, Pair { key: "type", value: field(content, "mimeType") }, Pair { key: "bytes", value: field(content, "size") }, Pair { key: "milliseconds", value: field(e, "time") }
+        ]))
+    }
+    .List(move out)
+}
+
+// --- OpenStreetMap ---
+
+priv fn map_bad() -> Error { Error { message: "This map is damaged and can't be read." } }
+
+/// One field of a protocol buffer: its number, its value and, for bytes, where they stand.
+@derive(Copy)
+priv struct Wire { id: u64, value: u64, from: u64, to: u64 }
+
+priv fn wire_number(d: [u8], mut at: u64, end: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..10u64 {
+        if at >= end { return 0 }
+        let b = d[at].to_u64()
+        at += 1
+        v |= if i < 9 { (b & 127) << (i * 7) } else { (b & 1) << 63 }
+        if b < 128 { break }
+    }
+    v
+}
+
+priv fn wires(d: [u8], from: u64, to: u64) -> Vec<Wire> fails { Error } {
+    let out: Vec<Wire> = []
+    let at = from
+    while at < to {
+        let key = wire_number(d, mut at, to)
+        let w = Wire { id: key >> 3, value: 0, from: at, to: at }
+        match key & 7 {
+            0 => w.value = wire_number(d, mut at, to)
+            2 => { let n = wire_number(d, mut at, to); if n > to - at { fail map_bad() }; w.from = at; at += n; w.to = at }
+            1 => at += 8
+            5 => at += 4
+            _ => fail map_bad()
+        }
+        if at > to { fail map_bad() }
+        out.push(w)
+    }
+    out
+}
+
+/// Even numbers count up and odd ones down.
+priv fn zigzag(v: u64) -> i64 { if v & 1 == 0 { (v >> 1).to_i64() } else { -((v >> 1).to_i64()) - 1 } }
+
+priv fn wire_list(d: [u8], w: Wire) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = w.from
+    // A list of one may be written as a plain number.
+    if w.from == w.to { return out }
+    while at < w.to { out.push(wire_number(d, mut at, w.to)) }
+    out
+}
+
+/// Billionths of a degree with seven digits, as OpenStreetMap shows them.
+priv fn degrees(nano: i64) -> Node {
+    let v = if nano < 0 { (-nano).to_u64() } else { nano.to_u64() }
+    let small = padded(v % 1000000000 / 100, 7)
+    let n = small.len()
+    while n > 1 && small.byte(n - 1) == '0' { n -= 1 }
+    .Num("${if nano < 0 { "-" } else { "" }}${v / 1000000000}.${small[0..n]}")
+}
+
+priv fn map_tags(words: [str], keys: [u64], values: [u64]) -> Node {
+    let out: Vec<Pair> = []
+    for i in 0..std.num.min<u64>(keys.len(), values.len()) { if keys[i] < words.len() && values[i] < words.len() { out.push(Pair { key: words[keys[i]].clone(), value: .Str(words[values[i]].clone()) }) } }
+    .Map(move out)
+}
+
+/// The points, lines and groups of a map, one row each.
+pub fn read_osm(data: [u8]) -> Node fails { Error } {
+    let out: Vec<Node> = []
+    let at: u64 = 0
+    let high = Ends { big: true }
+    let total: u64 = 0
+    while at + 4 <= data.len() {
+        let head = high.u32(data, at)
+        at += 4
+        if head > 65536 || head > data.len() - at { fail map_bad() }
+        let (kind, size): (str, u64) = ("", 0)
+        for w in wires(data, at, at + head)? { if w.id == 1 { kind = std.text.from_utf8_lossy(data[w.from..w.to]) } else if w.id == 3 { size = w.value } }
+        at += head
+        if size > data.len() - at { fail map_bad() }
+        let body: Vec<u8> = []
+        let packed = false
+        for w in wires(data, at, at + size)? {
+            let part = data[w.from..w.to]
+            if w.id == 1 { body = part.to_vec(); packed = true }
+            else if w.id == 3 { body = try { std.compress.deflate.inflate_zlib(part, std.compress.deflate.Options { max_out: 33554432 })? } catch { _ => fail map_bad() }; packed = true }
+            else if w.id > 3 { fail Error { message: "This map is packed in a way that Transfuse doesn't know." } }
+        }
+        if !packed { fail map_bad() }
+        at += size
+        total += body.len()
+        if total > 268435456 { fail Error { message: "This map is too large to open here." } }
+        if kind == "OSMData" { map_block(mut out, body)? }
+    }
+    if at != data.len() || data.len() == 0 { fail map_bad() }
+    .List(move out)
+}
+
+priv fn map_block(mut out: Vec<Node>, d: [u8]) fails { Error } {
+    let words: Vec<str> = []
+    let groups: Vec<Wire> = []
+    let (step, up, left): (i64, i64, i64) = (100, 0, 0)
+    for w in wires(d, 0, d.len())? {
+        match w.id {
+            1 => for s in wires(d, w.from, w.to)? { if s.id == 1 { words.push(std.text.from_utf8_lossy(d[s.from..s.to])) } }
+            2 => groups.push(w)
+            17 => step = std.num.min<u64>(w.value, 1000000000).to_i64()
+            19 => up = signed_of(w.value, 8)
+            20 => left = signed_of(w.value, 8)
+            _ => {}
+        }
+    }
+    for g in groups { for w in wires(d, g.from, g.to)? {
+        let f = if w.id == 3 || w.id == 1 || w.id == 2 || w.id == 4 { wires(d, w.from, w.to)? } else { [] }
+        if w.id == 2 {
+            // Points packed together: every number is the step from the one before.
+            let (ids, lats, lons, tags): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+            for x in f { if x.id == 1 { ids = wire_list(d, x) } else if x.id == 8 { lats = wire_list(d, x) } else if x.id == 9 { lons = wire_list(d, x) } else if x.id == 10 { tags = wire_list(d, x) } }
+            if lats.len() != ids.len() || lons.len() != ids.len() { fail map_bad() }
+            let (id, lat, lon, k): (i64, i64, i64, u64) = (0, 0, 0, 0)
+            for i in 0..ids.len() {
+                id = plus(id, zigzag(ids[i])); lat = plus(lat, zigzag(lats[i])); lon = plus(lon, zigzag(lons[i]))
+                let (keys, values): (Vec<u64>, Vec<u64>) = ([], [])
+                while k < tags.len() && tags[k] != 0 { keys.push(tags[k]); values.push(if k + 1 < tags.len() { tags[k + 1] } else { 0 }); k += 2 }
+                k += 1
+                out.push(map_point(id, plus(up, times(lat, step)), plus(left, times(lon, step)), map_tags(words, keys, values)))
+            }
+            continue
+        }
+        if w.id != 1 && w.id != 3 && w.id != 4 { continue }
+        let (id, lat, lon): (i64, i64, i64) = (0, 0, 0)
+        let (keys, values, refs, roles, kinds): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [], [])
+        for x in f {
+            if x.id == 1 { id = if w.id == 1 { zigzag(x.value) } else { signed_of(x.value, 8) } }
+            else if x.id == 2 { keys = wire_list(d, x) }
+            else if x.id == 3 { values = wire_list(d, x) }
+            else if x.id == 8 { if w.id == 1 { lat = zigzag(x.value) } else if w.id == 3 { refs = wire_list(d, x) } else { roles = wire_list(d, x) } }
+            else if x.id == 9 { if w.id == 1 { lon = zigzag(x.value) } else if w.id == 4 { refs = wire_list(d, x) } }
+            else if x.id == 10 && w.id == 4 { kinds = wire_list(d, x) }
+        }
+        let tags = map_tags(words, keys, values)
+        if w.id == 1 { out.push(map_point(id, plus(up, times(lat, step)), plus(left, times(lon, step)), move tags)); continue }
+        let (all, last): (Vec<Node>, i64) = ([], 0)
+        for i in 0..refs.len() {
+            last = plus(last, zigzag(refs[i]))
+            if w.id == 3 { all.push(.Num("${last}")); continue }
+            let what: str = if i >= kinds.len() || kinds[i] == 0 { "node" } else if kinds[i] == 1 { "way" } else { "relation" }
+            all.push(.Map([Pair { key: "type", value: .Str(move what) }, Pair { key: "ref", value: .Num("${last}") }, Pair { key: "role", value: .Str(if i < roles.len() && roles[i] < words.len() { words[roles[i]].clone() } else { "" }) }]))
+        }
+        out.push(.Map([Pair { key: "type", value: .Str(if w.id == 3 { "way" } else { "relation" }) }, Pair { key: "id", value: .Num("${id}") }, Pair { key: if w.id == 3 { "nodes" } else { "members" }, value: .List(move all) }, Pair { key: "tags", value: move tags }]))
+    } }
+}
+
+/// Damaged files can hold any number, and those must not stop the program.
+@overflow(wrap)
+priv fn plus(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn times(a: i64, b: i64) -> i64 { a * b }
+
+priv fn map_point(id: i64, lat: i64, lon: i64, move tags: Node) -> Node {
+    .Map([Pair { key: "type", value: .Str("node") }, Pair { key: "id", value: .Num("${id}") }, Pair { key: "lat", value: degrees(std.num.clamp<i64>(lat, -400000000000, 400000000000)) }, Pair { key: "lon", value: degrees(std.num.clamp<i64>(lon, -400000000000, 400000000000)) }, Pair { key: "tags", value: move tags }])
+}

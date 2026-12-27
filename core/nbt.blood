@@ -1,0 +1,429 @@
+/// The data of Minecraft: NBT in bytes and SNBT in text. Every number has a size here, so that one becomes the other
+/// without a change. Other formats only see the values.
+namespace transfuse
+
+enum Tag {
+    Byte(i64), Short(i64), Int(i64), Long(i64), Float(f32), Double(f64), Text(str),
+    Bytes(Vec<i64>), Ints(Vec<i64>), Longs(Vec<i64>),
+    List(Vec<Tag>),
+    Compound(Vec<(str, Tag)>),
+}
+
+const MOST_NBT: u64 = 536870912
+
+priv fn nbt_bad() -> Error { Error { message: "This NBT is damaged and can't be read." } }
+
+fn Tag.id(t: Tag) -> u8 {
+    match t { .Byte(_) => 1u8, .Short(_) => 2u8, .Int(_) => 3u8, .Long(_) => 4u8, .Float(_) => 5u8, .Double(_) => 6u8, .Bytes(_) => 7u8, .Text(_) => 8u8, .List(_) => 9u8, .Compound(_) => 10u8, .Ints(_) => 11u8, .Longs(_) => 12u8 }
+}
+
+/// The name of the outermost tag, which is mostly empty, and the tag.
+pub fn read_nbt(data: [u8]) -> (str, Tag) fails { Error } {
+    let own: Vec<u8> = []
+    let d: [u8] = data
+    if starts(data, b"\x1f\x8b") {
+        own = try { std.compress.gzip.decompress(data, MOST_NBT)? } catch { _ => fail nbt_bad() }
+        d = own.view_of()
+    } else if data.len() > 2 && data[0] == 120 {
+        own = try { std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: MOST_NBT })? } catch { _ => fail nbt_bad() }
+        d = own.view_of()
+    }
+    // The newer kind for phones and consoles has the small end first, sometimes after a header of eight bytes.
+    for way in 0..3u64 {
+        if way == 2 && (d.len() < 12 || LOW.u32(d, 4) + 8 != d.len()) { break }
+        let b = Belt { d: d.to_vec(), at: if way == 2 { 8 } else { 0 }, big: way == 0 }
+        if (try nbt_whole(mut b)) is .Ok(got) { return got }
+    }
+    fail nbt_bad()
+}
+
+priv fn nbt_whole(mut b: Belt) -> (str, Tag) fails { Error } {
+    let kind = b.uint(1) ?? 0
+    if kind != 10 && kind != 9 { fail nbt_bad() }
+    // Since 2023 the outermost tag has no name when it is sent over a network.
+    let from = b.at
+    let name = b.nbt_text()?
+    let got = try nbt_value(mut b, kind.to_u8(), 0)
+    if got is .Ok(t) { if b.d.len() - b.at < 16 { return (move name, move t) } }
+    b.at = from
+    let t = nbt_value(mut b, kind.to_u8(), 0)?
+    if b.d.len() - b.at >= 16 { fail nbt_bad() }
+    ("", move t)
+}
+
+/// Minecraft writes a zero as two bytes, and letters beyond 65535 as two halves of three bytes.
+priv fn Belt.nbt_text(mut b: Belt) -> str fails { Error } {
+    let .Some(n) = b.uint(2) else { fail nbt_bad() }
+    let .Some(from) = b.take(n) else { fail nbt_bad() }
+    let d = b.d[from..from + n]
+    let odd = false
+    for x in d { if x == 0xed || x == 0xc0 { odd = true } }
+    if !odd { return std.text.from_utf8_lossy(d) }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if d[i] == 0xc0 && i + 1 < n && d[i + 1] == 0x80 { out.push(0u8); i += 2; continue }
+        if d[i] == 0xed && i + 5 < n && d[i + 1] >= 0xa0 && d[i + 1] < 0xb0 && d[i + 3] == 0xed {
+            let code = 65536u32 + ((d[i + 1].to_u32() & 15u32) << 16) + ((d[i + 2].to_u32() & 63u32) << 10) + ((d[i + 4].to_u32() & 15u32) << 6) + (d[i + 5].to_u32() & 63u32)
+            let r = std.bytes.Bytes.new()
+            push_rune(mut r, code)
+            for x in std.bytes.Bytes.into_vec(move r) { out.push(x) }
+            i += 6
+            continue
+        }
+        out.push(d[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn nbt_value(mut b: Belt, kind: u8, depth: u64) -> Tag fails { Error } {
+    if depth > 512 { fail Error { message: "This NBT is nested too deeply." } }
+    match kind {
+        1 | 2 | 3 | 4 => {
+            let .Some(v) = b.int(1u64 << (kind.to_u64() - 1)) else { fail nbt_bad() }
+            if kind == 1 { .Byte(v) } else if kind == 2 { .Short(v) } else if kind == 3 { .Int(v) } else { .Long(v) }
+        }
+        5 => { let .Some(v) = b.uint(4) else { fail nbt_bad() }; .Float(std.f32.from_bits(v.to_u32())) }
+        6 => { let .Some(v) = b.uint(8) else { fail nbt_bad() }; .Double(std.f64.from_bits(v)) }
+        8 => .Text(b.nbt_text()?)
+        7 | 11 | 12 => {
+            let wide: u64 = if kind == 7 { 1 } else if kind == 11 { 4 } else { 8 }
+            let .Some(n) = b.uint(4) else { fail nbt_bad() }
+            if n * wide > b.d.len() - b.at { fail nbt_bad() }
+            let out: Vec<i64> = Vec.with_capacity<i64>(n)
+            for _ in 0..n { out.push(b.int(wide) ?? 0) }
+            if kind == 7 { .Bytes(move out) } else if kind == 11 { .Ints(move out) } else { .Longs(move out) }
+        }
+        9 => {
+            let inner = (b.uint(1) ?? 0).to_u8()
+            let .Some(n) = b.uint(4) else { fail nbt_bad() }
+            if n >= 2147483648 { n = 0 }
+            if (inner == 0 && n > 0) || n > b.d.len() - b.at { fail nbt_bad() }
+            let out: Vec<Tag> = []
+            for _ in 0..n { out.push(nbt_value(mut b, inner, depth + 1)?) }
+            .List(move out)
+        }
+        10 => {
+            let out: Vec<(str, Tag)> = []
+            loop {
+                let .Some(k) = b.uint(1) else { fail nbt_bad() }
+                if k == 0 { break }
+                let name = b.nbt_text()?
+                let value = nbt_value(mut b, k.to_u8(), depth + 1)?
+                out.push((move name, move value))
+            }
+            .Compound(move out)
+        }
+        _ => fail nbt_bad()
+    }
+}
+
+/// As the game for computers writes it: the big end first, and packed.
+pub fn write_nbt(name: str, t: Tag) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(t.id())
+    put_nbt_text(mut b, name)?
+    put_nbt(mut b, t)?
+    std.compress.gzip.compress(b)
+}
+
+priv fn put_nbt_text(mut b: std.bytes.Bytes, t: str) fails { Error } {
+    let at = b.len()
+    b.push_u16_be(0u16)
+    for c in t.chars() {
+        let code: u32 = c
+        if code == 0u32 { b.push_byte(0xc0u8); b.push_byte(0x80u8) }
+        else if code < 65536u32 { push_rune(mut b, code) }
+        else {
+            let v = code - 65536u32
+            b.push_byte(0xedu8); b.push_byte((160u32 | (v >> 16)).to_u8()); b.push_byte((128u32 | ((v >> 10) & 63u32)).to_u8())
+            b.push_byte(0xedu8); b.push_byte((176u32 | ((v >> 6) & 15u32)).to_u8()); b.push_byte((128u32 | (v & 63u32)).to_u8())
+        }
+    }
+    let n = b.len() - at - 2
+    if n > 65535 { fail Error { message: "NBT can't hold a text of more than 65,535 bytes." } }
+    b.put_u16_be(at, n.to_u16())
+}
+
+priv fn put_big(mut b: std.bytes.Bytes, v: u64, bytes: u64) { for i in 0..bytes { b.push_byte(((v >> ((bytes - 1 - i) * 8)) & 255).to_u8()) } }
+
+priv fn put_nbt(mut b: std.bytes.Bytes, t: Tag) fails { Error } {
+    match t {
+        .Byte(v) => put_big(mut b, bits_of(v), 1)
+        .Short(v) => put_big(mut b, bits_of(v), 2)
+        .Int(v) => put_big(mut b, bits_of(v), 4)
+        .Long(v) => put_big(mut b, bits_of(v), 8)
+        .Float(v) => put_big(mut b, std.f32.to_bits(v).to_u64(), 4)
+        .Double(v) => put_big(mut b, std.f64.to_bits(v), 8)
+        .Text(s) => put_nbt_text(mut b, s)?
+        .Bytes(l) => { put_big(mut b, l.len(), 4); for v in l { put_big(mut b, bits_of(v), 1) } }
+        .Ints(l) => { put_big(mut b, l.len(), 4); for v in l { put_big(mut b, bits_of(v), 4) } }
+        .Longs(l) => { put_big(mut b, l.len(), 4); for v in l { put_big(mut b, bits_of(v), 8) } }
+        .List(items) => {
+            let kind: u8 = if items.len() == 0 { 0 } else { items[0].id() }
+            let mixed = false
+            for x in items { if x.id() != kind { mixed = true } }
+            b.push_byte(if mixed { 10u8 } else { kind })
+            put_big(mut b, items.len(), 4)
+            // A list holds one kind. The game wraps the others in a compound without a name.
+            for x in items {
+                if mixed && !(x is .Compound(_)) { b.push_byte(x.id()); put_nbt_text(mut b, "")?; put_nbt(mut b, x)?; b.push_byte(0u8) } else { put_nbt(mut b, x)? }
+            }
+        }
+        .Compound(pairs) => {
+            for p in pairs { b.push_byte(p.1.id()); put_nbt_text(mut b, p.0)?; put_nbt(mut b, p.1)? }
+            b.push_byte(0u8)
+        }
+    }
+}
+
+/// A true number of 32 bits in as few digits as it takes.
+priv fn float_text(f: f32) -> str { if f != f { "NaN" } else { "${f}" } }
+
+/// The values alone, for JSON and the like.
+fn node_of_tag(t: Tag) -> Node {
+    match t {
+        .Byte(v) | .Short(v) | .Int(v) | .Long(v) => .Num("${v}")
+        .Float(f) => if f - f == 0.0 { Node.Num(float_text(f)) } else { point(f.to_f64()) }
+        .Double(f) => point(f)
+        .Text(s) => .Str(s.clone())
+        .Bytes(l) | .Ints(l) | .Longs(l) => { let out: Vec<Node> = []; for v in l { out.push(.Num("${v}")) }; .List(move out) }
+        .List(items) => { let out: Vec<Node> = []; for x in items { out.push(node_of_tag(x)) }; .List(move out) }
+        .Compound(pairs) => { let out: Vec<Pair> = []; for p in pairs { out.push(Pair { key: p.0.clone(), value: node_of_tag(p.1) }) }; .Map(move out) }
+    }
+}
+
+/// Values without sizes get the smallest usual one: whole numbers an int or a long, others a double.
+fn tag_of_node(n: Node) -> Option<Tag> {
+    match n {
+        .Null => .None
+        .Bool(b) => .Some(.Byte(if b { 1 } else { 0 }))
+        .Str(s) => .Some(.Text(s.clone()))
+        .Num(t) => if whole_of(t) is .Some(v) { .Some(if v >= -2147483648 && v <= 2147483647 { Tag.Int(v) } else { Tag.Long(v) }) } else { .Some(.Double(std.num.parse_f64(t) ?? 0.0)) }
+        .List(items) => {
+            let out: Vec<Tag> = []
+            for x in items { if tag_of_node(x) is .Some(t) { out.push(move t) } }
+            // One large number or one with a point makes them all so.
+            let (longs, points, numbers): (bool, bool, bool) = (false, false, true)
+            for x in out { match x { .Int(_) => {}, .Long(_) => longs = true, .Double(_) => points = true, _ => numbers = false } }
+            if numbers && (longs || points) {
+                let same: Vec<Tag> = []
+                for x in out { match x { .Int(v) | .Long(v) => same.push(if points { Tag.Double(v.to_f64()) } else { Tag.Long(v) }), .Double(f) => same.push(.Double(f)), _ => {} } }
+                return .Some(.List(move same))
+            }
+            .Some(.List(move out))
+        }
+        .Map(pairs) => {
+            let out: Vec<(str, Tag)> = []
+            for p in pairs { if tag_of_node(p.value) is .Some(t) { out.push((p.key.clone(), move t)) } }
+            .Some(.Compound(move out))
+        }
+    }
+}
+
+/// Any value as the outermost tag, which has to hold names.
+fn root_tag(n: Node) -> Tag {
+    match tag_of_node(n) {
+        .Some(t) => if t is .Compound(_) { t.clone() } else { Tag.Compound([(if t is .List(_) { "rows" } else { "value" }, t.clone())]) }
+        .None => Tag.Compound([])
+    }
+}
+
+// --- As text ---
+
+pub fn write_snbt(t: Tag) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_snbt(mut b, t, 0)
+    b.push_byte('\n')
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn snbt_quoted(s: str) -> str {
+    let mark: str = if s.contains("\"") && !s.contains("'") { "'" } else { "\"" }
+    "${mark}${s.replace("\\", "\\\\").replace(mark, "\\${mark}").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}${mark}"
+}
+
+priv fn snbt_bare(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !((c >= '0' && c <= '9') || ((c | 32u8) >= 'a' && (c | 32u8) <= 'z' && c < 128) || c == '_' || c == '-' || c == '.' || c == '+') { return false } }
+    s.len() > 0
+}
+
+priv fn put_snbt(mut b: std.bytes.Bytes, t: Tag, depth: u64) {
+    match t {
+        .Byte(v) => b.push_str("${v}b")
+        .Short(v) => b.push_str("${v}s")
+        .Int(v) => b.push_str("${v}")
+        .Long(v) => b.push_str("${v}L")
+        .Float(f) => b.push_str(if f - f == 0.0 { "${f}f" } else { "0.0f" })
+        .Double(f) => b.push_str(if f - f == 0.0 { "${f}d" } else { "0.0d" })
+        .Text(s) => b.push_str(snbt_quoted(s))
+        .Bytes(l) => put_snbt_row(mut b, "B", "b", l)
+        .Ints(l) => put_snbt_row(mut b, "I", "", l)
+        .Longs(l) => put_snbt_row(mut b, "L", "L", l)
+        .List(items) => {
+            if items.len() == 0 { b.push_str("[]"); return }
+            // Numbers and words fit on a line.
+            let flat = true
+            for x in items { if x.id() > 6 { flat = false } }
+            b.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { b.push_str(if flat { ", " } else { "," }) }
+                if !flat { b.push_byte('\n'); b.push_str(spaces(depth * 4 + 4)) }
+                put_snbt(mut b, items[i], depth + 1)
+            }
+            if !flat { b.push_byte('\n'); b.push_str(spaces(depth * 4)) }
+            b.push_byte(']')
+        }
+        .Compound(pairs) => {
+            if pairs.len() == 0 { b.push_str("{}"); return }
+            b.push_byte('{')
+            for i in 0..pairs.len() {
+                b.push_str("${if i > 0 { "," } else { "" }}\n${spaces(depth * 4 + 4)}${if snbt_bare(pairs[i].0) { pairs[i].0.clone() } else { snbt_quoted(pairs[i].0) }}: ")
+                put_snbt(mut b, pairs[i].1, depth + 1)
+            }
+            b.push_str("\n${spaces(depth * 4)}}")
+        }
+    }
+}
+
+priv fn put_snbt_row(mut b: std.bytes.Bytes, mark: str, tail: str, l: [i64]) {
+    b.push_str("[${mark};")
+    for i in 0..l.len() { b.push_str("${if i > 0 { ", " } else { " " }}${l[i]}${tail}") }
+    b.push_byte(']')
+}
+
+priv struct Crafted { d: Vec<u8>, at: u64 = 0 }
+
+pub fn read_snbt(text: str) -> Tag fails { Error } {
+    let s = Crafted { d: std.bytes.of_str(text) }
+    let t = s.tag(0)?
+    s.skip()
+    if s.at < s.d.len() { fail s.wrong("something after the end") }
+    t
+}
+
+priv fn Crafted.wrong(s: Crafted, what: str) -> Error {
+    let line: u64 = 1
+    for i in 0..std.num.min<u64>(s.at, s.d.len()) { if s.d[i] == '\n' { line += 1 } }
+    Error { message: "Line ${line} of this SNBT has a mistake: ${what}." }
+}
+
+priv fn Crafted.skip(mut s: Crafted) { while s.at < s.d.len() && s.d[s.at] <= 32 { s.at += 1 } }
+priv fn Crafted.now(s: Crafted) -> u8 { if s.at < s.d.len() { s.d[s.at] } else { 0u8 } }
+
+priv fn Crafted.quoted(mut s: Crafted) -> str fails { Error } {
+    let mark = s.now()
+    s.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        if s.at >= s.d.len() { fail s.wrong("a quote never closes") }
+        let c = s.d[s.at]
+        s.at += 1
+        if c == mark { break }
+        if c != '\\' { out.push_byte(c); continue }
+        let e = s.now()
+        s.at += 1
+        match e {
+            'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), 'r' => out.push_byte('\r'), 's' => out.push_byte(' '), 'b' => out.push_byte(8u8), 'f' => out.push_byte(12u8)
+            'x' | 'u' | 'U' => {
+                let code: u32 = 0
+                for _ in 0..(if e == 'x' { 2u64 } else if e == 'u' { 4u64 } else { 8u64 }) { let .Some(h) = hex_digit(s.now()) else { fail s.wrong("a letter code that makes no sense") }; if code > 1114111u32 { fail s.wrong("a letter code that makes no sense") }; code = code * 16u32 + h.to_u32(); s.at += 1 }
+                push_rune(mut out, code)
+            }
+            _ => out.push_byte(e)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn Crafted.bare(mut s: Crafted) -> str {
+    let from = s.at
+    while s.at < s.d.len() { let c = s.d[s.at]; if c <= 32 || c == ',' || c == ':' || c == ']' || c == '}' || c == '[' || c == '{' || c == ';' || c == '"' || c == '\'' { break }; s.at += 1 }
+    std.text.from_utf8_lossy(s.d[from..s.at])
+}
+
+priv fn Crafted.tag(mut s: Crafted, depth: u64) -> Tag fails { Error } {
+    if depth > 512 { fail s.wrong("it is nested too deeply") }
+    s.skip()
+    let c = s.now()
+    if c == '{' {
+        s.at += 1
+        let out: Vec<(str, Tag)> = []
+        loop {
+            s.skip()
+            if s.now() == '}' { s.at += 1; return .Compound(move out) }
+            let key = if s.now() == '"' || s.now() == '\'' { s.quoted()? } else { s.bare() }
+            s.skip()
+            if s.now() != ':' { fail s.wrong("a colon is missing") }
+            s.at += 1
+            let value = s.tag(depth + 1)?
+            out.push((move key, move value))
+            s.skip()
+            if s.now() == ',' { s.at += 1 } else if s.now() != '}' { fail s.wrong("a comma or bracket is missing") }
+        }
+    }
+    if c == '[' {
+        s.at += 1
+        s.skip()
+        let kind = s.now()
+        if (kind == 'B' || kind == 'I' || kind == 'L') && s.at + 1 < s.d.len() && s.d[s.at + 1] == ';' {
+            s.at += 2
+            let row: Vec<i64> = []
+            loop {
+                s.skip()
+                if s.now() == ']' { s.at += 1; break }
+                let t = snbt_word(s.bare())
+                match t { .Byte(v) | .Short(v) | .Int(v) | .Long(v) => row.push(v), _ => fail s.wrong("a number is missing") }
+                s.skip()
+                if s.now() == ',' { s.at += 1 } else if s.now() != ']' { fail s.wrong("a comma or bracket is missing") }
+            }
+            return if kind == 'B' { .Bytes(move row) } else if kind == 'I' { .Ints(move row) } else { .Longs(move row) }
+        }
+        let out: Vec<Tag> = []
+        loop {
+            s.skip()
+            if s.now() == ']' { s.at += 1; return .List(move out) }
+            out.push(s.tag(depth + 1)?)
+            s.skip()
+            if s.now() == ',' { s.at += 1 } else if s.now() != ']' { fail s.wrong("a comma or bracket is missing") }
+        }
+    }
+    if c == '"' || c == '\'' { return .Text(s.quoted()?) }
+    let word = s.bare()
+    if word.len() == 0 { fail s.wrong("a value is missing") }
+    snbt_word(word)
+}
+
+/// `12b`, `3.5f`, `true` and words without quotes.
+priv fn snbt_word(word: str) -> Tag {
+    if word == "true" { return .Byte(1) }
+    if word == "false" { return .Byte(0) }
+    let low = lower(word).replace("_", "")
+    if low.len() == 0 { return .Text(word.clone()) }
+    let tail = low.byte(low.len() - 1)
+    let body = if tail >= 'a' && tail <= 'z' { low[0..low.len() - 1].clone() } else { low.clone() }
+    let bare = if body.starts_with("+") { body[1..body.len()].clone() } else { body.clone() }
+    if tail == 'b' || tail == 's' || tail == 'l' || tail == 'i' || tail < 'a' {
+        if whole_of(bare) is .Some(v) {
+            let most: i64 = if tail == 'b' { 128 } else if tail == 's' { 32768 } else if tail == 'l' { 0 } else { 2147483648 }
+            if most == 0 || (v >= -most && v < most * 2) {
+                let fit = if most > 0 && v >= most && tail != 'i' && tail >= 'a' { v - most * 2 } else { v }
+                if tail == 'b' { return .Byte(fit) }
+                if tail == 's' { return .Short(fit) }
+                if tail == 'l' { return .Long(fit) }
+                if fit < most { return .Int(fit) }
+            }
+            return .Text(word.clone())
+        }
+    }
+    // Without a letter it needs a point to be a number with one.
+    let digits_ = false
+    for i in 0..bare.len() { let c = bare.byte(i); if c >= '0' && c <= '9' { digits_ = true } else if c != '.' && c != '-' && c != '+' && c != 'e' { return .Text(word.clone()) } }
+    if digits_ && (tail == 'f' || tail == 'd' || (tail < 'a' && bare.contains("."))) {
+        let full = if bare.starts_with(".") { "0${bare}" } else if bare.starts_with("-.") { "-0${bare[1..bare.len()]}" } else { bare.clone() }
+        if full.ends_with(".") { full.push("0") }
+        if (try std.num.parse_f64(full)) is .Ok(f) { return if tail == 'f' { .Float(f.to_f32()) } else { .Double(f) } }
+    }
+    .Text(word.clone())
+}

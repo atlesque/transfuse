@@ -23,8 +23,16 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
     if from == .Jpeg && to == .Pdf { if jpeg_page(data) is .Some(page) { return page } }
     match from.family() {
         .Image => encode_image(decode_image(data, from)?, to, quality)?
-        .Data => write_data(read_data(data, from)?, to)?
+        .Data => {
+            // These two are the same thing in bytes and in text, sizes of numbers included.
+            if from == .Nbt && to == .Snbt { return write_snbt(read_nbt(data)?.1) }
+            if from == .Snbt && to == .Nbt { return write_nbt("", read_snbt(utf8(data)?)?)? }
+            let n = read_data(data, from)?
+            let table = to == .Csv || to == .Tsv || to == .Xlsx || to == .Ods || to == .Fods || to == .Markdown || to == .Vcf || to == .Ics
+            write_data(if table { rows_in(n, from) } else { move n }, to)?
+        }
         .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)
+        .Subtitle => write_cues(read_cues(data, from)?, to)?
         .Document => match from {
             .Pdf => pdf_text(data)?
             _ => write_prose(read_prose(data, from)?, to)?

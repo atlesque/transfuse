@@ -67,7 +67,7 @@ fn Notes.picture(mut n: Notes, d: [u8], mime: str, front: bool) {
     n.front = front
 }
 
-priv fn upper(s: str) -> str {
+fn upper(s: str) -> str {
     let out: Vec<u8> = []
     for b in std.bytes.of_str(s) { out.push(if b >= 97 && b <= 122 { b - 32 } else { b }) }
     std.text.from_utf8_slice(out) ?? ""

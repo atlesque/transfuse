@@ -1,0 +1,187 @@
+/// XML as data. A name holds what stands inside it, `@name` is an attribute and `#text` the words between other things.
+/// Names that come more than once become a list.
+namespace transfuse
+
+priv const XML_DEEP: u64 = 200
+
+priv struct XmlOpen { name: str, pairs: Vec<Pair>, text: std.bytes.Bytes }
+
+/// Text in the alphabet the file names, for the few that aren't in Unicode.
+fn xml_letters(data: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(data[0..std.num.min<u64>(data.len(), 200)])
+    let page: u64 = 0
+    if (try head.find("encoding=")) is .Ok(at) {
+        let name = lower(head[at + 9..head.len()].clone())
+        for p in [("windows-1250", 1250u64), ("windows-1251", 1251u64), ("windows-1253", 1253u64), ("windows-1254", 1254u64), ("windows-1257", 1257u64)] { if name.starts_with("\"${p.0}") || name.starts_with("'${p.0}") { page = p.1 } }
+    }
+    if page == 0 { return letters_of(data) }
+    let out = std.bytes.Bytes.new()
+    for b in data { letter_of(mut out, b, page) }
+    out.to_str() ?? ""
+}
+
+pub fn read_xml(data: [u8]) -> Node fails { Error } {
+    let bad = "This XML is damaged and can't be read."
+    let src = std.bytes.of_str(xml_letters(data))
+    let open: Vec<XmlOpen> = []
+    let root: Option<Pair> = .None
+    let s = xml_scan(src)
+    loop {
+        let step = try { s.next()? } catch { _ => fail Error { message: bad.clone() } }
+        let .Token { token: t } = step else { break }
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if open.len() == 0 && root is .Some(_) { fail Error { message: bad.clone() } }
+                if open.len() >= XML_DEEP { fail Error { message: "This XML is nested too deeply." } }
+                let pairs: Vec<Pair> = []
+                let more = t.attrs(b)
+                while more.next(b) is .Some(a) { pairs.push(Pair { key: "@${std.text.from_utf8_lossy(a.qualified(b))}", value: cell(a.value(b)) }) }
+                open.push(XmlOpen { name: std.text.from_utf8_lossy(t.qualified(b)), pairs: move pairs, text: std.bytes.Bytes.new() })
+                if t.kind is .EmptyTag { xml_close(mut open, mut root) }
+            }
+            .Text => if open.len() > 0 { let at = open.len() - 1; xml.decode_into(t.content(b), mut open[at].text) }
+            .Cdata => if open.len() > 0 { let at = open.len() - 1; open[at].text.push_bytes(t.content(b)) }
+            .EndTag => {
+                if open.len() == 0 || std.text.from_utf8_lossy(t.qualified(b)) != open[open.len() - 1].name { fail Error { message: bad.clone() } }
+                xml_close(mut open, mut root)
+            }
+            _ => {}
+        }
+    }
+    let .Some(r) = root else { fail Error { message: bad.clone() } }
+    if open.len() > 0 { fail Error { message: bad.clone() } }
+    .Map([r.clone()])
+}
+
+priv fn xml_close(mut open: Vec<XmlOpen>, mut root: Option<Pair>) {
+    let .Some(done) = open.try_pop() else { return }
+    let text = done.text.to_str() ?? ""
+    let said = text.trim()
+    let pairs = done.pairs.clone()
+    let value: Node = if pairs.len() == 0 { if said.len() == 0 { Node.Null } else { cell(if text.contains("\n") { move said } else { move text }) } } else {
+        if said.len() > 0 { pairs.push(Pair { key: "#text", value: cell(move said) }) }
+        Node.Map(xml_grouped(move pairs))
+    }
+    let p = Pair { key: done.name.clone(), value: move value }
+    if open.len() == 0 { root = .Some(move p) } else { let at = open.len() - 1; open[at].pairs.push(move p) }
+}
+
+/// Puts everything of one name in a list, at the place of the first.
+priv fn xml_grouped(move pairs: Vec<Pair>) -> Vec<Pair> {
+    let seen = Map.new<str, u64>()
+    let groups: Vec<(str, Vec<Node>)> = []
+    for p in move pairs {
+        if seen.lookup(p.key) is .Some(at) { groups[at].1.push(p.value.clone()) }
+        else { seen.insert(p.key.clone(), groups.len()); groups.push((p.key.clone(), [p.value.clone()])) }
+    }
+    let out: Vec<Pair> = []
+    for g in groups { out.push(Pair { key: g.0.clone(), value: if g.1.len() == 1 { g.1[0].clone() } else { Node.List(g.1.clone()) } }) }
+    out
+}
+
+/// A name XML allows, as near as possible to the one given.
+priv fn xml_name(key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let letter = (c | 32u8) >= 'a' && (c | 32u8) <= 'z' && c < 128 || c == '_' || c >= 128
+        let inner = c >= '0' && c <= '9' || c == '-' || c == '.' || c == ':'
+        if i == 0 && inner { out.push_byte('_') }
+        out.push_byte(if letter || (inner && c != ':') || (c == ':' && i > 0 && i + 1 < key.len()) { c } else { '_' })
+    }
+    if out.len() == 0 { "_" } else { out.to_str() ?? "_" }
+}
+
+/// XML has no way to write most control characters, not even as a number.
+priv fn xml_text(mut out: std.bytes.Bytes, text: str, attr: bool) {
+    let clean = std.bytes.Bytes.new()
+    for i in 0..text.len() { let c = text.byte(i); if c >= 32 || c == '\n' || c == '\t' || c == '\r' { clean.push_byte(c) } }
+    let t = clean.to_str() ?? ""
+    if attr { xml.escape_attr(mut out, t) } else { xml.escape_text(mut out, t) }
+}
+
+pub fn write_xml(n: Node) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    let whole = false
+    if n is .Map(pairs) {
+        if pairs.len() == 1 && !(pairs[0].value is .List(_)) && pairs[0].key.len() > 0 && !pairs[0].key.starts_with("@") && !pairs[0].key.starts_with("#") {
+            put_xml(mut b, pairs[0].key, pairs[0].value, 0)
+            whole = true
+        }
+    }
+    if !whole {
+        if n is .List(items) {
+            b.push_str("<rows>\n")
+            for x in items { put_xml(mut b, "row", x, 1) }
+            b.push_str("</rows>\n")
+        } else { put_xml(mut b, "data", n, 0) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn put_xml(mut b: std.bytes.Bytes, key: str, n: Node, depth: u64) {
+    let name = xml_name(key)
+    let lead = spaces(depth * 2)
+    match n {
+        .Null => b.push_str("${lead}<${name}/>\n")
+        .List(items) => {
+            // The name comes back for every item. A list in a list needs one of its own.
+            for x in items {
+                if x is .List(_) { b.push_str("${lead}<${name}>\n"); put_xml(mut b, "item", x, depth + 1); b.push_str("${lead}</${name}>\n") }
+                else { put_xml(mut b, key, x, depth) }
+            }
+        }
+        .Map(pairs) => {
+            b.push_str("${lead}<${name}")
+            let (kids, words): (u64, str) = (0, "")
+            for p in pairs {
+                if p.key.starts_with("@") && p.key.len() > 1 && !nested(p.value) { b.push_str(" ${xml_name(p.key[1..p.key.len()].clone())}=\""); xml_text(mut b, cell_text(p.value), true); b.push_str("\"") }
+                else if p.key == "#text" && !nested(p.value) { words = cell_text(p.value) }
+                else { kids += 1 }
+            }
+            if kids == 0 && words.len() == 0 { b.push_str("/>\n"); return }
+            b.push_str(">")
+            xml_text(mut b, words, false)
+            if kids > 0 {
+                b.push_str("\n")
+                for p in pairs { if !(p.key.starts_with("@") && p.key.len() > 1 && !nested(p.value)) && !(p.key == "#text" && !nested(p.value)) { put_xml(mut b, p.key, p.value, depth + 1) } }
+                b.push_str(lead)
+            }
+            b.push_str("</${name}>\n")
+        }
+        _ => { b.push_str("${lead}<${name}>"); xml_text(mut b, cell_text(n), false); b.push_str("</${name}>\n") }
+    }
+}
+
+/// The part of a file that makes a table. Kinds that wrap their rows in something else are unwrapped here.
+fn rows_in(n: Node, from: Format) -> Node {
+    match from {
+        .GeoJson => return map_rows(n)
+        .Har => return web_rows(n)
+        .Sqlite => {
+            // As with the sheets of a workbook, the first that holds something.
+            if n is .Map(tables) { for t in tables { if t.value is .List(rows) { if rows.len() > 0 { return t.value.clone() } } } }
+            return n.clone()
+        }
+        .Xml => {}
+        _ => return n.clone()
+    }
+    let now = n.clone()
+    for _ in 0..XML_DEEP {
+        let next: Node = .Null
+        if now is .Map(pairs) {
+            let (lists, maps, others): (u64, u64, u64) = (0, 0, 0)
+            for p in pairs {
+                if p.key.starts_with("@") { continue }
+                if p.value is .List(_) { lists += 1; if lists == 1 { next = p.value.clone() } }
+                else if p.value is .Map(_) { maps += 1; if lists == 0 { next = p.value.clone() } }
+                else { others += 1 }
+            }
+            if !(lists == 1 && others == 0) && !(lists == 0 && maps == 1 && others == 0) { return now }
+        } else { return now }
+        now = move next
+    }
+    now
+}

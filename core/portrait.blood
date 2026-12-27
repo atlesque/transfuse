@@ -42,6 +42,7 @@ pub fn portrait(data: [u8], f: Format) -> Portrait {
             .Image => of_image(decode_image(data, f)?)
             .Audio => of_audio(read_audio(data, f)?)
             .Data => of_data(read_data(data, f)?)
+            .Subtitle => of_cues(read_cues(data, f)?)
             .Document => if f == .Pdf { of_text(utf8(pdf_text(data)?)?) } else { of_text(read_prose(data, f)?) }
         }
     } catch { Error { .. } => Portrait { dots: pool(), note: "" } }
@@ -203,6 +204,27 @@ priv fn of_data(n: Node) -> Portrait {
         }
     }
     Portrait { dots: filled(move dots), note }
+}
+
+/// Time runs from left to right and wraps around, with a bar for as long as something is said.
+priv fn of_cues(cues: Vec<Cue>) -> Portrait {
+    let (cols, rows): (u64, u64) = (96, 12)
+    let last: u64 = 1
+    for c in cues { last = std.num.max<u64>(last, c.to) }
+    let on: Vec<u8> = Vec.filled(cols * rows, 0u8)
+    for i in 0..cues.len() {
+        let from = cues[i].from * cols * rows / last
+        // The next bar takes the other colour, so that two that touch stay apart.
+        for k in from..std.num.clamp<u64>(cues[i].to * cols * rows / last, from + 1, cols * rows) { if k < on.len() { on[k] = 1u8 + (i % 2).to_u8() } }
+    }
+    let dots: Vec<Dot> = []
+    for i in 0..cols * rows {
+        let at = grid(cols, rows, i % cols, i / cols)
+        dots.push(Dot { y: at.y * 4.2, r: at.r * (if on[i] == 0 { 0.2 } else { 1.05 }), tone: if on[i] == 2 { BONE } else { RED }, ..at })
+    }
+    let plural: str = if cues.len() == 1 { "" } else { "s" }
+    let secs = last / 1000
+    Portrait { dots: filled(move dots), note: "${cues.len()} line${plural}, ${secs / 60}:${padded(secs % 60, 2)}" }
 }
 
 priv fn of_text(text: str) -> Portrait {

@@ -38,6 +38,16 @@ Copyright (c) 2023 Dominic Szablewski
 
 The same permission and disclaimer as above apply.
 
+## TOON
+
+[`toon.blood`](core/toon.blood) is ported from the reference code of [toon-format/toon](https://github.com/toon-format/toon), from TypeScript to Blood.
+
+MIT License
+
+Copyright (c) 2025-PRESENT Johann Schopplich
+
+The same permission and disclaimer as above apply.
+
 ## Blood's browser host and Plus Jakarta Sans
 
 See [their](web/host/vendor/LICENSE) [licences](web/host/fonts/OFL.txt).

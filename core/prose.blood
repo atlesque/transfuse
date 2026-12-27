@@ -254,7 +254,7 @@ priv fn html_attr(tag: [u8], name: str) -> str {
 }
 
 /// The names people use most; numbers and the rest of XML's own come from the library.
-priv fn entities(raw: [u8]) -> str {
+fn entities(raw: [u8]) -> str {
     let t = std.text.from_utf8_lossy(raw)
     if !t.contains("&") { return t }
     let names: Vec<(str, str)> = [

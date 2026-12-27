@@ -159,8 +159,8 @@ pub fn read_xls(data: [u8]) -> Vec<Vec<Node>> fails { Error } {
         else if kind == 0x2f { fail Error { message: "This XLS is locked with a password." } }
         else if kind == 0x42 && page != 0 { page = std.num.max<u64>(LOW.u16(d, from), 1) }
         else if kind == 0x22 { old_dates = LOW.u16(d, from) == 1 }
-        else if kind == 0x85 && size >= 8 { if sheet == 0 && (d[from + 4] & 3u8) == 0 && d[from + 5] == 0 { sheet = LOW.u32(d, from) } }
-        else if kind == 0x41e && size > 2 {
+        else if kind == 0x85 && to >= from + 8 { if sheet == 0 && (d[from + 4] & 3u8) == 0 && d[from + 5] == 0 { sheet = LOW.u32(d, from) } }
+        else if kind == 0x41e && to > from + 2 {
             let t = one(d[from + 2..to])
             if looks_dated(t.string(page != 0, page)) { dated.push(LOW.u16(d, from)) }
         }
@@ -197,10 +197,10 @@ pub fn read_xls(data: [u8]) -> Vec<Vec<Node>> fails { Error } {
         let (r, c, shape) = (LOW.u16(d, from), LOW.u16(d, from + 2), LOW.u16(d, from + 4))
         let found: Vec<(u64, Node)> = []
         if kind == 0xfd && size >= 10 { let k = LOW.u32(d, from + 6); if k < words.len() { found.push((c, Node.Str(words[k].clone()))) } }
-        else if (kind == 0x204 || kind == 0xd6) && size >= 8 { let t = one(d[from + 6..to]); found.push((c, Node.Str(t.string(false, page)))) }
+        else if (kind == 0x204 || kind == 0xd6) && to >= from + 8 { let t = one(d[from + 6..to]); found.push((c, Node.Str(t.string(false, page)))) }
         else if kind == 0x203 && to >= from + 14 { found.push((c, shown(std.f64.from_bits(std.bytes.load_u64_le(d, from + 6)), shape, shapes, dated, old_dates))) }
         else if kind == 0x27e && size >= 10 { found.push((c, shown(unpacked(LOW.u32(d, from + 6)), shape, shapes, dated, old_dates))) }
-        else if kind == 0xbd && size >= 6 { for k in 0..(to - from - 6) / 6 { found.push((c + k, shown(unpacked(LOW.u32(d, from + 6 + k * 6)), LOW.u16(d, from + 4 + k * 6), shapes, dated, old_dates))) } }
+        else if kind == 0xbd && to >= from + 6 { for k in 0..(to - from - 6) / 6 { found.push((c + k, shown(unpacked(LOW.u32(d, from + 6 + k * 6)), LOW.u16(d, from + 4 + k * 6), shapes, dated, old_dates))) } }
         else if kind == 0x205 && to >= from + 8 { found.push((c, if d[from + 7] == 0 { Node.Bool(d[from + 6] != 0) } else { Node.Str(mistake(d[from + 6])) })) }
         else if kind == 0x06 && to >= from + 14 {
             if LOW.u16(d, from + 12) != 65535 { found.push((c, shown(std.f64.from_bits(std.bytes.load_u64_le(d, from + 6)), shape, shapes, dated, old_dates))) }

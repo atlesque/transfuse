@@ -1,0 +1,454 @@
+/// TOON, a short form of JSON for language models: names and indents as in YAML, and tables as in CSV.
+/// Ported from the reference code of toon-format/toon (MIT), see THIRD-PARTY.md.
+namespace transfuse
+
+priv struct ToonLine { depth: u64, text: str, number: u64 }
+
+/// One name of a table's head. With `kids` it holds more names.
+priv struct ToonField { name: str, kids: Vec<ToonField> = [] }
+
+priv struct ToonHead { key: Option<str>, count: u64, mark: u8, fields: Vec<ToonField>, tabled: bool, keyed: bool, rest: str }
+
+priv struct ToonReader { lines: Vec<ToonLine>, at: u64 = 0 }
+
+priv fn toon_bad(line: u64, what: str) -> Error { Error { message: "Line ${line} of this TOON has a mistake: ${what}." } }
+
+/// The first `c` from `from` on that is not between quotes, or the length.
+priv fn toon_find(s: str, c: u8, from: u64) -> u64 {
+    let quoted = false
+    let i = from
+    while i < s.len() {
+        let x = s.byte(i)
+        if x == '\\' && quoted { i += 2; continue }
+        if x == '"' { quoted = !quoted }
+        else if x == c && !quoted { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn toon_quote_end(s: str) -> u64 {
+    let i: u64 = 1
+    while i < s.len() { if s.byte(i) == '\\' { i += 2; continue }; if s.byte(i) == '"' { return i }; i += 1 }
+    s.len()
+}
+
+priv fn toon_spaceless(s: str) -> str {
+    let (a, b): (u64, u64) = (0, s.len())
+    while a < b && s.byte(a) == ' ' { a += 1 }
+    while b > a && s.byte(b - 1) == ' ' { b -= 1 }
+    s[a..b].clone()
+}
+
+priv fn toon_string(token: str, line: u64) -> str fails { Error } {
+    let t = toon_spaceless(token)
+    if !t.starts_with("\"") { return t }
+    let end = toon_quote_end(t)
+    if end + 1 != t.len() { fail toon_bad(line, "a quote is in the wrong place") }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < end {
+        let c = t.byte(i)
+        i += 1
+        if c != '\\' { out.push_byte(c); continue }
+        let e = t.byte(i)
+        i += 1
+        match e {
+            'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), 'r' => out.push_byte('\r'), '\\' | '"' => out.push_byte(e)
+            'u' => {
+                let code: u32 = 0
+                for _ in 0..4u64 { let .Some(h) = hex_digit(if i < end { t.byte(i) } else { 0u8 }) else { fail toon_bad(line, "a letter code that makes no sense") }; code = code * 16 + h.to_u32(); i += 1 }
+                push_rune(mut out, code)
+            }
+            _ => fail toon_bad(line, "a backslash that means nothing")
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn toon_value(token: str, line: u64) -> Node fails { Error } {
+    let t = toon_spaceless(token)
+    if t.starts_with("\"") { return .Str(toon_string(t, line)?) }
+    if t == "true" { return .Bool(true) }
+    if t == "false" { return .Bool(false) }
+    if t == "null" { return .Null }
+    if is_number(t, true) { .Num(move t) } else { .Str(move t) }
+}
+
+priv fn toon_split(s: str, mark: u8, braces: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    let deep: u64 = 0
+    let (from, i): (u64, u64) = (0, 0)
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && quoted { i += 2; continue }
+        if c == '"' { quoted = !quoted }
+        else if !quoted && braces && c == '{' { deep += 1 }
+        else if !quoted && braces && c == '}' && deep > 0 { deep -= 1 }
+        else if c == mark && !quoted && deep == 0 { out.push(s[from..i].clone()); from = i + 1 }
+        i += 1
+    }
+    if s.len() > 0 { out.push(s[std.num.min<u64>(from, s.len())..s.len()].clone()) }
+    out
+}
+
+priv fn toon_brace_end(s: str, from: u64) -> u64 {
+    let quoted = false
+    let deep: u64 = 0
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && quoted { i += 2; continue }
+        if c == '"' { quoted = !quoted }
+        else if !quoted && c == '{' { deep += 1 }
+        else if !quoted && c == '}' { deep -= 1; if deep == 0 { return i } }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn toon_fields(s: str, mark: u8, line: u64, deep: u64) -> Vec<ToonField> fails { Error } {
+    let out: Vec<ToonField> = []
+    if deep > 50 { fail toon_bad(line, "it is nested too deeply") }
+    for one in toon_split(s, mark, true) {
+        let t = toon_spaceless(one)
+        let open = toon_find(t, '{', 0)
+        if open == 0 || t.len() == 0 { fail toon_bad(line, "a name is missing") }
+        if open == t.len() { out.push(ToonField { name: toon_string(t, line)? }); continue }
+        if toon_brace_end(t, open) + 1 != t.len() { fail toon_bad(line, "a bracket is in the wrong place") }
+        let kids = toon_fields(t[open + 1..t.len() - 1].clone(), mark, line, deep + 1)?
+        out.push(ToonField { name: toon_string(t[0..open].clone(), line)?, kids: move kids })
+    }
+    for i in 0..out.len() { for k in 0..i { if out[i].name == out[k].name { fail toon_bad(line, "a name comes twice") } } }
+    if out.len() == 0 { fail toon_bad(line, "a name is missing") }
+    out
+}
+
+/// `key[3]{a,b}: ` and all its shorter forms. None when the line is something else.
+priv fn toon_head(s: str, line: u64) -> Option<ToonHead> fails { Error } {
+    let open = if s.starts_with("\"") { toon_quote_end(s) + 1 } else { toon_find(s, '[', 0) }
+    if open >= s.len() || s.byte(open) != '[' { return .None }
+    let colon = toon_find(s, ':', 0)
+    if colon == s.len() || colon < open { return .None }
+    let close = toon_find(s, ']', open)
+    if close == s.len() { fail toon_bad(line, "a bracket never closes") }
+    let inside = s[open + 1..close].clone()
+    let mark: u8 = ','
+    if inside.ends_with("\t") { mark = '\t' } else if inside.ends_with("|") { mark = '|' }
+    if mark != ',' { inside = inside[0..inside.len() - 1].clone() }
+    let keyed = inside.ends_with(":")
+    if keyed { inside = inside[0..inside.len() - 1].clone() }
+    let count: u64 = 0
+    if inside.len() == 0 || inside.len() > 12 || (inside.len() > 1 && inside.byte(0) == '0') { fail toon_bad(line, "the length makes no sense") }
+    for i in 0..inside.len() { let c = inside.byte(i); if c < '0' || c > '9' { fail toon_bad(line, "the length makes no sense") }; count = count * 10 + (c - '0').to_u64() }
+    let at = close + 1
+    let fields: Vec<ToonField> = []
+    let tabled = at < s.len() && s.byte(at) == '{'
+    if tabled {
+        let end = toon_brace_end(s, at)
+        if end == s.len() { fail toon_bad(line, "a bracket never closes") }
+        fields = toon_fields(s[at + 1..end].clone(), mark, line, 0)?
+        at = end + 1
+    }
+    if at >= s.len() || s.byte(at) != ':' { fail toon_bad(line, "a colon is missing") }
+    let rest = toon_spaceless(s[at + 1..s.len()].clone())
+    if (keyed && !tabled) || (tabled && rest.len() > 0) { fail toon_bad(line, "the head of a table makes no sense") }
+    let key: Option<str> = if open == 0 { .None } else { .Some(toon_string(s[0..open].clone(), line)?) }
+    .Some(ToonHead { key: move key, count, mark, fields: move fields, tabled, keyed, rest: move rest })
+}
+
+/// `key: ` and where the rest begins.
+priv fn toon_key(s: str, line: u64) -> (str, str) fails { Error } {
+    let colon = if s.starts_with("\"") { let k = toon_quote_end(s) + 1; while k < s.len() && s.byte(k) == ' ' { k += 1 }; k } else { toon_find(s, ':', 0) }
+    if colon >= s.len() || s.byte(colon) != ':' { fail toon_bad(line, "a colon is missing") }
+    (toon_string(s[0..colon].clone(), line)?, toon_spaceless(s[colon + 1..s.len()].clone()))
+}
+
+pub fn read_toon(text: str) -> Node fails { Error } {
+    let lines: Vec<ToonLine> = []
+    let number: u64 = 0
+    // Some files indent by four.
+    let unit: u64 = 0
+    for one in text.split("\n") {
+        number += 1
+        let raw = if one.ends_with("\r") { one[0..one.len() - 1].clone() } else { one.clone() }
+        let lead: u64 = 0
+        while lead < raw.len() && raw.byte(lead) == ' ' { lead += 1 }
+        let end = raw.len()
+        while end > lead && raw.byte(end - 1) == ' ' { end -= 1 }
+        if lead == end || raw.byte(lead) == '#' { continue }
+        if raw.byte(lead) == '\t' { fail toon_bad(number, "tabs can't indent") }
+        if unit == 0 && lead > 0 { unit = lead }
+        if lead > 0 && lead % unit != 0 { fail toon_bad(number, "the indent doesn't fit") }
+        lines.push(ToonLine { depth: if lead == 0 { 0 } else { lead / unit }, text: raw[lead..end].clone(), number })
+    }
+    let r = ToonReader { lines: move lines }
+    if r.lines.len() == 0 { return .Map([]) }
+    let first = r.lines[0].text.clone()
+    if r.lines[0].depth > 0 { fail toon_bad(r.lines[0].number, "the indent doesn't fit") }
+    let whole: Node = .Null
+    if first == "[]" { r.at = 1; whole = .List([]) }
+    else if first.starts_with("[") && toon_find(first, ':', 0) < first.len() {
+        let .Some(h) = toon_head(first, r.lines[0].number)? else { fail toon_bad(r.lines[0].number, "the length makes no sense") }
+        r.at = 1
+        whole = r.under(h, 0, r.lines[0].number, 0)?
+    }
+    else if r.lines.len() == 1 && toon_find(first, ':', 0) == first.len() { return toon_value(first, r.lines[0].number)? }
+    else { whole = .Map(r.object([], 0, 0)?) }
+    if r.at < r.lines.len() { fail toon_bad(r.lines[r.at].number, "the indent doesn't fit") }
+    whole
+}
+
+/// All `key: value` lines at this depth.
+priv fn ToonReader.object(mut r: ToonReader, move out: Vec<Pair>, depth: u64, deep: u64) -> Vec<Pair> fails { Error } {
+    if deep > 200 { fail Error { message: "This TOON is nested too deeply." } }
+    let seen = Set.new<str>()
+    for p in out { seen.insert(p.key.clone()) }
+    while r.at < r.lines.len() && r.lines[r.at].depth >= depth {
+        let line = r.lines[r.at].number
+        if r.lines[r.at].depth != depth { fail toon_bad(line, "the indent doesn't fit") }
+        let text = r.lines[r.at].text.clone()
+        r.at += 1
+        let p = r.pair(text, depth, line, deep)?
+        if !seen.insert(p.key.clone()) { fail toon_bad(line, "a name comes twice") }
+        out.push(move p)
+    }
+    out
+}
+
+/// One pair whose first line is `text`. What belongs to it stands deeper than `depth`.
+priv fn ToonReader.pair(mut r: ToonReader, text: str, depth: u64, line: u64, deep: u64) -> Pair fails { Error } {
+    if toon_head(text, line)? is .Some(h) {
+        let .Some(key) = h.key.clone() else { fail toon_bad(line, "a name is missing") }
+        let value = r.under(h, depth, line, deep)?
+        return Pair { key: move key, value: move value }
+    }
+    let (key, rest) = toon_key(text, line)?
+    if rest == "[]" { return Pair { key: move key, value: .List([]) } }
+    if rest.len() > 0 { let value = toon_value(rest, line)?; return Pair { key: move key, value: move value } }
+    if r.at < r.lines.len() && r.lines[r.at].depth > depth { let kids = r.object([], depth + 1, deep + 1)?; return Pair { key: move key, value: .Map(move kids) } }
+    Pair { key: move key, value: .Map([]) }
+}
+
+priv fn toon_filled(fields: [ToonField], cells: [str], mut at: u64, line: u64) -> Node fails { Error } {
+    let out: Vec<Pair> = []
+    for f in fields {
+        if f.kids.len() > 0 { let inner = toon_filled(f.kids, cells, mut at, line)?; out.push(Pair { key: f.name.clone(), value: move inner }); continue }
+        if at >= cells.len() { fail toon_bad(line, "a row is too short") }
+        let value = toon_value(cells[at], line)?
+        out.push(Pair { key: f.name.clone(), value: move value })
+        at += 1
+    }
+    .Map(move out)
+}
+
+/// What a head announces, from its own line or the ones below.
+priv fn ToonReader.under(mut r: ToonReader, h: ToonHead, depth: u64, line: u64, deep: u64) -> Node fails { Error } {
+    if deep > 200 { fail Error { message: "This TOON is nested too deeply." } }
+    if h.rest.len() > 0 {
+        let out: Vec<Node> = []
+        for one in toon_split(h.rest, h.mark, false) { out.push(toon_value(one, line)?) }
+        if out.len() != h.count { fail toon_bad(line, "it says ${h.count} values and has ${out.len()}") }
+        return .List(move out)
+    }
+    let out: Vec<Node> = []
+    let named: Vec<Pair> = []
+    let seen = Set.new<str>()
+    let count: u64 = 0
+    while count < h.count && r.at < r.lines.len() && r.lines[r.at].depth > depth {
+        let own = r.lines[r.at].number
+        if r.lines[r.at].depth != depth + 1 { fail toon_bad(own, "the indent doesn't fit") }
+        let text = r.lines[r.at].text.clone()
+        r.at += 1
+        count += 1
+        if h.tabled {
+            let key: str = ""
+            if h.keyed {
+                let (k, rest) = toon_key(text, own)?
+                if !seen.insert(k.clone()) { fail toon_bad(own, "a name comes twice") }
+                key = move k
+                text = move rest
+            }
+            let cells = toon_split(text, h.mark, false)
+            let at: u64 = 0
+            let row = toon_filled(h.fields, cells, mut at, own)?
+            if at != cells.len() { fail toon_bad(own, "a row is too long") }
+            if h.keyed { named.push(Pair { key: move key, value: move row }) } else { out.push(move row) }
+            continue
+        }
+        if text == "-" { out.push(.Map([])); continue }
+        if !text.starts_with("- ") { fail toon_bad(own, "a dash is missing") }
+        let rest = toon_spaceless(text[2..text.len()].clone())
+        if rest == "[]" { out.push(.List([])); continue }
+        if rest.starts_with("[") && toon_find(rest, ':', 0) < rest.len() {
+            if toon_head(rest, own)? is .Some(k) {
+                if k.tabled { fail toon_bad(own, "a table without a name") }
+                out.push(r.under(k, depth + 1, own, deep + 1)?)
+                continue
+            }
+        }
+        if toon_find(rest, ':', 0) < rest.len() || toon_head(rest, own)? is .Some(_) {
+            // The first name stands behind the dash, the others below it.
+            let p = r.pair(rest, depth + 2, own, deep + 1)?
+            out.push(.Map(r.object([move p], depth + 2, deep + 1)?))
+            continue
+        }
+        out.push(toon_value(rest, own)?)
+    }
+    if count != h.count { fail toon_bad(line, "it says ${h.count} rows and has ${count}") }
+    if h.keyed { .Map(move named) } else { .List(move out) }
+}
+
+// --- Writing ---
+
+priv fn toon_quoted(s: str) -> str {
+    let out: str = "\""
+    let hex_ = "0123456789abcdef"
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        let k = (c & 15u8).to_u64()
+        if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") }
+        else { out.push("\\u00${if c >= 16 { "1" } else { "0" }}${hex_[k..k + 1]}") }
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+    out
+}
+
+priv fn toon_name(s: str) -> str {
+    let plain = s.len() > 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let letter = (c | 32u8) >= 'a' && (c | 32u8) <= 'z' && c < 128 || c == '_'
+        if !letter && !(i > 0 && (c == '.' || (c >= '0' && c <= '9'))) { plain = false }
+    }
+    if plain { s.clone() } else { toon_quoted(s) }
+}
+
+priv fn toon_said(n: Node) -> str {
+    let .Str(s) = n else { return if n is .Null { "null" } else { cell_text(n) } }
+    let safe = s.len() > 0 && s != "true" && s != "false" && s != "null" && !s.starts_with("-") && !s.starts_with("#") && !s.starts_with("\u{feff}") && !s.starts_with(" ") && !s.ends_with(" ")
+    // Whatever looks at all like a number would come back as one: signs, zeros in front and all.
+    let digits_ = s.len() > 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == ':' || c == '"' || c == '\\' || c == '[' || c == ']' || c == '{' || c == '}' || c == ',' { safe = false }
+        if !((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-' || c == 'e' || c == 'E') { digits_ = false }
+    }
+    if safe && !digits_ { s.clone() } else { toon_quoted(s) }
+}
+
+/// The head these rows can share, or none when they differ.
+priv fn toon_shared(rows: [Node]) -> Option<Vec<ToonField>> {
+    if rows.len() == 0 { return .None }
+    let .Map(first) = rows[0] else { return .None }
+    if first.len() == 0 { return .None }
+    for r in rows { if r is .Map(p) { if p.len() != first.len() { return .None } } else { return .None } }
+    let out: Vec<ToonField> = []
+    for f in 0..first.len() {
+        let values: Vec<Node> = []
+        for r in rows {
+            let .Map(pairs) = r else { return .None }
+            // Rows mostly keep the same order.
+            let at = f
+            if pairs[f].key != first[f].key { at = 0; while at < pairs.len() && pairs[at].key != first[f].key { at += 1 } }
+            if at == pairs.len() { return .None }
+            values.push(pairs[at].value.clone())
+        }
+        let flat = true
+        for v in values { if v is .List(_) || v is .Map(_) { flat = false } }
+        if flat { out.push(ToonField { name: first[f].key.clone() }); continue }
+        let .Some(kids) = toon_shared(values) else { return .None }
+        out.push(ToonField { name: first[f].key.clone(), kids: move kids })
+    }
+    .Some(move out)
+}
+
+priv fn toon_titles(fields: [ToonField]) -> str {
+    let out: Vec<str> = []
+    for f in fields { out.push(if f.kids.len() > 0 { "${toon_name(f.name)}{${toon_titles(f.kids)}}" } else { toon_name(f.name) }) }
+    std.text.join(out, ",")
+}
+
+priv fn toon_cells(row: Node, fields: [ToonField], mut out: Vec<str>) {
+    let .Map(pairs) = row else { return }
+    for f in fields { for p in pairs { if p.key == f.name { if f.kids.len() > 0 { toon_cells(p.value, f.kids, mut out) } else { out.push(toon_said(p.value)) }; break } } }
+}
+
+/// The values of a map that make a table with a name for every row.
+priv fn toon_keyed(n: Node) -> Option<Vec<ToonField>> {
+    let .Map(pairs) = n else { return .None }
+    if pairs.len() < 2 { return .None }
+    let rows: Vec<Node> = []
+    for p in pairs { if !(p.value is .Map(_)) { return .None }; rows.push(p.value.clone()) }
+    toon_shared(rows)
+}
+
+pub fn write_toon(n: Node) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match n {
+        .Map(pairs) => if toon_keyed(n) is .Some(_) { put_toon(mut b, "", n, 0) } else { for p in pairs { put_toon(mut b, toon_name(p.key), p.value, 0) } }
+        .List(_) => put_toon(mut b, "", n, 0)
+        _ => b.push_str("${toon_said(n)}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Writes a pair. The cursor stands where its first line begins; the rest goes one deeper than `depth`.
+priv fn put_toon(mut b: std.bytes.Bytes, name: str, n: Node, depth: u64) {
+    b.push_str(spaces(depth * 2))
+    put_toon_here(mut b, name, n, depth)
+}
+
+priv fn put_toon_here(mut b: std.bytes.Bytes, name: str, n: Node, depth: u64) {
+    let deeper = spaces(depth * 2 + 2)
+    match n {
+        .Map(pairs) => {
+            if toon_keyed(n) is .Some(fields) {
+                b.push_str("${name}[${pairs.len()}:]{${toon_titles(fields)}}:\n")
+                for p in pairs { let cells: Vec<str> = []; toon_cells(p.value, fields, mut cells); b.push_str("${deeper}${toon_name(p.key)}: ${std.text.join(cells, ",")}\n") }
+                return
+            }
+            b.push_str("${name}:\n")
+            for p in pairs { put_toon(mut b, toon_name(p.key), p.value, depth + 1) }
+        }
+        .List(items) => {
+            if items.len() == 0 { b.push_str(if name.len() > 0 { "${name}: []\n" } else { "[]\n" }); return }
+            let flat = true
+            for x in items { if x is .List(_) || x is .Map(_) { flat = false } }
+            if flat {
+                let cells: Vec<str> = []
+                for x in items { cells.push(toon_said(x)) }
+                b.push_str("${name}[${items.len()}]: ${std.text.join(cells, ",")}\n")
+                return
+            }
+            // A list inside a list has no room for a table's head.
+            if name.len() > 0 || depth == 0 { if toon_shared(items) is .Some(fields) {
+                b.push_str("${name}[${items.len()}]{${toon_titles(fields)}}:\n")
+                for x in items { let cells: Vec<str> = []; toon_cells(x, fields, mut cells); b.push_str("${deeper}${std.text.join(cells, ",")}\n") }
+                return
+            } }
+            b.push_str("${name}[${items.len()}]:\n")
+            for x in items {
+                b.push_str("${deeper}-")
+                match x {
+                    .Map(pairs) => {
+                        if pairs.len() == 0 { b.push_byte('\n'); continue }
+                        b.push_byte(' ')
+                        put_toon_here(mut b, toon_name(pairs[0].key), pairs[0].value, depth + 2)
+                        for i in 1..pairs.len() { put_toon(mut b, toon_name(pairs[i].key), pairs[i].value, depth + 2) }
+                    }
+                    .List(kids) if kids.len() == 0 => b.push_str(" [0]:\n")
+                    .List(_) => { b.push_byte(' '); put_toon_here(mut b, "", x, depth + 1) }
+                    _ => b.push_str(" ${toon_said(x)}\n")
+                }
+            }
+        }
+        _ => b.push_str("${name}: ${toon_said(n)}\n")
+    }
+}

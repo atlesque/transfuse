@@ -1,0 +1,102 @@
+/// Days and times as numbers and as text.
+namespace transfuse
+
+/// Days since 1970 for a date. Years before 0 aren't used by any format here.
+fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The other way round: year, month and day.
+fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// Thousandths of a second since 1970 as `2026-03-15T09:00:00.000Z`. None outside the years 0 to 9999.
+fn moment(ms: i64) -> Option<str> {
+    if ms < -62167219200000 || ms > 253402300799999 { return .None }
+    let days = if ms >= 0 { ms / 86400000 } else { (ms - 86399999) / 86400000 }
+    let rest = (ms - days * 86400000).to_u64()
+    let (y, m, d) = date_of(days)
+    let part = if rest % 1000 == 0 { "" } else { ".${padded(rest % 1000, 3)}" }
+    .Some("${padded(y.to_u64(), 4)}-${padded(m.to_u64(), 2)}-${padded(d.to_u64(), 2)}T${padded(rest / 3600000, 2)}:${padded(rest / 60000 % 60, 2)}:${padded(rest / 1000 % 60, 2)}${part}Z")
+}
+
+/// A date with or without a time, in one of the usual ways to write one with the year first.
+@derive(Copy)
+struct Stamp { year: u64, month: u64, day: u64, hour: u64 = 0, minute: u64 = 0, second: u64 = 0, ms: u64 = 0, timed: bool = false, utc: bool = false }
+
+/// `2026-03-15`, `20260315`, `2026-03-15 09:00`, `2026-03-15T09:00:00.5Z`, `20260315T090000Z`.
+fn stamp_of(text: str) -> Option<Stamp> {
+    let t = text.trim()
+    let at: u64 = 0
+    let .Some(year) = figures(t, mut at, 4) else { return .None }
+    if at < t.len() && t.byte(at) == '-' { at += 1 }
+    let .Some(month) = figures(t, mut at, 2) else { return .None }
+    if at < t.len() && t.byte(at) == '-' { at += 1 }
+    let .Some(day) = figures(t, mut at, 2) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let s = Stamp { year, month, day }
+    if at == t.len() { return .Some(s) }
+    if t.byte(at) != 'T' && t.byte(at) != ' ' { return .None }
+    at += 1
+    let .Some(hour) = figures(t, mut at, 2) else { return .None }
+    if at < t.len() && t.byte(at) == ':' { at += 1 }
+    let .Some(minute) = figures(t, mut at, 2) else { return .None }
+    let second: u64 = 0
+    if at < t.len() && t.byte(at) == ':' { at += 1 }
+    if at < t.len() && t.byte(at) != 'Z' && t.byte(at) != '+' && t.byte(at) != '-' && t.byte(at) != ' ' { let .Some(n) = figures(t, mut at, 2) else { return .None }; second = n }
+    let ms: u64 = 0
+    if at < t.len() && t.byte(at) == '.' {
+        at += 1
+        let worth: u64 = 100
+        while at < t.len() && t.byte(at) >= '0' && t.byte(at) <= '9' { ms += (t.byte(at) - '0').to_u64() * worth; worth /= 10; at += 1 }
+    }
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    s.hour = hour; s.minute = minute; s.second = std.num.min<u64>(second, 59); s.ms = ms; s.timed = true
+    if at == t.len() { return .Some(s) }
+    if at + 1 == t.len() && t.byte(at) == 'Z' { s.utc = true; return .Some(s) }
+    // Hours away from Greenwich are taken off.
+    if t.byte(at) != '+' && t.byte(at) != '-' { return .None }
+    let east = t.byte(at) == '+'
+    at += 1
+    let .Some(h) = figures(t, mut at, 2) else { return .None }
+    if at < t.len() && t.byte(at) == ':' { at += 1 }
+    let m = if at < t.len() { figures(t, mut at, 2) ?? 99 } else { 0 }
+    if at != t.len() || h > 23 || m > 59 { return .None }
+    let off = (h * 60 + m).to_i64() * 60000
+    s.utc = true
+    s = stamp_at(s.millis() + (if east { -off } else { off }))
+    .Some(s)
+}
+
+/// Thousandths of a second since 1970.
+fn Stamp.millis(s: Stamp) -> i64 {
+    days_of(s.year.to_i64(), s.month.to_i64(), s.day.to_i64()) * 86400000 + ((s.hour * 3600 + s.minute * 60 + s.second) * 1000 + s.ms).to_i64()
+}
+
+priv fn stamp_at(ms: i64) -> Stamp {
+    let days = if ms >= 0 { ms / 86400000 } else { (ms - 86399999) / 86400000 }
+    let rest = (ms - days * 86400000).to_u64()
+    let (y, m, d) = date_of(days)
+    Stamp { year: std.num.max<i64>(y, 0).to_u64(), month: m.to_u64(), day: d.to_u64(), hour: rest / 3600000, minute: rest / 60000 % 60, second: rest / 1000 % 60, ms: rest % 1000, timed: true, utc: true }
+}
+
+/// Exactly `n` digits.
+priv fn figures(t: str, mut at: u64, n: u64) -> Option<u64> {
+    if at + n > t.len() { return .None }
+    let v: u64 = 0
+    for i in at..at + n { let c = t.byte(i); if c < '0' || c > '9' { return .None }; v = v * 10 + (c - '0').to_u64() }
+    at += n
+    .Some(v)
+}

@@ -3,10 +3,11 @@
 
 Needs ffmpeg and tiffcp (from libtiff). Usage: scripts/verify.py build/transfuse
 """
-import csv, json, math, os, struct, re, shutil, subprocess, sys, tempfile, tomllib, wave, zipfile
+import csv, importlib.util, json, math, os, struct, re, shutil, subprocess, sys, tempfile, tomllib, wave, zipfile
 import xml.dom.minidom
 
 tool = os.path.abspath(sys.argv[1])
+checks = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checks")
 work = tempfile.mkdtemp(prefix="transfuse-")
 os.chdir(work)
 failures = 0
@@ -20,6 +21,34 @@ def check(name, ok, detail=""):
 
 def run(*args):
     return subprocess.run([tool, *args], capture_output=True, text=True, encoding="utf-8")
+
+
+def skip(name, why):
+    print(f"skip    {name}  {why}")
+
+
+def module(name):
+    """Whether this library of somebody else is here to judge with."""
+    if importlib.util.find_spec(name):
+        return True
+    skip(f"checks with {name}", "it isn't installed")
+    return False
+
+
+def office(name, src, to):
+    """Lets LibreOffice turn a file into another kind, where it is installed."""
+    if not shutil.which("soffice"):
+        skip(f"{name} with LibreOffice", "it isn't installed")
+        return False
+    if to == "csv":
+        to = "csv:Text - txt - csv (StarCalc):44,34,76"
+    extra = ["--infilter=CSV:44,34,76,1,3/5"] if src.endswith(".csv") else []
+    r = subprocess.run(["soffice", f"-env:UserInstallation=file://{work}/.office", "--headless", *extra, "--convert-to", to, src], capture_output=True, text=True)
+    made = f"{os.path.splitext(src)[0]}.{to.split(':')[0]}"
+    if not os.path.exists(made):
+        check(f"{name} with LibreOffice", False, r.stderr.strip()[-300:])
+        return False
+    return True
 
 
 def make(src, to):
@@ -467,6 +496,10 @@ if shutil.which("textutil"):
     for ext in ["odt", "rtf"]:
         got = subprocess.run(["textutil", "-convert", "txt", "-stdout", f"report.{ext}"], capture_output=True, text=True).stdout
         check(f"textutil reads our {ext}", re.sub(r"\W", "", got).startswith("ReportSomeboldalink") and "café" in got, repr(got))
+
+for part in sorted(os.listdir(checks)):
+    if part.endswith(".py"):
+        exec(compile(open(os.path.join(checks, part), encoding="utf-8").read(), part, "exec"))
 
 print(f"\n{failures} failed" if failures else "\nAll good")
 sys.exit(failures > 0)

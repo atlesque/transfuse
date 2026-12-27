@@ -16,7 +16,7 @@ pub struct Stage { cx: f32, cy: f32, scale: f32, w: f32, h: f32 }
 pub fn stage_of(w: f32, h: f32, dock: f32) -> Stage {
     // Before a file is chosen the controls are at the bottom. After that they stand to the left and
     // right, or on a phone below. `dock` is how far the scene has moved from one to the other.
-    let open = if is_wide(w) { frame(w / 2.0, w / 3.3, 52.0, h - 246.0, w, h) } else { frame(w / 2.0, w / 3.3, 60.0, h - 350.0, w, h) }
+    let open = if is_wide(w) { frame(w / 2.0, w / 3.3, 52.0, h - welcome_height(true) - EDGE, w, h) } else { frame(w / 2.0, w / 3.3, 60.0, h - welcome_height(false), w, h) }
     let held = if is_wide(w) {
         let room = w - SOURCE_WIDTH - TARGET_WIDTH - EDGE * 2.0
         frame(EDGE + SOURCE_WIDTH + room / 2.0, room / 3.2, 60.0, h - 40.0, w, h)
@@ -27,6 +27,15 @@ pub fn stage_of(w: f32, h: f32, dock: f32) -> Stage {
 priv fn frame(cx: f32, widest: f32, top: f32, bottom: f32, w: f32, h: f32) -> Stage {
     let room = std.num.max<f32>(bottom - top, 150.0)
     Stage { cx, cy: top + room / 2.0, scale: std.num.min<f32>(widest, room / 2.0), w, h }
+}
+
+/// How many families stand beside each other before a file is chosen.
+pub fn across(wide: bool) -> u64 { if !wide { 2 } else if FAMILIES.len() <= 5 { FAMILIES.len() } else { (FAMILIES.len() + 1) / 2 } }
+
+/// The room for the buttons and the families below them. A phone shows one line less for each.
+pub fn welcome_height(wide: bool) -> f32 {
+    let rows = ((FAMILIES.len() + across(wide) - 1) / across(wide)).to_f32()
+    if wide { 82.0 + rows * 82.0 } else { 100.0 + rows * 58.0 }
 }
 
 /// The page margin and the widths of the two panels on a wide window.

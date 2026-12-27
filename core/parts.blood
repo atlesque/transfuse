@@ -7,6 +7,8 @@ pub struct Run {
     bold: bool = false
     slant: bool = false
     struck: bool = false
+    /// Only subtitles tell this one.
+    under: bool = false
     code: bool = false
     link: str = ""
     /// A new line within the paragraph, without text.

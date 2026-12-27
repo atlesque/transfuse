@@ -1,0 +1,83 @@
+namespace transfuse
+
+priv fn told_cues(text: str, f: Format) -> str fails { Error } {
+    let out: str = ""
+    for c in read_cues(std.bytes.of_str(text), f)? {
+        out.push("${c.from}-${c.to} ")
+        if c.voice.len() > 0 { out.push("${c.voice}: ") }
+        for r in c.runs {
+            if r.brk { out.push("/"); continue }
+            for t in [(r.bold, "b"), (r.slant, "i"), (r.under, "u"), (r.struck, "s")] { if t.0 { out.push("${t.1}'") } }
+            out.push(r.text)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "every kind of subtitle is read as other programs write it" {
+    let kinds: [(Format, str, str)] = [
+        (.Srt, "\u{feff}1\r\n00:00:01,500 --> 00:00:02,000 X1:1\r\n<i>Hi</i> {\\an8}<b>x</b> 3 < 4\r\n\r\nafter a gap\r\n\r\n2\r\n00:00:03,0 --> 00:00:04,25\r\n2001\r\n", "1500-2000 i'Hi b'x 3 < 4//after a gap\n3000-4250 2001\n")
+        (.Vtt, "WEBVTT - x\n\nNOTE\nnothing\n\nSTYLE\n::cue{}\n\nid\n01.000 --> 00:02.000 line:0\n<v.loud Mary Ann>A &amp; <c.x>b</c> &lt;i>\n\n00:03.000 --> 00:04.000\n<00:03.500>later\n", "1000-2000 Mary Ann: A & b <i>\n3000-4000 later\n")
+        (.Ass, "[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:01.00,D,,0,0,0,,no\nDialogue: 0,0:00:01.00,0:00:02.50,D,Bo,0,0,0,,{\\b1\\bord2}One{\\b0}, two\\N{\\i1}three\nDialogue: 0,0:00:03.00,0:00:04.00,D,,0,0,0,,{\\p1}m 0 0 l 1 1{\\p0}shape\n", "1000-2500 Bo: b'One, two/i'three\n3000-4000 shape\n")
+        (.Sub, "{1}{1}25\n{25}{50}{y:i}one|two\n{75}{100}/three\n", "1000-2000 i'one/two\n3000-4000 i'three\n")
+        (.Mpl2, "[10][20]/one|two\n", "1000-2000 i'one/two\n")
+        (.Mpsub, "TITLE=x\nFORMAT=TIME\n\n1 1.5\none\ntwo\n\n0.5 1\nthree\n", "1000-2500 one/two\n3000-4000 three\n")
+        (.Lrc, "[ti:Song]\n[offset:+500]\n[00:01.50][00:05.50]La <00:02.00>la\n[00:03.50]\n[00:07.50]a\n[00:07.50]b\n", "1000-3000 La la\n5000-7000 La la\n7000-12000 a/b\n")
+        (.Sbv, "0:00:01.000,0:00:02.000\none, two\nthree\n\n0:00:03.000,0:00:04.000\nx\n", "1000-2000 one, two/three\n3000-4000 x\n")
+        (.SubViewer, "[INFORMATION]\n[END INFORMATION]\n[SUBTITLE]\n00:00:01.00,00:00:02.50\none[br]two\n", "1000-2500 one/two\n")
+        (.Smi, "<SAMI><HEAD><STYLE><!--\nP {}\n.EN {}\n--></STYLE></HEAD><BODY>\n<SYNC Start=1000><P Class=EN>one<br>\n two <i>x</i><P Class=FR>un\n<SYNC Start=2000><P Class=EN>&nbsp;\n<SYNC Start=3000><P Class=EN>caf&eacute;</BODY></SAMI>", "1000-2000 one/two i'x\n3000-8000 café\n")
+        (.Ttml, "<tt xmlns='x' xmlns:tts='y' ttp:frameRate='25' xmlns:ttp='z'><head><styling><style xml:id='s1' tts:fontStyle='italic'/></styling></head><body><div begin='10s'><p begin='00:00:01.000' end='00:00:02:05'>one <span style='s1'>two</span><br/>\n  three</p><p begin='3s' dur='500ms'>x</p></div></body></tt>", "11000-12200 one i'two/three\n13000-13500 x\n")
+        (.Scc, "Scenarist_SCC V1.0\n\n00:00:01:00\t9420 9420 94ae 94ae 9470 9470 97a1 97a1 c8e5 ecec ef80 9137 9137 942f 942f\n\n00:00:03:00\t942c 942c\n", "1434-3003 Hello♪\n")
+    ]
+    for k in kinds {
+        let got = told_cues(k.1, k.0)?
+        if got != k.2 { std.r#test.fail_msg("${k.0.code()}: ${got}") }
+    }
+}
+
+test "every kind of subtitle gives back what went in" {
+    let cues: Vec<Cue> = [
+        Cue { from: 1000, to: 2000, runs: [Run { text: "A plain line & <more>" }] }
+        Cue { from: 3000, to: 5000, runs: [Run { text: "Slanted", slant: true }, Run { text: "", brk: true }, Run { text: "café, naïve" }] }
+        Cue { from: 5000, to: 3723000, runs: [Run { text: "Long" }] }
+    ]
+    for f in saves(.Subtitle) {
+        if f == .Text { continue }
+        let back = read_cues(write_cues(cues, f)?, f)?
+        assert back.len() == 3
+        for i in 0..3u64 {
+            let off = (if back[i].from > cues[i].from { back[i].from - cues[i].from } else { cues[i].from - back[i].from }) + (if back[i].to > cues[i].to { back[i].to - cues[i].to } else { cues[i].to - back[i].to })
+            let words = cue_plain(back[i].runs, " ")
+            if off > 1200 || (f != .Scc && off > 40) || words != cue_plain(cues[i].runs, " ") { std.r#test.fail_msg("${f.code()} ${i}: ${back[i].from} ${back[i].to} ${words}") }
+        }
+    }
+}
+
+test "files that share a name are told apart by what is in them" {
+    for p in [("{1}{2}x", Format.Sub), ("[INFORMATION]\n", Format.SubViewer), ("00:00:01.00,00:00:02.00\nx", Format.SubViewer), ("FORMAT=TIME\n", Format.Mpsub), ("[1][2]x", Format.Mpl2)] { assert detect("a.sub", std.bytes.of_str(p.0)) == .Some(p.1) }
+    assert renamed("film.srt", .SubViewer) == "film.sub"
+    assert letters_of(b"\xff\xfeh\0\xe9\0") == "hé" && letters_of(b"caf\xe9") == "café"
+}
+
+test "captions keep to letters that television has" {
+    assert (try write_cues([Cue { from: 0, to: 900, runs: [Run { text: "日本" }] }], .Scc)) is .Err(_)
+    let long = Cue { from: 9000, to: 12000, runs: [Run { text: "This line is much too long for a screen of thirty-two letters ♪ Ünder « 100% » ♪" }] }
+    let back = read_cues(write_cues([move long], .Scc)?, .Scc)?
+    assert cue_plain(back[0].runs, " ") == "This line is much too long for a screen of thirty-two letters ♪ Ünder « 100% » ♪"
+}
+
+test "damaged subtitles never trap" {
+    let start = b"1\n00:00:01,000 --> 00:00:02,000\nHello <i>you</i> and\nme\n\n2\n00:00:03,000 --> 00:00:04,000\ncaf\xc3\xa9\n"
+    let whole: Vec<(Format, Vec<u8>)> = []
+    for f in saves(.Subtitle) { if f != .Text { whole.push((f, convert(start, .Srt, f)?)) } }
+    verify.property(seed: 5, trials: 2500) { mut t =>
+        let n = t.pick(whole.len())
+        let d = whole[n].1.clone()
+        for _ in 0..t.pick(6) + 1 { let at = t.pick(d.len()); d[at] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { b"<>{}[]\\0:.,&/ \n"[t.pick(15)] } }
+        if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }
+        if (try read_cues(d, whole[n].0)) is .Ok(cues) { for f in [Format.Srt, Format.Scc, Format.Mpsub, Format.Ttml] { let _ = try write_cues(cues, f) } }
+        let _ = detect("x.sub", d)
+        true
+    }
+}
