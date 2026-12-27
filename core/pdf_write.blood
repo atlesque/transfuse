@@ -13,7 +13,7 @@ const LINE: str = "0.81 0.77 0.71"
 const PAGE_EDGE: f64 = 56.0
 
 /// A built-in face, with the letters that were used of it in the order of their new numbers, from 1.
-priv struct Face { font: Font, glyf: Vec<u8>, loca: Vec<u8>, long: bool, map: Vec<u32>, known: Vec<u32>, used: Vec<u32> = [], simple: bool = false, wide: bool = false }
+struct Face { font: Font, glyf: Vec<u8>, loca: Vec<u8>, long: bool, map: Vec<u32>, known: Vec<u32>, used: Vec<u32> = [], simple: bool = false, wide: bool = false }
 
 /// One letter in a line.
 @derive(Copy)
@@ -37,7 +37,7 @@ priv struct Book {
     han: u64 = 0
 }
 
-priv fn open_face(i: u64) -> Face fails { Error } {
+fn open_face(i: u64) -> Face fails { Error } {
     let packed = match i { 0 => FACE_PLAIN, 1 => FACE_BOLD, 2 => FACE_SLANT, 3 => FACE_BOTH, 4 => FACE_CODE, _ => FACE_SIGNS }
     let f = read_font(std.enc.base64_decode_vec(std.bytes.of_str(packed), .Standard) ?? [])?
     let map: Vec<u32> = Vec.filled(0x20000, 0u32)
@@ -65,7 +65,7 @@ priv fn open_face(i: u64) -> Face fails { Error } {
 }
 
 /// How far letter `g` moves the pen, for a size of 1.
-priv fn Face.step(f: Face, g: u64) -> f64 {
+fn Face.step(f: Face, g: u64) -> f64 {
     for t in f.font.tables { if t.0 == "hmtx" { return HIGH.u16(t.1, g * 4).to_f64() / 2048.0 } }
     0.0
 }

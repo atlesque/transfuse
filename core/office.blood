@@ -10,9 +10,11 @@ fn office_kind(data: [u8]) -> Option<Format> {
     if z.find("word/document.xml") is .Some(_) { return .Some(.Docx) }
     if z.find("ppt/presentation.xml") is .Some(_) { return .Some(.Pptx) }
     if z.find("META-INF/container.xml") is .Some(_) { return .Some(.Epub) }
-    if z.find("content.xml") is .None { return .None }
     // OpenDocument files name themselves. Templates do too, with something added.
     let mime = std.text.from_utf8_lossy(entry(z, "mimetype"))
+    if mime.contains("x-krita") { return .Some(.Kra) }
+    if mime.contains("openraster") { return .Some(.Ora) }
+    if z.find("content.xml") is .None { return .None }
     if mime.contains("opendocument.spreadsheet") { return .Some(.Ods) }
     if mime.contains("opendocument.presentation") { return .Some(.Odp) }
     if mime.contains("opendocument.text") { return .Some(.Odt) }

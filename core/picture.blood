@@ -20,6 +20,32 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
     if from == .Icns { return decode_icns(data)? }
     if from == .Psd { return decode_psd(data)? }
     if from == .Ppm { return decode_ppm(data)? }
+    match from {
+        .Pcx => return decode_pcx(data)?
+        .Farbfeld => return decode_farbfeld(data)?
+        .Xbm => return decode_xbm(data)?
+        .Xpm => return decode_xpm(data)?
+        .Wbmp => return decode_wbmp(data)?
+        .Sgi => return decode_sgi(data)?
+        .Pfm => return decode_pfm(data)?
+        .Hdr => return decode_hdr(data)?
+        .Fits => return decode_fits(data)?
+        .Cur => return decode_ico(data)?
+        .Ani => return decode_ani(data)?
+        .Xcur => return decode_xcur(data)?
+        .Dds => return decode_dds(data)?
+        .Dicom => return decode_dicom(data)?
+        .Exr => return decode_exr(data)?
+        .Emf => return decode_emf(data)?
+        .Wmf => return decode_wmf(data)?
+        .Eps => return decode_eps(data)?
+        .Xcf => return decode_xcf(data)?
+        .Kra => return decode_merged(data, "Krita picture")?
+        .Ora => return decode_merged(data, "OpenRaster picture")?
+        .Aseprite => return decode_aseprite(data)?
+        .Piskel => return decode_piskel(data)?
+        _ => {}
+    }
     let got = try { image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? } catch {
         image.Error.PixelLimit { w, h } => fail Error { message: "This picture is too large (${w} × ${h} pixels)." }
         image.Error.Unsupported => fail Error { message: "This kind of ${from.code()} isn't supported yet." }
@@ -34,8 +60,24 @@ pub fn encode_image(move src: image.Image, to: Format, quality: Quality) -> Vec<
     if to == .Tiff { return encode_tiff(src) }
     if to == .Tga { return encode_tga(src)? }
     if to == .Pdf { return pictures_pdf([picture_sheet(move src)?]) }
+    match to {
+        .Pcx => return encode_pcx(src)?
+        .Farbfeld => return encode_farbfeld(src)
+        .Xbm => return encode_xbm(src)
+        .Xpm => return encode_xpm(src)
+        .Wbmp => return encode_wbmp(src)
+        .Sgi => return encode_sgi(src)?
+        .Pfm => return encode_pfm(src)
+        .Hdr => return encode_hdr(src)
+        .Fits => return encode_fits(src)
+        .Dds => return encode_dds(src)
+        _ => {}
+    }
     try {
         match to {
+            .Cur => encode_cur(src)?
+            .Ani => encode_ani(src)?
+            .Xcur => encode_xcur(src)?
             .Ico => encode_ico(src)?
             .Icns => encode_icns(src)?
             .Png => image.png_encode(src)?

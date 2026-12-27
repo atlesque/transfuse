@@ -1,0 +1,555 @@
+/// Text in PostScript: fonts that a program brings along (Type 1, Type 3, Type 42), and built-in faces for those it only names.
+namespace transfuse
+
+/// The usual names for codes 32 to 126, and those from 161 on in Adobe's own order. A dash is a code without a letter.
+const NAMES_LOW: str = "space exclam quotedbl numbersign dollar percent ampersand quoteright parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore quoteleft a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde"
+const NAMES_HIGH: str = "exclamdown cent sterling fraction yen florin section currency quotesingle quotedblleft guillemotleft guilsinglleft guilsinglright fi fl - endash dagger daggerdbl periodcentered - paragraph bullet quotesinglbase quotedblbase quotedblright guillemotright ellipsis perthousand - questiondown - grave acute circumflex tilde macron breve dotaccent dieresis - ring cedilla - hungarumlaut ogonek caron emdash - - - - - - - - - - - - - - - - AE - ordfeminine - - - - Lslash Oslash OE ordmasculine - - - - - ae - - - dotlessi - - lslash oslash oe germandbls"
+/// Codes from 144 on in the order of ISO Latin 1.
+const NAMES_LATIN: str = "dotlessi grave acute circumflex tilde macron breve dotaccent dieresis - ring cedilla - hungarumlaut ogonek caron space exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior threesuperior acute mu paragraph periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis"
+
+/// How wide the letters from 32 to 126 of Times are: plain, bold, slanted and both. The built-in face is drawn that wide.
+const TIMES_STEPS: [[u16; 95]; 4] = [
+    [250, 333, 408, 500, 500, 833, 778, 333, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541]
+    [250, 333, 555, 500, 500, 1000, 833, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520]
+    [250, 333, 420, 500, 500, 833, 778, 333, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541]
+    [250, 389, 555, 500, 500, 833, 778, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722, 611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500, 500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570]
+]
+
+fn standard_names() -> Vec<str> {
+    let out: Vec<str> = Vec.filled(256, ".notdef")
+    let i: u64 = 32
+    for w in NAMES_LOW.split(" ") { out[i] = w.clone(); i += 1 }
+    i = 161
+    for w in NAMES_HIGH.split(" ") { if w != "-" { out[i] = w.clone() }; i += 1 }
+    out
+}
+fn latin_names() -> Vec<str> {
+    let out: Vec<str> = Vec.filled(256, ".notdef")
+    let i: u64 = 32
+    for w in NAMES_LOW.split(" ") { out[i] = w.clone(); i += 1 }
+    out[45] = "minus"
+    i = 144
+    for w in NAMES_LATIN.split(" ") { if w != "-" { out[i] = w.clone() }; i += 1 }
+    out
+}
+
+/// How far to go in both directions.
+@derive(Copy)
+struct Pace { x: f64 = 0.0, y: f64 = 0.0 }
+/// A letter in the measures of its font, and how far it moves the pen.
+struct Outline { curves: Vec<Curve>, x: f64, y: f64 }
+/// A TrueType font that a program holds.
+struct Leaden { shapes: Shapes, steps: Vec<u8>, wide: u64, em: f64 }
+
+struct Typesetter {
+    shapes: Map<u64, Outline>
+    fonts: Map<u64, u64>
+    leads: Vec<Leaden> = []
+    faces: Type = Type {}
+    signs: Vec<Map<str, u32>> = []
+    /// What the letter of a Type 3 font said about its width.
+    step: Pace = Pace {}
+}
+
+/// How a text is set: extra room, places for each letter, and whether it is drawn, measured or added to the shape.
+struct Setting { extra: Pace = Pace {}, more: Pace = Pace {}, code: u64 = 65536, moves: Option<Vec<f64>> = .None, across: bool = true, down: bool = false, between: Option<Strip> = .None, way: u64 = 0 }
+
+fn letter_named(mut s: Typesetter, name: str) -> u32 {
+    if s.signs.len() == 0 {
+        let all = Map.new<str, u32>()
+        let key: str = ""
+        for w in LETTER_NAMES.split(" ") { if key.len() == 0 { key = w.clone() } else { all.insert(move key, hex_name(w)); key = "" } }
+        s.signs.push(move all)
+    }
+    if name.len() == 1 { return name.byte(0).to_u32() }
+    if s.signs[0].get_cloned_str(name) is .Some(v) { return v }
+    if (try name.find(".")) is .Ok(p) { if p > 0 { return letter_named(mut s, name[0..p].clone()) } }
+    if name.len() == 7 && name.starts_with("uni") { return hex_name(name[3..7]) }
+    if name.len() >= 5 && name.len() <= 7 && name.starts_with("u") { return hex_name(name[1..name.len()]) }
+    0
+}
+priv fn hex_name(s: str) -> u32 {
+    let v: u32 = 0
+    if s.len() > 6 { return 0 }
+    for c in std.bytes.of_str(s) { let one: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }; if one > 15 { return 0 }; v = v * 16 + one.to_u32() }
+    v
+}
+
+/// The entry of a font's list of codes.
+priv fn Easel.code_name(e: Easel, font: u64, code: u64) -> Thing {
+    if e.look(font, "Encoding") is .List(s) { if code < s.len { return e.lists[s.store][s.at + code] } }
+    .Nought
+}
+
+/// A font that a program only names gets the closest of the built-in faces.
+priv fn Easel.stand_in(mut e: Easel, name: str) -> u64 fails { Error } {
+    let was = e.lasting
+    e.lasting = true
+    let b = e.shelf()
+    let n = lower(name)
+    let signs = n == "symbol" || n.starts_with("symbol-") || n.starts_with("symbolmt")
+    let bold = n.contains("bold") || n.contains("-demi") || n.contains("black") || n.contains("heavy")
+    let slant = n.contains("italic") || n.contains("oblique")
+    let face: u64 = if n.contains("courier") || n.contains("mono") || n.contains("typewriter") { 4 } else if bold && slant { 3 } else if bold { 1 } else if slant { 2 } else { 0 }
+    e.set(b, "BuiltIn", .Whole(face.to_i64()))
+    e.set(b, "FontType", .Whole(1))
+    if face < 4 { for w in ["times", "roman", "serif", "palatino", "garamond", "georgia", "minion", "schoolbook", "bookman", "cambria"] { if n.contains(w) && !n.contains("sans") { e.set(b, "Narrow", .Truth(true)); break } } }
+    let id = e.id(name)
+    e.set(b, "FontName", .Named(id))
+    let m = e.number_list([0.001, 0.0, 0.0, 0.001, 0.0, 0.0])
+    e.set(b, "FontMatrix", m)
+    let edge = e.number_list([-200.0, -250.0, 1200.0, 1000.0])
+    e.set(b, "FontBBox", edge)
+    let list: Vec<Thing> = []
+    if signs { for c in 0..256u64 { let v = sign_letter(c); list.push(.Named(e.id(if c < 32 { ".notdef" } else { "uni${hex4(v)}" }))) } }
+    else { for w in standard_names() { list.push(.Named(e.id(w))) } }
+    let codes = e.list(move list)
+    e.set(b, "Encoding", .List(codes))
+    for w in ["Private", "FontInfo", "CharStrings"] { let d = e.shelf(); e.set(b, w, .Book(d)) }
+    if e.look(b, "CharStrings") is .Book(d) { let k = e.id(".notdef"); e.put(d, k | KEY_NAME, .Whole(0)); for w in standard_names() { let i = e.id(w); e.put(d, i | KEY_NAME, .Whole(0)) } }
+    let id2 = e.id("FID")
+    e.put(b, id2 | KEY_NAME, .Whole(b.to_i64()))
+    e.lasting = was
+    b
+}
+priv fn hex4(v: u64) -> str { let d: str = "0123456789ABCDEF"; let out = std.bytes.Bytes.new(); for k in 0..4u64 { out.push_byte(d.byte((v >> ((3 - k) * 4)) & 15)) }; out.to_str() ?? "0000" }
+
+priv fn Easel.find_font(mut e: Easel, t: Thing) -> u64 fails { Error } {
+    let key = e.key(t)
+    if e.look(0, "FontDirectory") is .Book(d) {
+        if e.at(d, key) is .Some(.Book(b)) { return b }
+        let b = e.stand_in(e.named(t))?
+        e.books[d].map.insert(key, .Book(b))
+        return b
+    }
+    fail ps_bad("it lost its fonts")
+}
+priv fn Easel.made_font(mut e: Easel, b: u64, m: Bend) -> u64 fails { Error } {
+    let made = e.copy_book(b)
+    let v = e.numbers(e.look(b, "FontMatrix"))
+    let was = if v.len() >= 6 { bend_of(v)? } else { Bend { a: 0.001, d: 0.001 } }
+    let n = was.then(m)
+    let list = e.number_list([n.a, n.b, n.c, n.d, n.e, n.f])
+    e.set(made, "FontMatrix", list)
+    made
+}
+
+// --- Letters ---
+
+/// The letters of a text: for each the font that has it, its name or number, its code, and what the font above adds.
+priv fn Easel.letters_in(mut e: Easel, font: u64, d: [u8], above: Bend, depth: u64) -> Vec<(u64, Thing, u64, Bend)> fails { Error } {
+    let out: Vec<(u64, Thing, u64, Bend)> = []
+    if !(e.look(font, "FontType") is .Whole(0)) || depth > 4 {
+        for c in d { let t = e.code_name(font, c.to_u64()); out.push((font, t, c.to_u64(), above)) }
+        return out
+    }
+    let m = bend_of(e.numbers(e.look(font, "FontMatrix")))?.then(above)
+    let .List(s) = e.look(font, "FDepVector") else { fail ps_bad("a font in it is damaged") }
+    let parts = e.things(s)
+    let kind: i64 = if e.look(font, "FMapType") is .Whole(i) { i } else { 0 }
+    if kind == 9 {
+        // Two bytes make the number of a letter.
+        let first: Thing = if parts.len() > 0 { parts[0] } else { .Nought }
+        let .Book(b) = first else { fail ps_bad("a font in it is damaged") }
+        for i in 0..d.len() / 2 { let c = HIGH.u16(d, i * 2); out.push((b, .Whole(c.to_i64()), c, m)) }
+        return out
+    }
+    if kind != 2 { fail ps_bad("a font in it is put together in a way that isn't supported") }
+    for i in 0..d.len() / 2 {
+        let .Whole(which) = e.code_name(font, d[i * 2].to_u64()) else { fail ps_bad("a font in it is damaged") }
+        if which < 0 || which.to_u64() >= parts.len() { fail ps_bad("a font in it is damaged") }
+        let .Book(b) = parts[which.to_u64()] else { fail ps_bad("a font in it is damaged") }
+        for x in e.letters_in(b, [d[i * 2 + 1]], m, depth + 1)? { out.push((x.0, x.1, x.2, x.3)) }
+    }
+    out
+}
+
+/// Makes sure that the outline of a letter is there, and says under which number.
+priv fn Easel.outline(mut e: Easel, font: u64, name: Thing) -> u64 fails { Error } {
+    let store: u64 = match e.look(font, "BuiltIn") { .Whole(i) => i.to_u64() + (if e.look(font, "Narrow") is .Nought { 1 } else { 11 }), _ => match e.look(font, "CharStrings") { .Book(c) => c * 2 + 100, _ => font * 2 + 101 } }
+    let word = e.key(name)
+    let key = ((store * 0x9e3779b1) & 0xffffffff) * 0x100000000 ^ (word & 0xffffffffffff) ^ (word >> 60 << 50)
+    if e.type_.shapes.get_view(key) is .Some(_) { return key }
+    let made = e.cast(font, name)?
+    e.held += made.curves.len() * 64 + 64
+    e.type_.shapes.insert(key, move made)
+    key
+}
+priv fn Easel.cast(mut e: Easel, font: u64, name: Thing) -> Outline fails { Error } {
+    if e.look(font, "BuiltIn") is .Whole(face) {
+        let c = letter_named(mut e.type_, e.named(name)).to_u64()
+        let (wide, f, g) = e.type_.faces.width(face.to_u64(), c)
+        if c == 0 || g == 0 { return Outline { curves: [], x: if e.named(name) == ".notdef" { 0.0 } else { wide * 1000.0 }, y: 0.0 } }
+        // Faces with feet are narrower than the built-in ones, and a text is laid out for the font it names.
+        let squeeze: f64 = 1.0
+        if !(e.look(font, "Narrow") is .Nought) { squeeze = if c >= 32 && c < 127 && wide > 0.0 { TIMES_STEPS[face.to_u64()][c - 32].to_f64() / (wide * 1000.0) } else { 0.9 } }
+        let curves: Vec<Curve> = []
+        if e.type_.faces.faces.get_view(f) is .Some(.Some(l)) { if (try l.shapes.outline(g)) is .Ok(list) { for k0 in list { let k = sized_curve(k0, 1000.0 / 2048.0); curves.push(Curve { kind: k.kind, ax: k.ax * squeeze, ay: k.ay, bx: k.bx * squeeze, by: k.by, x: k.x * squeeze, y: k.y }) } } }
+        return Outline { curves: move curves, x: wide * 1000.0 * squeeze, y: 0.0 }
+    }
+    let kind: i64 = if e.look(font, "FontType") is .Whole(i) { i } else { 1 }
+    if kind == 1 {
+        if e.look(font, "CharStrings") is .Book(c) {
+            let key = e.key(name)
+            let found = e.at(c, key) ?? e.look(c, ".notdef")
+            if found is .Nought { return Outline { curves: [], x: 0.0, y: 0.0 } }
+            let .Text(s) = found else { fail ps_bad("a font in it draws its letters in a way that isn't supported") }
+            let .Book(p) = e.look(font, "Private") else { fail ps_bad("a font in it is damaged") }
+            let skip: i64 = if e.look(p, "lenIV") is .Whole(i) { i } else { 4 }
+            let subs: Vec<Thing> = match e.look(p, "Subrs") { .List(l) => e.things(l), .Steps(l) => e.things(l), _ => [] }
+            let h = Graver { subs: move subs, skip, names: c }
+            e.engrave(mut h, e.bytes(s), 0)?
+            return Outline { curves: move h.out, x: h.wide.x, y: h.wide.y }
+        }
+    }
+    if kind == 42 || kind == 11 {
+        let g: u64 = 0
+        if name is .Whole(cid) {
+            let c = std.num.max<i64>(cid, 0).to_u64()
+            g = match e.look(font, "CIDMap") {
+                .Whole(add) => (c.to_i64() + add).to_u64()
+                .Text(s) => HIGH.u16(e.texts[s.store][s.at..s.at + s.len], c * 2)
+                .List(l) => { let (at, got): (u64, u64) = (c * 2, 0); for t in e.things(l) { if t is .Text(s) { let n = s.len / 2 * 2; if at < n { got = HIGH.u16(e.texts[s.store][s.at..s.at + s.len], at); break }; at -= n } }; got }
+                _ => c
+            }
+        } else if e.look(font, "CharStrings") is .Book(c) { let key = e.key(name); if e.at(c, key) is .Some(.Whole(i)) { g = std.num.max<i64>(i, 0).to_u64() } }
+        let which = e.melt(font)?
+        let lead = e.type_.leads[which].clone()
+        let k = 1.0 / lead.em
+        let curves: Vec<Curve> = []
+        if g < lead.shapes.count { for c in lead.shapes.outline(g)? { curves.push(sized_curve(c, k)) } }
+        let wide = if lead.wide > 0 { HIGH.u16(lead.steps, std.num.min<u64>(g, lead.wide - 1) * 4).to_f64() * k } else { 0.0 }
+        return Outline { curves: move curves, x: wide, y: 0.0 }
+    }
+    fail ps_bad("it brings a font of kind ${kind}, which isn't supported")
+}
+priv fn sized_curve(c: Curve, k: f64) -> Curve { Curve { kind: c.kind, ax: c.ax * k, ay: c.ay * k, bx: c.bx * k, by: c.by * k, x: c.x * k, y: c.y * k } }
+
+/// Puts together the TrueType font that lies in pieces in a Type 42.
+priv fn Easel.melt(mut e: Easel, font: u64) -> u64 fails { Error } {
+    let .List(s) = e.look(font, "sfnts") else { fail ps_bad("a font in it is damaged") }
+    if e.type_.fonts.get_cloned(s.store) is .Some(i) { return i }
+    let d: Vec<u8> = []
+    // A piece with an odd length has one byte too many.
+    for t in e.things(s) { if t is .Text(p) { d.push_bytes(e.texts[p.store][p.at..p.at + p.len / 2 * 2]) } }
+    let f = read_sfnt(d, 0)?
+    let shapes = f.shapes()?
+    if shapes.cff is .None { if shapes.glyf.len() == 0 { fail ps_bad("a font in it keeps its letters in a way that isn't supported") } }
+    let em = std.f64.max(HIGH.u16(f.table("head"), 18).to_f64(), 1.0)
+    e.type_.leads.push(Leaden { shapes: move shapes, steps: f.table("hmtx"), wide: HIGH.u16(f.table("hhea"), 34), em })
+    let i = e.type_.leads.len() - 1
+    e.type_.fonts.insert(s.store, i)
+    i
+}
+
+/// Follows the orders of a Type 1 letter.
+priv struct Graver { subs: Vec<Thing>, skip: i64, names: u64, out: Vec<Curve> = [], held: Vec<f64> = [], back: Vec<f64> = [], x: f64 = 0.0, y: f64 = 0.0, wide: Pace = Pace {}, flex: Option<Vec<(f64, f64)>> = .None, left: u64 = 100000, done: bool = false, side: f64 = 0.0 }
+priv fn Graver.line(mut h: Graver, dx: f64, dy: f64) { h.x += dx; h.y += dy; h.out.push(Curve { kind: 1, x: h.x, y: h.y }) }
+priv fn Graver.move_by(mut h: Graver, dx: f64, dy: f64) {
+    h.x += dx
+    h.y += dy
+    let bending = false
+    if h.flex is .Some(_) { bending = true }
+    if bending { if std.Option.take(mut h.flex) is .Some(f) { let g = f.clone(); g.push((h.x, h.y)); h.flex = .Some(move g) } } else { h.out.push(Curve { kind: 0, x: h.x, y: h.y }) }
+}
+priv fn Graver.bow(mut h: Graver, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let (ax, ay) = (h.x + a, h.y + b)
+    let (bx, by) = (ax + c, ay + d)
+    h.x = bx + e
+    h.y = by + f
+    h.out.push(Curve { kind: 3, ax, ay, bx, by, x: h.x, y: h.y })
+}
+
+priv fn letter_bad() -> Error { ps_bad("a letter in it is damaged") }
+priv fn Easel.engrave(mut e: Easel, mut h: Graver, d0: [u8], depth: u64) fails { Error } {
+    if depth > 12 { fail letter_bad() }
+    let d = if h.skip >= 0 { let all = unlock(d0, 4330); let n = std.num.min<u64>(h.skip.to_u64(), all.len()); all[n..all.len()].to_vec() } else { d0.to_vec() }
+    let at: u64 = 0
+    while at < d.len() && !h.done {
+        if h.left == 0 || h.out.len() > 100000 { fail letter_bad() }
+        h.left -= 1
+        let b = d[at].to_u64()
+        at += 1
+        if b >= 32 {
+            if b <= 246 { h.held.push(b.to_f64() - 139.0) }
+            else if b < 255 { let v: f64 = if at < d.len() { d[at].to_f64() } else { 0.0 }; at += 1; h.held.push(if b < 251 { (b - 247).to_f64() * 256.0 + v + 108.0 } else { 0.0 - (b - 251).to_f64() * 256.0 - v - 108.0 }) }
+            else { h.held.push(signed_of(HIGH.u32(d, at), 4).to_f64()); at += 4 }
+            if h.held.len() > 200 { fail letter_bad() }
+            continue
+        }
+        let v = h.held.clone()
+        let need: u64 = match b { 13 => 2, 5 => 2, 6 | 7 | 4 | 22 | 10 => 1, 8 => 6, 21 => 2, 30 | 31 => 4, _ => 0 }
+        if v.len() < need { fail letter_bad() }
+        let n = v.len() - need
+        match b {
+            13 => { h.side = v[n]; h.x = v[n]; h.y = 0.0; h.wide = Pace { x: v[n + 1] } }
+            5 => h.line(v[n], v[n + 1])
+            6 => h.line(v[n], 0.0)
+            7 => h.line(0.0, v[n])
+            8 => h.bow(v[n], v[n + 1], v[n + 2], v[n + 3], v[n + 4], v[n + 5])
+            9 => {}
+            21 => h.move_by(v[n], v[n + 1])
+            22 => h.move_by(v[n], 0.0)
+            4 => h.move_by(0.0, v[n])
+            30 => h.bow(0.0, v[n], v[n + 1], v[n + 2], v[n + 3], 0.0)
+            31 => h.bow(v[n], 0.0, v[n + 1], v[n + 2], 0.0, v[n + 3])
+            10 => {
+                let _ = h.held.try_pop()
+                if v[n] < 0.0 || v[n] >= h.subs.len().to_f64() { fail letter_bad() }
+                let .Text(s) = h.subs[v[n].to_u64()] else { fail letter_bad() }
+                e.engrave(mut h, e.bytes(s), depth + 1)?
+                continue
+            }
+            11 => return
+            14 => h.done = true
+            12 => {
+                let op: u64 = if at < d.len() { d[at].to_u64() } else { 99 }
+                at += 1
+                if op == 12 { let y = h.held.try_pop() ?? 1.0; let x = h.held.try_pop() ?? 0.0; h.held.push(if y == 0.0 { 0.0 } else { x / y }); continue }
+                if op == 17 { h.held.push(h.back.try_pop() ?? 0.0); continue }
+                if op == 16 {
+                    let which = h.held.try_pop() ?? 0.0
+                    let count = h.held.try_pop() ?? 0.0
+                    if count < 0.0 || count > h.held.len().to_f64() { fail letter_bad() }
+                    let args: Vec<f64> = []
+                    for _ in 0..count.to_u64() { args.push(h.held.try_pop() ?? 0.0) }
+                    h.back = []
+                    if which == 1.0 { h.flex = .Some([]) }
+                    else if which == 2.0 {}
+                    else if which == 0.0 {
+                        // Seven places describe two flat curves; the first only helps.
+                        let got: Vec<(f64, f64)> = []
+                        if h.flex is .Some(f) { got = f.clone() }
+                        h.flex = .None
+                        if got.len() >= 7 {
+                            h.out.push(Curve { kind: 3, ax: got[1].0, ay: got[1].1, bx: got[2].0, by: got[2].1, x: got[3].0, y: got[3].1 })
+                            h.out.push(Curve { kind: 3, ax: got[4].0, ay: got[4].1, bx: got[5].0, by: got[5].1, x: got[6].0, y: got[6].1 })
+                        }
+                        h.back = [h.y, h.x]
+                    }
+                    else if which == 3.0 { h.back = [3.0] }
+                    else { h.back = move args }
+                    continue
+                }
+                if op == 33 { if v.len() >= 2 { h.x = v[v.len() - 2]; h.y = v[v.len() - 1] } }
+                else if op == 7 { if v.len() < 4 { fail letter_bad() }; h.side = v[0]; h.x = v[0]; h.y = v[1]; h.wide = Pace { x: v[2], y: v[3] } }
+                else if op == 6 {
+                    // A letter with an accent, made of two others.
+                    if v.len() < 5 { fail letter_bad() }
+                    let names = standard_names()
+                    let (wide, side) = (h.wide, h.side)
+                    for k in 0..2u64 {
+                        let c = v[3 + k]
+                        if c < 0.0 || c > 255.0 { fail letter_bad() }
+                        let i = e.id(names[c.to_u64()])
+                        let .Text(s) = e.at(h.names, i | KEY_NAME) ?? .Nought else { fail letter_bad() }
+                        let g = Graver { subs: h.subs.clone(), skip: h.skip, names: h.names, left: h.left / 2 }
+                        e.engrave(mut g, e.bytes(s), depth + 6)?
+                        let (dx, dy): (f64, f64) = if k == 0 { (0.0, 0.0) } else { (v[1] + side - v[0], v[2]) }
+                        for c in g.out { h.out.push(Curve { kind: c.kind, ax: c.ax + dx, ay: c.ay + dy, bx: c.bx + dx, by: c.by + dy, x: c.x + dx, y: c.y + dy }) }
+                    }
+                    h.wide = wide
+                    h.done = true
+                }
+            }
+            _ => {}
+        }
+        h.held.truncate(0)
+    }
+}
+
+/// Sets a text from where the pen is. Returns how far it goes.
+priv fn Easel.set_text(mut e: Easel, d: [u8], how: Setting) -> (f64, f64) fails { Error } {
+    let .Book(font) = e.g.font else { fail ps_bad("it writes without a font") }
+    let list = e.letters_in(font, d, Bend {}, 0)?
+    e.set_letters(list, how)?
+}
+priv fn Easel.set_letters(mut e: Easel, list: [(u64, Thing, u64, Bend)], how: Setting) -> (f64, f64) fails { Error } {
+    let m = e.g.m
+    let home: (f64, f64) = if how.way == 1 { (0.0, 0.0) } else { e.spot()? }
+    let (gone_x, gone_y): (f64, f64) = (0.0, 0.0)
+    let ink = Route {}
+    let step_: u64 = if how.across && how.down { 2 } else { 1 }
+    for i in 0..list.len() {
+        let (font, name, code, above) = list[i]
+        e.steps += 8
+        let v = e.numbers(e.look(font, "FontMatrix"))
+        let own = (if v.len() >= 6 { bend_of(v)? } else { Bend { a: 0.001, d: 0.001 } }).then(above)
+        let (wx, wy): (f64, f64) = (0.0, 0.0)
+        let place = Bend { a: m.a, b: m.b, c: m.c, d: m.d, e: home.0 + m.a * gone_x + m.c * gone_y, f: home.1 + m.b * gone_x + m.d * gone_y }
+        if e.look(font, "FontType") is .Whole(3) {
+            let was = e.type_.step
+            e.type_.step = Pace {}
+            e.carved(font, name, code, own.then(place), how.way)?
+            wx = e.type_.step.x
+            wy = e.type_.step.y
+            e.type_.step = was
+        } else {
+            let key = e.outline(font, name)?
+            if e.type_.shapes.get_view(key) is .Some(o) {
+                wx = o.x
+                wy = o.y
+                if how.way != 1 {
+                    trace_curves(o.curves, own.then(place), mut ink)
+                    e.steps += o.curves.len() / 4
+                    // Outlined letters: only their edge is drawn.
+                }
+            }
+        }
+        let (dx, dy) = (own.a * wx + own.c * wy, own.b * wx + own.d * wy)
+        if how.moves is .Some(w) {
+            let x = if i * step_ < w.len() { w[i * step_] } else { 0.0 }
+            if step_ == 2 { gone_x += x; gone_y += if i * 2 + 1 < w.len() { w[i * 2 + 1] } else { 0.0 } }
+            else if how.across { gone_x += x } else { gone_y += x }
+        } else {
+            gone_x += dx + how.extra.x
+            gone_y += dy + how.extra.y
+            if code == how.code { gone_x += how.more.x; gone_y += how.more.y }
+        }
+        if how.between is .Some(b) { if i + 1 < list.len() {
+            let r = std.mem.replace(mut ink, Route {})
+            e.ink_letters(r)?
+            e.g.path.move_to(home.0 + m.a * gone_x + m.c * gone_y, home.1 + m.b * gone_x + m.d * gone_y)
+            e.give(.Whole(code.to_i64()))
+            e.give(.Whole(list[i + 1].2.to_i64()))
+            e.nested(b)?
+            let p = e.spot()?
+            // What the program did in between counts.
+            home = p
+            gone_x = 0.0
+            gone_y = 0.0
+        } }
+    }
+    if how.way == 1 { return (gone_x, gone_y) }
+    let end = (home.0 + m.a * gone_x + m.c * gone_y, home.1 + m.b * gone_x + m.d * gone_y)
+    if how.way == 2 { e.g.path.add(ink) }
+    else if ink.lines.len() > 0 {
+        let outlined = false
+        if e.g.font is .Book(b) { if e.look(b, "PaintType") is .Whole(2) { outlined = true } }
+        if outlined { let r = e.traced_letters(ink); e.ink_letters(r)? } else { e.ink_letters(ink)? }
+    }
+    e.g.path.move_to(end.0, end.1)
+    (gone_x, gone_y)
+}
+priv fn Easel.traced_letters(e: Easel, r: Route) -> Route { r.traced(e.g.pen.clone(), e.g.m, e.c.fine.to_f64() / 2.0) }
+
+/// A letter of a Type 3 font, which is a program itself.
+priv fn Easel.carved(mut e: Easel, font: u64, name: Thing, code: u64, m: Bend, way: u64) fails { Error } {
+    e.gsave(false)
+    let depth = e.looks.len()
+    e.g.m = m
+    e.g.path = Route {}
+    e.g.pen = Quill {}
+    let clip = e.g.fence
+    if way != 0 { e.g.fence = e.fences.len(); e.fences.push(Fence { x0: 0, y0: 0, x1: 0, y1: 0 }) }
+    let _ = clip
+    e.scopes.push(0)
+    e.give(.Book(font))
+    let run = e.look(font, "BuildGlyph")
+    if run is .Nought { e.give(.Whole(code.to_i64())); run = e.look(font, "BuildChar") } else { e.give(name) }
+    let body = e.body_of(run)?
+    e.nested(body)?
+    let _ = e.scopes.try_pop()
+    while e.looks.len() > depth { let _ = e.looks.try_pop() }
+    e.grestore()
+}
+
+priv fn Easel.spread(mut e: Easel) -> Pace fails { Error } { let y = e.num()?; let x = e.num()?; Pace { x, y } }
+
+fn Easel.speak(mut e: Easel, a: Act) fails { Error } {
+    match a {
+        .FindFont => { let t = e.take()?; let b = e.find_font(t)?; e.give(.Book(b)) }
+        .DefineFont => {
+            let b = e.book()?
+            let k = e.take()?
+            let key = e.key(k)
+            let id = e.id("FID")
+            e.put(b, id | KEY_NAME, .Whole(b.to_i64()))
+            if e.look(0, "FontDirectory") is .Book(d) { e.put(d, key, .Book(b)) }
+            e.give(.Book(b))
+        }
+        .UndefineFont => { let k = e.take()?; let key = e.key(k); if e.look(0, "FontDirectory") is .Book(d) { let _ = e.books[d].map.remove(key) } }
+        .ComposeFont => {
+            // Only the numbers of letters themselves, two bytes each, can be the order.
+            let s = e.list_taken()?
+            let map = e.take()?
+            let k = e.take()?
+            let word = if map is .Book(m) { e.named(e.look(m, "CMapName")) } else { e.named(map) }
+            if !word.starts_with("Identity") { fail ps_bad("it uses the letter order ${word}, which isn't supported") }
+            // The fonts below can be given by name.
+            let parts: Vec<Thing> = []
+            for t in e.things(s) {
+                if t is .Book(_) { parts.push(t); continue }
+                e.give(t)
+                let kind = e.id("CIDFont")
+                e.give(.Named(kind))
+                e.speak(.FindResource)?
+                parts.push(e.take()?)
+            }
+            let b = e.shelf()
+            e.set(b, "FontType", .Whole(0))
+            e.set(b, "FMapType", .Whole(9))
+            let m = e.number_list([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            e.set(b, "FontMatrix", m)
+            let below = e.list(move parts)
+            e.set(b, "FDepVector", .List(below))
+            let key = e.key(k)
+            if e.look(0, "FontDirectory") is .Book(d) { e.put(d, key, .Book(b)) }
+            e.give(.Book(b))
+        }
+        .FindResource | .ResourceStatus | .DefineResource => {
+            let kind = e.named(e.take()?)
+            let value: Thing = if a == .DefineResource { e.take()? } else { .Nought }
+            let k = e.take()?
+            if kind == "Font" {
+                if a == .DefineResource { e.give(k); e.give(value); e.speak(.DefineFont)? }
+                else if a == .FindResource { let b = e.find_font(k)?; e.give(.Book(b)) }
+                else { let key = e.key(k); let there = false; if e.look(0, "FontDirectory") is .Book(d) { there = e.at(d, key) is .Some(_) }; if there { e.give(.Whole(0)); e.give(.Whole(0)) }; e.give(.Truth(there)) }
+                return
+            }
+            let .Book(all) = e.look(0, "resources") else { fail ps_bad("it lost its resources") }
+            let shelf: u64 = 0
+            if e.look(all, kind) is .Book(b) { shelf = b } else { let was = e.lasting; e.lasting = true; shelf = e.shelf(); e.lasting = was; e.set(all, kind, .Book(shelf)) }
+            let key = e.key(k)
+            if a == .DefineResource { e.put(shelf, key, value); e.give(value); return }
+            let found = e.at(shelf, key)
+            let word = e.named(k)
+            if found is .None { if kind == "CMap" && word.starts_with("Identity") { let b = e.shelf(); e.set(b, "CMapName", k); found = .Some(.Book(b)) } }
+            if found is .None { if kind == "Encoding" { found = .Some(e.look(0, word)) } }
+            if found is .None { if kind == "ProcSet" && word == "CIDInit" { let b = e.shelf(); found = .Some(.Book(b)) } }
+            if a == .ResourceStatus { if found is .Some(_) { e.give(.Whole(0)); e.give(.Whole(0)); e.give(.Truth(true)) } else { e.give(.Truth(false)) }; return }
+            let .Some(v) = found else { fail ps_bad("it needs \"${word}\" (${kind}), which it doesn't bring along") }
+            e.give(v)
+        }
+        .ScaleFont => { let k = e.num()?; let b = e.book()?; let f = e.made_font(b, Bend { a: k, d: k })?; e.give(.Book(f)) }
+        .MakeFont => { let m = e.bend()?; let b = e.book()?; let f = e.made_font(b, m)?; e.give(.Book(f)) }
+        .SelectFont => {
+            let m: Bend = Bend {}
+            if e.on_top() is .List(_) || e.on_top() is .Steps(_) { m = e.bend()? } else { let k = e.num()?; m = Bend { a: k, d: k } }
+            let t = e.take()?
+            let b = e.find_font(t)?
+            let f = e.made_font(b, m)?
+            e.g.font = .Book(f)
+        }
+        .SetFont => { let b = e.book()?; e.g.font = .Book(b) }
+        .CurrentFont | .RootFont => { if e.g.font is .Nought { let i = e.id("Courier"); let b = e.find_font(.Named(i))?; e.g.font = .Book(b) }; e.give(e.g.font) }
+        .SetCharWidth => e.type_.step = e.spread()?
+        .SetCacheDevice => { for _ in 0..4u64 { let _ = e.num()? }; e.type_.step = e.spread()?; e.g.fixed = true }
+        .SetCacheDevice2 => { for _ in 0..8u64 { let _ = e.num()? }; e.type_.step = e.spread()?; e.g.fixed = true }
+        .Show => { let s = e.words()?; let _ = e.set_text(e.bytes(s), Setting {})? }
+        .Ashow => { let s = e.words()?; let extra = e.spread()?; let _ = e.set_text(e.bytes(s), Setting { extra })? }
+        .WidthShow => { let s = e.words()?; let code = e.count()?; let more = e.spread()?; let _ = e.set_text(e.bytes(s), Setting { more, code })? }
+        .Awidthshow => { let s = e.words()?; let extra = e.spread()?; let code = e.count()?; let more = e.spread()?; let _ = e.set_text(e.bytes(s), Setting { extra, more, code })? }
+        .KShow => { let s = e.words()?; let b = e.body()?; let _ = e.set_text(e.bytes(s), Setting { between: .Some(b) })? }
+        .XShow | .YShow | .XyShow => {
+            let list = e.take()?
+            let s = e.words()?
+            if !(list is .List(_)) { fail ps_bad("it writes its places as packed numbers, which isn't supported") }
+            let _ = e.set_text(e.bytes(s), Setting { moves: .Some(e.numbers(list)), across: a != .YShow, down: a != .XShow })?
+        }
+        .StringWidth => { let s = e.words()?; let (x, y) = e.set_text(e.bytes(s), Setting { way: 1 })?; e.give_real(x); e.give_real(y) }
+        .CharPath => { let _ = e.truth()?; let s = e.words()?; let _ = e.set_text(e.bytes(s), Setting { way: 2 })? }
+        .GlyphShow => { let t = e.take()?; let .Book(font) = e.g.font else { fail ps_bad("it writes without a font") }; let _ = e.set_letters([(font, t, 0, Bend {})], Setting {})? }
+        _ => fail ps_bad("it uses a word that isn't supported")
+    }
+}

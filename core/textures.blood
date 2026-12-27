@@ -1,0 +1,343 @@
+/// DDS, the textures of games: blocks of 4 by 4 dots that a graphics card unpacks while it draws.
+namespace transfuse
+
+const TWO_PARTS: [u32; 64] = [
+    52428, 34952, 61166, 60616, 51328, 65260, 65224, 60544, 51200, 65516, 65152, 59392, 65512, 65280, 65520, 61440, 63248, 142, 28928, 2254, 140, 29456, 12544, 36046, 2188, 12560, 26214, 13932, 6120, 4080, 29070, 14748, 43690, 61680, 23130, 13260, 15420, 21930, 38550, 42330, 29646, 5064, 12876, 15324, 27030, 49980, 39270, 1632, 626, 1252, 20032, 10016, 51510, 37740, 14790, 25500, 37686, 40134, 33150, 59160, 52464, 4044, 30532, 60962
+]
+const THREE_PARTS: [u32; 64] = [
+    2858963024, 1784303680, 1515864576, 1414570152, 2779054080, 2694860880, 1431675040, 1515868240, 2857697280, 2857719040, 2863289600, 2425393296, 2492765332, 2762253476, 2846200912, 705315408, 2777960512, 172118100, 2779096320, 1436590240, 2829603924, 1785348160, 2762231808, 437912832, 5285028, 2862977168, 342452500, 1768494080, 2693105056, 2860651540, 1352967248, 1784283648, 2846195712, 1351655592, 2829094992, 606348324, 11162880, 613566756, 608801316, 1352993360, 1342874960, 2863285316, 1717960704, 2778768800, 1352683680, 1764256040, 1152035396, 1717986816, 2856600644, 1420317864, 2508232064, 2526451200, 2824098984, 2157286784, 2853442580, 2526412800, 2863272980, 2689618080, 2695210400, 2516582400, 1082146944, 2846402984, 2863311428, 709513812
+]
+const TWO_ANCHOR: [u8; 64] = [
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2, 15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15
+]
+const THREE_ANCHOR: [u8; 64] = [
+    3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15, 8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3
+]
+const LAST_ANCHOR: [u8; 64] = [
+    15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8, 15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8
+]
+/// How far each step stands between the two ends, in 64ths.
+const TWO_BITS: [u32; 4] = [0, 21, 43, 64]
+const THREE_BITS: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64]
+const FOUR_BITS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+/// How BC7 spends its 128 bits in each of its eight ways: parts, bits for the pattern, for turning channels, for choosing
+/// indexes, for colour, for alpha, whether each end has a last bit of its own, whether two share one, and bits for each index.
+const SEVENS: [u8; 80] = [
+    3, 4, 0, 0, 4, 0, 1, 0, 3, 0, 2, 6, 0, 0, 6, 0, 0, 1, 3, 0, 3, 6, 0, 0, 5, 0, 0, 0, 2, 0, 2, 6, 0, 0, 7, 0, 1, 0, 2, 0,
+    1, 0, 2, 1, 5, 6, 0, 0, 2, 3, 1, 0, 2, 0, 7, 8, 0, 0, 2, 2, 1, 0, 0, 0, 7, 7, 1, 0, 4, 0, 2, 6, 0, 0, 5, 5, 1, 0, 2, 0
+]
+
+@derive(Copy)
+priv enum Weave { One, Two, Three, Four, Five, Seven, Loose }
+
+/// Bits of a block, the lowest first.
+priv struct Pull { d: [u8; 16], at: u64 = 0 }
+priv fn Pull.take(mut p: Pull, n: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..n { if p.at < 128 { v |= ((p.d[p.at / 8].to_u32() >> (p.at % 8).to_u32()) & 1u32) << i.to_u32() }; p.at += 1 }
+    v
+}
+
+priv fn seven(d: [u8], mut px: [u8; 64]) {
+    let p = Pull { d: [0u8; 16] }
+    for i in 0..16u64 { p.d[i] = d[i] }
+    let mode: u64 = 0
+    while mode < 8 && p.take(1) == 0 { mode += 1 }
+    if mode == 8 { for i in 0..64u64 { px[i] = 0u8 }; return }
+    let w = SEVENS[mode * 10..mode * 10 + 10]
+    let parts = w[0].to_u64()
+    let pattern = p.take(w[1].to_u64()).to_u64()
+    let turn = p.take(w[2].to_u64())
+    let choose = p.take(w[3].to_u64())
+    // The two ends of each part, for red, green, blue and alpha.
+    let ends: [u32; 24] = [0u32; 24]
+    for c in 0..4u64 {
+        let bits = (if c < 3 { w[4] } else { w[5] }).to_u64()
+        for e in 0..parts * 2 { ends[e * 4 + c] = if bits == 0 { 255 } else { p.take(bits) } }
+    }
+    let lasts: [u32; 6] = [0u32; 6]
+    let own = w[6] == 1
+    if own { for e in 0..parts * 2 { lasts[e] = p.take(1) } }
+    if w[7] == 1 { for s in 0..parts { let b = p.take(1); lasts[s * 2] = b; lasts[s * 2 + 1] = b } }
+    let more: u32 = if own || w[7] == 1 { 1 } else { 0 }
+    for e in 0..parts * 2 { for c in 0..4u64 {
+        let bits = (if c < 3 { w[4] } else { w[5] }).to_u32()
+        if bits == 0 { continue }
+        let v = if more == 1 { (ends[e * 4 + c] << 1) | lasts[e] } else { ends[e * 4 + c] }
+        let n = bits + more
+        v = v << (8 - n)
+        ends[e * 4 + c] = v | (v >> n)
+    } }
+    let sets: [u64; 16] = [0u64; 16]
+    for i in 0..16u64 { sets[i] = if parts == 2 { ((TWO_PARTS[pattern] >> i.to_u32()) & 1).to_u64() } else if parts == 3 { ((THREE_PARTS[pattern] >> (i * 2).to_u32()) & 3).to_u64() } else { 0 } }
+    let (one, two): ([u32; 16], [u32; 16]) = ([0u32; 16], [0u32; 16])
+    let (b1, b2) = (w[8].to_u64(), w[9].to_u64())
+    for i in 0..16u64 {
+        // One dot of each part is known to lie in the first half, which saves a bit.
+        let first = i == 0 || (parts == 2 && i == TWO_ANCHOR[pattern].to_u64()) || (parts == 3 && (i == THREE_ANCHOR[pattern].to_u64() || i == LAST_ANCHOR[pattern].to_u64()))
+        one[i] = p.take(if first { b1 - 1 } else { b1 })
+    }
+    if b2 > 0 { for i in 0..16u64 { two[i] = p.take(if i == 0 { b2 - 1 } else { b2 }) } }
+    for i in 0..16u64 {
+        let s = sets[i] * 8
+        let (colour, alpha) = (step_of(one[i], b1), if b2 > 0 { step_of(two[i], b2) } else { step_of(one[i], b1) })
+        if choose == 1 { let k = colour; colour = alpha; alpha = k }
+        for c in 0..4u64 {
+            let k = if c == 3 { alpha } else { colour }
+            px[i * 4 + c] = ((ends[s + c] * (64 - k) + ends[s + 4 + c] * k + 32) >> 6).to_u8()
+        }
+        if turn > 0 { let c = turn.to_u64() - 1; let v = px[i * 4 + 3]; px[i * 4 + 3] = px[i * 4 + c]; px[i * 4 + c] = v }
+    }
+}
+priv fn step_of(i: u32, bits: u64) -> u32 { if bits == 2 { TWO_BITS[i.to_u64()] } else if bits == 3 { THREE_BITS[i.to_u64()] } else { FOUR_BITS[i.to_u64()] } }
+
+/// 5, 6 and 5 bits as 8 each.
+priv fn wide_565(v: u64) -> [u32; 3] {
+    let (r, g, b) = ((v >> 11) & 31, (v >> 5) & 63, v & 31)
+    [((r << 3) | (r >> 2)).to_u32(), ((g << 2) | (g >> 4)).to_u32(), ((b << 3) | (b >> 2)).to_u32()]
+}
+
+/// The four colours of a block. With `hole` the last of them can mean see-through.
+priv fn four_colours(c0: u64, c1: u64, hole: bool) -> [u32; 16] {
+    let (a, b) = (wide_565(c0), wide_565(c1))
+    let out: [u32; 16] = [255u32; 16]
+    let three = hole && c0 <= c1
+    for c in 0..3u64 {
+        out[c] = a[c]
+        out[4 + c] = b[c]
+        out[8 + c] = if three { (a[c] + b[c]) / 2 } else { (a[c] * 2 + b[c]) / 3 }
+        out[12 + c] = if three { 0 } else { (a[c] + b[c] * 2) / 3 }
+    }
+    if three { out[15] = 0 }
+    out
+}
+
+priv fn colour_block(d: [u8], hole: bool, mut px: [u8; 64]) {
+    let table = four_colours(LOW.u16(d, 0), LOW.u16(d, 2), hole)
+    let bits = LOW.u32(d, 4)
+    for i in 0..16u64 { let k = (bits >> (i * 2)) & 3; for c in 0..4u64 { px[i * 4 + c] = table[k * 4 + c].to_u8() } }
+}
+
+priv fn eight_steps(a: u32, b: u32) -> [u32; 8] {
+    let t: [u32; 8] = [a, b, 0, 0, 0, 0, 0, 255]
+    if a > b { for i in 1..7u32 { t[(i + 1).to_u64()] = (a * (7 - i) + b * i) / 7 } } else { for i in 1..5u32 { t[(i + 1).to_u64()] = (a * (5 - i) + b * i) / 5 } }
+    t
+}
+
+/// One channel, with six or four steps between its ends.
+priv fn smooth_block(d: [u8], mut px: [u8; 64], c: u64) {
+    let t = eight_steps(d[0].to_u32(), d[1].to_u32())
+    let bits = LOW.u32(d, 2) | (LOW.u16(d, 6) << 32)
+    for i in 0..16u64 { px[i * 4 + c] = t[(bits >> (i * 3)) & 7].to_u8() }
+}
+
+/// What a mask keeps of a number, as 0 to 255.
+priv fn masked(v: u64, mask: u64) -> u8 {
+    if mask == 0 { return 0u8 }
+    let low: u64 = 0
+    while (mask >> low) & 1 == 0 { low += 1 }
+    let most = mask >> low
+    (((v & mask) >> low) * 255 / most).to_u8()
+}
+
+pub fn decode_dds(d: [u8]) -> image.Image fails { Error } {
+    if !starts(d, b"DDS ") || d.len() < 128 { fail spoiled("DDS") }
+    let (h, w) = (LOW.u32(d, 12), LOW.u32(d, 16))
+    sized(w, h, "DDS")?
+    let (flags, code, bits) = (LOW.u32(d, 80), d[84..88].to_vec(), LOW.u32(d, 88))
+    let masks = [LOW.u32(d, 92), LOW.u32(d, 96), LOW.u32(d, 100), if (flags & 1) != 0 || (flags & 2) != 0 { LOW.u32(d, 104) } else { 0 }]
+    let at: u64 = 128
+    let way = Weave.Loose
+    if (flags & 4) != 0 {
+        let name = std.text.from_utf8_lossy(code)
+        let kind: u64 = match name { "DXT1" => 71, "DXT2" | "DXT3" => 74, "DXT4" | "DXT5" => 77, "ATI1" | "BC4U" => 80, "ATI2" | "BC5U" => 83, "DX10" => { at = 148; LOW.u32(d, 128) }, _ => 0 }
+        way = match kind {
+            70 | 71 | 72 => .One
+            73 | 74 | 75 => .Two
+            76 | 77 | 78 => .Three
+            79 | 80 => .Four
+            82 | 83 => .Five
+            97 | 98 | 99 => .Seven
+            27 | 28 | 29 => { bits = 32; masks = [0xff, 0xff00, 0xff0000, 0xff000000]; .Loose }
+            87 | 91 => { bits = 32; masks = [0xff0000, 0xff00, 0xff, 0xff000000]; .Loose }
+            88 | 93 => { bits = 32; masks = [0xff0000, 0xff00, 0xff, 0]; .Loose }
+            85 => { bits = 16; masks = [0xf800, 0x7e0, 0x1f, 0]; .Loose }
+            61 => { bits = 8; masks = [0xff, 0xff, 0xff, 0]; .Loose }
+            _ => fail Error { message: "This DDS is packed in a way that isn't supported (${name.trim()}${if kind > 0 { " ${kind}" } else { "" }})." }
+        }
+    }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    if way is .Loose {
+        let size = bits / 8
+        if size == 0 || size > 4 { fail spoiled("DDS") }
+        // Brightness alone, or only what covers.
+        if (flags & 0x20000) != 0 { masks[1] = masks[0]; masks[2] = masks[0] }
+        let row = if (LOW.u32(d, 8) & 8) != 0 && LOW.u32(d, 20) >= w * size && LOW.u32(d, 20) < w * size + 64 { LOW.u32(d, 20) } else { w * size }
+        if at + row * h - (row - w * size) > d.len() { fail spoiled("DDS") }
+        for y in 0..h { for x in 0..w {
+            let v: u64 = 0
+            for k in 0..size { v |= d[at + y * row + x * size + k].to_u64() << (k * 8) }
+            let o = (y * w + x) * 4
+            for c in 0..3u64 { out[o + c] = masked(v, masks[c]) }
+            if masks[3] != 0 { out[o + 3] = masked(v, masks[3]) }
+        } }
+        return framed(w, h, move out)
+    }
+    let size: u64 = if way is .One || way is .Four { 8 } else { 16 }
+    if at + (w + 3) / 4 * ((h + 3) / 4) * size > d.len() { fail spoiled("DDS") }
+    let px: [u8; 64] = [255u8; 64]
+    for by in 0..(h + 3) / 4 { for bx in 0..(w + 3) / 4 {
+        let b = d[at..at + size]
+        at += size
+        match way {
+            .One => colour_block(b, true, mut px)
+            .Two => { colour_block(b[8..16], false, mut px); for i in 0..16u64 { let v = (b[i / 2] >> (i % 2 * 4).to_u8()) & 15u8; px[i * 4 + 3] = v * 17u8 } }
+            .Three => { colour_block(b[8..16], false, mut px); smooth_block(b, mut px, 3) }
+            .Four => { smooth_block(b, mut px, 0); for i in 0..16u64 { px[i * 4 + 1] = px[i * 4]; px[i * 4 + 2] = px[i * 4] } }
+            .Five => { smooth_block(b, mut px, 0); smooth_block(b[8..16], mut px, 1); for i in 0..16u64 { px[i * 4 + 2] = 0u8 } }
+            _ => seven(b, mut px)
+        }
+        for y in 0..4u64 { for x in 0..4u64 {
+            let (tx, ty) = (bx * 4 + x, by * 4 + y)
+            if tx < w && ty < h { for c in 0..4u64 { out[(ty * w + tx) * 4 + c] = px[(y * 4 + x) * 4 + c] } }
+        } }
+    } }
+    framed(w, h, move out)
+}
+
+priv fn narrow_565(r: f64, g: f64, b: f64) -> u64 {
+    let (x, y, z) = (std.num.clamp<f64>(r, 0.0, 255.0), std.num.clamp<f64>(g, 0.0, 255.0), std.num.clamp<f64>(b, 0.0, 255.0))
+    (std.f64.round(x * 31.0 / 255.0).to_u64() << 11) | (std.f64.round(y * 63.0 / 255.0).to_u64() << 5) | std.f64.round(z * 31.0 / 255.0).to_u64()
+}
+
+/// The best index for each dot with these ends, and how far off that is. Dots that are see-through don't count.
+priv fn picks_for(px: [u8; 64], c0: u64, c1: u64, hole: bool) -> (u64, u64) {
+    let table = four_colours(c0, c1, hole)
+    let (bits, sum): (u64, u64) = (0, 0)
+    for i in 0..16u64 {
+        if hole && px[i * 4 + 3] < 128 { bits |= 3u64 << (i * 2); continue }
+        let (best, at): (u64, u64) = (0xffffffff, 0)
+        for k in 0..(if hole { 3u64 } else { 4 }) {
+            let off: u64 = 0
+            for c in 0..3u64 { let v = px[i * 4 + c].to_i64() - table[k * 4 + c].to_i64(); off += (v * v).to_u64() }
+            if off < best { best = off; at = k }
+        }
+        bits |= at << (i * 2)
+        sum += best
+    }
+    (bits, sum)
+}
+
+/// One channel of an end a step up or down, if there is room.
+priv fn nudged(v: u64, step: u64, most: u64, way: u64) -> u64 {
+    let now = v / step & most
+    if way == 1 && now < most { v + step } else if way == 2 && now > 0 { v - step } else { v }
+}
+
+/// Eight bytes for the colours of 16 dots: two ends on the line along which they differ most.
+priv fn pack_colours(px: [u8; 64], hole: bool, mut out: Vec<u8>) {
+    let mean: [f64; 3] = [0.0, 0.0, 0.0]
+    let n: f64 = 0.0
+    for i in 0..16u64 { if !hole || px[i * 4 + 3] >= 128 { for c in 0..3u64 { mean[c] += px[i * 4 + c].to_f64() }; n += 1.0 } }
+    if n == 0.0 { for v in [0u8, 0, 0, 0, 255, 255, 255, 255] { out.push(v) }; return }
+    for c in 0..3u64 { mean[c] /= n }
+    let m: [f64; 9] = [0.0f64; 9]
+    for i in 0..16u64 { if !hole || px[i * 4 + 3] >= 128 { for a in 0..3u64 { for b in 0..3u64 { m[a * 3 + b] += (px[i * 4 + a].to_f64() - mean[a]) * (px[i * 4 + b].to_f64() - mean[b]) } } } }
+    let axis: [f64; 3] = [m[0] + 0.3, m[1] + m[4] + 0.6, m[2] + m[8] + 0.1]
+    for _ in 0..6u64 {
+        let v = [m[0] * axis[0] + m[1] * axis[1] + m[2] * axis[2], m[3] * axis[0] + m[4] * axis[1] + m[5] * axis[2], m[6] * axis[0] + m[7] * axis[1] + m[8] * axis[2]]
+        let long = std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if long < 1.0e-9 { break }
+        axis = [v[0] / long, v[1] / long, v[2] / long]
+    }
+    let (low, high): (f64, f64) = (1.0e9, -1.0e9)
+    let long = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+    for i in 0..16u64 { if !hole || px[i * 4 + 3] >= 128 {
+        let t = ((px[i * 4].to_f64() - mean[0]) * axis[0] + (px[i * 4 + 1].to_f64() - mean[1]) * axis[1] + (px[i * 4 + 2].to_f64() - mean[2]) * axis[2]) / long
+        low = std.f64.min(low, t)
+        high = std.f64.max(high, t)
+    } }
+    let (c0, c1) = (narrow_565(mean[0] + axis[0] * high, mean[1] + axis[1] * high, mean[2] + axis[2] * high), narrow_565(mean[0] + axis[0] * low, mean[1] + axis[1] * low, mean[2] + axis[2] * low))
+    let best: (u64, u64, u64, u64) = (0, 0, 0, 0xffffffffffff)
+    for round in 0..3u64 {
+        // The order of the ends says whether there is a hole.
+        if (hole && c0 > c1) || (!hole && c0 < c1) { let k = c0; c0 = c1; c1 = k }
+        let (bits, off) = picks_for(px, c0, c1, hole)
+        if off < best.3 { best = (c0, c1, bits, off) } else { break }
+        if off == 0 || round == 2 { break }
+        // With the picks fixed, the best ends follow from the smallest squares.
+        let (aa, bb, ab): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        let (ax, bx): ([f64; 3], [f64; 3]) = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        for i in 0..16u64 { if !hole || px[i * 4 + 3] >= 128 {
+            let k = (bits >> (i * 2)) & 3
+            let a: f64 = match k { 0 => 1.0, 1 => 0.0, 2 => if hole { 0.5 } else { 0.6666667 }, _ => 0.3333333 }
+            let b = 1.0 - a
+            aa += a * a; bb += b * b; ab += a * b
+            for c in 0..3u64 { ax[c] += a * px[i * 4 + c].to_f64(); bx[c] += b * px[i * 4 + c].to_f64() }
+        } }
+        let det = aa * bb - ab * ab
+        if std.f64.abs(det) < 1.0e-6 { break }
+        c0 = narrow_565((ax[0] * bb - bx[0] * ab) / det, (ax[1] * bb - bx[1] * ab) / det, (ax[2] * bb - bx[2] * ab) / det)
+        c1 = narrow_565((bx[0] * aa - ax[0] * ab) / det, (bx[1] * aa - ax[1] * ab) / det, (bx[2] * aa - ax[2] * ab) / det)
+    }
+    // In smooth parts the few bits of the ends weigh most, so a step to each side may be better.
+    if (high - low) * std.f64.sqrt(long) < 40.0 {
+        for _ in 0..4u64 {
+            let before = best.3
+            if before == 0 { break }
+            for step in [1u64, 32, 2048] { for way in 0..9u64 {
+                let most: u64 = if step == 32 { 63 } else { 31 }
+                let (a, b) = (nudged(best.0, step, most, way % 3), nudged(best.1, step, most, way / 3))
+                if (hole && a > b) || (!hole && a < b) || (a == best.0 && b == best.1) { continue }
+                let (bits, off) = picks_for(px, a, b, hole)
+                if off < best.3 { best = (a, b, bits, off) }
+            } }
+            if best.3 == before { break }
+        }
+    }
+    // Equal ends would mean a hole as well, but then every pick is the first.
+    for v in [best.0, best.1] { out.push((v & 255).to_u8()); out.push((v >> 8).to_u8()) }
+    for k in [0u64, 8, 16, 24] { out.push(((best.2 >> k) & 255).to_u8()) }
+}
+
+priv fn pack_alpha(px: [u8; 64], mut out: Vec<u8>) {
+    let (low, high): (u32, u32) = (255, 0)
+    for i in 0..16u64 { let v = px[i * 4 + 3].to_u32(); low = std.num.min<u32>(low, v); high = std.num.max<u32>(high, v) }
+    let t = eight_steps(high, low)
+    let bits: u64 = 0
+    if high > low { for i in 0..16u64 {
+        let v = px[i * 4 + 3].to_i64()
+        let (best, at): (i64, u64) = (1000, 0)
+        for k in 0..8u64 { let off = std.i64.abs(v - t[k].to_i64()); if off < best { best = off; at = k } }
+        bits |= at << (i * 3)
+    } }
+    out.push(high.to_u8())
+    out.push(low.to_u8())
+    for k in [0u64, 8, 16, 24, 32, 40] { out.push(((bits >> k) & 255).to_u8()) }
+}
+
+/// DXT1 for solid pictures and for holes with hard edges, DXT5 for the rest.
+pub fn encode_dds(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let (soft, hole) = (false, false)
+    for i in 0..w * h { let a = src.pixels[i * 4 + 3]; if a < 255 { hole = true; if a > 0 { soft = true; break } } }
+    let size: u64 = if soft { 16 } else { 8 }
+    let out: Vec<u8> = b"DDS ".to_vec()
+    let head: Vec<u64> = [124, 0x81007, h, w, (w + 3) / 4 * ((h + 3) / 4) * size, 0, 0]
+    for _ in 0..11u64 { head.push(0) }
+    for v in [32u64, 4, if soft { 0x35545844 } else { 0x31545844 }, 0, 0, 0, 0, 0, 0x1000, 0, 0, 0, 0] { head.push(v) }
+    for v in head { for k in [0u64, 8, 16, 24] { out.push(((v >> k) & 255).to_u8()) } }
+    let px: [u8; 64] = [0u8; 64]
+    for by in 0..(h + 3) / 4 { for bx in 0..(w + 3) / 4 {
+        let holed = false
+        for y in 0..4u64 { for x in 0..4u64 {
+            let o = (std.num.min<u64>(by * 4 + y, h - 1) * w + std.num.min<u64>(bx * 4 + x, w - 1)) * 4
+            for c in 0..4u64 { px[(y * 4 + x) * 4 + c] = src.pixels[o + c] }
+            if src.pixels[o + 3] < 128 { holed = true }
+        } }
+        if soft { pack_alpha(px, mut out) }
+        pack_colours(px, holed && !soft, mut out)
+    } }
+    out
+}

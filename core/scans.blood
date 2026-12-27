@@ -1,0 +1,475 @@
+/// DICOM: scans from hospitals. A list of numbered facts, with the pixels as one of them.
+namespace transfuse
+
+priv struct Scanned {
+    w: u64 = 0, h: u64 = 0, ways: u64 = 1, bits: u64 = 16, used: u64 = 16, high: u64 = 15, signed_: bool = false
+    /// Red, green and blue each by themselves instead of dot by dot.
+    apart: bool = false
+    /// What the numbers mean.
+    look: str = "MONOCHROME2"
+    slope: f64 = 1.0, start: f64 = 0.0
+    centre: Option<f64> = .None, width: Option<f64> = .None
+    /// The list of colours: where it begins and its bits, then three lists.
+    first: i64 = 0, deep: u64 = 16, lists: Vec<Vec<u8>> = [[], [], []]
+    data: Vec<u8> = []
+    pieces: Vec<Vec<u8>> = []
+    frames: u64 = 1
+}
+
+priv fn fact(d: [u8]) -> str { std.text.from_utf8_lossy(d).replace("\0", "").trim().clone() }
+/// The first of numbers with a backslash between them.
+priv fn first_number(d: [u8]) -> Option<f64> { let s = fact(d).split("\\")[0].trim().clone(); let v: Option<f64> = try std.num.parse_f64(s); v }
+
+const SCAN_SHUT: str = "This DICOM file packs its picture in a way that can't be read yet"
+
+pub fn is_dicom(d: [u8]) -> bool { d.len() > 140 && starts(d[128..132], b"DICM") }
+
+pub fn decode_dicom(d0: [u8]) -> image.Image fails { Error } {
+    if !is_dicom(d0) { fail spoiled("DICOM") }
+    let d: Vec<u8> = d0.to_vec()
+    let at: u64 = 132
+    let (e, named): (Ends, bool) = (LOW, true)
+    let way: str = "1.2.840.10008.1.2"
+    let s = Scanned {}
+    let begun = false
+    for _ in 0..200000u64 {
+        if at + 8 > d.len() { break }
+        // The first group is always written the same way, and says how the rest is.
+        if !begun && LOW.u16(d, at) != 2 {
+            begun = true
+            if way == "1.2.840.10008.1.2.2" { e = HIGH }
+            if way == "1.2.840.10008.1.2.1.99" { d = std.compress.deflate.inflate(d[at..d.len()], std.compress.deflate.Options { max_out: MOST_PAGE * 8 }) ?? []; at = 0 }
+            // Some say one way and write the other, so the letters of the first kind decide.
+            if at + 8 > d.len() { break }
+            named = d[at + 4] >= 65 && d[at + 4] <= 90 && d[at + 5] >= 65 && d[at + 5] <= 90
+        }
+        let (group, item) = (e.u16(d, at), e.u16(d, at + 2))
+        let size = e.u32(d, at + 4)
+        let body = at + 8
+        let kind = ""
+        if named && group != 0xfffe {
+            kind = std.text.from_utf8_lossy(d[at + 4..at + 6])
+            if kind == "OB" || kind == "OW" || kind == "OF" || kind == "OD" || kind == "OL" || kind == "OV" || kind == "SQ" || kind == "UC" || kind == "UN" || kind == "UR" || kind == "UT" || kind == "SV" || kind == "UV" { size = e.u32(d, at + 8); body = at + 12 } else { size = e.u16(d, at + 6) }
+        }
+        let tag = (group << 16) | item
+        if tag == 0x7fe00010 {
+            if size == 0xffffffff {
+                // In pieces: first a list of where frames begin, then the frames.
+                let first = true
+                at = body
+                while at + 8 <= d.len() && e.u16(d, at) == 0xfffe && e.u16(d, at + 2) == 0xe000 {
+                    let n = e.u32(d, at + 4)
+                    let end = std.num.min<u64>(at + 8 + n, d.len())
+                    if !first { s.pieces.push(d[at + 8..end].to_vec()) }
+                    first = false
+                    at = end
+                }
+            } else { 
+                s.data = d[std.num.min<u64>(body, d.len())..std.num.min<u64>(body + size, d.len())].to_vec()
+                // Bytes in pairs, and the pairs turned around.
+                if e.big && s.bits == 8 && kind == "OW" { for i in 0..s.data.len() / 2 { let v = s.data[i * 2]; s.data[i * 2] = s.data[i * 2 + 1]; s.data[i * 2 + 1] = v } }
+            }
+            break
+        }
+        if size == 0xffffffff {
+            // A list of things inside this one. They have pictures of their own that don't count.
+            at = skip_list(d, e, named, body, 0)
+            continue
+        }
+        if body + size > d.len() { break }
+        let v = d[body..body + size]
+        match tag {
+            0x00020010 => way = fact(v)
+            0x00280002 => s.ways = e.u16(v, 0)
+            0x00280004 => s.look = fact(v)
+            0x00280006 => s.apart = e.u16(v, 0) == 1
+            0x00280008 => s.frames = std.f64.max(first_number(v) ?? 1.0, 1.0).to_u64()
+            0x00280010 => s.h = e.u16(v, 0)
+            0x00280011 => s.w = e.u16(v, 0)
+            0x00280100 => s.bits = e.u16(v, 0)
+            0x00280101 => s.used = e.u16(v, 0)
+            0x00280102 => s.high = e.u16(v, 0)
+            0x00280103 => s.signed_ = e.u16(v, 0) == 1
+            0x00281050 => s.centre = first_number(v)
+            0x00281051 => s.width = first_number(v)
+            0x00281052 => s.start = first_number(v) ?? 0.0
+            0x00281053 => s.slope = first_number(v) ?? 1.0
+            0x00281101 => { s.first = e.u16(v, 2).to_i64(); s.deep = e.u16(v, 4) }
+            0x00281201 | 0x00281202 | 0x00281203 => s.lists[tag - 0x00281201] = v.to_vec()
+            _ => {}
+        }
+        at = body + size
+    }
+    if s.w == 0 || s.h == 0 || s.ways == 0 || s.ways > 4 { fail Error { message: "This DICOM file has no picture in it." } }
+    sized(s.w, s.h, "DICOM")?
+    if s.bits != 1 && s.bits != 8 && s.bits != 16 && s.bits != 32 { fail Error { message: "${SCAN_SHUT}." } }
+    if s.used == 0 || s.used > s.bits { s.used = s.bits }
+    if s.high >= s.bits { s.high = s.used - 1 }
+    let count = s.w * s.h * s.ways
+    // The samples of the first frame, dot by dot.
+    let vals: Vec<i64> = Vec.with_capacity<i64>(count)
+    let ybr = s.look.starts_with("YBR")
+    if s.pieces.len() > 0 {
+        let name = way.clone()
+        let whole: Vec<u8> = []
+        if s.frames < 2 { for p in s.pieces { whole.push_bytes(p) } } else { whole = s.pieces[0].clone() }
+        if name == "1.2.840.10008.1.2.5" { vals = run_planes(s.pieces[0], s)?; ybr = s.look == "YBR_FULL" }
+        else if name == "1.2.840.10008.1.2.4.57" || name == "1.2.840.10008.1.2.4.70" { vals = lossless_jpeg(whole)?.2 }
+        else if name == "1.2.840.10008.1.2.4.80" || name == "1.2.840.10008.1.2.4.81" { vals = read_jls(whole)?.vals; ybr = s.look == "YBR_FULL" }
+        else if (name == "1.2.840.10008.1.2.4.50" || name == "1.2.840.10008.1.2.4.51") && s.used == 8 {
+            // An ordinary JPEG, colours and all. Without a word on its colours a JPEG means brightness and two differences.
+            if s.look == "RGB" && s.ways == 3 && whole.len() > 4 && whole[3] != 0xe0 && !has_adobe(whole) {
+                let told: Vec<u8> = [0xff, 0xd8, 0xff, 0xee, 0, 14]
+                told.push_bytes(b"Adobe\0\x64\0\0\0\0\0")
+                told.push_bytes(whole[2..whole.len()])
+                whole = move told
+            }
+            let made = decode_image(whole, .Jpeg)?
+            if s.ways >= 3 { return made }
+            for i in 0..std.num.min<u64>(count, made.pixels.len() / 4) { vals.push(made.pixels[i * 4].to_i64()) }
+            ybr = false
+        }
+        else if name == "1.2.840.10008.1.2.4.51" && s.ways == 1 { vals = deep_jpeg(whole)? }
+        else { fail Error { message: "${SCAN_SHUT} (${name.clone()})." } }
+    } else if s.look == "YBR_FULL_422" && s.bits == 8 {
+        // Two dots share a colour.
+        for i in 0..s.w * s.h {
+            let p = i / 2 * 4
+            if p + 4 > s.data.len() { break }
+            for k in [i % 2, 2, 3] { vals.push(s.data[p + k].to_i64()) }
+        }
+    } else {
+        let size = s.bits / 8
+        for i in 0..count {
+            let k = if s.apart && s.ways > 1 { i % s.ways * s.w * s.h + i / s.ways } else { i }
+            if s.bits == 1 { if k / 8 >= s.data.len() { break }; vals.push(((s.data[k / 8] >> (k % 8).to_u8()) & 1u8).to_i64()); continue }
+            if (k + 1) * size > s.data.len() { break }
+            vals.push(match size { 1 => s.data[k].to_i64(), 2 => e.u16(s.data, k * 2).to_i64(), _ => e.u32(s.data, k * 4).to_i64() })
+        }
+    }
+    if vals.len() == 0 { fail spoiled("DICOM") }
+    while vals.len() < count { vals.push(0) }
+    // Unused bits can hold other things, and the highest used one can mean minus.
+    let mask = (1i64 << s.used.to_i64()) - 1
+    let low = if s.high + 1 >= s.used { s.high + 1 - s.used } else { 0 }
+    for i in 0..count {
+        let v = (vals[i] >> low.to_i64()) & mask
+        if s.signed_ && (v >> (s.used - 1).to_i64()) == 1 { v -= mask + 1 }
+        vals[i] = v
+    }
+    scan_colours(s, vals, ybr)
+}
+
+/// Numbers to a picture for the screen.
+priv fn scan_colours(s: Scanned, vals: [i64], ybr: bool) -> image.Image {
+    let n = s.w * s.h
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    if s.look.starts_with("PALETTE") {
+        // Lists with wide places can still hold small numbers.
+        let small = true
+        for list in s.lists { for i in 0..list.len() / 2 { if list[i * 2 + 1] != 0 { small = false; break } } }
+        let side: u64 = if small { 0 } else { 1 }
+        for i in 0..n {
+            for c in 0..3u64 {
+                let list = s.lists[c]
+                let k = std.num.max<i64>(vals[i] - s.first, 0).to_u64()
+                let wide = s.deep > 8
+                let many = if wide { list.len() / 2 } else { list.len() }
+                out.push(if many == 0 { 0u8 } else if wide { list[std.num.min<u64>(k, many - 1) * 2 + side] } else { list[std.num.min<u64>(k, many - 1)] })
+            }
+            out.push(255u8)
+        }
+        return framed(s.w, s.h, move out)
+    }
+    if s.ways >= 3 {
+        let down = if s.used > 8 { (s.used - 8).to_i64() } else { 0 }
+        for i in 0..n {
+            let (a, b, c) = (vals[i * s.ways] >> down, vals[i * s.ways + 1] >> down, vals[i * s.ways + 2] >> down)
+            if ybr {
+                let (y, u, v) = (a.to_f64(), b.to_f64() - 128.0, c.to_f64() - 128.0)
+                for x in [y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u] { out.push(tone(x / 255.0)) }
+            } else { for x in [a, b, c] { out.push(std.num.clamp<i64>(x, 0, 255).to_u8()) } }
+            out.push(255u8)
+        }
+        return framed(s.w, s.h, move out)
+    }
+    // The window that the doctor chose, or everything there is.
+    let (from, wide): (f64, f64) = (0.0, 1.0)
+    if s.centre is .Some(c) && s.width is .Some(w) && w >= 1.0 { from = c - 0.5 - (w - 1.0) / 2.0; wide = std.f64.max(w - 1.0, 1.0) }
+    else {
+        let (low, high) = (vals[0], vals[0])
+        for v in vals { low = std.num.min<i64>(low, v); high = std.num.max<i64>(high, v) }
+        if s.used == 8 && !s.signed_ { low = 0; high = 255 }
+        let (a, b) = (low.to_f64() * s.slope + s.start, high.to_f64() * s.slope + s.start)
+        from = std.f64.min(a, b)
+        wide = std.f64.max(std.f64.abs(b - a), 1.0e-9)
+    }
+    let back = s.look == "MONOCHROME1"
+    for i in 0..n {
+        let v = tone((vals[i * s.ways].to_f64() * s.slope + s.start - from) / wide)
+        if back { v = 255u8 - v }
+        out.push(v); out.push(v); out.push(v); out.push(255u8)
+    }
+    framed(s.w, s.h, move out)
+}
+
+/// Passes over a list without a length, and what is in it.
+priv fn skip_list(d: [u8], e: Ends, named: bool, from: u64, depth: u64) -> u64 {
+    let at = from
+    while at + 8 <= d.len() {
+        let (group, item, size) = (e.u16(d, at), e.u16(d, at + 2), e.u32(d, at + 4))
+        if group == 0xfffe {
+            at += 8
+            if item == 0xe0dd { return at }
+            if item == 0xe000 && size != 0xffffffff { at += size }
+            continue
+        }
+        let body = at + 8
+        if named {
+            let kind = std.text.from_utf8_lossy(d[at + 4..at + 6])
+            if kind == "OB" || kind == "OW" || kind == "OF" || kind == "SQ" || kind == "UN" || kind == "UT" || kind == "UC" || kind == "UR" || kind == "OD" || kind == "OL" { size = e.u32(d, at + 8); body = at + 12 } else { size = e.u16(d, at + 6) }
+        }
+        if size == 0xffffffff { if depth > 20 { return d.len() }; at = skip_list(d, e, named, body, depth + 1) } else { at = body + size }
+    }
+    d.len()
+}
+
+/// Each byte of the samples packed by itself, the highest first.
+priv fn run_planes(d: [u8], s: Scanned) -> Vec<i64> fails { Error } {
+    let size = s.bits / 8
+    let n = s.w * s.h
+    let out: Vec<i64> = Vec.filled(n * s.ways, 0i64)
+    if LOW.u32(d, 0) != size * s.ways || size == 0 { fail spoiled("DICOM") }
+    for p in 0..size * s.ways {
+        let from = LOW.u32(d, 4 + p * 4)
+        if from >= d.len() { fail spoiled("DICOM") }
+        let end = if p + 1 < size * s.ways { std.num.min<u64>(LOW.u32(d, 8 + p * 4), d.len()) } else { d.len() }
+        if end < from { fail spoiled("DICOM") }
+        let part = undo_runs(d[from..end], n)
+        for i in 0..std.num.min<u64>(n, part.len()) { out[i * s.ways + p / size] |= part[i].to_i64() << ((size - 1 - p % size) * 8).to_i64() }
+    }
+    out
+}
+priv fn undo_runs(d: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() && out.len() < most {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 { let end = std.num.min<u64>(at + n + 1, d.len()); out.push_bytes(d[at..end]); at = end }
+        else if n > 128 && at < d.len() { for _ in 0..257 - n { out.push(d[at]) }; at += 1 }
+    }
+    out
+}
+
+/// Bits of a JPEG, where a byte of ones is followed by an empty one.
+priv struct Beads { d: Vec<u8>, at: u64, hold: u64 = 0, have: u64 = 0 }
+priv fn Beads.bit(mut b: Beads) -> u64 {
+    if b.have == 0 {
+        let v: u8 = if b.at < b.d.len() { b.d[b.at] } else { 0u8 }
+        if v == 255 && b.at + 1 < b.d.len() && b.d[b.at + 1] != 0 { v = 0u8 } else { b.at += if v == 255 { 2 } else { 1 } }
+        b.hold = v.to_u64()
+        b.have = 8
+    }
+    b.have -= 1
+    (b.hold >> b.have) & 1
+}
+
+/// JPEG's way without loss: each dot is guessed from its neighbours, and only the difference is stored.
+fn lossless_jpeg(d: [u8]) -> (u64, u64, Vec<i64>, u64) fails { Error } {
+    let at: u64 = 2
+    let (w, h, ways, deep, again): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    // For each table how many codes there are of each length, and what they stand for.
+    let tables: Vec<(Vec<u64>, Vec<u8>)> = [([], []), ([], []), ([], []), ([], [])]
+    let ids: Vec<u8> = []
+    while at + 4 <= d.len() {
+        if d[at] != 255 { at += 1; continue }
+        let mark = d[at + 1].to_u64()
+        if mark == 255 { at += 1; continue }
+        if mark == 0 || mark == 1 || (mark >= 0xd0 && mark < 0xda) { at += 2; continue }
+        let size = HIGH.u16(d, at + 2)
+        let body = at + 4
+        let end = at + 2 + size
+        if size < 2 || end > d.len() { break }
+        if mark == 0xc3 && size >= 8 {
+            deep = d[body].to_u64()
+            h = HIGH.u16(d, body + 1)
+            w = HIGH.u16(d, body + 3)
+            ways = d[body + 5].to_u64()
+            if size < 8 + ways * 3 { break }
+            for i in 0..ways { ids.push(d[body + 6 + i * 3]); if d[body + 7 + i * 3] != 0x11 && ways > 1 { fail Error { message: "${SCAN_SHUT}." } } }
+        } else if mark >= 0xc0 && mark < 0xd0 && mark != 0xc4 && mark != 0xcc && mark != 0xc8 { fail Error { message: "${SCAN_SHUT}." } }
+        else if mark == 0xc4 {
+            let p = body
+            while p + 17 <= end {
+                let which = (d[p] & 3u8).to_u64()
+                let (counts, sum): (Vec<u64>, u64) = ([], 0)
+                for i in 1..17u64 { counts.push(d[p + i].to_u64()); sum += d[p + i].to_u64() }
+                p += 17
+                if p + sum > end { fail spoiled("JPEG") }
+                tables[which] = (move counts, d[p..p + sum].to_vec())
+                p += sum
+            }
+        } else if mark == 0xdd { again = HIGH.u16(d, body) }
+        else if mark == 0xda {
+            if w == 0 || h == 0 || ways == 0 || ways > 4 || deep < 2 || deep > 16 { break }
+            sized(w, h, "JPEG")?
+            let n = d[body].to_u64()
+            if n != ways || size < 6 + n * 2 { fail Error { message: "${SCAN_SHUT}." } }
+            let used: Vec<u64> = []
+            for i in 0..n { used.push((d[body + 2 + i * 2] >> 4).to_u64() & 3) }
+            let (guess, down) = (d[body + 1 + n * 2].to_u64(), (d[body + 3 + n * 2] & 15u8).to_i64())
+            let b = Beads { d: d.to_vec(), at: end }
+            let out: Vec<i64> = Vec.filled(w * h * ways, 0i64)
+            let start = 1i64 << std.num.max<i64>(deep.to_i64() - down - 1, 0)
+            // After a mark everything starts anew.
+            let (left, fresh_row, fresh): (u64, u64, bool) = (again, 0, true)
+            for y in 0..h { for x in 0..w {
+                if again > 0 && left == 0 {
+                    b.have = 0
+                    while b.at + 1 < b.d.len() && !(b.d[b.at] == 255 && b.d[b.at + 1] >= 0xd0 && b.d[b.at + 1] < 0xd8) { b.at += 1 }
+                    b.at += 2
+                    left = again
+                    fresh = true
+                    fresh_row = y
+                }
+                for c in 0..ways {
+                    let o = (y * w + x) * ways + c
+                    let k = lossless_step(mut b, tables[used[c]])?
+                    let p: i64 = if fresh { start } else if y == fresh_row { out[o - ways] } else if x == 0 { out[o - w * ways] } else {
+                        let (ra, rb, rc) = (out[o - ways], out[o - w * ways], out[o - w * ways - ways])
+                        match guess { 1 => ra, 2 => rb, 3 => rc, 4 => ra + rb - rc, 5 => ra + ((rb - rc) >> 1), 6 => rb + ((ra - rc) >> 1), _ => (ra + rb) >> 1 }
+                    }
+                    out[o] = (p + k) & 65535
+                }
+                fresh = false
+                if again > 0 { left -= 1 }
+            } }
+            if down > 0 { for i in 0..out.len() { out[i] = out[i] << down } }
+            return (w, h, move out, ways)
+        }
+        at = end
+    }
+    fail spoiled("JPEG")
+}
+
+/// The next code of a table.
+priv fn beads_code(mut b: Beads, t: (Vec<u64>, Vec<u8>)) -> u64 fails { Error } {
+    let (code, first, at): (u64, u64, u64) = (0, 0, 0)
+    for n in 0..t.0.len() {
+        code = (code << 1) | b.bit()
+        let count = t.0[n]
+        if code < first + count && code >= first { return t.1[at + code - first].to_u64() }
+        at += count
+        first = (first + count) << 1
+    }
+    fail spoiled("JPEG")
+}
+
+priv fn lossless_step(mut b: Beads, t: (Vec<u64>, Vec<u8>)) -> i64 fails { Error } {
+    let size = beads_code(mut b, t)?
+    if size == 0 { return 0 }
+    if size == 16 { return 32768 }
+    if size > 16 { fail spoiled("JPEG") }
+    let v: u64 = 0
+    for _ in 0..size { v = (v << 1) | b.bit() }
+    if v < (1u64 << (size - 1)) { v.to_i64() - (1i64 << size.to_i64()) + 1 } else { v.to_i64() }
+}
+priv fn has_adobe(d: [u8]) -> bool {
+    for i in 0..std.num.min<u64>(d.len(), 2000) { if starts(d[i..d.len()], b"\0\x0eAdobe") { return true } }
+    false
+}
+
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+/// An ordinary JPEG in greys, but with twelve bits instead of eight.
+priv fn deep_jpeg(d: [u8]) -> Vec<i64> fails { Error } {
+    let at: u64 = 2
+    let (w, h, again): (u64, u64, u64) = (0, 0, 0)
+    let scale: Vec<f64> = Vec.filled(256, 1.0f64)
+    let tables: Vec<(Vec<u64>, Vec<u8>)> = Vec.filled(8, ([], []))
+    let list: u64 = 0
+    while at + 4 <= d.len() {
+        if d[at] != 255 || d[at + 1] == 255 || d[at + 1] < 0xc0 { at += 1; continue }
+        let mark = d[at + 1]
+        let (body, end) = (at + 4, at + 2 + HIGH.u16(d, at + 2))
+        if end < body || end > d.len() { break }
+        if mark == 0xdb {
+            let p = body
+            while p < end {
+                let (wide, which) = (d[p] >> 4 != 0, (d[p] & 3u8).to_u64())
+                p += 1
+                if p + (if wide { 128 } else { 64 }) > end { break }
+                for i in 0..64u64 { scale[which * 64 + ZIGZAG[i].to_u64()] = (if wide { HIGH.u16(d, p + i * 2) } else { d[p + i].to_u64() }).to_f64() }
+                p += if wide { 128 } else { 64 }
+            }
+        } else if mark == 0xc4 {
+            let p = body
+            while p + 17 <= end {
+                let which = (d[p] & 3u8).to_u64() + (d[p] >> 4 & 1u8).to_u64() * 4
+                let (counts, sum): (Vec<u64>, u64) = ([], 0)
+                for i in 1..17u64 { counts.push(d[p + i].to_u64()); sum += d[p + i].to_u64() }
+                p += 17
+                if p + sum > end { fail spoiled("JPEG") }
+                tables[which] = (move counts, d[p..p + sum].to_vec())
+                p += sum
+            }
+        } else if mark == 0xdd { again = HIGH.u16(d, body) }
+        else if mark == 0xc0 || mark == 0xc1 {
+            if end - body < 9 || d[body] != 12 || d[body + 5] != 1 { fail Error { message: "${SCAN_SHUT}." } }
+            h = HIGH.u16(d, body + 1)
+            w = HIGH.u16(d, body + 3)
+            list = (d[body + 8] & 3u8).to_u64()
+            sized(w, h, "JPEG")?
+        } else if mark == 0xc2 || mark == 0xc3 { fail Error { message: "${SCAN_SHUT}." } }
+        else if mark == 0xda {
+            if w == 0 || end - body < 3 { break }
+            let (dc, ac) = ((d[body + 2] >> 4 & 3u8).to_u64(), (d[body + 2] & 3u8).to_u64() + 4)
+            let b = Beads { d: d.to_vec(), at: end }
+            let waves: Vec<f64> = []
+            for x in 0..8u64 { for u in 0..8u64 { waves.push(std.f64.cos((x * 2 + 1).to_f64() * u.to_f64() * 0.19634954084936207) * if u == 0 { 0.35355339059327373 } else { 0.5 }) } }
+            let out: Vec<i64> = Vec.filled(w * h, 0i64)
+            let (last, count): (i64, u64) = (0, 0)
+            for by in 0..(h + 7) / 8 { for bx in 0..(w + 7) / 8 {
+                if again > 0 && count > 0 && count % again == 0 {
+                    b.have = 0
+                    while b.at + 1 < b.d.len() && !(b.d[b.at] == 255 && b.d[b.at + 1] >= 0xd0 && b.d[b.at + 1] < 0xd8) { b.at += 1 }
+                    b.at += 2
+                    last = 0
+                }
+                count += 1
+                let f: [f64; 64] = [0.0f64; 64]
+                last += lossless_step(mut b, tables[dc])?
+                f[0] = last.to_f64() * scale[list * 64]
+                let k: u64 = 1
+                while k < 64 {
+                    let code = beads_code(mut b, tables[ac])?
+                    let (skip, size) = (code >> 4, code & 15)
+                    if size == 0 { if skip < 15 { break }; k += 16; continue }
+                    k += skip
+                    if k > 63 { break }
+                    let v: u64 = 0
+                    for _ in 0..size { v = (v << 1) | b.bit() }
+                    let n = if v < (1u64 << (size - 1)) { v.to_i64() - (1i64 << size.to_i64()) + 1 } else { v.to_i64() }
+                    let o = ZIGZAG[k].to_u64()
+                    f[o] = n.to_f64() * scale[list * 64 + o]
+                    k += 1
+                }
+                let half_way: [f64; 64] = [0.0f64; 64]
+                for v in 0..8u64 { for x in 0..8u64 { let sum: f64 = 0.0; for u in 0..8u64 { sum += f[v * 8 + u] * waves[x * 8 + u] }; half_way[v * 8 + x] = sum } }
+                for y in 0..8u64 { for x in 0..8u64 {
+                    if by * 8 + y >= h || bx * 8 + x >= w { continue }
+                    let sum: f64 = 0.0
+                    for v in 0..8u64 { sum += half_way[v * 8 + x] * waves[y * 8 + v] }
+                    out[(by * 8 + y) * w + bx * 8 + x] = std.f64.round(std.num.clamp<f64>(sum + 2048.0, 0.0, 4095.0)).to_i64()
+                } }
+            } }
+            return out
+        }
+        at = end
+    }
+    fail spoiled("JPEG")
+}

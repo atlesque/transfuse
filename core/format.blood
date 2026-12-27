@@ -117,6 +117,19 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if is_m4a(data) { return .Some(.M4a) }
     if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else { .Ogg }) }
     if is_ppm(data) { return .Some(.Ppm) }
+    // Scans can begin with a TIFF, and are more than that.
+    if is_dicom(data) { return .Some(.Dicom) }
+    if is_ani(data) { return .Some(.Ani) }
+    if is_emf(data) { return .Some(.Emf) }
+    if is_wmf(data) { return .Some(.Wmf) }
+    // Without the word EPSF it can be a document of many pages, or a font.
+    if is_eps(data) && (named == .Some(.Eps) || data[0] == 0xc5 || first_line(data).contains("EPSF")) { return .Some(.Eps) }
+    if is_aseprite(data) { return .Some(.Aseprite) }
+    if is_piskel(data) { return .Some(.Piskel) }
+    // An old TGA can start the same as a pointer, but has a zero where that one counts its pictures.
+    if starts(data, b"\0\0\x02\0") && LOW.u16(data, 4) > 0 && LOW.u16(data, 4) < 256 && LOW.u32(data, 18) >= 22 && LOW.u32(data, 18) < data.len() { return .Some(.Cur) }
+    if is_xbm(data) { return .Some(.Xbm) }
+    if is_xpm(data) { return .Some(.Xpm) }
     for k in FORMATS {
         if k.sign.len() > 0 && k.at < data.len() { for sign in k.sign.split(" ") { if has_sign(data[k.at..data.len()], sign) { return .Some(k.format) } } }
     }

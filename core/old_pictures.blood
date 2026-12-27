@@ -1,0 +1,882 @@
+/// Small and old kinds of pictures: Paintbrush, farbfeld, the icons of X, phones and Silicon Graphics, pointers, and
+/// pictures in numbers with a point: PFM, Radiance and FITS.
+namespace transfuse
+
+
+fn spoiled(kind: str) -> Error { Error { message: "This ${kind} is damaged and can't be read." } }
+
+/// Refuses sizes that make no sense before room is made for them.
+fn sized(w: u64, h: u64, kind: str) fails { Error } {
+    if w == 0 || h == 0 || w > 1000000 || h > 1000000 { fail spoiled(kind) }
+    if w * h > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
+}
+fn framed(w: u64, h: u64, move pixels: Vec<u8>) -> image.Image { image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels } }
+
+/// Black and white, with the error of every dot spread over its neighbours. True is black.
+fn dithered(src: image.Image) -> Vec<bool> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let out: Vec<bool> = Vec.with_capacity<bool>(w * h)
+    let (now, next): (Vec<i64>, Vec<i64>) = (Vec.filled(w + 2, 0i64), Vec.filled(w + 2, 0i64))
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            let a = src.pixels[o + 3].to_i64()
+            let v = (src.pixels[o].to_i64() * 299 + src.pixels[o + 1].to_i64() * 587 + src.pixels[o + 2].to_i64() * 114) / 1000
+            v = (v * a + 255 * (255 - a)) / 255 + now[x + 1] / 16
+            let black = v < 128
+            let off = if black { v } else { v - 255 }
+            out.push(black)
+            now[x + 2] += off * 7
+            next[x] += off * 3
+            next[x + 1] += off * 5
+            next[x + 2] += off
+        }
+        now = move next
+        next = Vec.filled(w + 2, 0i64)
+    }
+    out
+}
+
+// --- PCX ---
+
+/// Paintbrush. A DCX is a bundle of them, of which the first is taken.
+pub fn decode_pcx(d0: [u8]) -> image.Image fails { Error } {
+    let d = d0
+    if starts(d, b"\xb1\x68\xde\x3a") { let at = LOW.u32(d, 4); if at + 128 > d.len() { fail spoiled("DCX") }; d = d[at..d.len()] }
+    if d.len() < 128 || d[0] != 10 || d[2] > 1 { fail spoiled("PCX") }
+    let (bits, planes, wide) = (d[3].to_u64(), d[65].to_u64(), LOW.u16(d, 66))
+    let (x0, y0, x1, y1) = (LOW.u16(d, 4), LOW.u16(d, 6), LOW.u16(d, 8), LOW.u16(d, 10))
+    if x1 < x0 || y1 < y0 || planes == 0 || planes > 4 || !(bits == 1 || bits == 2 || bits == 4 || bits == 8) || (bits != 8 && bits * planes > 8) { fail spoiled("PCX") }
+    let (w, h) = (x1 - x0 + 1, y1 - y0 + 1)
+    sized(w, h, "PCX")?
+    if wide * 8 < w * bits { fail spoiled("PCX") }
+    // The colours stand at the end when there are 256 of them.
+    let (map, size): (Vec<u8>, u64) = (d[16..64].to_vec(), 16)
+    let tail = d.len()
+    if bits == 8 && planes == 1 {
+        size = 256
+        if d.len() >= 128 + 769 && d[d.len() - 769] == 12 { tail = d.len() - 769; map = d[tail + 1..d.len()].to_vec() } else { map = []; for i in 0..256u64 { for _ in 0..3u64 { map.push(i.to_u8()) } } }
+    } else if bits * planes == 1 {
+        // Two colours are often left out, and then mean black and white.
+        let same = true
+        for i in 0..3u64 { if map[i] != map[i + 3] { same = false } }
+        if same || d[1] == 3 { map = [0u8, 0, 0, 255, 255, 255]; size = 2 }
+    }
+    let line: Vec<u8> = Vec.filled(wide * planes, 0u8)
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    let (at, run, byte): (u64, u64, u8) = (128, 0, 0)
+    for _ in 0..h {
+        for i in 0..line.len() {
+            if run == 0 {
+                byte = if at < tail { d[at] } else { 0u8 }
+                at += 1
+                run = 1
+                if d[2] == 1 && byte >= 192 { run = (byte & 63u8).to_u64(); byte = if at < tail { d[at] } else { 0u8 }; at += 1; if run == 0 { run = 1 } }
+            }
+            line[i] = byte
+            run -= 1
+        }
+        for x in 0..w {
+            if bits == 8 && planes >= 3 {
+                for p in 0..3u64 { out.push(line[p * wide + x]) }
+                out.push(if planes == 4 { line[3 * wide + x] } else { 255u8 })
+                continue
+            }
+            let k: u64 = 0
+            for p in 0..planes { k |= ((line[p * wide + x * bits / 8].to_u64() >> (8 - bits - (x * bits) % 8)) & ((1u64 << bits) - 1)) << (p * bits) }
+            if k >= size { k = 0 }
+            for c in 0..3u64 { out.push(map[k * 3 + c]) }
+            out.push(255u8)
+        }
+    }
+    framed(w, h, move out)
+}
+
+pub fn encode_pcx(src: image.Image) -> Vec<u8> fails { Error } {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    if w > 65534 || h > 65535 { fail Error { message: "This picture doesn't fit in a PCX file." } }
+    let wide = (w + 1) / 2 * 2
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x0a\x05\x01\x08\0\0\0\0")
+    for v in [w - 1, h - 1, 96, 96] { out.push_u16_le(v.to_u16()) }
+    for _ in 0..49u64 { out.push_byte(0u8) }
+    out.push_byte(3u8)
+    out.push_u16_le(wide.to_u16())
+    out.push_u16_le(1u16)
+    for _ in 0..58u64 { out.push_byte(0u8) }
+    let px = on_white(src)
+    for y in 0..h { for c in 0..3u64 {
+        let x: u64 = 0
+        while x < wide {
+            let v = px[(y * w + std.num.min<u64>(x, w - 1)) * 4 + c]
+            let n: u64 = 1
+            while x + n < wide && n < 63 && px[(y * w + std.num.min<u64>(x + n, w - 1)) * 4 + c] == v { n += 1 }
+            if n > 1 || v >= 192 { out.push_byte((192 + n).to_u8()) }
+            out.push_byte(v)
+            x += n
+        }
+    } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The pixels as they look on white paper, for kinds that can't be see-through.
+fn on_white(src: image.Image) -> Vec<u8> {
+    let out: Vec<u8> = src.pixels.clone()
+    for i in 0..out.len() / 4 {
+        let a = out[i * 4 + 3].to_u32()
+        if a == 255u32 { continue }
+        for c in 0..3u64 { out[i * 4 + c] = ((out[i * 4 + c].to_u32() * a + 255u32 * (255u32 - a) + 127u32) / 255u32).to_u8() }
+        out[i * 4 + 3] = 255u8
+    }
+    out
+}
+
+// --- farbfeld ---
+
+pub fn decode_farbfeld(d: [u8]) -> image.Image fails { Error } {
+    if !starts(d, b"farbfeld") { fail spoiled("farbfeld") }
+    let (w, h) = (HIGH.u32(d, 8), HIGH.u32(d, 12))
+    sized(w, h, "farbfeld")?
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    // 16 bits for each colour, rounded to 8.
+    for i in 0..w * h * 4 { out.push(((HIGH.u16(d, 16 + i * 2) * 255 + 32767) / 65535).to_u8()) }
+    framed(w, h, move out)
+}
+
+pub fn encode_farbfeld(src: image.Image) -> Vec<u8> {
+    let out: Vec<u8> = b"farbfeld".to_vec()
+    put32(mut out, src.w.to_u64())
+    put32(mut out, src.h.to_u64())
+    for v in src.pixels { out.push(v); out.push(v) }
+    out
+}
+
+// --- Icons of the X Window System, which are pieces of C ---
+
+/// The number that follows a name ending in `what`.
+priv fn defined(text: str, what: str) -> u64 {
+    let .Ok(at) = try text.find(what) else { return 0 }
+    let v: u64 = 0
+    for c in std.bytes.of_str(text[at + what.len()..text.len()]) {
+        if c >= '0' && c <= '9' { if v < 10000000 { v = v * 10 + (c - '0').to_u64() } } else if v > 0 || (c != ' ' && c != 9u8) { break }
+    }
+    v
+}
+
+pub fn is_xbm(d: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(d[0..std.num.min<u64>(d.len(), 2000)])
+    head.contains("#define") && head.contains("_width ") && head.contains("_height ")
+}
+
+pub fn decode_xbm(d: [u8]) -> image.Image fails { Error } {
+    let text = std.text.from_utf8_lossy(d)
+    let (w, h) = (defined(text, "_width"), defined(text, "_height"))
+    sized(w, h, "XBM")?
+    let at = (text.find("[]") ?? text.find("[") ?? 0)
+    let b = std.bytes.of_str(text)
+    // Version 10 kept 16 dots in a number.
+    let step: u64 = if text[0..at].contains("short") { 16 } else { 8 }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    let (x, y): (u64, u64) = (0, 0)
+    while at < b.len() && b[at] != 123u8 { at += 1 }
+    while at + 2 < b.len() && y < h {
+        if b[at] != '0' || (b[at + 1] | 32u8) != 'x' { at += 1; continue }
+        at += 2
+        let v: u64 = 0
+        while at < b.len() { let .Some(n) = hex_digit(b[at]) else { break }; v = ((v << 4) | n.to_u64()) & 65535; at += 1 }
+        for k in 0..step { if x + k < w && ((v >> k) & 1) == 1 { for c in 0..3u64 { out[(y * w + x + k) * 4 + c] = 0u8 } } }
+        x += step
+        if x >= w { x = 0; y += 1 }
+    }
+    if y == 0 && x == 0 { fail spoiled("XBM") }
+    framed(w, h, move out)
+}
+
+pub fn encode_xbm(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let dots = dithered(src)
+    let out = std.bytes.Bytes.new()
+    out.push_str("#define picture_width ${w}\n#define picture_height ${h}\nstatic unsigned char picture_bits[] = {\n")
+    let n: u64 = 0
+    for y in 0..h { for i in 0..(w + 7) / 8 {
+        let v: u64 = 0
+        for k in 0..8u64 { if i * 8 + k < w && dots[y * w + i * 8 + k] { v |= 1u64 << k } }
+        out.push_str(if n == 0 { " 0x" } else if n % 12 == 0 { ",\n 0x" } else { ", 0x" })
+        out.push_hex(v, 2, .Lower)
+        n += 1
+    } }
+    out.push_str(" };\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A colour as X writes it: #RGB up to #RRRRGGGGBBBB, a name, or None. None when it isn't one.
+priv fn x_colour(s0: str) -> Option<[u8; 4]> {
+    let s = lower(s0).replace(" ", "")
+    if s == "none" || s == "transparent" { return .Some([0u8, 0, 0, 0]) }
+    if s.starts_with("#") {
+        let n = (s.len() - 1) / 3
+        if n == 0 || n > 4 || s.len() != n * 3 + 1 { return .None }
+        let out: [u8; 4] = [0u8, 0, 0, 255]
+        for c in 0..3u64 {
+            let .Some(a) = hex_digit(s.byte(1 + c * n)) else { return .None }
+            let .Some(b) = hex_digit(s.byte(1 + c * n + (if n > 1 { 1 } else { 0 }))) else { return .None }
+            out[c] = a * 16u8 + b
+        }
+        return .Some(out)
+    }
+    // Greys go from 0 to 100.
+    if (s.starts_with("gray") || s.starts_with("grey")) && s.len() > 4 {
+        let n: Option<u64> = try std.num.parse_u64(s[4..s.len()])
+        if n is .Some(v) { if v <= 100 { let g = ((v * 255 + 50) / 100).to_u8(); return .Some([g, g, g, 255u8]) } }
+    }
+    // X differs from the web in these.
+    let v: u32 = match s { "gray" | "grey" => 0xBEBEBEFFu32, "green" => 0x00FF00FFu32, "maroon" => 0xB03060FFu32, "purple" => 0xA020F0FFu32, _ => color.lookup_named(std.bytes.of_str(s)) ?? 0u32 }
+    if v > 0u32 { return .Some([(v >> 24u32).to_u8(), ((v >> 16u32) & 255u32).to_u8(), ((v >> 8u32) & 255u32).to_u8(), 255u8]) }
+    // Four shades of most names, from light to dark.
+    let last = if s.len() > 1 { s.byte(s.len() - 1) } else { 0u8 }
+    if last >= '1' && last <= '4' { if x_colour(s[0..s.len() - 1].clone()) is .Some(c) {
+        let share: u32 = [100u32, 93, 80, 55][(last - '1').to_u64()]
+        return .Some([(c[0].to_u32() * share / 100u32).to_u8(), (c[1].to_u32() * share / 100u32).to_u8(), (c[2].to_u32() * share / 100u32).to_u8(), 255u8])
+    } }
+    .None
+}
+
+pub fn is_xpm(d: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(d[0..std.num.min<u64>(d.len(), 400)])
+    head.contains("XPM") && head.contains("/*") || head.trim().starts_with("static char") && head.contains("\"")
+}
+
+pub fn decode_xpm(d: [u8]) -> image.Image fails { Error } {
+    // Everything between quotes, in a row.
+    let lines: Vec<Vec<u8>> = []
+    let (at, note): (u64, bool) = (0, false)
+    while at < d.len() {
+        if note { if d[at] == '*' && at + 1 < d.len() && d[at + 1] == '/' { note = false; at += 1 }; at += 1; continue }
+        if d[at] == '/' && at + 1 < d.len() && d[at + 1] == '*' { note = true; at += 2; continue }
+        if d[at] == '"' {
+            let from = at + 1
+            at = from
+            while at < d.len() && d[at] != '"' { at += if d[at] == '\\' { 2 } else { 1 } }
+            lines.push(d[from..std.num.min<u64>(at, d.len())].to_vec())
+        }
+        at += 1
+    }
+    if lines.len() == 0 { fail spoiled("XPM") }
+    let head: Vec<u64> = []
+    for p in std.text.from_utf8_lossy(lines[0]).replace("\t", " ").split(" ") { if p.len() > 0 { head.push(std.num.parse_u64(p) ?? 0) } }
+    if head.len() < 4 { fail spoiled("XPM") }
+    let (w, h, count, size) = (head[0], head[1], head[2], head[3])
+    sized(w, h, "XPM")?
+    if size == 0 || size > 8 || count == 0 || count + 1 > lines.len() { fail spoiled("XPM") }
+    let map = Map.new<u64, [u8; 4]>()
+    for i in 1..count + 1 {
+        let l = lines[i].clone()
+        if l.len() < size { fail spoiled("XPM") }
+        // Each way to show it has a letter: c for colour, g for grey, m for black and white.
+        let (best, rank): ([u8; 4], u64) = ([0u8, 0, 0, 255], 0)
+        let words: Vec<str> = []
+        for x in std.text.from_utf8_lossy(l[size..l.len()]).replace("\t", " ").split(" ") { if x.len() > 0 { words.push(x.clone()) } }
+        for k in 0..words.len() {
+            let worth: u64 = match words[k] { "c" => 4, "g" => 3, "g4" => 2, "m" => 1, _ => 0 }
+            if worth <= rank { continue }
+            let said: str = ""
+            for j in k + 1..words.len() { if j > k + 1 && (words[j] == "c" || words[j] == "g" || words[j] == "m" || words[j] == "s" || words[j] == "g4") { break }; said.push(words[j]) }
+            if x_colour(said) is .Some(v) { best = v; rank = worth }
+        }
+        map.insert(number_in8(l[0..size]), best)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let px: [u8; 4] = [0u8, 0, 0, 0]
+            if count + 1 + y < lines.len() { let l = lines[count + 1 + y].view_of(); if (x + 1) * size <= l.len() { px = map.get_cloned(number_in8(l[x * size..(x + 1) * size])) ?? [0u8, 0, 0, 0] } }
+            for v in px { out.push(v) }
+        }
+    }
+    framed(w, h, move out)
+}
+
+priv fn number_in8(d: [u8]) -> u64 { let v: u64 = 0; for x in d { v = (v << 8) | x.to_u64() }; v }
+
+const XPM_SIGNS: str = " .+@#$$%&*=-;>,')!~{]^/(_:<[}|1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ`"
+
+pub fn encode_xpm(src0: image.Image) -> Vec<u8> {
+    // Some thousands of colours are kept as they are. Beyond that a list of them makes no sense.
+    let src = src0.clone()
+    let (list, seen): (Vec<u32>, Map<u32, u64>) = ([], Map.new<u32, u64>())
+    for turn in 0..2u64 {
+        list = []
+        seen = Map.new<u32, u64>()
+        for i in 0..src.pixels.len() / 4 {
+            let c = xpm_colour(src.pixels, i)
+            if !seen.contains(c) { seen.insert(c, list.len()); list.push(c); if list.len() > 4000 { break } }
+        }
+        if list.len() <= 4000 || turn == 1 { break }
+        src = quantize(src)
+    }
+    let signs = std.bytes.of_str(XPM_SIGNS)
+    let size: u64 = if list.len() <= signs.len() { 1 } else { 2 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("/* XPM */\nstatic char *picture[] = {\n\"${src.w} ${src.h} ${list.len()} ${size}\"")
+    for i in 0..list.len() {
+        out.push_str(",\n\"")
+        out.push_byte(signs[i % signs.len()])
+        if size == 2 { out.push_byte(signs[i / signs.len()]) }
+        out.push_str(" c ")
+        if list[i] == 0xFFFFFFFFu32 { out.push_str("None") } else { out.push_str("#"); out.push_hex(list[i].to_u64(), 6, .Upper) }
+        out.push_str("\"")
+    }
+    let w = src.w.to_u64()
+    for y in 0..src.h.to_u64() {
+        out.push_str(",\n\"")
+        for x in 0..w {
+            let i = seen.get_cloned(xpm_colour(src.pixels, y * w + x)) ?? 0
+            out.push_byte(signs[i % signs.len()])
+            if size == 2 { out.push_byte(signs[i / signs.len()]) }
+        }
+        out.push_str("\"")
+    }
+    out.push_str("\n};\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn xpm_colour(px: [u8], i: u64) -> u32 { if px[i * 4 + 3] < 128 { 0xFFFFFFFFu32 } else { (px[i * 4].to_u32() << 16u32) | (px[i * 4 + 1].to_u32() << 8u32) | px[i * 4 + 2].to_u32() } }
+
+// --- Phones before colour ---
+
+/// Seven bits at a time, the highest first.
+priv fn long_number(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..5u64 { if at >= d.len() { return 0 }; let b = d[at]; at += 1; v = (v << 7) | (b & 127u8).to_u64(); if b < 128 { break } }
+    v
+}
+
+pub fn decode_wbmp(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 5 || d[0] != 0 || (d[1] & 0x9fu8) != 0 { fail spoiled("WBMP") }
+    let at: u64 = 2
+    let w = long_number(d, mut at)
+    let h = long_number(d, mut at)
+    sized(w, h, "WBMP")?
+    let wide = (w + 7) / 8
+    if at + wide > d.len() { fail spoiled("WBMP") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w {
+        let p = at + y * wide + x / 8
+        let v = if p < d.len() && ((d[p] >> (7 - x % 8).to_u8()) & 1u8) == 0 { 0u8 } else { 255u8 }
+        out.push(v); out.push(v); out.push(v); out.push(255u8)
+    } }
+    framed(w, h, move out)
+}
+
+pub fn encode_wbmp(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let out: Vec<u8> = [0u8, 0]
+    for v in [w, h] { for k in [28u64, 21, 14, 7, 0] { if k == 0 || (v >> k) > 0 { out.push((((v >> k) & 127) | (if k > 0 { 128 } else { 0 })).to_u8()) } } }
+    let dots = dithered(src)
+    for y in 0..h { for i in 0..(w + 7) / 8 {
+        let v: u64 = 0
+        for k in 0..8u64 { if i * 8 + k >= w || !dots[y * w + i * 8 + k] { v |= 128u64 >> k } }
+        out.push(v.to_u8())
+    } }
+    out
+}
+
+// --- Silicon Graphics ---
+
+pub fn decode_sgi(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 512 || HIGH.u16(d, 0) != 0x01da { fail spoiled("SGI") }
+    let (packed, size, dims) = (d[2] == 1, d[3].to_u64(), HIGH.u16(d, 4))
+    let (w, h, ways) = (HIGH.u16(d, 6), if dims < 2 { 1 } else { HIGH.u16(d, 8) }, if dims < 3 { 1 } else { HIGH.u16(d, 10) })
+    if size == 0 || size > 2 || ways == 0 { fail spoiled("SGI") }
+    sized(w, h, "SGI")?
+    let used = std.num.min<u64>(ways, 4)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    for z in 0..used {
+        let to = if used == 2 && z == 1 { 3 } else { z }
+        for y in 0..h {
+            let row = (h - 1 - y) * w
+            let at = 512 + (z * h + y) * w * size
+            if !packed { for x in 0..w { out[(row + x) * 4 + to] = if at + x * size < d.len() { d[at + x * size] } else { 0u8 } }; continue }
+            at = HIGH.u32(d, 512 + (z * h + y) * 4)
+            let x: u64 = 0
+            while x < w && at + size <= d.len() {
+                let c = d[at + size - 1].to_u64()
+                at += size
+                let n = c & 127
+                if n == 0 { break }
+                for _ in 0..n {
+                    if x < w && at + size <= d.len() { out[(row + x) * 4 + to] = d[at] }
+                    x += 1
+                    if c > 127 { at += size }
+                }
+                if c <= 127 { at += size }
+            }
+        }
+    }
+    if used < 3 { for i in 0..w * h { out[i * 4 + 1] = out[i * 4]; out[i * 4 + 2] = out[i * 4] } }
+    framed(w, h, move out)
+}
+
+pub fn encode_sgi(src: image.Image) -> Vec<u8> fails { Error } {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    if w > 65535 || h > 65535 { fail Error { message: "This picture doesn't fit in an SGI file." } }
+    let ways: u64 = if opaque(src) { 3 } else { 4 }
+    let out: Vec<u8> = [0x01u8, 0xda, 1, 1, 0, 3]
+    for v in [w, h, ways] { put16(mut out, v) }
+    put32(mut out, 0)
+    put32(mut out, 255)
+    while out.len() < 512 { out.push(0u8) }
+    let (starts_, lens, body): (Vec<u64>, Vec<u64>, Vec<u8>) = ([], [], [])
+    let base = 512 + h * ways * 8
+    for z in 0..ways { for y in 0..h {
+        let from = body.len()
+        let row = ((h - 1 - y) * w) * 4 + z
+        let x: u64 = 0
+        while x < w {
+            let n: u64 = 1
+            while x + n < w && n < 127 && src.pixels[row + (x + n) * 4] == src.pixels[row + x * 4] { n += 1 }
+            if n > 2 { body.push(n.to_u8()); body.push(src.pixels[row + x * 4]); x += n; continue }
+            n = 1
+            while x + n < w && n < 127 && !(x + n + 2 < w && src.pixels[row + (x + n) * 4] == src.pixels[row + (x + n + 1) * 4] && src.pixels[row + (x + n) * 4] == src.pixels[row + (x + n + 2) * 4]) { n += 1 }
+            body.push((n + 128).to_u8())
+            for k in 0..n { body.push(src.pixels[row + (x + k) * 4]) }
+            x += n
+        }
+        body.push(0u8)
+        starts_.push(base + from)
+        lens.push(body.len() - from)
+    } }
+    for v in starts_ { put32(mut out, v) }
+    for v in lens { put32(mut out, v) }
+    out.push_bytes(body)
+    out
+}
+
+// --- Light as numbers with a point ---
+
+fn f32_of(bits: u64) -> f64 {
+    let (sign, e, m) = ((bits >> 31) & 1, (bits >> 23) & 255, bits & 0x7fffff)
+    if e == 255 { return if m > 0 { 0.0 } else if sign == 1 { -1.0e30 } else { 1.0e30 } }
+    let v = if e == 0 { m.to_f64() * two_to(-149) } else { (m | 0x800000).to_f64() * two_to(e.to_i64() - 150) }
+    if sign == 1 { 0.0 - v } else { v }
+}
+fn half_of(bits: u64) -> f64 {
+    let (sign, e, m) = ((bits >> 15) & 1, (bits >> 10) & 31, bits & 1023)
+    if e == 31 { return if m > 0 { 0.0 } else if sign == 1 { -65504.0 } else { 65504.0 } }
+    let v = if e == 0 { m.to_f64() * two_to(-24) } else { (m | 1024).to_f64() * two_to(e.to_i64() - 25) }
+    if sign == 1 { 0.0 - v } else { v }
+}
+fn two_to(n: i64) -> f64 { std.f64.pow(2.0, n.to_f64()) }
+
+/// Light to the values of a screen.
+fn to_screen(v: f64) -> f64 { if v <= 0.0031308 { std.f64.max(v, 0.0) * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+fn from_screen(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+fn tone(v: f64) -> u8 { std.f64.round(std.num.clamp<f64>(v, 0.0, 1.0) * 255.0).to_u8() }
+
+/// Light as it is, red, green, blue and what covers, to a picture for the screen. When more than a little of it is brighter than
+/// white, the bright parts are pressed together so that they keep their drawing.
+fn from_light(w: u64, h: u64, light: [f32]) -> image.Image {
+    // How much light falls in each step of a tenth of a stop, from 2^-20 to 2^20.
+    let steps: Vec<u64> = Vec.filled(401, 0u64)
+    let over: u64 = 0
+    let n = w * h
+    for i in 0..n {
+        let v = light[i * 4].to_f64() * 0.2126 + light[i * 4 + 1].to_f64() * 0.7152 + light[i * 4 + 2].to_f64() * 0.0722
+        if v > 1.0 { over += 1 }
+        steps[std.f64.round(std.num.clamp<f64>(std.f64.log2(std.f64.max(v, 1.0e-6)) * 10.0 + 200.0, 0.0, 400.0)).to_u64()] += 1
+    }
+    let press_ = over * 100 > n
+    let most: f64 = 1.0
+    if press_ { let (k, sum): (u64, u64) = (400, steps[400]); while k > 0 && sum * 200 < n { k -= 1; sum += steps[k] }; most = std.f64.max(two_to_f((k.to_f64() - 200.0) / 10.0), 1.0) }
+    let curve: Vec<u8> = []
+    for i in 0..4097u64 { curve.push(tone(to_screen(i.to_f64() / 4096.0))) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        let share: f64 = 1.0
+        if press_ {
+            let v = light[i * 4].to_f64() * 0.2126 + light[i * 4 + 1].to_f64() * 0.7152 + light[i * 4 + 2].to_f64() * 0.0722
+            if v > 0.0 { share = (1.0 + v / (most * most)) / (1.0 + v) }
+        }
+        for c in 0..3u64 {
+            let v = std.num.clamp<f64>(light[i * 4 + c].to_f64() * share, 0.0, 1.0)
+            // The curve is steep near black, so there it is worked out each time.
+            out.push(if v < 0.05 { tone(to_screen(v)) } else { curve[std.f64.round(v * 4096.0).to_u64()] })
+        }
+        out.push(tone(light[i * 4 + 3].to_f64()))
+    }
+    framed(w, h, move out)
+}
+priv fn two_to_f(v: f64) -> f64 { std.f64.pow(2.0, v) }
+
+/// PFM, and PHM with half the bits. Programs write the values of the screen in it, not light.
+pub fn decode_pfm(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 8 || d[0] != 'P' { fail spoiled("PFM") }
+    let half_ = (d[1] | 32u8) == 'h'
+    let ways: u64 = if d[1] == 'F' || d[1] == 'H' { 3 } else if d[1] == 'f' || d[1] == 'h' { 1 } else { 0 }
+    let words: Vec<str> = []
+    let at: u64 = 2
+    while words.len() < 3 && at < d.len() {
+        while at < d.len() && is_gap(d[at]) { at += 1 }
+        let from = at
+        while at < d.len() && !is_gap(d[at]) { at += 1 }
+        words.push(std.text.from_utf8_lossy(d[from..at]))
+    }
+    at += 1
+    if words.len() < 3 || ways == 0 { fail spoiled("PFM") }
+    let (w, h) = (std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0)
+    sized(w, h, "PFM")?
+    let e = Ends { big: !words[2].starts_with("-") }
+    let size: u64 = if half_ { 2 } else { 4 }
+    if at + w * ways * size > d.len() { fail spoiled("PFM") }
+    let most: f64 = 1.0
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    // Heights and depths go far beyond white. Those are fitted to what there is.
+    let gone: u64 = 0
+    for i in 0..w * h * ways { let v = if half_ { half_of(e.u16(d, at + i * 2)) } else { f32_of(e.u32(d, at + i * 4)) }; if v > 1.02 && v < 1.0e29 { gone += 1; most = std.f64.max(most, v) } }
+    if gone * 50 < w * h * ways { most = 1.0 }
+    for y in 0..h { for x in 0..w {
+        for c in 0..3u64 {
+            let i = ((h - 1 - y) * w + x) * ways + (if ways == 3 { c } else { 0 })
+            out.push(tone((if half_ { half_of(e.u16(d, at + i * 2)) } else { f32_of(e.u32(d, at + i * 4)) }) / most))
+        }
+        out.push(255u8)
+    } }
+    framed(w, h, move out)
+}
+
+pub fn encode_pfm(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let out = std.bytes.Bytes.with_capacity(w * h * 12 + 40)
+    out.push_str("PF\n${w} ${h}\n-1.0\n")
+    let px = on_white(src)
+    let bits: Vec<u32> = []
+    for i in 0..256u64 { bits.push((i.to_f32() / 255.0).to_bits()) }
+    for y in 0..h { for x in 0..w { for c in 0..3u64 { out.push_u32_le(bits[px[((h - 1 - y) * w + x) * 4 + c].to_u64()]) } } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Radiance: three bytes and one that says how far to shift them.
+pub fn decode_hdr(d: [u8]) -> image.Image fails { Error } {
+    if !starts(d, b"#?") { fail spoiled("HDR") }
+    let at: u64 = 0
+    let (size, eastern): (str, bool) = ("", false)
+    loop {
+        let from = at
+        while at < d.len() && d[at] != 10u8 { at += 1 }
+        if at >= d.len() || at - from > 2000 { fail spoiled("HDR") }
+        let line = std.text.from_utf8_lossy(d[from..at]).trim()
+        at += 1
+        if line.contains("32-bit_rle_xyze") { eastern = true }
+        if (line.starts_with("-Y") || line.starts_with("+Y") || line.starts_with("-X") || line.starts_with("+X")) { size = line.clone(); break }
+    }
+    let parts: Vec<str> = []
+    for p in size.split(" ") { if p.len() > 0 { parts.push(p.clone()) } }
+    if parts.len() != 4 { fail spoiled("HDR") }
+    let tall = parts[0].ends_with("Y")
+    let (rows, wide) = (std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[3]) ?? 0)
+    sized(wide, rows, "HDR")?
+    if rows > d.len() { fail spoiled("HDR") }
+    let light: Vec<f32> = Vec.filled(rows * wide * 4, 1.0f32)
+    let scale: Vec<f64> = []
+    for e in 0..256i64 { scale.push(if e == 0 { 0.0 } else { two_to(e - 136) }) }
+    let line: Vec<u8> = Vec.filled(wide * 4, 0u8)
+    for y in 0..rows {
+        if at + 4 <= d.len() && wide >= 8 && wide < 32768 && d[at] == 2 && d[at + 1] == 2 && d[at + 2] < 128 {
+            at += 4
+            for c in 0..4u64 {
+                let x: u64 = 0
+                while x < wide {
+                    if at + 1 >= d.len() { fail spoiled("HDR") }
+                    let n = d[at].to_u64()
+                    at += 1
+                    if n > 128 { for _ in 0..n - 128 { if x < wide { line[x * 4 + c] = d[at] }; x += 1 }; at += 1 }
+                    else { if n == 0 { fail spoiled("HDR") }; for _ in 0..n { if x < wide && at < d.len() { line[x * 4 + c] = d[at] }; x += 1; at += 1 } }
+                }
+            }
+        } else {
+            // The old way: a pixel of three ones repeats the one before.
+            let (x, shift_): (u64, u64) = (0, 0)
+            while x < wide {
+                if at + 4 > d.len() { fail spoiled("HDR") }
+                if d[at] == 1 && d[at + 1] == 1 && d[at + 2] == 1 && x > 0 {
+                    let n = d[at + 3].to_u64() << shift_
+                    for _ in 0..n { if x < wide { for c in 0..4u64 { line[x * 4 + c] = line[x * 4 + c - 4] }; x += 1 } }
+                    shift_ = std.num.min<u64>(shift_ + 8, 24)
+                } else { for c in 0..4u64 { line[x * 4 + c] = d[at + c] }; x += 1; shift_ = 0 }
+                at += 4
+            }
+        }
+        for x in 0..wide {
+            let k = scale[line[x * 4 + 3].to_u64()]
+            let v = [line[x * 4].to_f64() * k, line[x * 4 + 1].to_f64() * k, line[x * 4 + 2].to_f64() * k]
+            if eastern { v = [v[0] * 3.2406 - v[1] * 1.5372 - v[2] * 0.4986, v[1] * 1.8758 - v[0] * 0.9689 + v[2] * 0.0415, v[0] * 0.0557 - v[1] * 0.204 + v[2] * 1.057] }
+            for c in 0..3u64 { light[(y * wide + x) * 4 + c] = v[c].to_f32() }
+        }
+    }
+    let made = from_light(wide, rows, light)
+    // The signs say which way each axis runs.
+    let (up, back) = (parts[0].starts_with("+"), parts[2].starts_with("-"))
+    let way: u64 = if tall { if up { if back { 3 } else { 4 } } else if back { 2 } else { 1 } } else { if up { if back { 8 } else { 5 } } else if back { 7 } else { 6 } }
+    upright(move made, way)
+}
+
+pub fn encode_hdr(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let out = std.bytes.Bytes.new()
+    out.push_str("#?RADIANCE\nSOFTWARE=Transfuse\nFORMAT=32-bit_rle_rgbe\n\n-Y ${h} +X ${w}\n")
+    let px = on_white(src)
+    let light: Vec<f64> = []
+    for i in 0..256u64 { light.push(from_screen(i.to_f64() / 255.0)) }
+    let line: Vec<u8> = Vec.filled(w * 4, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            let (r, g, b) = (light[px[o].to_u64()], light[px[o + 1].to_u64()], light[px[o + 2].to_u64()])
+            let top = std.f64.max(r, std.f64.max(g, b))
+            let e: i64 = 0
+            // Shifted so that the brightest uses all its bits.
+            if top > 0.0 { while top < 0.5 { top *= 2.0; e -= 1 }; while top >= 0.998 { top /= 2.0; e += 1 } }
+            let k = two_to(8 - e)
+            let some = r + g + b > 0.0
+            line[x * 4] = std.f64.round(r * k).to_u8()
+            line[x * 4 + 1] = std.f64.round(g * k).to_u8()
+            line[x * 4 + 2] = std.f64.round(b * k).to_u8()
+            line[x * 4 + 3] = if some { (e + 128).to_u8() } else { 0u8 }
+        }
+        if w < 8 || w > 32767 { out.push_bytes(line); continue }
+        out.push_byte(2u8); out.push_byte(2u8); out.push_byte((w >> 8).to_u8()); out.push_byte((w & 255).to_u8())
+        for c in 0..4u64 {
+            let x: u64 = 0
+            while x < w {
+                let n: u64 = 1
+                while x + n < w && n < 127 && line[(x + n) * 4 + c] == line[x * 4 + c] { n += 1 }
+                if n > 2 { out.push_byte((128 + n).to_u8()); out.push_byte(line[x * 4 + c]); x += n; continue }
+                n = 1
+                while x + n < w && n < 128 && !(x + n + 2 < w && line[(x + n) * 4 + c] == line[(x + n + 1) * 4 + c] && line[(x + n) * 4 + c] == line[(x + n + 2) * 4 + c]) { n += 1 }
+                out.push_byte(n.to_u8())
+                for k in 0..n { out.push_byte(line[(x + k) * 4 + c]) }
+                x += n
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- FITS, for the stars ---
+
+/// The cards of a header from `at` on, and where its data starts.
+priv fn fits_cards(d: [u8], from: u64) -> Option<(Map<str, str>, u64)> {
+    let cards = Map.new<str, str>()
+    let at = from
+    while at + 80 <= d.len() && at - from < 2880000 {
+        // The rules allow plain letters only, so a slice below is always whole.
+        let plain: Vec<u8> = []
+        for b in d[at..at + 80] { plain.push(if b < 128 { b } else { 63 }) }
+        let card = std.text.from_utf8_lossy(plain)
+        at += 80
+        if card.starts_with("END") && card.trim() == "END" { return .Some((move cards, from + (at - from + 2879) / 2880 * 2880)) }
+        if card.len() < 11 || card.byte(8) != '=' { continue }
+        let value = card[10..card.len()].clone()
+        if !value.trim().starts_with("'") { if (try value.find("/")) is .Ok(p) { value = value[0..p].clone() } }
+        cards.insert(card[0..8].trim().clone(), value.trim().clone())
+    }
+    .None
+}
+
+pub fn decode_fits(d: [u8]) -> image.Image fails { Error } {
+    let at: u64 = 0
+    for _ in 0..200u64 {
+        let .Some((cards, body)) = fits_cards(d, at) else { break }
+        let num = 0.0f64
+        let axes: Vec<u64> = []
+        for i in 1..std.num.min<u64>(std.num.parse_u64(cards.get_cloned("NAXIS") ?? "") ?? 0, 9) + 1 { axes.push(std.num.min<u64>(std.num.parse_u64(cards.get_cloned("NAXIS${i}") ?? "") ?? 0, 1u64 << 32)) }
+        let kind = std.num.parse_i64(cards.get_cloned("BITPIX") ?? "") ?? 0
+        let size: u64 = match kind { 8 => 1, 16 => 2, 32 | -32 => 4, 64 | -64 => 8, _ => 0 }
+        if size == 0 { fail spoiled("FITS") }
+        let count: u64 = if axes.len() == 0 { 0 } else { 1 }
+        for a in axes { if a > 0 && count > d.len() * 8 / a { count = d.len() * 8; break }; count *= a }
+        let table = (cards.get_cloned("XTENSION") ?? "'IMAGE'").contains("TABLE")
+        if axes.len() >= 2 && count > 0 && !table {
+            let (w, h) = (axes[0], axes[1])
+            sized(w, h, "FITS")?
+            let ways: u64 = if axes.len() >= 3 && (axes[2] == 3 || axes[2] == 4) { 3 } else { 1 }
+            if body + w * h * ways * size > d.len() { fail spoiled("FITS") }
+            let scale = std.num.parse_f64(cards.get_cloned("BSCALE") ?? "1") ?? 1.0
+            let zero = std.num.parse_f64(cards.get_cloned("BZERO") ?? "0") ?? 0.0
+            let vals: Vec<f32> = Vec.with_capacity<f32>(w * h * ways)
+            for i in 0..w * h * ways {
+                let p = body + i * size
+                let v: f64 = match kind {
+                    8 => d[p].to_f64()
+                    16 => i16_at(d, p).to_f64()
+                    32 => signed_of(HIGH.u32(d, p), 4).to_f64()
+                    -32 => f32_of(HIGH.u32(d, p))
+                    64 => signed_of(HIGH.u32(d, p), 4).to_f64() * 4294967296.0 + HIGH.u32(d, p + 4).to_f64()
+                    _ => f64_of(HIGH.u32(d, p), HIGH.u32(d, p + 4))
+                }
+                vals.push((v * scale + zero).to_f32())
+            }
+            num = 0.0
+            let (low, high): (f64, f64) = (0.0, 255.0)
+            if kind != 8 || scale != 1.0 || zero != 0.0 { let r = sky_range(vals); low = r.0; high = r.1 }
+            let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+            // The first row is the lowest.
+            for y in 0..h { for x in 0..w {
+                for c in 0..3u64 { out.push(tone((vals[(if ways == 3 { c } else { 0 }) * w * h + (h - 1 - y) * w + x].to_f64() - low) / (high - low) + num)) }
+                out.push(255u8)
+            } }
+            return framed(w, h, move out)
+        }
+        let more = std.num.min<u64>(std.num.parse_u64(cards.get_cloned("PCOUNT") ?? "0") ?? 0, d.len())
+        at = body + ((count + more) * size + 2879) / 2880 * 2880
+        if at >= d.len() { break }
+    }
+    fail Error { message: "This FITS file has no picture in it, only tables." }
+}
+
+priv fn f64_of(high: u64, low: u64) -> f64 {
+    let e = (high >> 20) & 2047
+    if e == 2047 || e == 0 { return 0.0 }
+    let v = (1.0 + ((high & 0xfffff).to_f64() * 4294967296.0 + low.to_f64()) / 4503599627370496.0) * std.f64.pow(2.0, e.to_f64() - 1023.0)
+    if (high >> 31) == 1 { 0.0 - v } else { v }
+}
+
+/// What is shown as black and as white: all but the darkest and the brightest few in a thousand.
+priv fn sky_range(vals: [f32]) -> (f64, f64) {
+    let some: Vec<f32> = []
+    let step = std.num.max<u64>(vals.len() / 100000, 1)
+    let i: u64 = 0
+    while i < vals.len() { some.push(vals[i]); i += step }
+    some.sort_by({ (a: f32, b: f32) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let (low, high) = (some[some.len() / 400].to_f64(), some[some.len() - 1 - some.len() / 400].to_f64())
+    if high - low < 1.0e-30 { low = some[0].to_f64(); high = some[some.len() - 1].to_f64() }
+    if high - low < 1.0e-30 { high = low + 1.0 }
+    (low, high)
+}
+
+pub fn encode_fits(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let px = on_white(src)
+    let grey = true
+    for i in 0..w * h { if px[i * 4] != px[i * 4 + 1] || px[i * 4] != px[i * 4 + 2] { grey = false; break } }
+    let out = std.bytes.Bytes.new()
+    let ways: u64 = if grey { 1 } else { 3 }
+    let cards: Vec<(str, str)> = [("SIMPLE", "T"), ("BITPIX", "8"), ("NAXIS", if grey { "2" } else { "3" }), ("NAXIS1", "${w}"), ("NAXIS2", "${h}")]
+    if !grey { cards.push(("NAXIS3", "3")) }
+    for c in cards { let line = "${c.0}"; while line.len() < 8 { line.push(" ") }; line.push("= "); for _ in 0..20 - c.1.len() { line.push(" ") }; line.push(c.1); while line.len() < 80 { line.push(" ") }; out.push_str(line) }
+    out.push_str("END")
+    while out.len() % 2880 != 0 { out.push_byte(' ') }
+    for c in 0..ways { for y in 0..h { for x in 0..w { out.push_byte(px[((h - 1 - y) * w + x) * 4 + c]) } } }
+    while out.len() % 2880 != 0 { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Mouse pointers ---
+
+/// A pointer of Windows is an icon that knows where it points: its top left corner. Its pictures are plain, because
+/// not every program expects a PNG in one.
+pub fn encode_cur(src: image.Image) -> Vec<u8> fails { image.Error } {
+    let sides = pointer_sides(src.w.to_u64(), src.h.to_u64())
+    let out = std.bytes.Bytes.new()
+    for v in [0u64, 2, sides.len()] { out.push_u16_le(v.to_u16()) }
+    let at = 6 + sides.len() * 16
+    for s in sides {
+        for v in [s, s, 0, 0, 0, 0, 0, 0] { out.push_byte(v.to_u8()) }
+        out.push_u32_le(pointer_size(s).to_u32())
+        out.push_u32_le(at.to_u32())
+        at += pointer_size(s)
+    }
+    for s in sides {
+        let p = squared(src, s.to_u32())?
+        for v in [40u64, s, s * 2, 1 + (32 << 16), 0, s * s * 4, 0, 0, 0, 0] { out.push_u32_le(v.to_u32()) }
+        for y in 0..s { for x in 0..s { let o = ((s - 1 - y) * s + x) * 4; for c in [2u64, 1, 0, 3] { out.push_byte(p.pixels[o + c]) } } }
+        // The mask for screens without half-covered dots.
+        for y in 0..s { for i in 0..(s + 31) / 32 * 4 {
+            let v: u64 = 0
+            for k in 0..8u64 { if i * 8 + k < s && p.pixels[((s - 1 - y) * s + i * 8 + k) * 4 + 3] < 128 { v |= 128u64 >> k } }
+            out.push_byte(v.to_u8())
+        } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+fn pointer_sides(w: u64, h: u64) -> Vec<u64> { let out: Vec<u64> = [32]; for s in [48u64, 64] { if s <= std.num.max<u64>(w, h) { out.push(s) } }; out }
+priv fn pointer_size(s: u64) -> u64 { 40 + s * s * 4 + (s + 31) / 32 * 4 * s }
+/// How large a pointer comes out.
+fn pointer_weight(w: u64, h: u64) -> u64 { let sum: u64 = 6; for s in pointer_sides(w, h) { sum += 16 + pointer_size(s) }; sum }
+
+pub fn is_ani(d: [u8]) -> bool { d.len() > 12 && starts(d, b"RIFF") && starts(d[8..12], b"ACON") }
+
+/// The first frame of a moving pointer.
+pub fn decode_ani(d: [u8]) -> image.Image fails { Error } {
+    if !is_ani(d) { fail spoiled("ANI") }
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let size = LOW.u32(d, at + 4)
+        if starts(d[at..d.len()], b"LIST") { at += 12; continue }
+        if starts(d[at..d.len()], b"icon") { return decode_ico(d[at + 8..std.num.min<u64>(at + 8 + size, d.len())])? }
+        at += 8 + (size + 1) / 2 * 2
+    }
+    fail spoiled("ANI")
+}
+
+pub fn encode_ani(src: image.Image) -> Vec<u8> fails { image.Error } {
+    let icon = encode_cur(src)?
+    while icon.len() % 2 != 0 { icon.push(0u8) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((4 + 44 + 12 + 8 + icon.len()).to_u32())
+    out.push_str("ACONanih")
+    // One frame, shown for ten sixtieths of a second.
+    for v in [36u32, 36, 1, 1, 0, 0, 0, 0, 10, 1] { out.push_u32_le(v) }
+    out.push_str("LIST")
+    out.push_u32_le((4 + 8 + icon.len()).to_u32())
+    out.push_str("framicon")
+    out.push_u32_le(icon.len().to_u32())
+    out.push_bytes(icon)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The largest picture in a pointer of X.
+pub fn decode_xcur(d: [u8]) -> image.Image fails { Error } {
+    if !starts(d, b"Xcur") { fail spoiled("Xcursor") }
+    let (best, from): (u64, u64) = (0, 0)
+    let head = LOW.u32(d, 4)
+    for i in 0..std.num.min<u64>(LOW.u32(d, 12), 10000) {
+        let at = head + i * 12
+        if LOW.u32(d, at) == 0xfffd0002 && LOW.u32(d, at + 4) > best { best = LOW.u32(d, at + 4); from = LOW.u32(d, at + 8) }
+    }
+    if best == 0 || from + 36 > d.len() { fail spoiled("Xcursor") }
+    let (w, h) = (LOW.u32(d, from + 16), LOW.u32(d, from + 20))
+    sized(w, h, "Xcursor")?
+    let start = from + std.num.max<u64>(LOW.u32(d, from), 36)
+    if start + w * h * 4 > d.len() { fail spoiled("Xcursor") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h {
+        let p = start + i * 4
+        let a = d[p + 3].to_u32()
+        // The colours are stored as they weigh in.
+        for c in [2u64, 1, 0] { out.push(if a == 0u32 { 0u8 } else { std.num.min<u32>((d[p + c].to_u32() * 255u32 + a / 2u32) / a, 255u32).to_u8() }) }
+        out.push(d[p + 3])
+    }
+    framed(w, h, move out)
+}
+
+pub fn encode_xcur(src: image.Image) -> Vec<u8> fails { image.Error } {
+    let most = std.num.max<u32>(src.w, src.h)
+    let shapes: Vec<image.Image> = []
+    for side in [24u32, 32u32, 48u32, 64u32, 96u32] { if side <= most || side == 24u32 { shapes.push(squared(src, side)?) } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Xcur")
+    for v in [16u32, 0x10000u32, shapes.len().to_u32()] { out.push_u32_le(v) }
+    let at = 16 + shapes.len() * 12
+    for s in shapes { for v in [0xfffd0002u32, s.w, at.to_u32()] { out.push_u32_le(v) }; at += 36 + s.pixels.len() }
+    for s in shapes {
+        for v in [36u32, 0xfffd0002u32, s.w, 1u32, s.w, s.h, 0u32, 0u32, 0u32] { out.push_u32_le(v) }
+        for i in 0..s.pixels.len() / 4 {
+            let a = s.pixels[i * 4 + 3].to_u32()
+            for c in [2u64, 1, 0] { out.push_byte(((s.pixels[i * 4 + c].to_u32() * a + 127u32) / 255u32).to_u8()) }
+            out.push_byte(a.to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
