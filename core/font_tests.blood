@@ -1,0 +1,72 @@
+namespace transfuse
+
+test "Brotli gives back what went in" {
+    let noise: Vec<u8> = []
+    let v: u64 = 11
+    for _ in 0..90000u64 { v = (v * 48271) % 2147483647; noise.push((v >> 8 & 255).to_u8()) }
+    let steps: Vec<u8> = []
+    for i in 0..300000u64 { steps.push(((i * i / 900) & 255).to_u8()) }
+    let empty: Vec<u8> = []
+    for d in [move empty, b"a".to_vec(), b"ab".to_vec(), b"aaaaaaaa".to_vec(), b"abracadabra abracadabra".to_vec(), Vec.filled(200000, 7u8), move noise, move steps] {
+        let made = brotli_pack(d)
+        if (brotli.decompress(made, d.len() + 1) ?? b"bad".to_vec()) != d { std.r#test.fail_msg("${d.len()} bytes became ${made.len()} that don't open") }
+    }
+}
+
+/// Where the ink of a sign lies, and how many pieces its outline has.
+priv fn traits(f: Font, c: u64) -> str fails { Error } {
+    let o = f.shapes()?.outline(f.letter(c))?
+    let b = [1.0e9f64, 1.0e9, -1.0e9, -1.0e9]
+    for e in o { b[0] = std.num.min<f64>(b[0], e.x); b[1] = std.num.min<f64>(b[1], e.y); b[2] = std.num.max<f64>(b[2], e.x); b[3] = std.num.max<f64>(b[3], e.y) }
+    let starts_: u64 = 0
+    for e in o { if e.kind == 0 { starts_ += 1 } }
+    "${b[0].to_i64()} ${b[1].to_i64()} ${b[2].to_i64()} ${b[3].to_i64()}, ${starts_} rings"
+}
+
+test "a font keeps its shapes in every form" {
+    let start = specimen(.Ttf)
+    assert portrait(start, .Ttf).note == "Drop Regular, 5 letters and signs"
+    for to in [Format.Ttf, .Woff, .Woff2, .Otf] {
+        let made = write_font(read_font(start)?, to)?
+        assert detect("x", made) == .Some(to)
+        let f = read_font(made)?
+        assert f.otto == (to == .Otf)
+        assert f.known_as(4) == "Drop Regular"
+        assert traits(f, 65)? == "0 0 600 700, 1 rings"
+        assert traits(f, 97)? == "0 0 500 500, 2 rings"
+        // Made of two others, one of them squeezed and moved.
+        assert traits(f, 225)? == "0 0 500 720, 3 rings"
+        // And from there back to TrueType.
+        let back = read_font(write_font(move f, .Ttf)?)?
+        assert !back.otto && traits(back, 225)? == "0 0 500 720, 3 rings" && back.letter(66) == 0
+        assert HIGH.u16(back.table("hmtx"), 0) == 650
+    }
+    assert portrait(specimen(.Ttc), .Ttc).note.starts_with("Drop Regular")
+}
+
+test "damaged fonts never trap" {
+    let start = specimen(.Ttf)
+    let whole: Vec<Vec<u8>> = [start.clone()]
+    for to in [Format.Otf, .Woff, .Woff2] { whole.push(convert(start, .Ttf, to)?) }
+    let otf = read_font(whole[1])?
+    verify.property(seed: 31, trials: 800) { mut t =>
+        let n = t.pick(6)
+        let made: Vec<u8> = []
+        if n < 4 { made = whole[n].clone(); hurt(mut t, mut made) }
+        else {
+            // One table by itself, because most damage doesn't get past the list in front.
+            let f = if n == 4 { read_font(start) ?? otf.clone() } else { otf.clone() }
+            let hit = t.pick(f.tables.len())
+            hurt(mut t, mut f.tables[hit].1)
+            made = f.directory()
+            for x in f.tables { made.push_bytes(x.1); while made.len() % 4 != 0 { made.push(0u8) } }
+        }
+        if (try read_font(made)) is .Ok(f) {
+            let _ = portrait(made, .Ttf)
+            for to in [Format.Ttf, .Otf, .Woff2] { let _ = try write_font(f.clone(), to) }
+        }
+        // The parts of a WOFF2 are behind Brotli, so they are damaged by themselves too.
+        if split_glyphs(read_font(start) ?? otf.clone()) is .Some(s) { hurt(mut t, mut s); let _ = try whole_glyphs(s) }
+        true
+    }
+}

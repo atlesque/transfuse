@@ -35,6 +35,20 @@ priv fn compound(book: Vec<u8>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move put)
 }
 
+/// `docs/a.txt` and `é b.txt`, packed by 7-Zip, RAR 6 in both its formats, and jLHA. The second and fourth use PPMd.
+const SEVEN_SAMPLE: str = "N3q8ryccAARxSSkTrQAAAAAAAAAhAAAAAAAAADCHyxngAZsAMF0AOhoIznZJYh+DaD/ztaNUtI1rzY6E52KOA7te//x8dACDbrDiPndu6RtW69yJNSAAAAAAgTMHrg/ReeggoJCgd17FQBifPBzIfhKTRgpmtKBcLiqaYCovDN6RFJtLzxMKys/IVaQx4Uu6Q1mr2g2WHaiSoNrPdG4094MwblRVsgAXHLdbgropkTsTFd/CDurMlNs0XENBgv/5cFiZ4G9lbTto5AAAABcGOAEJdQAHCwEAASMDAQEFXQAQAAAMgKIKAcd5xskAAA=="
+const SEVEN_TEXT: str = "N3q8ryccAAT4OxBfMwAAAAAAAABiAAAAAAAAADVSFsIAc/JvVo7icKCjzGl4IO347BTrekoKkbKfN+rpAFJY4pGxt/AoVSb4Oba5J4vgMvX5q/QBBAYAAQkzAAcLAQABIwMEAQUEAAABAAyBmAAICgH7pyb3AAAFARkFAAAAAAARFwBkAG8AYwBzAC8AYQAuAHQAeAB0AAAAGQQAAAAAFAoBAABokBpatNwBFQYBACCApIEAAA=="
+const RAR5_SAMPLE: str = "UmFyIRoHAQDz4YLrCwEFBwAGAQGAgIAAH9PCBx4CAoQABoQApIMCEHW2aXQIF5aAAAEIw6kgYi50eHR0d28KtTLFFiACAr4ABpgDpIMCEHW2afunJveABQEKZG9jcy9hLnR4dMSlOyRTM/hQM75hSwCZSyDB0yQHFv9EonwDomDzBUgS8IWV9b1Hdj5ZRRCMbd7DlqoZiD6S9m8EfzWyl9Lg4G9tUhgCAgAHAO2DARB1tmkAAAAAgAABBGRvY3Mdd1ZRAwUEAA=="
+const RAR4_SAMPLE: str = "UmFyIRoHAM+QcwAADQAAAAAAAAB463QggjMABAAAAAQAAAADdAgXlgBIb1wdMBMApIEAAMOpIGIudHh0AAEA6SBiLgB0eHR0d28Kh5x0IIAqAD0AAACYAQAAA/unJvcASG9cHTUKAKSBAABkb2NzXGEudHh0CVUMvozvcK7AHKUSBKVQjN/EJQ2KhKHBpRwd3zj+T+t9T7CfVqZCtFGeTFx3VmTDn3F66ORP/Nko8jR0gDOqdOCAJAAAAAAAAAAAAAMAAAAAAEhvXBQwBADtQQAAZG9jc8Q9ewBABwA="
+const RAR4_TEXT: str = "UmFyIRoHAM+QcwAADQAAAAAAAACHnHQggCoAPQAAAJgBAAAD+6cm9wBIb1wdNQoApIEAAGRvY3NcYS50eHQJVQy+jO9wrsAcpRIEpVCM38QlDYqEocGlHB3fOP5P631PsJ9WpkK0UZ5MXHdWZMOfcXro5E/82SjyNHSAxD17AEAHAA=="
+const LHA_SAMPLE: str = "KgAtbGhkLQAAAAAAAAAAEHW2aSACAAAABQAA0HQDAAEIAAJkb2Nz/wAALwAtbGg1LTQAAACYAQAAEHW2aSACKuUABQAADOYIAAFhLnR4dAgAAmRvY3P/AAAAIkJubX+jtAOkNEGE4eCqHdTuqDCaMWpdgBhJpOwoUMZ29ho1Spji5TbHHFI72OVL8H6DKQAtbGgwLQQAAAAEAAAAEHW2aSACBh0ABQAA8dsKAAHpIGIudHh0AAB0d28KAA=="
+
+/// A font of four signs, made for this: A, a, an accent, and the two together.
+const DROP_FONT: str = "eNqFU89rE0EYfd/spo3aaqCReBBZmhoEU9ou/mhF1JagF6FYD/ZUXbJpImzMElOM4kE8lYDgQXrXm6AI4qGHHjx51UP/AAuCHsRT9FDQ9c3ugEtL8YOZee/NzJtvvtmFANiPR7DgzF+fcGfPzb0B5ATVW9WmF8pLOUb+jPxqPbi//PjDvTL5d/KHjZrnTx59ERC/YjvToJB5IL+Iv7CNNZqdrvpBBFllNxS0qh4uoEr+WfOm1w0xDIc8S+7c8Zq1scm3VwDVIP8Ytu52sI7XgDVNXobOlW1ps9O7eej8T1jWN+3+9cbEUnpUi+oTBwsKSXCP5UT0UD0yVy3GTumQWMkwG4VcamcSirOW6slTrrDx/7DS5CKDwyy29lzvmMx0+ObExCXPXuLRxnT8UlnOKbp5eIetKIqdDY7eR8+j+ai463bDOI4pVl5MdTa0/5SIlKWsNn5XkvMgfeljEEPAiHs4Xxw9faowmnNy2zrWuLavgf9nU/RL+KqE7cRp5GzB911VWnPjfOjD+pdiz8uwunkHl7ScxbLJTOIqirnpIFmCbZ59wOAB4oK+vb2PShZFgxUO4qTBNo5gxuAB4muVditcqNVXAq+toZPC4wajgjZaCLGAGupYQcDy/VOdPfTxHfqOL2R3ZPQfwO1PcPsvNzeAZg=="
+
+priv fn unbase(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
+priv fn dot_png() -> Vec<u8> { image.png_encode(image.Image { w: 4u32, h: 2u32, pixels: Vec.filled(32, 200u8) }) ?? [] }
+
 /// Two pixels: red, and blue that is half see-through on white.
 const PHOTOSHOP: str = "384250530001000000000000000400000001000000020008000300000000000000000000000600000002ffff0000ff7f007f00ffff80"
 
@@ -71,6 +85,16 @@ priv fn specimen(f: Format) -> Vec<u8> {
         .Dbf => unhex(FOX_SAMPLE)
         .Dif => std.bytes.of_str("TABLE\n0,1\n\"\"\nDATA\n0,0\n\"\"\n-1,0\nBOT\n1,0\n\"W\"\n1,0\n\"N\"\n-1,0\nBOT\n1,0\n\"a \"\"b\"\"\"\n0,2.5\nV\n-1,0\nEOD\n")
         .Wk1 => unhex(LOTUS_SAMPLE)
+        .Svgz => press(specimen(.Svg), .Gzip, "")
+        .SevenZip => unbase(SEVEN_SAMPLE)
+        .Rar => unbase(RAR5_SAMPLE)
+        .Lha => unbase(LHA_SAMPLE)
+        .Ttf => std.compress.deflate.inflate_zlib(unbase(DROP_FONT), std.compress.deflate.Options { max_out: 10000 }) ?? []
+        .Ttc => { let d = specimen(.Ttf); let out: Vec<u8> = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec(); for i in 0..HIGH.u16(d, 4) { let at = 20 + i * 16; let v = HIGH.u32(d, at) + 16; set16(mut d, at, v >> 16); set16(mut d, at + 2, v & 65535) }; out.push_bytes(d); out }
+        .Cbz | .Cbr | .Cb7 | .Cbt => {
+            let pages: Vec<Packed> = [Packed { name: "page10.png", data: dot_png() }, Packed { name: "page9.png", data: dot_png() }, Packed { name: "info.xml", data: [65u8] }]
+            write_bundle(pages, if f == .Cbt { .Tar } else { .Zip }) ?? []
+        }
         .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
         _ => []
     }
@@ -106,9 +130,11 @@ test "every row of the table does what it says" {
                     .Data => std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"b\": \" é\"}]")
                     .Document => std.bytes.of_str("# Title\n\nSome *text*.\n")
                     .Subtitle => std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHello <i>you</i>\n")
+                    .Archive => write_bundle([Packed { name: "a/b.txt", data: [65u8, 66], time: 1773565200 }], if source.single { .Gz } else { .Zip })?
+                    .Font => specimen(.Ttf)
                     .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(8000, 9u8) }, .Wav, .Good)?
                 }
-                let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav }
+                let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Font => .Ttf, .Archive => if source.single { .Gz } else { .Zip } }
                 data = if known == k.format { move start } else { convert(start, known, k.format)? }
             }
         }

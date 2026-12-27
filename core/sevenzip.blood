@@ -1,0 +1,296 @@
+/// 7-Zip archives.
+namespace transfuse
+
+const SEVEN: [u8; 6] = [0x37u8, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]
+priv fn locked_up() -> Error { Error { message: "This archive is locked with a password, and that can't be opened here." } }
+
+priv struct Coder { id: u64, ins: u64, outs: u64, props: Vec<u8> }
+priv struct Folder { coders: Vec<Coder> = [], pairs: Vec<(u64, u64)> = [], packs: Vec<u64> = [], sizes: Vec<u64> = [], crc: Option<u64> = .None, streams: u64 = 1 }
+/// Where the packed parts stand, and how they turn into files.
+priv struct Streams { from: u64 = 0, packs: Vec<u64> = [], folders: Vec<Folder> = [], sizes: Vec<u64> = [], sums: Vec<Option<u64>> = [] }
+
+/// A number of one to nine bytes. The first says how many follow.
+priv fn Belt.seven(mut b: Belt) -> u64 fails { Error } {
+    let .Some(first) = b.uint(1) else { fail unpack_bad() }
+    let (mask, v): (u64, u64) = (128, 0)
+    for i in 0..8u64 {
+        if (first & mask) == 0 { return v | ((first & (mask - 1)) << (i * 8)) }
+        let .Some(more) = b.uint(1) else { fail unpack_bad() }
+        v |= more << (i * 8)
+        mask >>= 1
+    }
+    v
+}
+
+/// The same for how many of something there are, which can't be more than there are bytes.
+priv fn Belt.count(mut b: Belt) -> u64 fails { Error } { let n = b.seven()?; if n > b.d.len() * 8 { fail unpack_bad() }; n }
+
+/// One bit for each of `n`. `all` when a byte in front can say that all are set.
+priv fn Belt.flags(mut b: Belt, n: u64, all: bool) -> Vec<bool> fails { Error } {
+    if all && (b.uint(1) ?? 0) != 0 { return Vec.filled(n, true) }
+    let .Some(from) = b.take((n + 7) / 8) else { fail unpack_bad() }
+    let out: Vec<bool> = []
+    for i in 0..n { out.push(((b.d[from + i / 8] >> (7 - i % 8).to_u8()) & 1u8) == 1u8) }
+    out
+}
+
+priv fn Belt.sums(mut b: Belt, n: u64) -> Vec<Option<u64>> fails { Error } {
+    let out: Vec<Option<u64>> = []
+    for known in b.flags(n, true)? { out.push(if known { let .Some(v) = b.uint(4) else { fail unpack_bad() }; .Some(v) } else { .None }) }
+    out
+}
+
+priv fn Belt.folder(mut b: Belt) -> Folder fails { Error } {
+    let f = Folder {}
+    let (ins, outs): (u64, u64) = (0, 0)
+    let n = b.count()?
+    if n == 0 || n > 32 { fail unpack_bad() }
+    for _ in 0..n {
+        let how = b.uint(1) ?? 0
+        let id = b.uint(how & 15) ?? 0
+        let from = b.at
+        if (how & 15) > 8 { fail unpack_bad() }
+        if (how & 15) > 0 { id = 0; for i in from - (how & 15)..from { id = (id << 8) | b.d[i].to_u64() } }
+        let c = Coder { id, ins: 1, outs: 1, props: [] }
+        if (how & 16) != 0 { c.ins = b.count()?; c.outs = b.count()?; if c.ins > 32 || c.outs != 1 { fail unpack_bad() } }
+        if (how & 32) != 0 { let size = b.count()?; let .Some(at) = b.take(size) else { fail unpack_bad() }; c.props = b.d[at..at + size].to_vec() }
+        ins += c.ins
+        outs += c.outs
+        f.coders.push(move c)
+    }
+    for _ in 1..outs { let i = b.count()?; let o = b.count()?; if i >= ins || o >= outs { fail unpack_bad() }; f.pairs.push((i, o)) }
+    if ins + 1 < outs { fail unpack_bad() }
+    let packs = ins + 1 - outs
+    if packs == 1 {
+        for i in 0..ins { let bound = false; for p in f.pairs { if p.0 == i { bound = true } }; if !bound { f.packs.push(i); break } }
+        if f.packs.len() == 0 { fail unpack_bad() }
+    } else { for _ in 0..packs { f.packs.push(b.count()?) } }
+    f
+}
+
+priv fn Belt.streams(mut b: Belt) -> Streams fails { Error } {
+    let s = Streams {}
+    let told = false
+    loop {
+        match b.seven()? {
+            0 => break
+            6 => {
+                s.from = b.seven()?
+                let n = b.count()?
+                loop {
+                    match b.seven()? {
+                        0 => break
+                        9 => for _ in 0..n { s.packs.push(b.seven()?) }
+                        10 => { let _ = b.sums(n)? }
+                        _ => fail unpack_bad()
+                    }
+                }
+            }
+            7 => {
+                loop {
+                    match b.seven()? {
+                        0 => break
+                        11 => { let n = b.count()?; if (b.uint(1) ?? 1) != 0 { fail unpack_bad() }; for _ in 0..n { s.folders.push(b.folder()?) } }
+                        12 => for i in 0..s.folders.len() { for _ in 0..s.folders[i].coders.len() { let v = b.seven()?; if v > MOST_UNPACKED { fail unpack_big() }; s.folders[i].sizes.push(v) } }
+                        10 => { let sums = b.sums(s.folders.len())?; for i in 0..sums.len() { s.folders[i].crc = sums[i] } }
+                        _ => fail unpack_bad()
+                    }
+                }
+                for f in s.folders { if f.sizes.len() != f.coders.len() { fail unpack_bad() } }
+            }
+            8 => {
+                told = true
+                let kind = b.seven()?
+                if kind == 13 { for i in 0..s.folders.len() { s.folders[i].streams = b.count()? }; kind = b.seven()? }
+                for f in s.folders {
+                    let left = f.size()?
+                    for i in 0..f.streams {
+                        let v = if i + 1 == f.streams { left } else if kind == 9 { b.seven()? } else { 0 }
+                        if v > left { fail unpack_bad() }
+                        left -= v
+                        s.sizes.push(v)
+                    }
+                }
+                if kind == 9 { kind = b.seven()? }
+                let unknown: u64 = 0
+                for f in s.folders { if f.streams != 1 || f.crc is .None { unknown += f.streams } }
+                let sums: Vec<Option<u64>> = []
+                while kind != 0 {
+                    if kind != 10 { fail unpack_bad() }
+                    sums = b.sums(unknown)?
+                    kind = b.seven()?
+                }
+                let k: u64 = 0
+                for f in s.folders { for _ in 0..f.streams { if f.streams == 1 && f.crc is .Some(_) { s.sums.push(f.crc) } else { s.sums.push(if k < sums.len() { sums[k] } else { .None }); k += 1 } } }
+            }
+            _ => fail unpack_bad()
+        }
+    }
+    if !told { for f in s.folders { s.sizes.push(f.size()?); s.sums.push(f.crc) } }
+    s
+}
+
+/// The coder whose result nobody else takes gives the files.
+priv fn Folder.last(f: Folder) -> Option<u64> {
+    for o in 0..f.coders.len() { let taken = false; for p in f.pairs { if p.1 == o { taken = true } }; if !taken { return .Some(o) } }
+    .None
+}
+priv fn Folder.size(f: Folder) -> u64 fails { Error } { let .Some(o) = f.last() else { fail unpack_bad() }; if o >= f.sizes.len() { fail unpack_bad() }; f.sizes[o] }
+
+/// What coder `o` makes, after everything it needs.
+priv fn Folder.made(f: Folder, o: u64, packs: Vec<Vec<u8>>, depth: u64) -> Vec<u8> fails { Error } {
+    if depth > 32 { fail unpack_bad() }
+    let c = f.coders[o]
+    let first: u64 = 0
+    for i in 0..o { first += f.coders[i].ins }
+    let ins: Vec<Vec<u8>> = []
+    for i in first..first + c.ins {
+        let found = false
+        for p in f.pairs { if p.0 == i { ins.push(f.made(p.1, packs, depth + 1)?); found = true; break } }
+        if !found { for k in 0..f.packs.len() { if f.packs[k] == i && k < packs.len() { ins.push(packs[k].clone()); found = true; break } } }
+        if !found { fail unpack_bad() }
+    }
+    if ins.len() == 0 || (c.id == 0x0303011b) != (ins.len() == 4) { fail unpack_bad() }
+    let size = f.sizes[o]
+    match c.id {
+        0 => { if ins[0].len() < size { fail unpack_bad() }; if ins[0].len() == size { ins[0].clone() } else { ins[0][0..size].to_vec() } }
+        0x030101 => { if c.props.len() < 5 { fail unpack_bad() }; unlzma(ins[0], c.props[0], .Some(size))? }
+        0x21 => unlzma2(ins[0], size)?
+        0x030401 => {
+            if c.props.len() < 5 { fail unpack_bad() }
+            let (order, memory) = (c.props[0].to_u64(), LOW.u32(c.props, 1))
+            if order < 2 || order > 64 || memory < 2048 { fail unpack_bad() }
+            if memory > MOST_UNPACKED { fail unpack_big() }
+            let g = Guess.new(ins[0], 0, order, memory, false)
+            if !g.start() { fail unpack_bad() }
+            let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min<u64>(size, ins[0].len() * 16))
+            while out.len() < size { let .Some(b) = g.letter() else { fail unpack_bad() }; out.push(b) }
+            out
+        }
+        0x040108 => try { std.compress.deflate.inflate(ins[0], std.compress.deflate.Options { max_out: size })? } catch { _ => fail unpack_bad() }
+        0x040202 => bunzip(ins[0], size)?
+        0x04f71101 => try { std.compress.zstd.decompress(ins[0], size)? } catch { _ => fail unpack_bad() }
+        0x03 => { let d = ins[0].clone(); undelta(mut d, if c.props.len() > 0 { c.props[0].to_u64() + 1 } else { 1 }); d }
+        0x03030103 | 0x04 => { let d = ins[0].clone(); unjump(mut d); d }
+        0x0303011b => unjump_four(ins[0], ins[1], ins[2], ins[3], size)?
+        0x03030205 | 0x05 => fixed(ins[0], "ppc")
+        0x03030501 | 0x07 => fixed(ins[0], "arm")
+        0x03030701 | 0x08 => fixed(ins[0], "thumb")
+        0x03030805 | 0x09 => fixed(ins[0], "sparc")
+        0x0a => fixed(ins[0], "arm64")
+        0x06f10701 | 0x06f10303 => fail locked_up()
+        _ => fail Error { message: "This 7-Zip archive uses a way of packing that isn't supported." }
+    }
+}
+
+priv fn fixed(d: [u8], kind: str) -> Vec<u8> { let out = d.to_vec(); unjump_fixed(mut out, kind); out }
+
+priv fn Streams.folder(s: Streams, d: [u8], n: u64) -> Vec<u8> fails { Error } {
+    let skip: u64 = 0
+    for i in 0..n { skip += s.folders[i].packs.len() }
+    let f = s.folders[n]
+    if s.from > d.len() { fail unpack_bad() }
+    let at = 32 + s.from
+    let packs: Vec<Vec<u8>> = []
+    for i in 0..std.num.min<u64>(skip + f.packs.len(), s.packs.len()) {
+        let size = s.packs[i]
+        if size > d.len() - std.num.min<u64>(at, d.len()) { fail unpack_bad() }
+        if i >= skip { packs.push(d[at..at + size].to_vec()) }
+        at += size
+    }
+    let .Some(last) = f.last() else { fail unpack_bad() }
+    let out = f.made(last, packs, 0)?
+    if out.len() != f.sizes[last] { fail unpack_bad() }
+    if f.crc is .Some(want) { if std.hash.crc32(out).to_u64() != want { fail unpack_bad() } }
+    out
+}
+
+fn read_seven(d: [u8]) -> Vec<Packed> fails { Error } {
+    if d.len() < 32 { fail unpack_bad() }
+    let whole = Belt { d: d.to_vec(), at: 12 }
+    let (from, size) = (whole.uint(8) ?? 0, whole.uint(8) ?? 0)
+    if size == 0 { return [] }
+    if from > d.len() - 32 || size > d.len() - 32 - from { fail unpack_bad() }
+    let b = Belt { d: d[32 + from..32 + from + size].to_vec() }
+    let kind = b.seven()?
+    // The list of files is mostly packed itself.
+    for _ in 0..8u64 {
+        if kind != 23 { break }
+        let s = b.streams()?
+        if s.folders.len() == 0 { return [] }
+        b = Belt { d: s.folder(d, 0)? }
+        kind = b.seven()?
+    }
+    if kind != 1 { fail unpack_bad() }
+    let s = Streams {}
+    let out: Vec<Packed> = []
+    let empty: Vec<bool> = []
+    let plain: Vec<bool> = []
+    loop {
+        match b.seven()? {
+            0 => break
+            2 => while b.seven()? != 0 { let n = b.seven()?; if b.take(n) is .None { fail unpack_bad() } }
+            4 => s = b.streams()?
+            5 => {
+                let n = b.count()?
+                for _ in 0..n { out.push(Packed { name: "" }) }
+                empty = Vec.filled(n, false)
+                loop {
+                    let what = b.seven()?
+                    if what == 0 { break }
+                    let long = b.seven()?
+                    let start = b.at
+                    if b.take(long) is .None { fail unpack_bad() }
+                    let end = b.at
+                    b.at = start
+                    match what {
+                        14 => empty = b.flags(n, false)?
+                        15 => { let hollow: u64 = 0; for e in empty { if e { hollow += 1 } }; plain = b.flags(hollow, false)? }
+                        17 => {
+                            let _ = b.uint(1)
+                            for i in 0..n {
+                                let name = std.bytes.Bytes.new()
+                                loop {
+                                    let .Some(c) = b.uint(2) else { fail unpack_bad() }
+                                    if c == 0 { break }
+                                    if c >= 0xd800 && c < 0xdc00 { let low = b.uint(2) ?? 0; c = if low >= 0xdc00 && low < 0xe000 { 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00 } else { 0xfffd } }
+                                    push_rune(mut name, c.to_u32())
+                                }
+                                out[i].name = name.to_str() ?? ""
+                            }
+                        }
+                        // Tenths of millionths of a second since 1601.
+                        20 => { let known = b.flags(n, true)?; let _ = b.uint(1); for i in 0..n { if known[i] { out[i].time = ((b.uint(8) ?? 0) / 10000000).to_i64() - 11644473600 } } }
+                        21 => {
+                            let known = b.flags(n, true)?
+                            let _ = b.uint(1)
+                            for i in 0..n { if known[i] { let v = b.uint(4) ?? 0; if (v & 32768) != 0 { out[i].mode = v >> 16 }; if (v & 16) != 0 { out[i].dir = true } } }
+                        }
+                        _ => {}
+                    }
+                    b.at = end
+                }
+            }
+            _ => fail unpack_bad()
+        }
+    }
+    let total: u64 = 0
+    for f in s.folders { total += f.size()?; if total > MOST_UNPACKED { fail unpack_big() } }
+    let (n, k, hollow): (u64, u64, u64) = (0, 0, 0)
+    let now: Vec<u8> = []
+    let at: u64 = 0
+    // `k` is the stream, `n` the folder it comes from, `left` how many streams that one still has.
+    let left: u64 = 0
+    for i in 0..out.len() {
+        if empty[i] { if hollow >= plain.len() || !plain[hollow] { out[i].dir = true }; hollow += 1; continue }
+        while left == 0 { if n >= s.folders.len() { fail unpack_bad() }; left = s.folders[n].streams; if left > 0 { now = s.folder(d, n)?; at = 0 }; n += 1 }
+        let size = s.sizes[k]
+        out[i].data = now[at..at + size].to_vec()
+        if s.sums[k] is .Some(want) { if std.hash.crc32(out[i].data).to_u64() != want { fail unpack_bad() } }
+        if (out[i].mode & 61440) == 40960 { out[i].link = true }
+        at += size
+        k += 1
+        left -= 1
+    }
+    out
+}

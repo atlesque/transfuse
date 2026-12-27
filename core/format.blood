@@ -23,6 +23,9 @@ pub fn Format.family(f: Format) -> Family { FORMATS[f.row()].family }
 pub fn Format.code(f: Format) -> str { FORMATS[f.row()].code.clone() }
 pub fn Format.extension(f: Format) -> str { FORMATS[f.row()].ext.clone() }
 
+fn Format.is_single(f: Format) -> bool { FORMATS[f.row()].single }
+fn Format.is_comic(f: Format) -> bool { f == .Cbz || f == .Cbr || f == .Cb7 || f == .Cbt }
+
 /// Whether this format comes in more than one quality here.
 pub fn Format.has_quality(f: Format) -> bool { FORMATS[f.row()].graded }
 
@@ -36,6 +39,13 @@ pub fn Format.from_name(name: str) -> Option<Format> {
     .None
 }
 
+/// The format that a file name asks for. `photos.tar.gz` is one thing, not a packed `photos.tar`.
+pub fn Format.of_file(name: str) -> Option<Format> {
+    let low = lower(name)
+    for k in FORMATS { if k.dot.starts_with("tar.") && low.ends_with(".${k.dot}") { return .Some(k.format) } }
+    if extension_of(name) is .Some(ext) { Format.from_name(ext) } else { .None }
+}
+
 /// Everything `f` can become, best first. Empty when `f` can only be written.
 pub fn targets(f: Format) -> Vec<Format> {
     let out: Vec<Format> = []
@@ -43,8 +53,12 @@ pub fn targets(f: Format) -> Vec<Format> {
     if !own.opens { return out }
     // A PDF only gives up its words.
     if f == .Pdf { return [.Text] }
+    if f.is_comic() { out.push(.Pdf); if f != .Cbz { out.push(.Cbz) } }
+    if f == .Svg { out.push(.Svgz) }
+    if f == .Svgz { out.push(.Svg) }
     for k in FORMATS {
-        if k.format == f { continue }
+        // What packs one file can't hold a folder.
+        if k.format == f || (k.single && !own.single) { continue }
         if k.from == .Some(own.family) || k.and_from == .Some(own.family) { out.push(k.format) }
     }
     out
@@ -73,7 +87,6 @@ pub fn stranger(name: str, data: [u8]) -> str {
     }
     if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
     if starts(data, COMPOUND) { return "Word and PowerPoint files from before 2007" }
-    if starts(data, b"PK\x03\x04") { return "ZIP files" }
     let ext = lower(extension_of(name) ?? "")
     if ext.len() > 0 && ext.len() < 8 { "${ext.clone()} files" } else { "" }
 }
@@ -87,9 +100,18 @@ priv fn has_sign(data: [u8], sign: str) -> bool {
 
 /// Recognises a file from its first bytes, falling back to its extension.
 pub fn detect(name: str, data: [u8]) -> Option<Format> {
+    let named: Option<Format> = if extension_of(name) is .Some(ext) { Format.from_name(ext) } else { .None }
     // Containers can hold many things, so these take a closer look.
-    if starts(data, b"PK\x03\x04") { return office_kind(data) }
+    let zipped = starts(data, b"PK\x03\x04") || starts(data, b"PK\x05\x06")
+    let packed = zipped || starts(data, SEVEN) || starts(data, b"Rar!\x1a\x07") || is_tar(data)
+    if packed { if named is .Some(f) { if f.is_comic() { return .Some(f) } } }
+    if zipped { return .Some(office_kind(data) ?? .Zip) }
+    if is_tar(data) { return .Some(.Tar) }
+    if is_lha(data) { return .Some(.Lha) }
+    // Minecraft packs its files too.
+    if press_of(data) is .Some(how) { return .Some(if named == .Some(.Nbt) && how == .Gzip { .Nbt } else { pressed_kind(data, how) }) }
     if starts(data, COMPOUND) { return if is_xls(data) { .Some(.Xls) } else { .None } }
+    if font_kind(data) is .Some(f) { return .Some(f) }
     if is_heic(data) { return .Some(.Heic) }
     if is_m4a(data) { return .Some(.M4a) }
     if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else { .Ogg }) }
@@ -98,8 +120,9 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
         if k.sign.len() > 0 && k.at < data.len() { for sign in k.sign.split(" ") { if has_sign(data[k.at..data.len()], sign) { return .Some(k.format) } } }
     }
     if is_mp3(data) { return .Some(.Mp3) }
-    let .Some(ext) = extension_of(name) else { return .None }
-    let .Some(f) = Format.from_name(ext) else { return .None }
+    let .Some(f) = named else { return .None }
+    // An archive that is one shows it.
+    if f.family() == .Archive { return .None }
     if f == .Sub { return .Some(sub_kind(data)) }
     // Binary formats that got this far carry the wrong extension.
     if FORMATS[f.row()].by_name { .Some(f) } else { .None }
@@ -109,6 +132,8 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
 pub fn renamed(name: str, to: Format) -> str {
     let own = FORMATS[to.row()]
     let at = dot_of(name) ?? name.len()
+    // `photos.tar.gz` has two.
+    if Format.of_file(name) is .Some(f) { if f.press() is .Some(_) && lower(name[0..at].clone()).ends_with(".tar") { at -= 4 } }
     let stem = name[0..at].clone()
     "${stem}.${if own.dot.len() > 0 { own.dot.clone() } else { own.ext.clone() }}"
 }

@@ -167,10 +167,3 @@ priv fn basename(path: str) -> str {
     for i in 0..path.len() { let c = path.byte(i); if c == '/' || c == '\\' { from = i + 1 } }
     path[from..path.len()].clone()
 }
-
-pub fn size_text(n: u64) -> str {
-    if n < 1000 { return "${n} B" }
-    let unit = if n < 1000000 { "KB" } else { "MB" }
-    let tenths = if n < 1000000 { (n + 50) / 100 } else { (n + 50000) / 100000 }
-    if tenths >= 1000 { "${(tenths + 5) / 10} ${unit}" } else { "${tenths / 10}.${tenths % 10} ${unit}" }
-}

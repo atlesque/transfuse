@@ -11,6 +11,8 @@ pub enum Taste {
     Picture { part: image.Image, share: f64, w: u64, h: u64, icon: u64, mac: u64 }
     /// A few stretches of the sound. `total` is the size of all samples.
     Sound { part: flac.Audio, share: f64, total: u64 }
+    /// The start of every file in a large archive. `total` is the size of all of them and `heads` of what stands around them.
+    Files { part: Vec<u8>, share: f64, total: u64, heads: u64, count: u64 }
     /// Small enough to convert whole.
     Whole
 }
@@ -41,6 +43,35 @@ pub fn taste(data: [u8], f: Format) -> Taste {
             }
             let share = some.len().to_f64() / total.to_f64()
             .Sound { part: flac.Audio { format: a.format, pcm_le: move some }, share, total }
+        }
+        .Archive => {
+            let .Ok(files) = try read_bundle(data, f) else { return .Nothing }
+            let (total, heads): (u64, u64) = (0, 0)
+            for p in files { total += p.data.len(); heads += p.name.len() }
+            if total <= MOST_SOUND { return .Whole }
+            let some: Vec<u8> = []
+            // Long files give a piece from the middle, where they are most like themselves.
+            for p in files {
+                let n = std.num.min<u64>(p.data.len(), p.data.len() * MOST_SOUND / total + 1)
+                let from = (p.data.len() - n) / 2
+                some.push_bytes(p.data[from..from + n])
+            }
+            let share = some.len().to_f64() / total.to_f64()
+            .Files { part: move some, share, total, heads, count: files.len() }
+        }
+        .Font => {
+            let .Ok(f) = try read_font(data) else { return .Nothing }
+            let total: u64 = 0
+            for t in f.tables { total += t.1.len() }
+            if total <= MOST_SOUND { return .Whole }
+            let some: Vec<u8> = []
+            for t in f.tables {
+                let n = std.num.min<u64>(t.1.len(), t.1.len() * (MOST_SOUND / 3) / total + 1)
+                let from = (t.1.len() - n) / 2
+                some.push_bytes(t.1[from..from + n])
+            }
+            let share = some.len().to_f64() / total.to_f64()
+            .Files { part: move some, share, total, heads: 0, count: if f.otto { 1 } else { 0 } }
         }
         _ => .Whole
     }
@@ -97,6 +128,18 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             let .Ok(made) = try encode_image(image.Image { w: part.w, h: part.h, pixels: part.pixels.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
         }
+        .Files { part, share, total, heads, count } => {
+            // The curves of TrueType take more room.
+            if to == .Ttf || to == .Otf { return .Some(Weight { bytes: if to == .Ttf && count == 1 { total * 5 / 4 } else { total }, exact: false }) }
+            if to == .Woff || to == .Woff2 { return .Some(Weight { bytes: ((if to == .Woff { press(part, .Gzip, "") } else { brotli_pack(part) }).len().to_f64() / share).to_u64(), exact: false }) }
+            // A comic book keeps its pages as they are.
+            if to == .Pdf { return .Some(Weight { bytes: total + count * 700, exact: false }) }
+            if to == .Tar { return .Some(Weight { bytes: total + count * 768 + 1024, exact: false }) }
+            let zipped = to == .Zip || to == .Cbz
+            let how: Packer = to.press() ?? .Gzip
+            let around = if zipped { heads * 2 + count * 94 + 22 } else if to.is_single() { 20 } else { heads / 2 + count * 60 }
+            .Some(Weight { bytes: (press(part, how, "").len().to_f64() / share).to_u64() + around, exact: false })
+        }
         .Sound { part, share, total } => {
             let extra = read_notes(data, from).size(to)
             if to == .Mp3 {
@@ -123,4 +166,11 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
 priv fn whole(data: [u8], from: Format, to: Format, quality: Quality) -> Option<Weight> {
     let .Ok(made) = try convert_as(data, from, to, quality) else { return .None }
     .Some(Weight { bytes: made.len(), exact: true })
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "${n} B" }
+    let unit = if n < 1000000 { "KB" } else { "MB" }
+    let tenths = if n < 1000000 { (n + 50) / 100 } else { (n + 50000) / 100000 }
+    if tenths >= 1000 { "${(tenths + 5) / 10} ${unit}" } else { "${tenths / 10}.${tenths % 10} ${unit}" }
 }

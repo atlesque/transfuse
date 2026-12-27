@@ -1,0 +1,299 @@
+/// LHA and LZH archives, popular in Japan and on the Amiga.
+namespace transfuse
+
+/// One file or folder in an archive.
+struct Packed {
+    /// With `/` between folders.
+    name: str
+    data: Vec<u8> = []
+    dir: bool = false
+    /// The file is only a pointer to another, and `data` says which.
+    link: bool = false
+    /// Seconds since 1970, or 0 when it isn't known.
+    time: i64 = 0
+    /// Who may read, write and run it, as on Unix.
+    mode: u64 = 0
+}
+
+/// Date and time as DOS packed them in 32 bits. It never said in which time zone.
+fn dos_time(v: u64) -> i64 {
+    let (month, day) = ((v >> 21) & 15, (v >> 16) & 31)
+    // The first day it can say stands for no date at all.
+    if month < 1 || month > 12 || day < 1 || v == 0x00210000 { return 0 }
+    days_of(((v >> 25) + 1980).to_i64(), month.to_i64(), day.to_i64()) * 86400 + (((v >> 11) & 31) * 3600 + ((v >> 5) & 63) * 60 + (v & 31) * 2).to_i64()
+}
+
+priv fn lha_bad() -> Error { Error { message: "This LHA archive is damaged and can't be opened." } }
+
+fn read_lha(d: [u8]) -> Vec<Packed> fails { Error } {
+    let out: Vec<Packed> = []
+    let at: u64 = 0
+    let all: u64 = 0
+    while at + 21 < d.len() && d[at] != 0u8 {
+        let level = d[at + 20].to_u64()
+        if d[at + 2] != '-' || d[at + 6] != '-' || level > 3 { if out.len() > 0 { break }; fail lha_bad() }
+        let method = std.text.from_utf8_lossy(d[at + 2..at + 7])
+        let (packed, size) = (LOW.u32(d, at + 7), LOW.u32(d, at + 11))
+        let stamp = LOW.u32(d, at + 15)
+        let head: u64 = if level == 0 || level == 1 { d[at].to_u64() + 2 } else if level == 2 { LOW.u16(d, at) } else { LOW.u32(d, at + 24) }
+        if head < 22 || head > d.len() - at { fail lha_bad() }
+        let p = Packed { name: "", time: if level < 2 { dos_time(stamp) } else { stamp.to_i64() } }
+        let (raw, folder): (Vec<u8>, Vec<u8>) = ([], [])
+        // Where the first of the extra headers starts, and how wide their sizes are.
+        let (extra, wide): (u64, u64) = (0, 2)
+        let sum: u64 = 0
+        if level < 2 {
+            let n = d[at + 21].to_u64()
+            if 22 + n + 2 > head { fail lha_bad() }
+            raw = d[at + 22..at + 22 + n].to_vec()
+            sum = LOW.u16(d, at + 22 + n)
+            if level == 1 { extra = at + head - 2 }
+            // The Unix version put its own things behind it.
+            else if head >= 22 + n + 2 + 12 && d[at + 24 + n] == 'U' { p.time = LOW.u32(d, at + 26 + n).to_i64(); p.mode = LOW.u16(d, at + 30 + n) }
+        } else { sum = LOW.u16(d, at + 21); extra = at + (if level == 2 { 24u64 } else { 28u64 }); if level == 3 { wide = 4 } }
+        let body = at + head
+        if extra > 0 {
+            let next = if wide == 2 { LOW.u16(d, extra) } else { LOW.u32(d, extra) }
+            let from = extra + wide
+            while next > 0 {
+                if next < wide + 1 || next > d.len() - std.num.min<u64>(from, d.len()) { fail lha_bad() }
+                let part = d[from + 1..from + next - wide]
+                match d[from] {
+                    1u8 => raw = part.to_vec()
+                    2u8 => folder = part.to_vec()
+                    0x50u8 => p.mode = LOW.u16(part, 0)
+                    0x54u8 => p.time = LOW.u32(part, 0).to_i64()
+                    _ => {}
+                }
+                from += next
+                if level == 1 { body = from; packed -= std.num.min<u64>(next, packed) }
+                next = if wide == 2 { LOW.u16(d, from - 2) } else { LOW.u32(d, from - 4) }
+            }
+        }
+        if packed > d.len() - std.num.min<u64>(body, d.len()) { fail lha_bad() }
+        // Folders are split by a byte that no letter uses, or by a backslash.
+        for i in 0..folder.len() { if folder[i] == 255u8 { folder[i] = '/' } }
+        if folder.len() > 0 && folder[folder.len() - 1] != '/' { folder.push('/') }
+        for b in raw { if b == 0u8 { break }; folder.push(b) }
+        for i in 0..folder.len() { if folder[i] == '\\' && !(i > 0 && folder[i - 1] >= 0x81u8) { folder[i] = '/' } }
+        p.name = old_name(folder)
+        let part = d[body..body + packed]
+        all += size
+        if all > MOST_UNPACKED { fail unpack_big() }
+        let kind = p.mode & 61440
+        if method == "-lhd-" { p.dir = true }
+        else {
+            p.data = lha_unpack(part, method, size)?
+            if p.data.len() != size || lha_sum(p.data) != sum { fail lha_bad() }
+        }
+        // A link carries where it leads in its name.
+        if kind == 40960 && p.name.contains("|") {
+            let cut = p.name.find("|") ?? 0
+            p.data = std.bytes.of_str(p.name[cut + 1..p.name.len()])
+            p.name = p.name[0..cut].clone()
+            p.link = true
+            p.dir = false
+        }
+        out.push(move p)
+        at = body + packed
+    }
+    if out.len() == 0 && d.len() > 1 { fail lha_bad() }
+    out
+}
+
+/// A name from before Unicode: UTF-8 if it can be, and otherwise the letters of DOS.
+fn old_name(raw: [u8]) -> str {
+    if (try std.bytes.to_str(raw)) is .Ok(t) { return t }
+    let out = std.bytes.Bytes.new()
+    for b in raw { letter_of(mut out, b, 437) }
+    out.to_str() ?? ""
+}
+
+priv fn lha_sum(d: [u8]) -> u64 {
+    let table: Vec<u32> = []
+    for i in 0..256u32 { let c = i; for _ in 0..8u64 { c = if (c & 1u32) == 1u32 { (c >> 1) ^ 0xa001u32 } else { c >> 1 } }; table.push(c) }
+    let sum: u32 = 0
+    for b in d { sum = (sum >> 8) ^ table[((sum ^ b.to_u32()) & 255u32).to_u64()] }
+    sum.to_u64()
+}
+
+priv fn lha_unpack(d: [u8], method: str, size: u64) -> Vec<u8> fails { Error } {
+    match method {
+        "-lh0-" | "-lz4-" => { if d.len() < size { fail lha_bad() }; d[0..size].to_vec() }
+        "-lh4-" => lha_blocks(d, size, 14, 4)?
+        "-lh5-" => lha_blocks(d, size, 14, 4)?
+        "-lh6-" => lha_blocks(d, size, 16, 5)?
+        "-lh7-" => lha_blocks(d, size, 17, 5)?
+        "-lh1-" => lha_moving(d, size)?
+        "-lzs-" => {
+            let s = Sip.new(d)
+            let ring: Vec<u8> = Vec.filled(2048, 32u8)
+            let out: Vec<u8> = []
+            let w: u64 = 2031
+            while out.len() < size {
+                if s.dry() { fail lha_bad() }
+                let (from, long): (u64, u64) = (0, 1)
+                let b: u64 = 0
+                let whole = s.bits(1) == 1
+                if whole { b = s.bits(8) } else { from = s.bits(11); long = s.bits(4) + 2 }
+                for k in 0..long { if !whole { b = ring[(from + k) & 2047].to_u64() }; if out.len() < size { out.push(b.to_u8()) }; ring[w] = b.to_u8(); w = (w + 1) & 2047 }
+            }
+            out
+        }
+        "-lz5-" => larc(d, size)?
+        _ => fail Error { message: "This LHA archive uses an old way of packing (${method.clone()}) that isn't supported." }
+    }
+}
+
+/// Copies from what came before. In front of the file stand only spaces.
+@inline
+priv fn again(mut out: Vec<u8>, far: u64, long: u64, size: u64) {
+    for _ in 0..long { if out.len() < size { let n = out.len(); out.push(if far > n { 32u8 } else { out[n - far] }) } }
+}
+
+priv fn lha_book(mut s: Sip, count: u64, wide: u64, gap: u64) -> Option<Codes> {
+    let n = s.bits(wide)
+    let lengths: Vec<u8> = []
+    if n == 0 { return one_code(s.bits(wide), count) }
+    if n > count { return .None }
+    while lengths.len() < n {
+        let l = s.bits(3)
+        if l == 7 { while s.bits(1) == 1 { l += 1; if l > 16 { return .None } } }
+        lengths.push(l.to_u8())
+        if lengths.len() == gap { for _ in 0..s.bits(2) { lengths.push(0u8) } }
+    }
+    Codes.of(lengths)
+}
+
+/// A book in which every code, of no bits at all, means the same.
+priv fn one_code(v: u64, count: u64) -> Option<Codes> {
+    if v >= count { return .None }
+    .Some(Codes { quick: [], top: [0u64; 25], base: [0u64; 25], order: [v.to_u32()], most: 0 })
+}
+
+@inline
+priv fn Codes.pick(c: Codes, mut s: Sip) -> u64 { if c.quick.len() == 0 { c.order[0].to_u64() } else { c.next(mut s) } }
+
+priv fn lha_blocks(d: [u8], size: u64, places: u64, wide: u64) -> Vec<u8> fails { Error } {
+    let s = Sip.new(d)
+    let out: Vec<u8> = []
+    while out.len() < size {
+        let left = s.bits(16)
+        if left == 0 { left = 65536 }
+        let .Some(small) = lha_book(mut s, 19, 5, 3) else { fail lha_bad() }
+        let n = s.bits(9)
+        let lengths: Vec<u8> = []
+        let letters: Codes = Codes { quick: [], top: [0u64; 25], base: [0u64; 25], order: [0u32], most: 0 }
+        if n == 0 { let .Some(c) = one_code(s.bits(9), 510) else { fail lha_bad() }; letters = move c }
+        else {
+            while lengths.len() < n {
+                if s.dry() { fail lha_bad() }
+                let v = small.pick(mut s)
+                if v > 2 { lengths.push((v - 2).to_u8()); continue }
+                let zeros = if v == 0 { 1 } else if v == 1 { s.bits(4) + 3 } else { s.bits(9) + 20 }
+                for _ in 0..zeros { lengths.push(0u8) }
+            }
+            if lengths.len() > 510 { fail lha_bad() }
+            let .Some(c) = Codes.of(lengths) else { fail lha_bad() }
+            letters = move c
+        }
+        let .Some(far) = lha_book(mut s, places, wide, 99) else { fail lha_bad() }
+        while left > 0 && out.len() < size {
+            left -= 1
+            if s.dry() { fail lha_bad() }
+            let v = letters.pick(mut s)
+            if v < 256 { out.push(v.to_u8()); continue }
+            let p = far.pick(mut s)
+            let back = if p < 2 { p } else { (1u64 << (p - 1)) + s.bits(p - 1) }
+            again(mut out, back + 1, v - 253, size)
+        }
+    }
+    out
+}
+
+/// The oldest one: a code that changes with every letter.
+priv fn lha_moving(d: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let (letters, nodes): (u64, u64) = (314, 627)
+    let often: Vec<u64> = Vec.filled(nodes + 1, 0u64)
+    let up: Vec<u64> = Vec.filled(nodes + letters, 0u64)
+    let down: Vec<u64> = Vec.filled(nodes, 0u64)
+    for i in 0..letters { often[i] = 1; down[i] = i + nodes; up[i + nodes] = i }
+    for i in 0..letters - 1 { let j = letters + i; often[j] = often[i * 2] + often[i * 2 + 1]; down[j] = i * 2; up[i * 2] = j; up[i * 2 + 1] = j }
+    often[nodes] = 65535
+    let lengths: Vec<u8> = []
+    for p in [(3u8, 1u64), (4, 3), (5, 8), (6, 12), (7, 24), (8, 16)] { for _ in 0..p.1 { lengths.push(p.0) } }
+    let .Some(far) = Codes.of(lengths) else { fail lha_bad() }
+    let s = Sip.new(d)
+    let out: Vec<u8> = []
+    while out.len() < size {
+        if s.dry() { fail lha_bad() }
+        let c = down[nodes - 1]
+        while c < nodes { c = down[c + s.bits(1)] }
+        c -= nodes
+        if often[nodes - 1] == 32768 {
+            // Halve everything and build the tree again.
+            let j: u64 = 0
+            for i in 0..nodes { if down[i] >= nodes { often[j] = (often[i] + 1) / 2; down[j] = down[i]; j += 1 } }
+            for i in 0..letters - 1 {
+                let f = often[i * 2] + often[i * 2 + 1]
+                let k = letters + i
+                while k > 0 && f < often[k - 1] { often[k] = often[k - 1]; down[k] = down[k - 1]; k -= 1 }
+                often[k] = f
+                down[k] = i * 2
+            }
+            for i in 0..nodes { let k = down[i]; up[k] = i; if k < nodes { up[k + 1] = i } }
+        }
+        let at = up[c + nodes]
+        loop {
+            often[at] += 1
+            let k = often[at]
+            if k > often[at + 1] {
+                let l = at + 1
+                while k > often[l + 1] { l += 1 }
+                often[at] = often[l]
+                often[l] = k
+                let i = down[at]
+                up[i] = l
+                if i < nodes { up[i + 1] = l }
+                let j = down[l]
+                down[l] = i
+                up[j] = at
+                if j < nodes { up[j + 1] = at }
+                down[at] = j
+                at = l
+            }
+            if at == nodes - 1 { break }
+            at = up[at]
+        }
+        if c < 256 { out.push(c.to_u8()); continue }
+        let high = far.next(mut s)
+        again(mut out, (high << 6) + s.bits(6) + 1, c - 253, size)
+    }
+    out
+}
+
+/// LArc, which came before LHA. It counts places in a ring that starts with a pattern.
+priv fn larc(d: [u8], size: u64) -> Vec<u8> fails { Error } {
+    let ring: Vec<u8> = []
+    for i in 0..256u64 { for _ in 0..13u64 { ring.push(i.to_u8()) } }
+    for i in 0..256u64 { ring.push(i.to_u8()) }
+    for i in 0..256u64 { ring.push((255 - i).to_u8()) }
+    for _ in 0..128u64 { ring.push(0u8) }
+    while ring.len() < 4096 { ring.push(32u8) }
+    let out: Vec<u8> = []
+    let (at, w): (u64, u64) = (0, 4078)
+    while out.len() < size {
+        if at >= d.len() { fail lha_bad() }
+        let flags = d[at].to_u64()
+        at += 1
+        for i in 0..8u64 {
+            if out.len() >= size { break }
+            if ((flags >> i) & 1) == 1 { if at >= d.len() { fail lha_bad() }; out.push(d[at]); ring[w] = d[at]; w = (w + 1) & 4095; at += 1; continue }
+            if at + 2 > d.len() { fail lha_bad() }
+            let from = d[at].to_u64() | ((d[at + 1].to_u64() & 240) << 4)
+            for k in 0..(d[at + 1].to_u64() & 15) + 3 { let b = ring[(from + k) & 4095]; if out.len() < size { out.push(b) }; ring[w] = b; w = (w + 1) & 4095 }
+            at += 2
+        }
+    }
+    out
+}

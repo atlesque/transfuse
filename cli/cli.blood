@@ -60,7 +60,7 @@ priv fn convert(from: str, to: str, detail: str) -> str needs { std.sys.Fs } fai
     let quality: transfuse.Quality = match detail { "small" => .Small, "good" => .Good, "best" => .Best, _ => fail stop("don't know ${detail}; say small, good or best") }
     let (data, kind) = open(from)?
     let named = to.contains(".") || to.contains("/")
-    let .Some(target) = transfuse.Format.from_name(if named { extension(to) } else { to.clone() }) else { fail stop("don't know the type ${to}") }
+    let .Some(target) = (if named { transfuse.Format.of_file(to) } else { transfuse.Format.from_name(to) }) else { fail stop("don't know the type ${to}") }
     let out = if named { to.clone() } else { transfuse.renamed(from, target) }
     let made = transfuse.convert_as(data, kind, target, quality)?
     let .Ok(taken) = try std.sys.Fs.exists(out) else { fail stop("can't look at ${out}") }
@@ -68,10 +68,4 @@ priv fn convert(from: str, to: str, detail: str) -> str needs { std.sys.Fs } fai
     let size = made.len()
     let .Ok(_) = try std.sys.Fs.write(out, made) else { fail stop("can't write ${out}") }
     "${out}: ${size} bytes"
-}
-
-priv fn extension(path: str) -> str {
-    let i = path.len()
-    while i > 0 { i -= 1; if path.byte(i) == '.' { return path[i + 1..path.len()].clone() } }
-    ""
 }

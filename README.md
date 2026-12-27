@@ -13,13 +13,16 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | From | To |
 |---|---|
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
-| SVG, PSD (Photoshop, also PSB) | any of the pictures above, or PDF |
+| SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
 | XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, or a Markdown table |
 | XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, or a Markdown table |
 | MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF, AU, QOA | any of the others |
 | DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown or plain text |
 | PDF | plain text |
 | SRT, VTT, ASS, SSA, SUB (MicroDVD, SubViewer and MPsub), MPL2, LRC (song words), SBV, SAMI, TTML, SCC (American TV captions) | any of the others, or plain text |
+| ZIP (also JAR, APK, IPA and XPI), TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, 7Z, RAR, LZH | ZIP, TAR, TGZ, TBZ2, TXZ or TZST. One file by itself also GZ, BZ2, XZ or ZST |
+| CBZ, CBR, CB7, CBT (comic books) | PDF, or any of the archives above |
+| TTF, OTF, WOFF, WOFF2, TTC (font collections) | TTF, OTF, WOFF or WOFF2 |
 
 HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
@@ -40,6 +43,11 @@ Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 
 In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A, OGG or OPUS in about one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
 
+## Its own archives and fonts
+
+- **Archives** ([`lzma.blood`](core/lzma.blood), [`ppmd.blood`](core/ppmd.blood), [`packing.blood`](core/packing.blood), [`lha.blood`](core/lha.blood), [`sevenzip.blood`](core/sevenzip.blood), [`rar.blood`](core/rar.blood)): 7Z from 7-Zip in 17 ways of packing, RAR from versions 3 to 7 and LZH from jLHA in 9 ways give back the same files, names and dates. What Transfuse saves, 7-Zip, unzip, tar and bsdtar open.
+- **Fonts** ([`font.blood`](core/font.blood), [`outlines.blood`](core/outlines.blood), [`brotli_write.blood`](core/brotli_write.blood)): between TTF or OTF and the web fonts, every table stays the same. A WOFF2 is 7 to 10% larger than with Google's packer, a WOFF about 5% smaller than with fontTools. From TTF to OTF or back the curves are drawn anew, and FreeType shows both the same to within 3% of the ink.
+
 ## What comes next
 
 The [roadmap](ROADMAP.md) lists the formats that other open source converters know and this one doesn't yet. The rule for all of them: it works offline, in the browser and in the apps, without a server.
@@ -49,8 +57,8 @@ The [roadmap](ROADMAP.md) lists the formats that other open source converters kn
 Every format is one row in [`kinds.blood`](core/kinds.blood). That row says how to recognise it, what can be saved as it, and where it stands in the lists. The interface, the command line and the sizes all follow from the table.
 
 1. Add the name to `Format` and a row to `FORMATS`.
-2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown, sound samples or timed lines. A writer does the reverse.
-3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood), [`sound.blood`](core/sound.blood) or [`subtitles.blood`](core/subtitles.blood).
+2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown, sound samples, timed lines, packed files or font tables. A writer does the reverse.
+3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood), [`sound.blood`](core/sound.blood), [`subtitles.blood`](core/subtitles.blood), [`bundle.blood`](core/bundle.blood) or [`font.blood`](core/font.blood).
 
 Writers of documents can start from [`parts.blood`](core/parts.blood), which takes any document apart into headings, paragraphs, lists and tables.
 
@@ -81,7 +89,7 @@ You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-
 ```bash
 blood test                          # unit tests
 scripts/build-native.sh             # build/transfuse, plus Transfuse.app (macOS) or transfuse-studio (Linux)
-scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc and the libraries in scripts/checks when they are there
+scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, 7-Zip, RAR, jLHA and the libraries in scripts/checks when they are there
 scripts/build-web.sh                # the site, in dist/
 ```
 
@@ -109,6 +117,9 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Long notes of a DBF stand in a second file, which isn't read.
 - An OpenStreetMap file of more than 256 MB unpacked is refused.
 - Subtitles keep their times, words, bold, italics, underlining and speakers. Colours, fonts and places on the screen are left out. SUB counts frames, and Transfuse takes 25 of them for a second when the file doesn't say.
+- Archives with a password or in several parts are refused, and so are RAR files from before version 3 or with RAR 7's method for very large files, ZIP with Deflate64, and the LHA methods lh2 and lh3. At most 1 GB is unpacked. A TAR in another form keeps names, dates, links and whether a file is a program, not its owner.
+- Old LZH files don't say in which alphabet their names are. Transfuse reads those as DOS did in Western Europe.
+- A font turned from TTF into OTF or back loses its hinting, the fine-tuning for small sizes on old screens. A variable font keeps only its normal weight then. Of a font collection only the first font is taken.
 - AU and QOA have no place for song titles or covers.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.

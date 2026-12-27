@@ -1,0 +1,532 @@
+/// PPMd (variant H by Dmitry Shkarin, public domain): guesses the next letter from the ones before it.
+/// 7-Zip and RAR use it for text. Both run out of memory at the same letter, so the memory here is laid out as theirs.
+namespace transfuse
+
+struct Guess {
+    m: Vec<u8>, size: u64, order: u64
+    text: u64 = 0, lo: u64 = 0, hi: u64 = 0, units: u64 = 0
+    free: Vec<u64>, glue: u64 = 0
+    fall: u64 = 0, run: i64 = 0, first_run: i64 = 0, won: u64 = 0, esc: u64 = 0, flag: u64 = 0
+    near: u64 = 0, far: u64 = 0, found: u64 = 0
+    /// Chances for contexts with one letter, and for escapes: sum, shift and count together.
+    pairs: Vec<u64>, sees: Vec<u64>, shifts: Vec<u64>, counts: Vec<u64>
+    to_units: Vec<u64>, to_index: Vec<u64>, see_row: Vec<u64>
+    /// The coder below it. RAR counts a little differently from 7-Zip.
+    d: Vec<u8>, at: u64, rar: bool, range: u64 = 0, code: u64 = 0, low: u64 = 0
+    dry: u64 = 0
+}
+
+priv const UNIT: u64 = 12
+
+fn Guess.new(data: [u8], at: u64, order: u64, size: u64, rar: bool) -> Guess {
+    let g = Guess { m: Vec.filled(size + 24, 0u8), size, order, free: Vec.filled(38, 0u64), pairs: [], sees: [], shifts: [], counts: [], to_units: [], to_index: [], see_row: [0u64, 1, 2], d: data.to_vec(), at, rar }
+    for i in 0..38u64 {
+        let step: u64 = if i >= 12 { 4 } else { (i >> 2) + 1 }
+        for _ in 0..step { g.to_index.push(i) }
+        g.to_units.push(g.to_index.len())
+    }
+    let (row, k): (u64, u64) = (3, 1)
+    for _ in 3..256u64 { g.see_row.push(row); k -= 1; if k == 0 { row += 1; k = row - 2 } }
+    g.restart()
+    g
+}
+
+// Every place counts from 4, because 0 means nothing.
+@inline
+priv fn Guess.u16(g: Guess, at: u64) -> u64 { g.m[at].to_u64() | (g.m[at + 1].to_u64() << 8) }
+@inline
+priv fn Guess.u32(g: Guess, at: u64) -> u64 { g.u16(at) | (g.u16(at + 2) << 16) }
+@inline
+priv fn Guess.put16(mut g: Guess, at: u64, v: u64) { g.m[at] = (v & 255).to_u8(); g.m[at + 1] = ((v >> 8) & 255).to_u8() }
+@inline
+priv fn Guess.put32(mut g: Guess, at: u64, v: u64) { g.put16(at, v & 65535); g.put16(at + 2, v >> 16) }
+
+// A context: how many letters (2), their sum (2), the letters (4), and the context that is one shorter (4).
+// With a single letter that stands in place of the sum. A letter: itself (1), how often (1), what follows (4).
+@inline
+priv fn Guess.stats(g: Guess, c: u64) -> u64 { if g.u16(c) == 1 { c + 2 } else { g.u32(c + 4) } }
+@inline
+priv fn Guess.next(g: Guess, s: u64) -> u64 { g.u32(s + 2) }
+@inline
+priv fn Guess.freq(g: Guess, s: u64) -> u64 { g.m[s + 1].to_u64() }
+priv fn Guess.move_state(mut g: Guess, to: u64, from: u64) { for i in 0..6u64 { g.m[to + i] = g.m[from + i] } }
+priv fn Guess.swap(mut g: Guess, a: u64, b: u64) { for i in 0..6u64 { let t = g.m[a + i]; g.m[a + i] = g.m[b + i]; g.m[b + i] = t } }
+
+priv fn Guess.insert(mut g: Guess, node: u64, i: u64) { g.put32(node, g.free[i]); g.free[i] = node }
+priv fn Guess.remove(mut g: Guess, i: u64) -> u64 { let node = g.free[i]; g.free[i] = g.u32(node); node }
+
+/// Puts what is left of a block back in the lists.
+priv fn Guess.split(mut g: Guess, at: u64, from: u64, to: u64) { g.give(at + g.to_units[to] * UNIT, g.to_units[from] - g.to_units[to]) }
+
+priv fn Guess.give(mut g: Guess, at: u64, n: u64) {
+    let i = g.to_index[n - 1]
+    if g.to_units[i] != n {
+        i -= 1
+        let k = g.to_units[i]
+        g.insert(at + k * UNIT, n - k - 1)
+    }
+    g.insert(at, i)
+}
+
+/// Joins free blocks that touch.
+priv fn Guess.join(mut g: Guess) {
+    let head = 4 + g.size
+    let n = head
+    g.glue = 255
+    for i in 0..38u64 {
+        let next = g.free[i]
+        g.free[i] = 0
+        while next != 0 {
+            g.put32(next + 4, n)
+            g.put32(n + 8, next)
+            n = next
+            next = g.u32(n)
+            g.put16(n, 0)
+            g.put16(n + 2, g.to_units[i])
+        }
+    }
+    g.put16(head, 1)
+    g.put32(head + 4, n)
+    g.put32(n + 8, head)
+    if g.lo != g.hi { g.put16(g.lo, 1) }
+    while n != head {
+        let nu = g.u16(n + 2)
+        loop {
+            let other = n + nu * UNIT
+            if other > head { break }
+            nu += g.u16(other + 2)
+            if g.u16(other) != 0 || nu >= 65536 { break }
+            let (before, after) = (g.u32(other + 8), g.u32(other + 4))
+            g.put32(before + 4, after)
+            g.put32(after + 8, before)
+            g.put16(n + 2, nu)
+        }
+        n = g.u32(n + 4)
+    }
+    n = g.u32(head + 4)
+    while n != head {
+        let next = g.u32(n + 4)
+        let (nu, at) = (g.u16(n + 2), n)
+        while nu > 128 { g.insert(at, 37); nu -= 128; at += 128 * UNIT }
+        if nu > 0 { g.give(at, nu) }
+        n = next
+    }
+}
+
+/// 0 when there is no room.
+priv fn Guess.rare(mut g: Guess, index: u64) -> u64 {
+    if g.glue == 0 { g.join(); if g.free[index] != 0 { return g.remove(index) } }
+    let i = index
+    loop {
+        i += 1
+        if i == 38 {
+            let bytes = g.to_units[index] * UNIT
+            g.glue -= 1
+            if g.units - g.text > bytes { g.units -= bytes; return g.units }
+            return 0
+        }
+        if g.free[i] != 0 { break }
+    }
+    let got = g.remove(i)
+    g.split(got, i, index)
+    got
+}
+
+priv fn Guess.take(mut g: Guess, index: u64) -> u64 {
+    if g.free[index] != 0 { return g.remove(index) }
+    let bytes = g.to_units[index] * UNIT
+    if bytes <= g.hi - g.lo { g.lo += bytes; return g.lo - bytes }
+    g.rare(index)
+}
+
+priv fn Guess.shrink(mut g: Guess, at: u64, was: u64, now: u64) -> u64 {
+    let (a, b) = (g.to_index[was - 1], g.to_index[now - 1])
+    if a == b { return at }
+    if g.free[b] != 0 {
+        let to = g.remove(b)
+        for i in 0..now * UNIT { g.m[to + i] = g.m[at + i] }
+        g.insert(at, a)
+        return to
+    }
+    g.split(at, a, b)
+    at
+}
+
+priv fn Guess.restart(mut g: Guess) {
+    for i in 0..38u64 { g.free[i] = 0 }
+    g.text = 4
+    g.hi = 4 + g.size
+    g.units = g.hi - g.size / 8 / UNIT * 7 * UNIT
+    g.lo = g.units
+    g.glue = 0
+    g.fall = g.order
+    g.first_run = -(std.num.min<u64>(g.order, 12).to_i64()) - 1
+    g.run = g.first_run
+    g.won = 0
+    g.hi -= UNIT
+    g.near = g.hi
+    g.far = g.hi
+    g.put16(g.near, 256); g.put16(g.near + 2, 257); g.put32(g.near + 8, 0)
+    g.found = g.lo
+    g.lo += 128 * UNIT
+    g.put32(g.near + 4, g.found)
+    for i in 0..256u64 { let s = g.found + i * 6; g.m[s] = i.to_u8(); g.m[s + 1] = 1u8; g.put32(s + 2, 0) }
+    g.pairs = Vec.filled(128 * 64, 0u64)
+    let start: [u64; 8] = [0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051]
+    for i in 0..128u64 { for k in 0..8u64 { for m in 0..8u64 { g.pairs[i * 64 + k + m * 8] = 16384 - start[k] / (i + 2) } } }
+    g.sees = []; g.shifts = []; g.counts = []
+    for i in 0..25u64 { for _ in 0..16u64 { g.sees.push((5 * i + 10) << 3); g.shifts.push(3); g.counts.push(4) } }
+    // The last one is for the context with all letters.
+    g.sees.push(0); g.shifts.push(7); g.counts.push(64)
+}
+
+priv fn Guess.find(g: Guess, c: u64, letter: u8) -> u64 {
+    let s = g.stats(c)
+    // A damaged file can't get here with a letter that is missing, but it must end anyway.
+    for _ in 0..256u64 { if g.m[s] == letter { break }; s += 6 }
+    s
+}
+
+/// Makes the contexts that follow. 0 when there is no room.
+priv fn Guess.grow(mut g: Guess, skip: bool) -> u64 {
+    let c = g.near
+    let up = g.next(g.found)
+    let letter = g.m[g.found]
+    let todo: Vec<u64> = []
+    if !skip { todo.push(g.found) }
+    while g.u32(c + 8) != 0 {
+        c = g.u32(c + 8)
+        let s = g.find(c, letter)
+        let to = g.next(s)
+        if to != up { c = to; if todo.len() == 0 { return c }; break }
+        todo.push(s)
+    }
+    if todo.len() == 0 { return c }
+    let then = g.m[up]
+    let often: u64 = 0
+    if g.u16(c) == 1 { often = g.freq(c + 2) }
+    else {
+        let cf = std.num.max<u64>(g.freq(g.find(c, then)), 1) - 1
+        let sum = g.u16(c) + cf
+        let s0 = std.num.max<u64>(g.u16(c + 2), sum + 1) - sum
+        often = 1 + (if 2 * cf <= s0 { if 5 * cf > s0 { 1 } else { 0 } } else { (2 * cf + 3 * s0 - 1) / (2 * s0) })
+    }
+    while todo.try_pop() is .Some(s) {
+        let child: u64 = 0
+        if g.hi != g.lo { g.hi -= UNIT; child = g.hi } else if g.free[0] != 0 { child = g.remove(0) } else { child = g.rare(0); if child == 0 { return 0 } }
+        g.put16(child, 1)
+        g.m[child + 2] = then
+        g.m[child + 3] = (often & 255).to_u8()
+        g.put32(child + 4, up + 1)
+        g.put32(child + 8, c)
+        g.put32(s + 2, child)
+        c = child
+    }
+    c
+}
+
+priv fn Guess.update(mut g: Guess) {
+    let letter = g.m[g.found]
+    let often = g.freq(g.found)
+    let follow = g.next(g.found)
+    let back = g.u32(g.near + 8)
+    if often < 31 && back != 0 {
+        if g.u16(back) == 1 { if g.freq(back + 2) < 32 { g.m[back + 3] += 1u8 } }
+        else {
+            let s = g.find(back, letter)
+            if s != g.u32(back + 4) && g.freq(s) >= g.freq(s - 6) { g.swap(s, s - 6); s -= 6 }
+            if g.freq(s) < 115 { g.m[s + 1] += 2u8; g.put16(back + 2, g.u16(back + 2) + 2) }
+        }
+    }
+    if g.fall == 0 {
+        g.near = g.grow(true)
+        g.far = g.near
+        if g.near == 0 { g.restart(); return }
+        g.put32(g.found + 2, g.near)
+        return
+    }
+    g.m[g.text] = letter
+    g.text += 1
+    let then = g.text
+    if g.text >= g.units { g.restart(); return }
+    if follow != 0 {
+        if follow <= then { follow = g.grow(false); if follow == 0 { g.restart(); return } }
+        g.fall -= 1
+        if g.fall == 0 { then = follow; if g.far != g.near { g.text -= 1 } }
+    } else { g.put32(g.found + 2, then); follow = g.near }
+    let ns = g.u16(g.near)
+    let took = ns + std.num.max<u64>(g.freq(g.found), 1) - 1
+    let s0 = std.num.max<u64>(g.u16(g.near + 2), took) - took
+    let c = g.far
+    while c != g.near {
+        let n = g.u16(c)
+        let sum = g.u16(c + 2)
+        if n != 1 {
+            if n & 1 == 0 {
+                let i = g.to_index[(n >> 1) - 1]
+                if i != g.to_index[n >> 1] {
+                    let to = g.take(i + 1)
+                    if to == 0 { g.restart(); return }
+                    let was = g.u32(c + 4)
+                    for k in 0..(n >> 1) * UNIT { g.m[to + k] = g.m[was + k] }
+                    g.insert(was, i)
+                    g.put32(c + 4, to)
+                }
+            }
+            sum += (if 2 * n < ns { 1u64 } else { 0u64 }) + (if 4 * n <= ns && sum <= 8 * n { 2u64 } else { 0u64 })
+        } else {
+            let s = g.take(0)
+            if s == 0 { g.restart(); return }
+            g.move_state(s, c + 2)
+            g.put32(c + 4, s)
+            let f = g.freq(s)
+            f = if f < 30 { f << 1 } else { 120 }
+            g.m[s + 1] = f.to_u8()
+            sum = f + g.esc + (if ns > 3 { 1u64 } else { 0u64 })
+        }
+        let cf = 2 * g.freq(g.found) * (sum + 6)
+        let sf = s0 + sum
+        if cf < 6 * sf { cf = 1 + (if cf > sf { 1u64 } else { 0u64 }) + (if cf >= 4 * sf { 1u64 } else { 0u64 }); sum += 3 }
+        else { cf = 4 + (if cf >= 9 * sf { 1u64 } else { 0u64 }) + (if cf >= 12 * sf { 1u64 } else { 0u64 }) + (if cf >= 15 * sf { 1u64 } else { 0u64 }); sum += cf }
+        let s = g.u32(c + 4) + n * 6
+        g.m[s] = letter
+        g.m[s + 1] = cf.to_u8()
+        g.put32(s + 2, then)
+        g.put16(c, n + 1)
+        g.put16(c + 2, sum & 65535)
+        c = g.u32(c + 8)
+        if c == 0 { g.restart(); return }
+    }
+    g.near = follow
+    g.far = follow
+}
+
+/// Halves all counts and puts the letters in order again.
+priv fn Guess.rescale(mut g: Guess) {
+    let c = g.near
+    let first = g.u32(c + 4)
+    let s = g.found
+    while s != first { g.swap(s, s - 6); s -= 6 }
+    let n = g.u16(c)
+    let left = g.u16(c + 2).to_i64() - g.freq(s).to_i64()
+    let adder: u64 = if g.fall != 0 { 1 } else { 0 }
+    let f = (g.freq(s) + 4 + adder) >> 1
+    g.m[s + 1] = f.to_u8()
+    let sum = f
+    for i in 1..n {
+        s = first + i * 6
+        left -= g.freq(s).to_i64()
+        f = (g.freq(s) + adder) >> 1
+        g.m[s + 1] = f.to_u8()
+        sum += f
+        while s != first && g.freq(s) > g.freq(s - 6) { g.swap(s, s - 6); s -= 6 }
+    }
+    let gone: u64 = 0
+    while gone < n - 1 && g.freq(first + (n - 1 - gone) * 6) == 0 { gone += 1 }
+    let rest = std.num.max<i64>(left, 0).to_u64()
+    if gone > 0 {
+        rest += gone
+        g.put16(c, n - gone)
+        if n - gone == 1 {
+            f = g.freq(first)
+            loop { f -= f >> 1; rest >>= 1; if rest <= 1 { break } }
+            let (letter, to) = (g.m[first], g.next(first))
+            g.insert(first, g.to_index[((n + 1) >> 1) - 1])
+            g.m[c + 2] = letter; g.m[c + 3] = f.to_u8(); g.put32(c + 4, to)
+            g.found = c + 2
+            return
+        }
+        let (a, b) = ((n + 1) >> 1, (n - gone + 1) >> 1)
+        if a != b { let to = g.shrink(first, a, b); g.put32(c + 4, to) }
+    }
+    g.put16(c + 2, (sum + rest - (rest >> 1)) & 65535)
+    g.found = g.u32(c + 4)
+}
+
+priv fn Guess.go(mut g: Guess) {
+    let to = g.next(g.found)
+    if g.fall == 0 && to > g.text { g.near = to; g.far = to } else { g.update() }
+}
+
+// --- The coder ---
+
+priv fn Guess.byte(mut g: Guess) -> u64 {
+    g.at += 1
+    if g.at > g.d.len() { g.dry += 1; return 0 }
+    g.d[g.at - 1].to_u64()
+}
+
+/// False when the first byte isn't what 7-Zip always writes there.
+fn Guess.start(mut g: Guess) -> bool {
+    g.range = 4294967295; g.code = 0; g.low = 0
+    let ok = g.rar || g.byte() == 0
+    for _ in 0..4u64 { g.code = (g.code << 8) | g.byte() }
+    ok
+}
+
+priv fn Guess.share(mut g: Guess, total: u64) -> u64 {
+    g.range = std.num.max<u64>(g.range / total, 1)
+    if g.rar { ((g.code + 4294967296 - g.low) & 4294967295) / g.range } else { g.code / g.range }
+}
+
+@inline
+priv fn Guess.decode(mut g: Guess, from: u64, size: u64) {
+    if !g.rar {
+        let off = from * g.range
+        g.code = std.num.max<u64>(g.code, off) - off
+        g.range *= size
+        while g.range < 16777216 { g.range = std.num.max<u64>(g.range << 8, 256); g.code = ((g.code << 8) | g.byte()) & 4294967295 }
+        return
+    }
+    g.low = (g.low + from * g.range) & 4294967295
+    g.range = (g.range * size) & 4294967295
+    loop {
+        if (g.low ^ ((g.low + g.range) & 4294967295)) >= 16777216 {
+            if g.range >= 32768 { break }
+            g.range = (4294967296 - g.low) & 32767
+        }
+        g.code = ((g.code << 8) | g.byte()) & 4294967295
+        g.range = (g.range << 8) & 4294967295
+        g.low = (g.low << 8) & 4294967295
+        if g.dry > 100 { g.range = 4294967295; break }
+    }
+}
+
+priv fn hill(b: u8) -> u64 { if b >= 64u8 { 8 } else { 0 } }
+
+/// The next letter. None at the end, and when the file is damaged.
+fn Guess.letter(mut g: Guess) -> Option<u8> {
+    if g.dry > 8 { return .None }
+    let c = g.near
+    let count = g.u16(c)
+    let masked: Vec<bool> = []
+    if count != 1 {
+        let sum = g.u16(c + 2)
+        if sum == 0 { return .None }
+        let want = g.share(sum)
+        let s = g.u32(c + 4)
+        let to = g.freq(s)
+        if want < to {
+            g.decode(0, to)
+            g.found = s
+            let letter = g.m[s]
+            g.won = if 2 * to > sum { 1 } else { 0 }
+            g.run += g.won.to_i64()
+            g.put16(c + 2, sum + 4)
+            g.m[s + 1] = (to + 4).to_u8()
+            if to + 4 > 124 { g.rescale() }
+            g.go()
+            return .Some(letter)
+        }
+        g.won = 0
+        for i in 1..count {
+            s += 6
+            let f = g.freq(s)
+            to += f
+            if to > want {
+                g.decode(to - f, f)
+                g.found = s
+                let letter = g.m[s]
+                g.m[s + 1] = (f + 4).to_u8()
+                g.put16(c + 2, sum + 4)
+                if f + 4 > g.freq(s - 6) { g.swap(s, s - 6); g.found = s - 6; if f + 4 > 124 { g.rescale() } }
+                g.go()
+                return .Some(letter)
+            }
+        }
+        if want >= sum { return .None }
+        g.flag = hill(g.m[g.found])
+        g.decode(to, sum - to)
+        masked = Vec.filled(256, false)
+        s = g.u32(c + 4)
+        for i in 0..count { masked[g.m[s + i * 6].to_u64()] = true }
+    } else {
+        let s = c + 2
+        let back = g.u16(g.u32(c + 8))
+        g.flag = hill(g.m[g.found])
+        let row: u64 = if back <= 1 { 0 } else if back == 2 { 2 } else if back <= 11 { 4 } else { 6 }
+        let i = (std.num.clamp<u64>(g.freq(s), 1, 128) - 1) * 64 + g.won + row + g.flag + 2 * hill(g.m[s]) + (if g.run < 0 { 32u64 } else { 0u64 })
+        let p = g.pairs[i]
+        let mean = (p + 32) >> 7
+        let full = g.range
+        g.range = full >> 14
+        let zero: bool = if g.rar { ((g.code + 4294967296 - g.low) & 4294967295) / std.num.max<u64>(g.range, 1) < p } else { g.code < g.range * p }
+        if zero {
+            g.decode(0, p)
+            g.pairs[i] = p + 128 - mean
+            g.found = s
+            let letter = g.m[s]
+            if g.freq(s) < 128 { g.m[s + 1] += 1u8 }
+            g.won = 1
+            g.run += 1
+            g.go()
+            return .Some(letter)
+        }
+        if g.rar { g.decode(p, 16384 - p) }
+        else {
+            // 7-Zip keeps what was left over in the division.
+            let bound = g.range * p
+            g.code -= bound
+            g.range = full - bound
+            g.decode(0, 1)
+        }
+        g.pairs[i] = p - mean
+        g.esc = [25u64, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2][(p - mean) >> 10]
+        masked = Vec.filled(256, false)
+        masked[g.m[s].to_u64()] = true
+        g.won = 0
+    }
+    loop {
+        let hidden = g.u16(g.near)
+        loop {
+            let back = g.u32(g.near + 8)
+            if back == 0 { return .None }
+            g.fall += 1
+            g.near = back
+            if g.u16(back) != hidden { break }
+        }
+        let c = g.near
+        let n = g.u16(c)
+        if n <= hidden { return .None }
+        let first = g.stats(c)
+        let to: u64 = 0
+        for i in 0..n { if !masked[g.m[first + i * 6].to_u64()] { to += g.freq(first + i * 6) } }
+        let shown = n - hidden
+        let see: u64 = 400
+        let extra: u64 = 1
+        if n != 256 {
+            let back = g.u16(g.u32(c + 8))
+            see = g.see_row[shown - 1] * 16 + (if n + shown < back { 1u64 } else { 0u64 }) + (if g.u16(c + 2) < 11 * n { 2u64 } else { 0u64 }) + (if hidden > shown { 4u64 } else { 0u64 }) + g.flag
+            let r = g.sees[see] >> g.shifts[see]
+            g.sees[see] = g.sees[see] - r
+            extra = std.num.max<u64>(r, 1)
+        }
+        let sum = to + extra
+        let want = g.share(sum)
+        if want < to {
+            let (s, high): (u64, u64) = (first, 0)
+            loop {
+                if !masked[g.m[s].to_u64()] { high += g.freq(s); if high > want { break } }
+                s += 6
+            }
+            let f = g.freq(s)
+            g.decode(high - f, f)
+            if g.shifts[see] < 7 {
+                g.counts[see] -= 1
+                if g.counts[see] == 0 { g.sees[see] = (g.sees[see] << 1) & 65535; g.counts[see] = 3u64 << g.shifts[see]; g.shifts[see] += 1 }
+            }
+            g.found = s
+            let letter = g.m[s]
+            g.put16(c + 2, g.u16(c + 2) + 4)
+            g.m[s + 1] = (f + 4).to_u8()
+            if f + 4 > 124 { g.rescale() }
+            g.run = g.first_run
+            g.update()
+            return .Some(letter)
+        }
+        if want >= sum { return .None }
+        g.decode(to, sum - to)
+        g.sees[see] = (g.sees[see] + sum) & 65535
+        for i in 0..n { masked[g.m[first + i * 6].to_u64()] = true }
+    }
+}
