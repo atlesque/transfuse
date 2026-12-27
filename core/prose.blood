@@ -91,6 +91,8 @@ pub fn Prose.cell_close(mut p: Prose) {
     if p.depth != 1 || p.rows.len() == 0 { return }
     let text = p.cell.to_str() ?? ""
     let last = p.rows.len() - 1
+    // Headings are bold by themselves.
+    if last == 0 && text.len() > 4 && text.starts_with("**") && text.ends_with("**") && !text[2..text.len() - 2].contains("**") { text = text[2..text.len() - 2].clone() }
     p.rows[last].push(text.replace("|", "\\|").replace("\n", " "))
     p.cell.clear()
 }

@@ -131,6 +131,28 @@ test "a Word document keeps its shape on the way there and back" {
     assert near.contains("Target=\"https://a.b/?c=1&amp;d=2\" TargetMode=\"External\"")
 }
 
+test "every kind of document gives back what went in" {
+    let text = "## Some *notes*\n\nA **bold** \\{word}, 日本 😀 and a [link](https://a.b/?c=1&d=2).\n\n1. one\n1. two\n   - inner\n1. three\n\nBetween\n\n- point\n\n## Next\n\n| a \\| b | c |\n| --- | --- |\n| **1** |  |\n".replace("\\{", "{")
+    for f in [Format.Odt, Format.Rtf, Format.Epub, Format.Pptx, Format.Odp] {
+        let back = words_of_file(convert(std.bytes.of_str(text), .Markdown, f)?, f)?
+        if back != text { std.r#test.fail_msg("${f.code()}: ${back}") }
+        // Nothing in it is no reason to fail.
+        assert convert(b"\n", .Markdown, f)?.len() > 0
+    }
+}
+
+test "a long document becomes more slides under the same title" {
+    let text: str = "# Long\n\n"
+    for i in 0..30u64 { text.push("- point ${i}\n") }
+    text.push("\n| n |\n| --- |\n")
+    for i in 0..15u64 { text.push("| ${i} |\n") }
+    let back = words_of_file(convert(std.bytes.of_str(text), .Markdown, .Pptx)?, .Pptx)?
+    let slides: u64 = 0
+    for line in back.lines() { if line == "## Long" { slides += 1 } }
+    assert slides == 5
+    assert back.contains("- point 29") && back.contains("| 14 |")
+}
+
 test "a document taken apart says where everything stands" {
     let p = parts_of("1. a\n\n   more\n   - [x] b\n\n4) c\n\n> q ~~s~~ `k`\n\n- ```\n  x\n  y\n  ```\n\n|a|b|\n|-|-:|\n|1|2|\n")
     let seen: Vec<str> = []

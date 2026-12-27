@@ -31,6 +31,11 @@ pub fn write_prose(text: str, to: Format) -> Vec<u8> fails { Error } {
     match to {
         .Html => markdown_page(text)
         .Docx => write_docx(text)?
+        .Odt => write_odt(text)?
+        .Rtf => write_rtf(text)?
+        .Epub => write_epub(text)?
+        .Pptx => write_pptx(text)?
+        .Odp => write_odp(text)?
         .Text => std.bytes.of_str(plain(text))
         _ => std.bytes.of_str(text)
     }

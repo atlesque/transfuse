@@ -1,0 +1,213 @@
+/// Slides from a document: every heading of the first two levels starts one, and what doesn't fit goes on on the next.
+namespace transfuse
+
+priv struct Slide { title: Vec<Run>, body: Vec<Part>, tables: Vec<Part> }
+
+priv const SLIDE_LINES: u64 = 13
+priv const SLIDE_ROWS: u64 = 11
+
+priv fn copied(runs: [Run]) -> Vec<Run> { let out: Vec<Run> = []; for r in runs { out.push(r.clone()) }; out }
+
+/// How many lines a part takes on a slide, more or less.
+priv fn lines_of(p: Part) -> u64 {
+    let n: u64 = 1
+    let along: u64 = 0
+    for r in p.runs { if r.brk { n += 1; along = 0 } else { along += r.text.len(); while along > 85 { along -= 85; n += 1 } } }
+    n
+}
+
+priv fn slides_of(markdown: str) -> Vec<Slide> {
+    let out: Vec<Slide> = []
+    let used: u64 = 0
+    for p in parts_of(markdown) {
+        if p.shape == .Rule { continue }
+        if p.shape == .Heading && p.level < 3 { out.push(Slide { title: copied(p.runs), body: [], tables: [] }); used = 0; continue }
+        if out.len() == 0 { out.push(Slide { title: [], body: [], tables: [] }) }
+        let last = out.len() - 1
+        if p.shape == .Table {
+            // The headings stand above every piece of a long table.
+            let at: u64 = 1
+            loop {
+                let here = out.len() - 1
+                if out[here].body.len() > 0 || out[here].tables.len() > 0 { let again = copied(out[last].title); out.push(Slide { title: move again, body: [], tables: [] }) }
+                let piece = Part { shape: .Table }
+                for a in p.aligns { piece.aligns.push(a) }
+                for r in 0..p.rows.len() { if r == 0 || (r >= at && r < at + SLIDE_ROWS) { let row: Vec<Vec<Run>> = []; for c in p.rows[r] { row.push(copied(c)) }; piece.rows.push(move row) } }
+                let where = out.len() - 1
+                out[where].tables.push(move piece)
+                at += SLIDE_ROWS
+                if at >= p.rows.len() { break }
+            }
+            used = SLIDE_LINES
+            continue
+        }
+        let n = lines_of(p)
+        if used > 0 && (used + n > SLIDE_LINES || out[last].tables.len() > 0) { let again = copied(out[last].title); out.push(Slide { title: move again, body: [], tables: [] }); used = 0 }
+        used += n
+        let here = out.len() - 1
+        out[here].body.push(p.clone())
+    }
+    if out.len() == 0 { out.push(Slide { title: [], body: [], tables: [] }) }
+    out
+}
+
+// --- PowerPoint ---
+
+priv const DRAWN: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+priv const SHOWN: str = "http://schemas.openxmlformats.org/presentationml/2006/main"
+
+priv struct Deck { b: std.bytes.Bytes, links: Vec<str> = [] }
+
+priv fn Deck.runs(mut d: Deck, runs: [Run], size: u64, heavy: bool) {
+    for r in runs {
+        if r.brk { d.b.push_str("<a:br/>"); continue }
+        d.b.push_str("<a:r><a:rPr lang=\"en-US\"${if size > 0 { " sz=\"${size}\"" } else { "" }}${if r.bold || heavy { " b=\"1\"" } else { "" }}${if r.slant { " i=\"1\"" } else { "" }}${if r.struck { " strike=\"sngStrike\"" } else { "" }}>")
+        if r.code { d.b.push_str("<a:latin typeface=\"Courier New\"/>") }
+        if r.link.len() > 0 {
+            let id: u64 = 0
+            while id < d.links.len() && d.links[id] != r.link { id += 1 }
+            if id == d.links.len() { d.links.push(r.link.clone()) }
+            d.b.push_str("<a:hlinkClick r:id=\"link${id}\"/>")
+        }
+        d.b.push_str("</a:rPr><a:t>")
+        xml.escape_text(mut d.b, r.text)
+        d.b.push_str("</a:t></a:r>")
+    }
+}
+
+priv fn box_of(x: u64, y: u64, w: u64, h: u64) -> str { "<a:off x=\"${x}\" y=\"${y}\"/><a:ext cx=\"${w}\" cy=\"${h}\"/>" }
+
+priv const GROUP: str = "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+
+priv fn holder(id: u64, name: str, kind: str, place: str, text: str) -> str {
+    let spot: str = if place.len() > 0 { "<p:spPr><a:xfrm>${place}</a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>" } else { "<p:spPr/>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"${id}\" name=\"${name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph ${kind}/></p:nvPr></p:nvSpPr>${spot}<p:txBody>${text}</p:txBody></p:sp>"
+}
+
+priv fn Deck.slide(mut d: Deck, s: Slide) {
+    d.b.push_str("${XML_HEAD}<p:sld xmlns:a=\"${DRAWN}\" xmlns:r=\"${OFFICE}/officeDocument/2006/relationships\" xmlns:p=\"${SHOWN}\"><p:cSld><p:spTree>${GROUP}")
+    d.b.push_str("<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p>")
+    d.runs(s.title, 0, false)
+    d.b.push_str("</a:p></p:txBody></p:sp>")
+    if s.body.len() > 0 {
+        d.b.push_str("<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Text\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/>")
+        for p in s.body {
+            let level = std.num.min<u64>(std.num.max<u64>(p.depth, 1) - 1, 8)
+            let left = p.depth * 342900 + p.quote * 342900
+            let deep: str = if level > 0 { " lvl=\"${level}\"" } else { "" }
+            if p.marked {
+                d.b.push_str("<a:p><a:pPr marL=\"${left}\"${deep} indent=\"-285750\">")
+                d.b.push_str(if p.ordered { "<a:buFont typeface=\"+mj-lt\"/><a:buAutoNum type=\"arabicPeriod\"${if p.start > 1 { " startAt=\"${std.num.min<u64>(p.start, 32767)}\"" } else { "" }}/></a:pPr>" } else { "<a:buFont typeface=\"Arial\"/><a:buChar char=\"•\"/></a:pPr>" })
+            } else { d.b.push_str("<a:p><a:pPr marL=\"${left}\"${deep} indent=\"0\"><a:buNone/></a:pPr>") }
+            d.runs(p.runs, 0, p.shape == .Heading)
+            d.b.push_str("</a:p>")
+        }
+        d.b.push_str("</p:txBody></p:sp>")
+    }
+    for t in s.tables {
+        let n = std.num.max<u64>(t.aligns.len(), 1)
+        let wide = 10515600 / n
+        d.b.push_str("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"4\" name=\"Table\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm>${box_of(838200, 1600200, wide * n, 380000 * t.rows.len())}</p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr firstRow=\"1\"/><a:tblGrid>")
+        for _ in 0..n { d.b.push_str("<a:gridCol w=\"${wide}\"/>") }
+        d.b.push_str("</a:tblGrid>")
+        for r in 0..t.rows.len() {
+            d.b.push_str("<a:tr h=\"380000\">")
+            for c in 0..t.rows[r].len() {
+                let side: str = match t.aligns[c] { .Right => " algn=\"r\"", .Center => " algn=\"ctr\"", _ => "" }
+                d.b.push_str("<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr${side}/>")
+                d.runs(t.rows[r][c], 1600, false)
+                d.b.push_str("</a:p></a:txBody><a:tcPr>")
+                for e in ["L", "R", "T", "B"] { d.b.push_str("<a:ln${e} w=\"6350\"><a:solidFill><a:srgbClr val=\"A6A6A6\"/></a:solidFill></a:ln${e}>") }
+                d.b.push_str(if r == 0 { "<a:solidFill><a:srgbClr val=\"EDEDED\"/></a:solidFill></a:tcPr></a:tc>" } else { "<a:noFill/></a:tcPr></a:tc>" })
+            }
+            d.b.push_str("</a:tr>")
+        }
+        d.b.push_str("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
+    }
+    d.b.push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>")
+}
+
+priv fn deck_theme() -> str {
+    let s = "<a:theme xmlns:a=\"${DRAWN}\" name=\"Plain\"><a:themeElements><a:clrScheme name=\"Plain\">"
+    for c in [("dk1", "000000"), ("lt1", "FFFFFF"), ("dk2", "404040"), ("lt2", "EDEDED"), ("accent1", "4472C4"), ("accent2", "ED7D31"), ("accent3", "A5A5A5"), ("accent4", "FFC000"), ("accent5", "5B9BD5"), ("accent6", "70AD47"), ("hlink", "0563C1"), ("folHlink", "954F72")] { s.push("<a:${c.0}><a:srgbClr val=\"${c.1}\"/></a:${c.0}>") }
+    s.push("</a:clrScheme><a:fontScheme name=\"Plain\"><a:majorFont><a:latin typeface=\"Arial\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont><a:minorFont><a:latin typeface=\"Arial\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont></a:fontScheme><a:fmtScheme name=\"Plain\"><a:fillStyleLst>")
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+    for _ in 0..3u64 { s.push(fill) }
+    s.push("</a:fillStyleLst><a:lnStyleLst>")
+    for w in [6350u64, 12700, 19050] { s.push("<a:ln w=\"${w}\">${fill}</a:ln>") }
+    s.push("</a:lnStyleLst><a:effectStyleLst>")
+    for _ in 0..3u64 { s.push("<a:effectStyle><a:effectLst/></a:effectStyle>") }
+    s.push("</a:effectStyleLst><a:bgFillStyleLst>")
+    for _ in 0..3u64 { s.push(fill) }
+    s.push("</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>")
+    s
+}
+
+pub fn write_pptx(markdown: str) -> Vec<u8> fails { Error } {
+    let rel = "${OFFICE}/officeDocument/2006/relationships"
+    let names = "xmlns:a=\"${DRAWN}\" xmlns:r=\"${rel}\" xmlns:p=\"${SHOWN}\""
+    let near = "${XML_HEAD}<Relationships xmlns=\"${OFFICE}/package/2006/relationships\">"
+    let mime = "application/vnd.openxmlformats-officedocument.presentationml"
+    let empty = "<a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
+    let out: Vec<(str, str)> = []
+    let (types, ids, links): (str, str, str) = ("", "", "")
+    let slides = slides_of(markdown)
+    for i in 0..slides.len() {
+        let n = i + 1
+        let d = Deck { b: std.bytes.Bytes.new() }
+        d.slide(slides[i])
+        out.push(("ppt/slides/slide${n}.xml", d.b.to_str() ?? ""))
+        let to = "${near}<Relationship Id=\"rId1\" Type=\"${rel}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>"
+        for k in 0..d.links.len() { to.push("<Relationship Id=\"link${k}\" Type=\"${rel}/hyperlink\" Target=\"${escaped(d.links[k])}\" TargetMode=\"External\"/>") }
+        to.push("</Relationships>")
+        out.push(("ppt/slides/_rels/slide${n}.xml.rels", move to))
+        types.push("<Override PartName=\"/ppt/slides/slide${n}.xml\" ContentType=\"${mime}.slide+xml\"/>")
+        ids.push("<p:sldId id=\"${255 + n}\" r:id=\"slide${n}\"/>")
+        links.push("<Relationship Id=\"slide${n}\" Type=\"${rel}/slide\" Target=\"slides/slide${n}.xml\"/>")
+    }
+    let title = box_of(838200, 457200, 10515600, 990600)
+    let body = box_of(838200, 1600200, 10515600, 4572000)
+    let levels: str = ""
+    for i in 1..10u64 { let size: u64 = if i == 1 { 2000 } else if i == 2 { 1800 } else { 1600 }; levels.push("<a:lvl${i}pPr marL=\"${i * 342900}\" indent=\"-285750\"><a:spcBef><a:spcPts val=\"600\"/></a:spcBef><a:buFont typeface=\"Arial\"/><a:buChar char=\"•\"/><a:defRPr sz=\"${size}\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/></a:defRPr></a:lvl${i}pPr>") }
+    out.push(("[Content_Types].xml", "${XML_HEAD}<Types xmlns=\"${OFFICE}/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"${mime}.presentation.main+xml\"/><Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"${mime}.slideMaster+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"${mime}.slideLayout+xml\"/><Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>${types}</Types>"))
+    out.push(("_rels/.rels", "${near}<Relationship Id=\"rId1\" Type=\"${rel}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"))
+    out.push(("ppt/presentation.xml", "${XML_HEAD}<p:presentation ${names}><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>${ids}</p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>"))
+    out.push(("ppt/_rels/presentation.xml.rels", "${near}<Relationship Id=\"rId1\" Type=\"${rel}/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/><Relationship Id=\"rId2\" Type=\"${rel}/theme\" Target=\"theme/theme1.xml\"/>${links}</Relationships>"))
+    out.push(("ppt/slideMasters/slideMaster1.xml", "${XML_HEAD}<p:sldMaster ${names}><p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>${GROUP}${holder(2, "Title", "type=\"title\"", title, empty)}${holder(3, "Text", "type=\"body\" idx=\"1\"", body, empty)}</p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz=\"3600\" b=\"1\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mj-lt\"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle>${levels}</p:bodyStyle><p:otherStyle/></p:txStyles></p:sldMaster>"))
+    out.push(("ppt/slideMasters/_rels/slideMaster1.xml.rels", "${near}<Relationship Id=\"rId1\" Type=\"${rel}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"${rel}/theme\" Target=\"../theme/theme1.xml\"/></Relationships>"))
+    out.push(("ppt/slideLayouts/slideLayout1.xml", "${XML_HEAD}<p:sldLayout ${names} type=\"obj\" preserve=\"1\"><p:cSld name=\"Title and text\"><p:spTree>${GROUP}${holder(2, "Title", "type=\"title\"", "", empty)}${holder(3, "Text", "idx=\"1\"", "", empty)}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"))
+    out.push(("ppt/slideLayouts/_rels/slideLayout1.xml.rels", "${near}<Relationship Id=\"rId1\" Type=\"${rel}/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>"))
+    out.push(("ppt/theme/theme1.xml", "${XML_HEAD}${deck_theme()}"))
+    packed("", out)?
+}
+
+// --- OpenDocument ---
+
+pub fn write_odp(markdown: str) -> Vec<u8> fails { Error } {
+    let o = Od.new(true)
+    let slides = slides_of(markdown)
+    for i in 0..slides.len() {
+        o.b.push_str("<draw:page draw:name=\"Slide ${i + 1}\" draw:master-page-name=\"Plain\">")
+        o.b.push_str("<draw:frame presentation:class=\"title\" draw:style-name=\"Frame\" svg:x=\"1.9cm\" svg:y=\"1cm\" svg:width=\"24.2cm\" svg:height=\"2.2cm\"><draw:text-box><text:p text:style-name=\"Title\">")
+        o.runs(slides[i].title)
+        o.b.push_str("</text:p></draw:text-box></draw:frame>")
+        if slides[i].body.len() > 0 {
+            o.b.push_str("<draw:frame presentation:class=\"outline\" draw:style-name=\"Frame\" svg:x=\"1.9cm\" svg:y=\"3.7cm\" svg:width=\"24.2cm\" svg:height=\"11cm\"><draw:text-box>")
+            for p in slides[i].body { o.part(p) }
+            o.close(0)
+            o.b.push_str("</draw:text-box></draw:frame>")
+        }
+        for t in slides[i].tables {
+            o.b.push_str("<draw:frame draw:style-name=\"Frame\" svg:x=\"1.9cm\" svg:y=\"3.7cm\" svg:width=\"24.2cm\" svg:height=\"${t.rows.len()}cm\">")
+            o.table(t)
+            o.b.push_str("</draw:frame>")
+        }
+        o.b.push_str("</draw:page>")
+    }
+    let looks = "<style:style style:name=\"Frame\" style:family=\"graphic\"><style:graphic-properties draw:fill=\"none\" draw:stroke=\"none\" draw:auto-grow-height=\"false\"/></style:style>"
+    for p in [("Title", "28", " fo:font-weight=\"bold\""), ("Body", "18", ""), ("Strong", "18", " fo:font-weight=\"bold\"")] {
+        looks.push("<style:style style:name=\"${p.0}\" style:family=\"paragraph\"><style:paragraph-properties fo:margin-bottom=\"0.2cm\"/><style:text-properties style:font-name=\"Main\" fo:font-size=\"${p.1}pt\"${p.2}/></style:style>")
+    }
+    od_pack("presentation", "${XML_HEAD}<office:document-content${od_names()}>${OD_FONTS}<office:automatic-styles>${looks}${od_looks(16)}</office:automatic-styles><office:body><office:presentation>${o.b.to_str() ?? ""}</office:presentation></office:body></office:document-content>",
+        "${XML_HEAD}<office:document-styles${od_names()}>${OD_FONTS}<office:styles/><office:automatic-styles><style:page-layout style:name=\"Wide\"><style:page-layout-properties fo:page-width=\"28cm\" fo:page-height=\"15.75cm\" fo:margin=\"0cm\" style:print-orientation=\"landscape\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Plain\" style:page-layout-name=\"Wide\"/></office:master-styles></office:document-styles>")?
+}

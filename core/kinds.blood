@@ -71,11 +71,11 @@ const FORMATS: [Kind; 43] = [
     Kind { format: .Toml, family: .Data, code: "TOML", ext: "toml", from: .Some(.Data), by_name: true }
     Kind { format: .Ini, family: .Data, code: "INI", ext: "ini", also: "cfg", from: .Some(.Data), by_name: true }
     Kind { format: .Docx, family: .Document, code: "DOCX", ext: "docx", also: "docm", from: .Some(.Document) }
-    Kind { format: .Odt, family: .Document, code: "ODT", ext: "odt" }
-    Kind { format: .Rtf, family: .Document, code: "RTF", ext: "rtf", sign: "7b5c727466" }
-    Kind { format: .Epub, family: .Document, code: "EPUB", ext: "epub" }
-    Kind { format: .Pptx, family: .Document, code: "PPTX", ext: "pptx", also: "ppsx pptm" }
-    Kind { format: .Odp, family: .Document, code: "ODP", ext: "odp" }
+    Kind { format: .Odt, family: .Document, code: "ODT", ext: "odt", from: .Some(.Document) }
+    Kind { format: .Rtf, family: .Document, code: "RTF", ext: "rtf", sign: "7b5c727466", from: .Some(.Document) }
+    Kind { format: .Epub, family: .Document, code: "EPUB", ext: "epub", from: .Some(.Document) }
+    Kind { format: .Pptx, family: .Document, code: "PPTX", ext: "pptx", also: "ppsx pptm", from: .Some(.Document) }
+    Kind { format: .Odp, family: .Document, code: "ODP", ext: "odp", from: .Some(.Document) }
     Kind { format: .Html, family: .Document, code: "HTML", ext: "html", also: "htm xhtml", from: .Some(.Document), by_name: true }
     Kind { format: .Markdown, family: .Document, code: "MD", ext: "md", also: "markdown", from: .Some(.Document), and_from: .Some(.Data), by_name: true }
     Kind { format: .Text, family: .Document, code: "TXT", ext: "txt", also: "text", opens: false, from: .Some(.Document), by_name: true }

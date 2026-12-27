@@ -1,0 +1,342 @@
+/// E-books, OpenDocument text and rich text, all from the same parts.
+namespace transfuse
+
+priv const PLAIN_ERROR: str = "This document doesn't fit in one file of this kind."
+
+/// Puts parts in a zip. The first may say what the file is, and then stands unpacked at the front.
+fn packed(kind: str, parts: [(str, str)]) -> Vec<u8> fails { Error } {
+    let z = zip.Archive.new()
+    try {
+        if kind.len() > 0 { z.put("mimetype", std.bytes.of_str(kind), .Stored)? }
+        for p in parts { z.put(p.0, std.bytes.of_str(p.1), .Deflated)? }
+    } catch { _ => fail Error { message: PLAIN_ERROR.clone() } }
+    z.to_bytes()
+}
+
+fn escaped(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    xml.escape_attr(mut b, text)
+    b.to_str() ?? ""
+}
+
+fn said(runs: [Run]) -> str {
+    let s: str = ""
+    for r in runs { s.push(if r.brk { " " } else { r.text }) }
+    s.trim()
+}
+
+/// The first heading, which is what a document is called when nothing else says so.
+fn title_of(parts: [Part]) -> str {
+    for p in parts { if p.shape == .Heading { let t = said(p.runs); if t.len() > 0 { return t } } }
+    "Document"
+}
+
+// --- EPUB ---
+
+priv const BOOK_LOOK: str = "body{line-height:1.5;margin:5%}pre,code{font-family:monospace;font-size:.9em}pre{white-space:pre-wrap;background:#f2f2f2;padding:.8em}table{border-collapse:collapse}td,th{border:1px solid #aaa;padding:.3em .6em;text-align:left}blockquote{margin:1em 0 1em 1em;padding-left:1em;border-left:3px solid #aaa}"
+
+/// A number that stays the same as long as the text does.
+priv fn mark_of(text: str) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for round in 0..2u64 {
+        let h: u64 = 14695981039346656037 ^ (round * 40503)
+        for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(1099511628211) }
+        for i in 0..16u64 { let k = (h >> (60 - i * 4)) & 15; out.push(digits[k..k + 1]) }
+    }
+    "${out[0..8]}-${out[8..12]}-5${out[13..16]}-a${out[17..20]}-${out[20..32]}"
+}
+
+/// A chapter starts at every heading of the highest level that comes more than once.
+pub fn write_epub(markdown: str) -> Vec<u8> fails { Error } {
+    let parts = parts_of(markdown)
+    let count: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    for p in parts { if p.shape == .Heading { count[std.num.min<u64>(p.level, 6)] += 1 } }
+    let split: u64 = 0
+    for i in 1..7u64 { if split == 0 && count[i] > 1 { split = i } }
+    let name = escaped(title_of(parts))
+    let page = md.to_html_with(markdown, md.Options.gfm())
+        .replace("<input checked=\"\" disabled=\"\" type=\"checkbox\">", "☑").replace("<input disabled=\"\" type=\"checkbox\">", "☐")
+    let chapters: Vec<str> = [""]
+    for line in page.split("\n") {
+        if split > 0 && line.starts_with("<h${split}>") && chapters[chapters.len() - 1].trim().len() > 0 { chapters.push("") }
+        let at = chapters.len() - 1
+        chapters[at].push(line)
+        chapters[at].push("\n")
+    }
+    let heads: Vec<str> = []
+    for p in parts { if p.shape == .Heading && p.level == split { heads.push(escaped(said(p.runs))) } }
+    // Text before the first heading has no name of its own.
+    while heads.len() < chapters.len() { let _ = try heads.insert(0, name.clone()) }
+    let html = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\">"
+    let (items, order, list, points): (str, str, str, str) = ("", "", "", "")
+    let out: Vec<(str, str)> = [("META-INF/container.xml", "${XML_HEAD}<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"book/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>")]
+    for i in 0..chapters.len() {
+        let n = i + 1
+        items.push("<item id=\"c${n}\" href=\"c${n}.xhtml\" media-type=\"application/xhtml+xml\"/>")
+        order.push("<itemref idref=\"c${n}\"/>")
+        list.push("<li><a href=\"c${n}.xhtml\">${heads[i]}</a></li>")
+        points.push("<navPoint id=\"p${n}\" playOrder=\"${n}\"><navLabel><text>${heads[i]}</text></navLabel><content src=\"c${n}.xhtml\"/></navPoint>")
+        let body = if chapters[i].trim().len() == 0 { "<p></p>" } else { chapters[i].clone() }
+        out.push(("book/c${n}.xhtml", "${XML_HEAD}<!DOCTYPE html>\n${html}<head><title>${heads[i]}</title><link rel=\"stylesheet\" type=\"text/css\" href=\"book.css\"/></head><body>\n${body}</body></html>"))
+    }
+    let id = "urn:uuid:${mark_of(markdown)}"
+    // Readers want to know when a book was changed, but nothing here knows the time.
+    out.push(("book/book.opf", "${XML_HEAD}<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">${id}</dc:identifier><dc:title>${name}</dc:title><dc:language>und</dc:language><meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"ncx\" href=\"book.ncx\" media-type=\"application/x-dtbncx+xml\"/><item id=\"css\" href=\"book.css\" media-type=\"text/css\"/>${items}</manifest><spine toc=\"ncx\">${order}</spine></package>"))
+    out.push(("book/nav.xhtml", "${XML_HEAD}<!DOCTYPE html>\n${html}<head><title>${name}</title></head><body><nav epub:type=\"toc\"><ol>${list}</ol></nav></body></html>"))
+    out.push(("book/book.ncx", "${XML_HEAD}<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\"><head><meta name=\"dtb:uid\" content=\"${id}\"/></head><docTitle><text>${name}</text></docTitle><navMap>${points}</navMap></ncx>"))
+    out.push(("book/book.css", BOOK_LOOK.clone()))
+    packed("application/epub+zip", out)?
+}
+
+// --- OpenDocument ---
+
+/// The body of an OpenDocument file under way.
+struct Od {
+    b: std.bytes.Bytes
+    /// The lists that are open, and whether each has an open item.
+    lists: Vec<(u64, bool)> = []
+    /// Slides have styles of their own.
+    deck: bool = false
+}
+
+fn Od.new(deck: bool) -> Od { Od { b: std.bytes.Bytes.new(), deck } }
+
+/// Text in which spaces, tabs and what XML can't hold are written out.
+priv fn Od.text(mut o: Od, text: str) {
+    let bare = std.bytes.Bytes.new()
+    xml.escape_text(mut bare, text)
+    let shown = (bare.to_str() ?? "").replace("  ", " <text:s/>").replace("\t", "<text:tab/>")
+    o.b.push_str(if shown.starts_with(" ") { "<text:s/>${shown[1..shown.len()]}" } else { shown })
+}
+
+fn Od.runs(mut o: Od, runs: [Run]) {
+    for r in runs {
+        if r.brk { o.b.push_str("<text:line-break/>"); continue }
+        if r.link.len() > 0 { o.b.push_str("<text:a xlink:type=\"simple\" xlink:href=\"${escaped(r.link)}\">") }
+        let look: u64 = (if r.bold { 1 } else { 0 }) + (if r.slant { 2 } else { 0 }) + (if r.struck { 4 } else { 0 }) + (if r.code { 8 } else { 0 })
+        if look > 0 { o.b.push_str("<text:span text:style-name=\"T${look}\">") }
+        // A space at the start of a run would be dropped by some readers, but it is one between words.
+        if r.text.starts_with(" ") && !r.text.starts_with("  ") { o.b.push_byte(' '); if r.text.len() > 1 { o.text(r.text[1..r.text.len()].clone()) } } else { o.text(r.text) }
+        if look > 0 { o.b.push_str("</text:span>") }
+        if r.link.len() > 0 { o.b.push_str("</text:a>") }
+    }
+}
+
+/// Closes lists until `n` are left.
+fn Od.close(mut o: Od, n: u64) {
+    while o.lists.len() > n {
+        if o.lists[o.lists.len() - 1].1 { o.b.push_str("</text:list-item>") }
+        o.b.push_str("</text:list>")
+        let _ = try o.lists.pop()
+    }
+}
+
+fn Od.part(mut o: Od, p: Part) {
+    let listed = p.depth > 0 && p.shape != .Table && p.shape != .Heading && p.shape != .Rule
+    if !listed { o.close(0) } else {
+        let have = o.lists.len()
+        while have > 0 && o.lists[have - 1].0 != p.list { have -= 1 }
+        if have > 0 { o.close(have) } else {
+            o.close(p.depth - 1)
+            let style: str = if p.ordered { "LN" } else { "LB" }
+            o.b.push_str("<text:list text:style-name=\"${style}\">")
+            o.lists.push((p.list, false))
+        }
+        let at = o.lists.len() - 1
+        if p.marked || !o.lists[at].1 {
+            if o.lists[at].1 { o.b.push_str("</text:list-item>") }
+            o.b.push_str(if have == 0 && p.ordered && p.start != 1 { "<text:list-item text:start-value=\"${p.start}\">" } else { "<text:list-item>" })
+            o.lists[at].1 = true
+        }
+    }
+    if p.shape == .Table { o.table(p); return }
+    if p.shape == .Heading && !o.deck {
+        o.b.push_str("<text:h text:style-name=\"Heading_20_${p.level}\" text:outline-level=\"${p.level}\">")
+        o.runs(p.runs)
+        o.b.push_str("</text:h>")
+        return
+    }
+    let style: str = if o.deck { if p.shape == .Heading { "Strong" } else { "Body" } } else if p.shape == .Code { "Code" } else if p.shape == .Rule { "Rule" } else if p.quote > 0 { "Quotations" } else { "Text_20_body" }
+    o.b.push_str("<text:p text:style-name=\"${style}\">")
+    o.runs(p.runs)
+    o.b.push_str("</text:p>")
+}
+
+fn Od.table(mut o: Od, p: Part) {
+    o.b.push_str("<table:table><table:table-column table:number-columns-repeated=\"${std.num.max<u64>(p.aligns.len(), 1)}\"/>")
+    for r in 0..p.rows.len() {
+        if r == 0 { o.b.push_str("<table:table-header-rows>") }
+        o.b.push_str("<table:table-row>")
+        for c in 0..p.rows[r].len() {
+            let side: str = match p.aligns[c] { .Right => "Right", .Center => "Center", _ => "Left" }
+            o.b.push_str("<table:table-cell table:style-name=\"Cell\" office:value-type=\"string\"><text:p text:style-name=\"${if r == 0 { "Head" } else { "Cell" }}${side}\">")
+            o.runs(p.rows[r][c])
+            o.b.push_str("</text:p></table:table-cell>")
+        }
+        o.b.push_str("</table:table-row>")
+        if r == 0 { o.b.push_str("</table:table-header-rows>") }
+    }
+    o.b.push_str("</table:table>")
+}
+
+fn od_names() -> str {
+    let s: str = ""
+    for n in ["office", "style", "text", "table"] { s.push(" xmlns:${n}=\"${OASIS}:${n}:1.0\"") }
+    for n in [("draw", "drawing"), ("presentation", "presentation"), ("fo", "xsl-fo-compatible"), ("svg", "svg-compatible")] { s.push(" xmlns:${n.0}=\"${OASIS}:${n.1}:1.0\"") }
+    s.push(" xmlns:xlink=\"http://www.w3.org/1999/xlink\" office:version=\"1.3\"")
+    s
+}
+
+/// The looks of text, lists and cells that both kinds of documents use.
+fn od_looks(size: u64) -> str {
+    let s: str = ""
+    for i in 1..16u64 {
+        s.push("<style:style style:name=\"T${i}\" style:family=\"text\"><style:text-properties${if i & 1 != 0 { " fo:font-weight=\"bold\"" } else { "" }}${if i & 2 != 0 { " fo:font-style=\"italic\"" } else { "" }}${if i & 4 != 0 { " style:text-line-through-style=\"solid\"" } else { "" }}${if i & 8 != 0 { " style:font-name=\"Mono\"" } else { "" }}/></style:style>")
+    }
+    for kind in ["LB", "LN"] {
+        s.push("<text:list-style style:name=\"${kind}\">")
+        for i in 1..11u64 {
+            let place = "<style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\"><style:list-level-label-alignment text:label-followed-by=\"listtab\" fo:text-indent=\"-0.6cm\" fo:margin-left=\"${i * 9 / 10}.${i * 9 % 10}cm\"/></style:list-level-properties>"
+            s.push(if kind == "LB" { "<text:list-level-style-bullet text:level=\"${i}\" text:bullet-char=\"${BULLETS[(i - 1) % 3]}\">${place}</text:list-level-style-bullet>" } else { "<text:list-level-style-number text:level=\"${i}\" style:num-format=\"1\" style:num-suffix=\".\">${place}</text:list-level-style-number>" })
+        }
+        s.push("</text:list-style>")
+    }
+    for side in [("Left", "start"), ("Right", "end"), ("Center", "center")] {
+        for heavy in [("Cell", ""), ("Head", " fo:font-weight=\"bold\"")] {
+            s.push("<style:style style:name=\"${heavy.0}${side.0}\" style:family=\"paragraph\"><style:paragraph-properties fo:text-align=\"${side.1}\"/><style:text-properties fo:font-size=\"${size}pt\"${heavy.1}/></style:style>")
+        }
+    }
+    s.push("<style:style style:name=\"Cell\" style:family=\"table-cell\"><style:table-cell-properties fo:padding=\"0.12cm\" fo:border=\"0.5pt solid #a6a6a6\"/></style:style>")
+    s
+}
+
+const OD_FONTS: str = "<office:font-face-decls><style:font-face style:name=\"Main\" svg:font-family=\"Arial\" style:font-family-generic=\"swiss\"/><style:font-face style:name=\"Mono\" svg:font-family=\"'Courier New'\" style:font-family-generic=\"modern\" style:font-pitch=\"fixed\"/></office:font-face-decls>"
+
+fn od_pack(kind: str, content: str, styles: str) -> Vec<u8> fails { Error } {
+    let mime = "application/vnd.oasis.opendocument.${kind}"
+    packed(mime, [
+        ("META-INF/manifest.xml", "${XML_HEAD}<manifest:manifest xmlns:manifest=\"${OASIS}:manifest:1.0\" manifest:version=\"1.3\"><manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.3\" manifest:media-type=\"${mime}\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/><manifest:file-entry manifest:full-path=\"styles.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>")
+        ("content.xml", content.clone())
+        ("styles.xml", styles.clone())
+    ])?
+}
+
+priv fn od_style(name: str, shown: str, base: str, place: str, look: str) -> str {
+    let on: str = if base.len() > 0 { " style:parent-style-name=\"${base}\"" } else { "" }
+    "<style:style style:name=\"${name}\" style:display-name=\"${shown}\" style:family=\"paragraph\"${on}><style:paragraph-properties ${place}/><style:text-properties${look}/></style:style>"
+}
+
+pub fn write_odt(markdown: str) -> Vec<u8> fails { Error } {
+    let o = Od.new(false)
+    for p in parts_of(markdown) { o.part(p) }
+    o.close(0)
+    let s: str = ""
+    s.push(od_style("Standard", "Standard", "", "fo:margin-top=\"0cm\"", " style:font-name=\"Main\" fo:font-size=\"10.5pt\""))
+    s.push(od_style("Text_20_body", "Text body", "Standard", "fo:margin-bottom=\"0.25cm\" fo:line-height=\"115%\"", ""))
+    let tall: [u64; 6] = [18, 14, 12, 11, 11, 11]
+    for i in 1..7u64 { s.push(od_style("Heading_20_${i}", "Heading ${i}", "Standard", "fo:margin-top=\"0.45cm\" fo:margin-bottom=\"0.2cm\" fo:keep-with-next=\"always\"", " fo:font-weight=\"bold\" fo:font-size=\"${tall[i - 1]}pt\"")) }
+    s.push(od_style("Quotations", "Quotations", "Text_20_body", "fo:margin-left=\"0.7cm\" fo:padding-left=\"0.3cm\" fo:border-left=\"2pt solid #a6a6a6\"", ""))
+    s.push(od_style("Code", "Code", "Standard", "fo:margin-bottom=\"0.25cm\" fo:background-color=\"#f2f2f2\"", " style:font-name=\"Mono\" fo:font-size=\"9.5pt\""))
+    s.push(od_style("Rule", "Rule", "Standard", "fo:margin-bottom=\"0.4cm\" fo:border-bottom=\"0.75pt solid #a6a6a6\"", ""))
+    od_pack("text", "${XML_HEAD}<office:document-content${od_names()}>${OD_FONTS}<office:automatic-styles>${od_looks(10)}</office:automatic-styles><office:body><office:text>${o.b.to_str() ?? ""}</office:text></office:body></office:document-content>",
+        "${XML_HEAD}<office:document-styles${od_names()}>${OD_FONTS}<office:styles>${s}</office:styles><office:automatic-styles><style:page-layout style:name=\"A4\"><style:page-layout-properties fo:page-width=\"21cm\" fo:page-height=\"29.7cm\" fo:margin=\"2.5cm\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Standard\" style:page-layout-name=\"A4\"/></office:master-styles></office:document-styles>")?
+}
+
+// --- Rich text ---
+
+/// Rich text is ASCII. Other letters are written as numbers, those beyond 65535 as two.
+priv fn rtf_text(mut b: std.bytes.Bytes, text: str) {
+    for c in text.chars() {
+        let n = c.to_i64()
+        if n == 92 || n == 123 || n == 125 { b.push_byte('\\'); b.push_byte(n.to_u8()) }
+        else if n == 9 { b.push_str("\\tab ") }
+        else if n < 32 { continue }
+        else if n < 127 { b.push_byte(n.to_u8()) }
+        else {
+            let units: Vec<i64> = if n < 65536 { [n] } else { [55296 + ((n - 65536) >> 10), 56320 + ((n - 65536) & 1023)] }
+            for u in units { b.push_str("\\u${if u > 32767 { u - 65536 } else { u }}?") }
+        }
+    }
+}
+
+priv fn rtf_runs(mut b: std.bytes.Bytes, runs: [Run]) {
+    for r in runs {
+        if r.brk { b.push_str("\\line "); continue }
+        if r.link.len() > 0 {
+            b.push_str("{\\field{\\*\\fldinst HYPERLINK \"")
+            rtf_text(mut b, r.link.replace("\"", "%22"))
+            b.push_str("\"}{\\fldrslt \\cf1\\ul ")
+        }
+        b.push_byte('{')
+        if r.bold { b.push_str("\\b") }
+        if r.slant { b.push_str("\\i") }
+        if r.struck { b.push_str("\\strike") }
+        if r.code { b.push_str("\\f1") }
+        if r.bold || r.slant || r.struck || r.code { b.push_byte(' ') }
+        rtf_text(mut b, r.text)
+        b.push_byte('}')
+        if r.link.len() > 0 { b.push_str("}}") }
+    }
+}
+
+pub fn write_rtf(markdown: str) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let parts = parts_of(markdown)
+    // Every numbered list: its number here, where it starts, and how far it has counted.
+    let lists: Vec<(u64, u64, u64, u64)> = []
+    for p in parts { if p.ordered && p.marked { let known = false; for l in lists { if l.0 == p.list { known = true } }; if !known { lists.push((p.list, p.start, 0, p.depth - 1)) } } }
+    b.push_str("{\\rtf1\\ansi\\ansicpg1252\\uc1\\deff0{\\fonttbl{\\f0\\fswiss Arial;}{\\f1\\fmodern Courier New;}}{\\colortbl;\\red5\\green99\\blue193;\\red166\\green166\\blue166;\\red242\\green242\\blue242;}\n{\\stylesheet{\\fs21 Normal;}")
+    let sizes: [u64; 6] = [36, 28, 24, 22, 22, 22]
+    for i in 0..6u64 { b.push_str("{\\s${i + 1}\\outlinelevel${i}\\b\\fs${sizes[i]} heading ${i + 1};}") }
+    b.push_str("}\n{\\*\\listtable")
+    for n in 0..lists.len() + 1 {
+        b.push_str("{\\list\\listtemplateid${n + 1}\\listhybrid")
+        for i in 0..9u64 {
+            let place = "\\fi-360\\li${(i + 1) * 500}"
+            let from: u64 = if n > 0 && lists[n - 1].3 == i { lists[n - 1].1 } else { 1 }
+            if n == 0 { b.push_str("{\\listlevel\\levelnfc23\\leveljc0\\levelfollow0\\levelstartat1{\\leveltext\\'01\\u8226?;}{\\levelnumbers;}${place}}") }
+            else { b.push_str("{\\listlevel\\levelnfc0\\leveljc0\\levelfollow0\\levelstartat${from}{\\leveltext\\'02\\'0${i}.;}{\\levelnumbers\\'01;}${place}}") }
+        }
+        b.push_str("\\listid${n + 1}}")
+    }
+    b.push_str("}{\\*\\listoverridetable")
+    for n in 0..lists.len() + 1 { b.push_str("{\\listoverride\\listid${n + 1}\\listoverridecount0\\ls${n + 1}}") }
+    b.push_str("}\n\\paperw11906\\paperh16838\\margl1440\\margr1440\\margt1440\\margb1440\\fs21\n")
+    for p in parts {
+        if p.shape == .Table {
+            let wide = 9026 / std.num.max<u64>(p.aligns.len(), 1)
+            for r in 0..p.rows.len() {
+                b.push_str("\\trowd\\trgaph100${if r == 0 { "\\trhdr" } else { "" }}")
+                for c in 0..p.aligns.len() {
+                    for side in ["t", "l", "b", "r"] { b.push_str("\\clbrdr${side}\\brdrs\\brdrw5\\brdrcf2") }
+                    b.push_str("\\cellx${wide * (c + 1)}")
+                }
+                b.push_byte('\n')
+                for c in 0..p.rows[r].len() {
+                    b.push_str("\\pard\\intbl${match p.aligns[c] { .Right => "\\qr", .Center => "\\qc", _ => "" }}{${if r == 0 { "\\b " } else { "" }}")
+                    rtf_runs(mut b, p.rows[r][c])
+                    b.push_str("}\\cell")
+                }
+                b.push_str("\\row\n")
+            }
+            b.push_str("\\pard\\sa60\\par\n")
+            continue
+        }
+        b.push_str("\\pard")
+        let left = p.depth * 500 + p.quote * 400
+        if p.shape == .Heading { b.push_str("\\s${p.level}\\outlinelevel${p.level - 1}\\keepn\\sb280\\sa100{\\b\\fs${sizes[p.level - 1]} "); rtf_runs(mut b, p.runs); b.push_str("}\\par\n"); continue }
+        if p.marked {
+            let (n, label): (u64, str) = (1, "\\u8226?")
+            for i in 0..lists.len() { if p.ordered && lists[i].0 == p.list { n = i + 2; label = "${lists[i].1 + lists[i].2}."; lists[i].2 += 1 } }
+            b.push_str("\\fi-360\\li${left}\\ls${n}\\ilvl${std.num.min<u64>(p.depth, 9) - 1}\\sa60{\\listtext\\tab ${label}\\tab}")
+        } else if left > 0 { b.push_str("\\li${left}\\sa${if p.depth > 0 { 60u64 } else { 160 }}") } else { b.push_str("\\sa160") }
+        if p.shape == .Rule { b.push_str("\\brdrb\\brdrs\\brdrw10\\brdrcf2") }
+        if p.shape == .Code { b.push_str("\\cbpat3\\fs19") }
+        b.push_byte(' ')
+        rtf_runs(mut b, p.runs)
+        b.push_str(if p.shape == .Code { "\\fs21\\par\n" } else { "\\par\n" })
+    }
+    b.push_byte('}')
+    std.bytes.Bytes.into_vec(move b)
+}

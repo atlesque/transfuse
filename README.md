@@ -17,7 +17,7 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | XLSX, ODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI | any of the others, or a Markdown table |
 | XLS (Excel before 2007) | any of the tables above, or a Markdown table |
 | MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF, AU, QOA | any of the others |
-| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), HTML, Markdown or plain text |
+| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown or plain text |
 | PDF | plain text |
 
 HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
@@ -101,6 +101,7 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
 - AVIF, copy-protected songs, and Word and PowerPoint files from before 2007 can't be read yet. Transfuse says so when you open one.
 - Documents keep their words, headings, lists, tables, links, bold and italics. Pictures and page layout are left out. Notes appear in brackets where they are mentioned, and speaker notes as quotes.
+- A document saved as slides starts a new one at every heading of the first two levels, and goes on on the next when a slide is full.
 - Of a spreadsheet, only the first sheet is read, and only the values, not the formulas.
 - AU and QOA have no place for song titles or covers.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.

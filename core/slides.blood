@@ -173,7 +173,8 @@ pub fn read_epub(data: [u8]) -> str fails { Error } {
     let text = out.to_str() ?? ""
     // The title, unless the book opens with it.
     let name = title.trim()
-    if name.len() == 0 || text.starts_with("# ${name}") { return text }
+    let first = text[0..text.find("\n") ?? text.len()].clone()
+    if name.len() == 0 || (first.starts_with("#") && plain(first).trim() == name) { return text }
     let p = Prose.new()
     p.text(name, false, false)
     p.block("# ")

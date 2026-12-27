@@ -17,7 +17,7 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | Rare, to look at later | 624 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, ODT, RTF, EPUB, PPTX, ODP can only be opened, PDF gives only its text and is only saved from pictures. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD and XLS can only be opened, PDF gives only its text and is only saved from pictures. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,14 +28,13 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. E-book (EPUB), saving
-2. Subtitles: SRT and VTT
-3. Zipped SVG and Gzip
-4. ZIP and Tar
-5. XML
-6. Web fonts: WOFF to TTF and back
-7. PDF from documents
-8. AVIF
+1. Subtitles: SRT and VTT
+2. Zipped SVG and Gzip
+3. ZIP and Tar
+4. XML
+5. Web fonts: WOFF to TTF and back
+6. PDF from documents
+7. AVIF
 
 ## Stage 1: what people use every day
 
@@ -44,12 +43,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
 | ☑ | Word | docx | save | M | both |
-| ☐ | E-book | epub | save | S | both |
+| ☑ | E-book | epub | save | S | both |
 | ☐ | PDF from documents and tables | pdf | save | L | both |
-| ☐ | OpenDocument text | odt | save | S | both |
-| ☐ | Rich text | rtf | save | S | both |
-| ☐ | PowerPoint | pptx | save | M | both |
-| ☐ | OpenDocument slides | odp | save | M | both |
+| ☑ | OpenDocument text | odt | save | S | both |
+| ☑ | Rich text | rtf | save | S | both |
+| ☑ | PowerPoint | pptx | save | M | both |
+| ☑ | OpenDocument slides | odp | save | M | both |
 | ☐ | Word before 2007 | doc dot | open | L | ConvertX |
 | ☐ | PowerPoint before 2007 | ppt pps pot | open | L | ConvertX |
 

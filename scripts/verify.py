@@ -448,5 +448,25 @@ check("refuses a missing file", run("nope.png", "jpg").returncode == 1)
 check("refuses an impossible pair", run("notes.md", "x.png").returncode == 1 and not os.path.exists("x.png"), run("notes.md", "x.png").stderr.strip())
 open("broken.png", "wb").write(open("photo.png", "rb").read()[:400])
 check("refuses a broken file", run("broken.png", "b.jpg").returncode == 1, run("broken.png", "b.jpg").stderr.strip())
+# Documents in every form come back with the same words, and hold only valid XML.
+for ext in ["odt", "rtf", "epub", "pptx", "odp"]:
+    if not (make("report.md", f"report.{ext}") and make(f"report.{ext}", f"report-{ext}.md")):
+        continue
+    words = lambda t: re.sub(r"[#\s\\]", "", t).replace("Report", "")  # slides repeat their title
+    got, want = words(open(f"report-{ext}.md").read()), words(open("report.md").read())
+    check(f"md -> {ext} -> md", got == want, "" if got == want else repr(got))
+    if ext == "rtf":
+        continue
+    z = zipfile.ZipFile(f"report.{ext}")
+    parts = [n for n in z.namelist() if n.endswith(("ml", ".rels", ".opf", ".ncx"))]
+    check(f"{ext} is well formed", z.testzip() is None and all(xml.dom.minidom.parseString(z.read(n)) for n in parts))
+    if ext != "pptx":
+        first = z.infolist()[0]
+        check(f"{ext} says what it is first", first.filename == "mimetype" and first.compress_type == 0 and not first.extra)
+if shutil.which("textutil"):
+    for ext in ["odt", "rtf"]:
+        got = subprocess.run(["textutil", "-convert", "txt", "-stdout", f"report.{ext}"], capture_output=True, text=True).stdout
+        check(f"textutil reads our {ext}", re.sub(r"\W", "", got).startswith("ReportSomeboldalink") and "café" in got, repr(got))
+
 print(f"\n{failures} failed" if failures else "\nAll good")
 sys.exit(failures > 0)
