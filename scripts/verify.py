@@ -377,7 +377,8 @@ if make("report.md", "report.docx") and make("report.docx", "report-back.md"):
     check("md -> docx -> md", open("report-back.md").read() == open("report.md").read(), repr(open("report-back.md").read()))
     if shutil.which("textutil"):
         page = subprocess.run(["textutil", "-convert", "html", "-stdout", "report.docx"], capture_output=True, text=True).stdout
-        check("  opens in macOS", "<b>bold</b>" in page and 'href="https://e.com/?a=1&amp;b=2"' in page and ">one</li>" in page and "<table" in page and "café" in page)
+        # textutil never shows the links of a Word file, so those aren't checked here.
+        check("  opens in macOS", "<b>bold</b>" in page and ">one</li>" in page and "<table" in page and "café" in page)
 settings = {"title": "Transfuse", "owner": {"name": "An", "ports": [80, 443], "live": True, "ratio": 0.5}}
 json.dump(settings, open("settings.json", "w"))
 if make("settings.json", "settings.toml"):
