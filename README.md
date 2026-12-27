@@ -14,10 +14,10 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 |---|---|
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
 | SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
-| XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, or a Markdown table |
-| XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, or a Markdown table |
+| XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, a PDF, or a Markdown table |
+| XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, a PDF, or a Markdown table |
 | MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF, AU, QOA | any of the others |
-| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown or plain text |
+| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown, PDF or plain text |
 | PDF | plain text |
 | SRT, VTT, ASS, SSA, SUB (MicroDVD, SubViewer and MPsub), MPL2, LRC (song words), SBV, SAMI, TTML, SCC (American TV captions) | any of the others, or plain text |
 | ZIP (also JAR, APK, IPA and XPI), TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, 7Z, RAR, LZH | ZIP, TAR, TGZ, TBZ2, TXZ or TZST. One file by itself also GZ, BZ2, XZ or ZST |
@@ -47,6 +47,11 @@ In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song
 
 - **Archives** ([`lzma.blood`](core/lzma.blood), [`ppmd.blood`](core/ppmd.blood), [`packing.blood`](core/packing.blood), [`lha.blood`](core/lha.blood), [`sevenzip.blood`](core/sevenzip.blood), [`rar.blood`](core/rar.blood)): 7Z from 7-Zip in 17 ways of packing, RAR from versions 3 to 7 and LZH from jLHA in 9 ways give back the same files, names and dates. What Transfuse saves, 7-Zip, unzip, tar and bsdtar open.
 - **Fonts** ([`font.blood`](core/font.blood), [`outlines.blood`](core/outlines.blood), [`brotli_write.blood`](core/brotli_write.blood)): between TTF or OTF and the web fonts, every table stays the same. A WOFF2 is 7 to 10% larger than with Google's packer, a WOFF about 5% smaller than with fontTools. From TTF to OTF or back the curves are drawn anew, and FreeType shows both the same to within 3% of the ink.
+
+## Its own PDF
+
+- **Writing** ([`pdf_write.blood`](core/pdf_write.blood)): documents and tables become pages of A4 with headings, lists, tables, links, code and quotes, page numbers, and the headings as a list beside the pages. The letters travel inside the file, so it looks the same everywhere. A table that is too wide lies on its side, gets smaller letters, and is cut in parts when that isn't enough. Its first row comes back on every page. Poppler, qpdf and the PDF engine of Chrome open the files without a remark.
+- **Reading** ([`pdf_read.blood`](core/pdf_read.blood)): only the text. On PDFs from Chrome, LibreOffice, LaTeX, ReportLab and fpdf the words matched Poppler's to at least 99.7%.
 
 ## What comes next
 
@@ -124,7 +129,8 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.
-- Many PDFs, such as those saved by Chrome, number their letters in a way Blood 0.0.19 can't read. Transfuse refuses those instead of saving nonsense.
+- A PDF saved here has Latin, Greek, Cyrillic, Armenian and Georgian letters inside. Chinese, Japanese and Korean are drawn with a font of the program that opens it. Arabic, Hebrew, Thai and the scripts of India are refused for now, and an unknown sign such as a rare emoji becomes an empty box.
+- Of a PDF only the text is read, in the order in which the file has it. A locked PDF, a scan, and one that doesn't say which letters its numbers stand for are refused.
 - HEIC files that use tiles inside one picture, or uncompressed blocks, should work but are untested: no encoder here makes them. Pictures over 67 megapixels are refused, and a GIF stops at 32.
 - FLAC files hold 16 or 24 bits per sample. 8-bit sound becomes 16-bit, and 32-bit whole-number sound is refused.
 

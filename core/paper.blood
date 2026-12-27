@@ -1,4 +1,4 @@
-/// Documents: Markdown becomes a complete web page, a PDF gives up its text.
+/// Documents: Markdown becomes a complete web page.
 namespace transfuse
 
 const PAGE_HEAD: str = r#"<!doctype html>
@@ -36,6 +36,7 @@ pub fn write_prose(text: str, to: Format) -> Vec<u8> fails { Error } {
         .Epub => write_epub(text)?
         .Pptx => write_pptx(text)?
         .Odp => write_odp(text)?
+        .Pdf => write_pdf(text)?
         .Text => std.bytes.of_str(plain(text))
         _ => std.bytes.of_str(text)
     }
@@ -47,32 +48,6 @@ pub fn markdown_page(text: str) -> Vec<u8> {
     out.push_str(md.to_html(text))
     out.push_str("\n</html>\n")
     std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn pdf_text(data: [u8]) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.new()
-    try {
-        let doc = pdf.parse_doc(data)?
-        let pages = pdf.collect_pages(data, mut doc)?
-        pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)?
-    } catch {
-        pdf.Error.Unsupported { .. } => fail Error { message: "This PDF uses embedded fonts or encryption that can't be read yet." }
-        _ => fail Error { message: "This PDF is damaged and can't be read." }
-    }
-    let text = tidy(std.bytes.Bytes.into_vec(move out))
-    if text.len() == 0 { fail Error { message: "This PDF has no text in it. It may be a scan." } }
-    // Without a font's own letter table the library returns glyph numbers. Refuse rather than save nonsense.
-    if garbled(text) { fail Error { message: "This PDF numbers its letters in a way Transfuse can't read yet. Its text would come out as nonsense." } }
-    text
-}
-
-/// Whether text holds control or replacement characters, which real text doesn't.
-fn garbled(text: [u8]) -> bool {
-    for i in 0..text.len() {
-        if text[i] < 32 && text[i] != '\n' { return true }
-        if i + 2 < text.len() && text[i] == 0xef && text[i + 1] == 0xbf && text[i + 2] == 0xbd { return true }
-    }
-    false
 }
 
 /// Drops the padding a page layout leaves behind: spaces at line ends and runs of empty lines.

@@ -56,11 +56,8 @@ pub fn targets(f: Format) -> Vec<Format> {
     if f.is_comic() { out.push(.Pdf); if f != .Cbz { out.push(.Cbz) } }
     if f == .Svg { out.push(.Svgz) }
     if f == .Svgz { out.push(.Svg) }
-    for k in FORMATS {
-        // What packs one file can't hold a folder.
-        if k.format == f || (k.single && !own.single) { continue }
-        if k.from == .Some(own.family) || k.and_from == .Some(own.family) { out.push(k.format) }
-    }
+    // What packs one file can't hold a folder.
+    for to in saves(own.family) { if to != f && (own.single || !to.is_single()) { out.push(to) } }
     out
 }
 
@@ -74,7 +71,11 @@ pub fn opens(family: Family) -> Vec<Format> {
 /// Every format this family can be saved as.
 pub fn saves(family: Family) -> Vec<Format> {
     let out: Vec<Format> = []
-    for k in FORMATS { if k.from == .Some(family) || k.and_from == .Some(family) { out.push(k.format) } }
+    for k in FORMATS {
+        if k.from != .Some(family) && k.and_from != .Some(family) && k.or_from != .Some(family) { continue }
+        // The table has PDF among the pictures. Elsewhere it comes second, after what can still be edited.
+        if out.len() == 1 && out[0] == .Pdf { out = [k.format, .Pdf] } else { out.push(k.format) }
+    }
     out
 }
 

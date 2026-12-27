@@ -47,6 +47,7 @@ struct Kind {
     /// What can be saved as this. None when it can only be opened.
     from: Option<Family> = .None
     and_from: Option<Family> = .None
+    or_from: Option<Family> = .None
     /// Whether it comes in small, good and best.
     graded: bool = false
     /// Whether it takes long to read, so that it pays to keep the result.
@@ -60,7 +61,7 @@ const FORMATS: [Kind; 95] = [
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
     Kind { format: .WebP, family: .Image, code: "WEBP", ext: "webp", sign: "57454250", at: 8, from: .Some(.Image) }
-    Kind { format: .Pdf, family: .Document, code: "PDF", ext: "pdf", sign: "255044462d", from: .Some(.Image) }
+    Kind { format: .Pdf, family: .Document, code: "PDF", ext: "pdf", sign: "255044462d", from: .Some(.Image), and_from: .Some(.Document), or_from: .Some(.Data) }
     Kind { format: .Svg, family: .Image, code: "SVG", ext: "svg", by_name: true }
     Kind { format: .Svgz, family: .Image, code: "SVGZ", ext: "svgz" }
     Kind { format: .Psd, family: .Image, code: "PSD", ext: "psd", also: "psb", sign: "38425053", slow: true }

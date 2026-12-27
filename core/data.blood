@@ -55,6 +55,11 @@ pub fn write_data(n: Node, to: Format) -> Vec<u8> fails { Error } {
     if to == .Ods { return write_ods(table_of(n)?)? }
     match to {
         .Fods => return write_fods(table_of(n)?)?
+        .Pdf => {
+            let rows: Vec<Vec<str>> = []
+            for r in table_of(n)? { let line: Vec<str> = []; for c in r { line.push(cell_text(c)) }; rows.push(move line) }
+            return table_pdf(rows)?
+        }
         .Xml => return write_xml(n)
         .Toon => return write_toon(n)
         .Vcf => return write_vcf(n)?

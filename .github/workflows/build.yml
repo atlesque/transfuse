@@ -15,7 +15,7 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update -qq
           sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 ffmpeg libtiff-tools xvfb x11-apps imagemagick mesa-vulkan-drivers fonts-inter fonts-noto-cjk \
-            libreoffice-calc libreoffice-writer libreoffice-impress pandoc poppler-utils \
+            libreoffice-calc libreoffice-writer libreoffice-impress pandoc poppler-utils poppler-data \
             7zip rar jlha-utils zstd zip unzip bzip2 xz-utils libarchive-tools \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
           mkdir -p ~/llvm && for t in clang wasm-ld ld.lld; do ln -sf /usr/bin/$t-23 ~/llvm/$t; done
