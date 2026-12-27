@@ -408,8 +408,12 @@ samples = lambda path: struct.unpack("<176400h", ffmpeg("-i", path, "-f", "s16le
 if make("plain.wav", "plain.au"):
     check("wav -> au", samples("plain.au") == samples("plain.wav"), "same samples")
 if make("plain.wav", "plain.qoa") and make("plain.qoa", "back.wav"):
-    check("wav -> qoa", max(abs(a - b) for a, b in zip(samples("plain.qoa"), samples("plain.wav"))) < 200)
-    check("qoa -> wav", samples("back.wav") == samples("plain.qoa"), "same samples as ffmpeg")
+    check("wav -> qoa -> wav", max(abs(a - b) for a, b in zip(samples("back.wav"), samples("plain.wav"))) < 200)
+    # Older versions of ffmpeg, such as Ubuntu's, don't know QOA.
+    if b" qoa " in ffmpeg("-decoders"):
+        check("  as ffmpeg reads it", samples("back.wav") == samples("plain.qoa"), "same samples")
+    else:
+        print("skip    as ffmpeg reads it  this ffmpeg has no QOA")
 rows = [{"name": "Li", "n": 1.5, "ok": True}, {"name": " two  spaces", "n": -3, "ok": False}]
 json.dump(rows, open("rows.json", "w"))
 for to in ["ods", "jsonl"]:
