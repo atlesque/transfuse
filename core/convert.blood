@@ -5,7 +5,7 @@ namespace transfuse
 /// who needs it more than once. None for other formats, and for files that can't be read.
 pub fn quicken(data: [u8], from: Format) -> Option<(Vec<u8>, Format)> {
     if !FORMATS[from.row()].slow { return .None }
-    let to: Format = if from.family() == .Image { .Qoi } else { .Wav }
+    let to: Format = match from.family() { .Image => .Qoi, .Archive => .Tar, _ => .Wav }
     let .Ok(made) = try convert(data, from, to) else { return .None }
     .Some((move made, to))
 }
@@ -20,7 +20,10 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
     if !targets(from).contains(to) {
         fail Error { message: "${from.code()} can't become ${to.code()}." }
     }
-    if from == .Jpeg && to == .Pdf { if jpeg_page(data) is .Some(page) { return page } }
+    if from == .Jpeg && to == .Pdf { if jpeg_sheet(data) is .Some(sheet) { return pictures_pdf([move sheet]) } }
+    // The same drawing, packed or not.
+    if from == .Svg && to == .Svgz { return press(data, .Gzip, "") }
+    if from == .Svgz && to == .Svg { return unpress(data)? }
     match from.family() {
         .Image => encode_image(decode_image(data, from)?, to, quality)?
         .Data => {
@@ -32,6 +35,8 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
             write_data(if table { rows_in(n, from) } else { move n }, to)?
         }
         .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)
+        .Archive => if to == .Pdf { comic_pdf(data, from)? } else { write_bundle(read_bundle(data, from)?, to)? }
+        .Font => write_font(read_font(data)?, to)?
         .Subtitle => write_cues(read_cues(data, from)?, to)?
         .Document => match from {
             .Pdf => pdf_text(data)?

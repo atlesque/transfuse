@@ -1,0 +1,400 @@
+/// Bits and Huffman codes with the highest bit first, as bzip2, LHA and RAR write them, and bzip2 itself.
+namespace transfuse
+
+struct Sip { d: Vec<u8>, at: u64 = 0, end: u64 }
+
+fn Sip.new(data: [u8]) -> Sip { Sip { d: data.to_vec(), end: data.len() * 8 } }
+
+/// The next `n` bits, 32 at most, with zeros past the end.
+@inline
+fn Sip.peek(s: Sip, n: u64) -> u64 {
+    let from = s.at >> 3
+    let v: u64 = 0
+    if from + 5 <= s.d.len() { v = (s.d[from].to_u64() << 32) | (s.d[from + 1].to_u64() << 24) | (s.d[from + 2].to_u64() << 16) | (s.d[from + 3].to_u64() << 8) | s.d[from + 4].to_u64() }
+    else { for i in from..from + 5 { v = (v << 8) | (if i < s.d.len() { s.d[i].to_u64() } else { 0u64 }) } }
+    (v >> (40 - (s.at & 7) - n)) & ((1u64 << n) - 1)
+}
+
+@inline
+fn Sip.bits(mut s: Sip, n: u64) -> u64 { let v = s.peek(n); s.at += n; v }
+
+/// Whether more was asked than there is.
+fn Sip.dry(s: Sip) -> bool { s.at > s.end }
+
+/// Which code stands for what. Short codes are looked up in one step, longer ones by their length.
+struct Codes { quick: Vec<u32>, top: [u64; 25], base: [u64; 25], order: Vec<u32>, most: u64 }
+
+/// None when the lengths don't fit together. A single code, or none at all, is allowed.
+fn Codes.of(lengths: [u8]) -> Option<Codes> {
+    let count: [u64; 25] = [0u64; 25]
+    for l in lengths { if l > 24u8 { return .None }; count[l.to_u64()] += 1 }
+    count[0] = 0
+    let c = Codes { quick: Vec.filled(1024, 0u32), top: [0u64; 25], base: [0u64; 25], order: [], most: 0 }
+    let start: [u64; 25] = [0u64; 25]
+    let (code, seen): (u64, u64) = (0, 0)
+    for n in 1..25u64 {
+        code <<= 1
+        start[n] = seen
+        c.base[n] = code
+        code += count[n]
+        seen += count[n]
+        if code > (1u64 << n) { return .None }
+        c.top[n] = code << (24 - n)
+        if count[n] > 0 { c.most = n }
+    }
+    c.order = Vec.filled(seen, 0u32)
+    let next = start
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        c.order[next[n]] = i.to_u32()
+        if n <= 10 {
+            let from = (c.base[n] + next[n] - start[n]) << (10 - n)
+            for k in from..from + (1u64 << (10 - n)) { c.quick[k] = (i.to_u32() << 5) | n.to_u32() }
+        }
+        next[n] += 1
+    }
+    for n in 1..25u64 { c.base[n] = start[n] + 16777216 - c.base[n] }
+    .Some(c)
+}
+
+/// The next letter. A code that doesn't exist gives the first, and moves past the end so that it shows.
+@inline
+fn Codes.next(c: Codes, mut s: Sip) -> u64 {
+    let v = s.peek(24)
+    let hit = c.quick[v >> 14]
+    if hit != 0u32 { s.at += (hit & 31u32).to_u64(); return (hit >> 5).to_u64() }
+    for n in 1..c.most + 1 { if v < c.top[n] { s.at += n; return c.order[(v >> (24 - n)) + c.base[n] - 16777216].to_u64() } }
+    s.at = s.end + 64
+    0
+}
+
+/// Writes bits, the highest first.
+struct Drip { out: Vec<u8> = [], hold: u64 = 0, held: u64 = 0 }
+
+@inline
+fn Drip.put(mut p: Drip, v: u64, n: u64) {
+    p.hold = (p.hold << n) | v
+    p.held += n
+    while p.held >= 8 { p.held -= 8; p.out.push(((p.hold >> p.held) & 255).to_u8()) }
+    p.hold &= 255
+}
+
+/// Lengths for a Huffman code of letters that are used this often, none longer than `most`.
+fn code_lengths(often: [u64], most: u64) -> Vec<u8> {
+    let n = often.len()
+    let weight: Vec<u64> = []
+    for w in often { weight.push(w) }
+    loop {
+        let out: Vec<u8> = Vec.filled(n, 0u8)
+        // The leaves in order of weight, and next to them the pairs, which come in order by themselves.
+        let leaves: Vec<u64> = []
+        for i in 0..n { if weight[i] > 0 { leaves.push(weight[i] * 65536 + i) } }
+        leaves.sort()
+        let m = leaves.len()
+        if m == 0 { return out }
+        if m == 1 { out[leaves[0] % 65536] = 1u8; return out }
+        let up: Vec<u64> = Vec.filled(m * 2, 0u64)
+        let sums: Vec<u64> = []
+        let (a, b): (u64, u64) = (0, 0)
+        for k in 0..m - 1 {
+            let sum: u64 = 0
+            for _ in 0..2u64 {
+                if a < m && (b >= sums.len() || leaves[a] / 65536 <= sums[b]) { sum += leaves[a] / 65536; up[a] = m + k; a += 1 }
+                else { sum += sums[b]; up[m + b] = m + k; b += 1 }
+            }
+            sums.push(sum)
+        }
+        let deep: Vec<u64> = Vec.filled(m * 2, 0u64)
+        let worst: u64 = 0
+        let i = m * 2 - 2
+        while i > 0 { i -= 1; deep[i] = deep[up[i]] + 1; if i < m { out[leaves[i] % 65536] = std.num.min<u64>(deep[i], 255).to_u8(); worst = std.num.max<u64>(worst, deep[i]) } }
+        if worst <= most { return out }
+        // Too uneven: flatten a little and try again.
+        for i in 0..n { if weight[i] > 0 { weight[i] = weight[i] / 2 + 1 } }
+    }
+}
+
+/// The codes that go with those lengths.
+fn codes_for(lengths: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(lengths.len(), 0u64)
+    let code: u64 = 0
+    for n in 1..25u8 { code <<= 1; for i in 0..lengths.len() { if lengths[i] == n { out[i] = code; code += 1 } } }
+    out
+}
+
+// --- bzip2 ---
+
+priv fn bz_table() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..256u32 { let c = i << 24; for _ in 0..8u64 { c = if (c & 0x80000000u32) != 0u32 { ((c & 0x7fffffffu32) << 1) ^ 0x04c11db7u32 } else { c << 1 } }; out.push(c) }
+    out
+}
+
+@inline
+priv fn bz_sum(table: [u32], sum: u32, b: u8) -> u32 { ((sum & 0xffffffu32) << 8) ^ table[((sum >> 24) ^ b.to_u32()).to_u64()] }
+
+priv fn turn(v: u64) -> u64 { ((v << 1) | (v >> 31)) & 4294967295 }
+
+fn bunzip(data: [u8], most: u64) -> Vec<u8> fails { Error } { bunzip_some(data, most, false)? }
+
+/// With `once` only the first block, to see what it is.
+fn bunzip_some(data: [u8], most: u64, once: bool) -> Vec<u8> fails { Error } {
+    let bad = Error { message: "This bzip2 file is damaged and can't be opened." }
+    let s = Sip.new(data)
+    let out: Vec<u8> = []
+    let table = bz_table()
+    let next: Vec<u32> = []
+    // Several can stand one after another.
+    while s.at < s.end {
+        if s.bits(24) != 0x425a68 { if out.len() > 0 { break }; fail bad.clone() }
+        let level = s.bits(8)
+        if level < 49 || level > 57 { fail bad.clone() }
+        let room = (level - 48) * 100000
+        let total: u64 = 0
+        loop {
+            if s.dry() { fail bad.clone() }
+            let kind = s.bits(24)
+            let rest = s.bits(24)
+            let want = s.bits(32)
+            if kind == 0x177245 && rest == 0x385090 { if want != total { fail bad.clone() }; s.at = (s.at + 7) / 8 * 8; break }
+            if kind != 0x314159 || rest != 0x265359 { fail bad.clone() }
+            let mixed = s.bits(1) == 1
+            let origin = s.bits(24)
+            let rows = s.bits(16)
+            let used: Vec<u8> = []
+            for i in 0..16u64 { if ((rows >> (15 - i)) & 1) == 1 { let row = s.bits(16); for k in 0..16u64 { if ((row >> (15 - k)) & 1) == 1 { used.push((i * 16 + k).to_u8()) } } } }
+            let letters = used.len() + 2
+            let groups = s.bits(3)
+            let count = s.bits(15)
+            if used.len() == 0 || groups < 2 || groups > 6 || count == 0 { fail bad.clone() }
+            let front: Vec<u8> = [0u8, 1, 2, 3, 4, 5]
+            let picks: Vec<u8> = []
+            for _ in 0..count {
+                let n: u64 = 0
+                while s.bits(1) == 1 { n += 1; if n >= groups { fail bad.clone() } }
+                let v = front[n]
+                while n > 0 { front[n] = front[n - 1]; n -= 1 }
+                front[0] = v
+                picks.push(v)
+            }
+            let books: Vec<Codes> = []
+            for _ in 0..groups {
+                let lengths: Vec<u8> = []
+                let l = s.bits(5)
+                for _ in 0..letters {
+                    loop { if l < 1 || l > 20 { fail bad.clone() }; if s.bits(1) == 0 { break }; if s.bits(1) == 0 { l += 1 } else { l -= 1 } }
+                    lengths.push(l.to_u8())
+                }
+                let .Some(c) = Codes.of(lengths) else { fail bad.clone() }
+                books.push(move c)
+            }
+            next.clear()
+            let counts: [u64; 257] = [0u64; 257]
+            let (run, worth, step): (u64, u64, u64) = (0, 1, 0)
+            loop {
+                if step / 50 >= picks.len() || s.dry() { fail bad.clone() }
+                let v = books[picks[step / 50].to_u64()].next(mut s)
+                step += 1
+                if v < 2 { if worth > room { fail bad.clone() }; run += worth << v; worth <<= 1; continue }
+                if run > 0 {
+                    if next.len() + run > room { fail bad.clone() }
+                    let b = used[0]
+                    for _ in 0..run { next.push(b.to_u32()) }
+                    counts[b.to_u64() + 1] += run
+                    run = 0
+                }
+                worth = 1
+                if v == letters - 1 { break }
+                let n = v - 1
+                let b = used[n]
+                while n > 0 { used[n] = used[n - 1]; n -= 1 }
+                used[0] = b
+                if next.len() >= room { fail bad.clone() }
+                next.push(b.to_u32())
+                counts[b.to_u64() + 1] += 1
+            }
+            let size = next.len()
+            if origin >= size { fail bad.clone() }
+            for i in 1..257u64 { counts[i] += counts[i - 1] }
+            for i in 0..size { let b = (next[i] & 255u32).to_u64(); next[counts[b]] |= i.to_u32() << 8; counts[b] += 1 }
+            let at = (next[origin] >> 8).to_u64()
+            let (same, last): (u64, u8) = (0, 0)
+            let sum: u32 = 4294967295
+            for _ in 0..size {
+                let e = next[at]
+                at = (e >> 8).to_u64()
+                let b = (e & 255u32).to_u8()
+                if same == 4 {
+                    for _ in 0..b.to_u64() { out.push(last); sum = bz_sum(table, sum, last) }
+                    same = 0
+                    continue
+                }
+                same = if same > 0 && b == last { same + 1 } else { 1 }
+                last = b
+                out.push(b)
+                sum = bz_sum(table, sum, b)
+            }
+            if out.len() > most { fail unpack_big() }
+            if (sum ^ 4294967295u32).to_u64() != want { fail bad.clone() }
+            if once { return out }
+            total = turn(total) ^ want
+        }
+    }
+    if out.len() == 0 && data.len() < 14 { fail bad }
+    out
+}
+
+/// Every turn of `d` in the order of the alphabet, by where it starts. Sorts by 1 letter, then 2, 4 and so on.
+priv fn sorted_turns(d: [u8]) -> Vec<u32> {
+    let n = d.len()
+    let at: Vec<u32> = Vec.filled(n, 0u32)
+    let rank: Vec<u32> = Vec.filled(n, 0u32)
+    let count: Vec<u32> = Vec.filled(std.num.max<u64>(n, 65536) + 1, 0u32)
+    for i in 0..n { count[d[i].to_u64() * 256 + d[(i + 1) % n].to_u64() + 1] += 1u32 }
+    for i in 1..65537u64 { count[i] += count[i - 1] }
+    // A turn is known by the first place its equals take, so what is in place already stays there.
+    for i in 0..n { let k = d[i].to_u64() * 256 + d[(i + 1) % n].to_u64(); rank[i] = count[k] }
+    for i in 0..n { let k = d[i].to_u64() * 256 + d[(i + 1) % n].to_u64(); at[count[k].to_u64()] = i.to_u32(); count[k] += 1u32 }
+    let far: u64 = 2
+    let keys: Vec<u64> = []
+    while far < n {
+        let done = true
+        let i: u64 = 0
+        let fresh: Vec<(u32, u32)> = []
+        while i < n {
+            let r = rank[at[i].to_u64()]
+            let end = i + 1
+            while end < n && rank[at[end].to_u64()] == r { end += 1 }
+            if end - i > 1 {
+                keys.clear()
+                for k in i..end { let p = at[k].to_u64(); keys.push((rank[(p + far) % n].to_u64() << 32) | p) }
+                keys.sort()
+                let (first, before) = (i, keys[0] >> 32)
+                for k in 0..keys.len() {
+                    if keys[k] >> 32 != before { before = keys[k] >> 32; first = i + k }
+                    let p = keys[k] & 4294967295
+                    at[i + k] = p.to_u32()
+                    fresh.push((p.to_u32(), first.to_u32()))
+                }
+                done = false
+            }
+            i = end
+        }
+        for f in fresh { rank[f.0.to_u64()] = f.1 }
+        if done { break }
+        far *= 2
+    }
+    at
+}
+
+fn bzip(data: [u8]) -> Vec<u8> {
+    let p = Drip {}
+    let table = bz_table()
+    p.put(0x425a68, 24); p.put(57, 8)
+    let total: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        // Four alike are followed by how many more there are.
+        let block: Vec<u8> = []
+        let sum: u32 = 4294967295
+        while at < data.len() && block.len() < 899980 {
+            let b = data[at]
+            let n: u64 = 1
+            while n < 255 && at + n < data.len() && data[at + n] == b { n += 1 }
+            for _ in 0..n { sum = bz_sum(table, sum, b) }
+            for _ in 0..std.num.min<u64>(n, 4) { block.push(b) }
+            if n >= 4 { block.push((n - 4).to_u8()) }
+            at += n
+        }
+        let want = (sum ^ 4294967295u32).to_u64()
+        total = turn(total) ^ want
+        p.block(block, want)
+    }
+    p.put(0x177245, 24); p.put(0x385090, 24); p.put(total, 32)
+    if p.held > 0 { p.put(0, 8 - p.held) }
+    p.out
+}
+
+priv fn Drip.block(mut p: Drip, d: [u8], want: u64) {
+    let turns = sorted_turns(d)
+    p.put(0x314159, 24); p.put(0x265359, 24); p.put(want, 32); p.put(0, 1)
+    let origin: u64 = 0
+    for i in 0..d.len() { if turns[i] == 0u32 { origin = i } }
+    p.put(origin, 24)
+    let seen: [bool; 256] = [false; 256]
+    for b in d { seen[b.to_u64()] = true }
+    let rows: u64 = 0
+    for i in 0..16u64 { for k in 0..16u64 { if seen[i * 16 + k] { rows |= 1u64 << (15 - i) } } }
+    p.put(rows, 16)
+    let front: Vec<u8> = []
+    for i in 0..16u64 { if ((rows >> (15 - i)) & 1) == 1 { for k in 0..16u64 { p.put(if seen[i * 16 + k] { 1u64 } else { 0u64 }, 1); if seen[i * 16 + k] { front.push((i * 16 + k).to_u8()) } } } }
+    // How far back each letter was last used, with runs of the same one as a number.
+    let said: Vec<u32> = []
+    let run: u64 = 0
+    let last = front.len() + 1
+    for t in turns {
+        let b = d[(t.to_u64() + d.len() - 1) % d.len()]
+        if front[0] == b { run += 1; continue }
+        while run > 0 { said.push(if (run & 1) == 1 { 0u32 } else { 1u32 }); run = (run - 1) / 2 }
+        let n: u64 = 0
+        let hold = front[0]
+        while hold != b { n += 1; let other = front[n]; front[n] = hold; hold = other }
+        front[0] = b
+        said.push((n + 1).to_u32())
+    }
+    while run > 0 { said.push(if (run & 1) == 1 { 0u32 } else { 1u32 }); run = (run - 1) / 2 }
+    said.push(last.to_u32())
+    let letters = last + 1
+    let groups: u64 = if said.len() < 200 { 2 } else if said.len() < 600 { 3 } else if said.len() < 1200 { 4 } else if said.len() < 2400 { 5 } else { 6 }
+    // Start by giving each table a share of the letters, then let every stretch of 50 choose, four times over.
+    let whole: Vec<u64> = Vec.filled(letters, 0u64)
+    for v in said { whole[v.to_u64()] += 1 }
+    let books: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for g in 0..groups {
+        let (share, sum) = (said.len() * (g + 1) / groups, 0u64)
+        for i in 0..from { sum += whole[i] }
+        let book: Vec<u8> = Vec.filled(letters, 15u8)
+        while from < letters && (sum < share || g + 1 == groups) { sum += whole[from]; book[from] = 1u8; from += 1 }
+        books.push(move book)
+    }
+    let picks: Vec<u8> = []
+    for _ in 0..4u64 {
+        picks.clear()
+        let often: Vec<Vec<u64>> = []
+        for _ in 0..groups { often.push(Vec.filled(letters, 1u64)) }
+        let i: u64 = 0
+        while i < said.len() {
+            let end = std.num.min<u64>(i + 50, said.len())
+            let (best, least): (u64, u64) = (0, 1000000)
+            for g in 0..groups { let cost: u64 = 0; for k in i..end { cost += books[g][said[k].to_u64()].to_u64() }; if cost < least { least = cost; best = g } }
+            picks.push(best.to_u8())
+            for k in i..end { often[best][said[k].to_u64()] += 1 }
+            i = end
+        }
+        for g in 0..groups { books[g] = code_lengths(often[g], 17) }
+    }
+    p.put(groups, 3)
+    p.put(picks.len(), 15)
+    let order: Vec<u8> = [0u8, 1, 2, 3, 4, 5]
+    for v in picks {
+        let n: u64 = 0
+        let hold = order[0]
+        while hold != v { n += 1; let other = order[n]; order[n] = hold; hold = other }
+        order[0] = v
+        p.put((1u64 << (n + 1)) - 2, n + 1)
+    }
+    let codes: Vec<Vec<u64>> = []
+    for g in 0..groups {
+        let now = books[g][0]
+        p.put(now.to_u64(), 5)
+        for l in books[g] {
+            while now < l { p.put(2, 2); now += 1u8 }
+            while now > l { p.put(3, 2); now -= 1u8 }
+            p.put(0, 1)
+        }
+        codes.push(codes_for(books[g]))
+    }
+    for i in 0..said.len() { let g = picks[i / 50].to_u64(); let v = said[i].to_u64(); p.put(codes[g][v], books[g][v].to_u64()) }
+}

@@ -188,7 +188,7 @@ priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, wide: bool) {
 /// What one family of files can come from, and what it can become.
 priv fn kind(s: State, mut v: ui.View<Msg>, i: u64, w: f32, wide: bool) {
     let family = transfuse.FAMILIES[i]
-    let name = match family { .Image => "Pictures", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles" }
+    let name = match family { .Image => "Pictures", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles", .Archive => "Archives", .Font => "Fonts" }
     v.col_ix(i, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v =>
         line(mut v, "name", name, 15.0, s.bold, BONE, .Left)
         if !wide { short_list(s, mut v, "opens", transfuse.opens(family), w); return }
@@ -228,7 +228,7 @@ priv fn source(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
     air(mut v, "b", 12.0)
     line(mut v, "name", clip(f.name, w, 8.6), 15.0, s.bold, BONE, .Left)
     air(mut v, "c", 4.0)
-    line(mut v, "size", size_text(f.size), 14.0, s.plain, ASH, .Left)
+    line(mut v, "size", transfuse.size_text(f.size), 14.0, s.plain, ASH, .Left)
     line(mut v, "note", f.note, 14.0, s.plain, ASH, .Left)
     v.space()
     ghost(s, mut v, "pick", "Choose another", w, 44.0, .Pick)
@@ -239,7 +239,7 @@ priv fn source_strip(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
     v.row("strip", ui.Box { align: .Center }) { mut v =>
         v.col("what", ui.Box { w: .Fixed(w - 92.0), gap: 3.0 }) { mut v =>
             line(mut v, "code", "From ${f.format.code()}", 19.0, s.bold, BONE, .Left)
-            line(mut v, "name", clip("${f.name}, ${size_text(f.size)}", w - 100.0, 7.4), 13.0, s.plain, ASH, .Left)
+            line(mut v, "name", clip("${f.name}, ${transfuse.size_text(f.size)}", w - 100.0, 7.4), 13.0, s.plain, ASH, .Left)
         }
         ghost(s, mut v, "pick", "Change", 92.0, 44.0, .Pick)
     }
@@ -351,7 +351,7 @@ priv fn vial(s: State, mut v: ui.View<Msg>, o: transfuse.Format, size: Option<tr
         v.decorative()
         v.col("words", ui.Box { w: .Fixed(w), h: .Fixed(h), justify: .Center, gap: 1.0 }) { mut v =>
             line(mut v, "code", o.code(), 15.0, s.bold, BONE, .Center)
-            line(mut v, "size", match size { .Some(x) => size_text(x.bytes), .None => "…" }, 12.0, s.plain, if picked { BONE } else { 0xd6cbc4u32 }, .Center)
+            line(mut v, "size", match size { .Some(x) => transfuse.size_text(x.bytes), .None => "…" }, 12.0, s.plain, if picked { BONE } else { 0xd6cbc4u32 }, .Center)
         }
         v.decorative()
     }
@@ -359,7 +359,7 @@ priv fn vial(s: State, mut v: ui.View<Msg>, o: transfuse.Format, size: Option<tr
 
 priv fn about(size: Option<transfuse.Weight>) -> str {
     match size {
-        .Some(x) => if x.exact { size_text(x.bytes) } else { "about ${size_text(x.bytes)}" }
+        .Some(x) => if x.exact { transfuse.size_text(x.bytes) } else { "about ${transfuse.size_text(x.bytes)}" }
         .None => "…"
     }
 }

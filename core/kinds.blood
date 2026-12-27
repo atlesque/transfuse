@@ -3,25 +3,27 @@
 ///
 /// To add a format:
 /// 1. Name it in `Format` and give it a row below. Its place among the rows is its place in the lists.
-/// 2. Read it: a line in `decode_image`, `read_data`, `read_prose`, `read_audio` or `read_cues`, whichever fits its family.
-/// 3. Write it: a line in `encode_image`, `write_data`, `write_prose`, `write_audio` or `write_cues`.
+/// 2. Read it: a line in `decode_image`, `read_data`, `read_prose`, `read_audio`, `read_cues`, `read_bundle` or `read_font`, whichever fits its family.
+/// 3. Write it: a line in `encode_image`, `write_data`, `write_prose`, `write_audio`, `write_cues`, `write_bundle` or `write_font`.
 /// The test "every row of the table does what it says" fails until the row and the code agree.
 namespace transfuse
 
 @derive(Copy, Eq, Show)
-pub enum Family { Image, Data, Document, Audio, Subtitle }
+pub enum Family { Image, Data, Document, Audio, Subtitle, Archive, Font }
 
 /// The families in the order of the opening panel.
-pub const FAMILIES: [Family; 5] = [.Image, .Data, .Document, .Audio, .Subtitle]
+pub const FAMILIES: [Family; 7] = [.Image, .Data, .Document, .Audio, .Subtitle, .Archive, .Font]
 
 @derive(Copy, Eq, Show)
 pub enum Format {
-    Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg,
+    Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg, Svgz,
     Csv, Tsv, Xlsx, Xls, Ods, Fods, Json, Jsonl, Json5, Yaml, Toml, Ini, Xml, Toon, Vcf, Ics,
     Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
     Markdown, Html, Docx, Odt, Rtf, Epub, Pptx, Odp, Pdf, Text,
     Wav, Flac, Aiff, Au, Mp3, M4a, Ogg, Opus, Qoa,
     Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc,
+    Zip, SevenZip, Rar, Tar, Tgz, Tbz, Txz, Tzst, Gz, Bz2, Xz, Zst, Lha, Cbz, Cbr, Cb7, Cbt,
+    Ttf, Otf, Woff, Woff2, Ttc,
 }
 
 struct Kind {
@@ -49,15 +51,18 @@ struct Kind {
     graded: bool = false
     /// Whether it takes long to read, so that it pays to keep the result.
     slow: bool = false
+    /// Whether it packs one file, and not a folder.
+    single: bool = false
 }
 
-const FORMATS: [Kind; 72] = [
+const FORMATS: [Kind; 95] = [
     Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image) }
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
     Kind { format: .WebP, family: .Image, code: "WEBP", ext: "webp", sign: "57454250", at: 8, from: .Some(.Image) }
     Kind { format: .Pdf, family: .Document, code: "PDF", ext: "pdf", sign: "255044462d", from: .Some(.Image) }
     Kind { format: .Svg, family: .Image, code: "SVG", ext: "svg", by_name: true }
+    Kind { format: .Svgz, family: .Image, code: "SVGZ", ext: "svgz" }
     Kind { format: .Psd, family: .Image, code: "PSD", ext: "psd", also: "psb", sign: "38425053", slow: true }
     Kind { format: .Tiff, family: .Image, code: "TIFF", ext: "tiff", also: "tif", sign: "49492a00 4d4d002a 49492b00 4d4d002b", from: .Some(.Image) }
     Kind { format: .Gif, family: .Image, code: "GIF", ext: "gif", sign: "47494638", from: .Some(.Image) }
@@ -124,4 +129,26 @@ const FORMATS: [Kind; 72] = [
     Kind { format: .Smi, family: .Subtitle, code: "SAMI", ext: "smi", also: "sami", from: .Some(.Subtitle), by_name: true }
     Kind { format: .Ttml, family: .Subtitle, code: "TTML", ext: "ttml", also: "dfxp", from: .Some(.Subtitle), by_name: true }
     Kind { format: .Scc, family: .Subtitle, code: "SCC", ext: "scc", sign: "5363656e6172697374", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Zip, family: .Archive, code: "ZIP", ext: "zip", also: "jar apk ipa xpi", from: .Some(.Archive) }
+    Kind { format: .Tgz, family: .Archive, code: "TGZ", ext: "tgz", dot: "tar.gz", also: "tar.gz", from: .Some(.Archive) }
+    Kind { format: .Tar, family: .Archive, code: "TAR", ext: "tar", from: .Some(.Archive) }
+    Kind { format: .Txz, family: .Archive, code: "TXZ", ext: "txz", dot: "tar.xz", also: "tar.xz", from: .Some(.Archive), slow: true }
+    Kind { format: .Tbz, family: .Archive, code: "TBZ2", ext: "tbz2", dot: "tar.bz2", also: "tbz tar.bz2", from: .Some(.Archive), slow: true }
+    Kind { format: .Tzst, family: .Archive, code: "TZST", ext: "tzst", dot: "tar.zst", also: "tar.zst", from: .Some(.Archive) }
+    Kind { format: .Gz, family: .Archive, code: "GZ", ext: "gz", also: "gzip", from: .Some(.Archive), single: true }
+    Kind { format: .Xz, family: .Archive, code: "XZ", ext: "xz", from: .Some(.Archive), single: true }
+    Kind { format: .Bz2, family: .Archive, code: "BZ2", ext: "bz2", also: "bzip2", from: .Some(.Archive), single: true }
+    Kind { format: .Zst, family: .Archive, code: "ZST", ext: "zst", also: "zstd", from: .Some(.Archive), single: true }
+    Kind { format: .SevenZip, family: .Archive, code: "7Z", ext: "7z", sign: "377abcaf271c", slow: true }
+    Kind { format: .Rar, family: .Archive, code: "RAR", ext: "rar", sign: "526172211a07", slow: true }
+    Kind { format: .Lha, family: .Archive, code: "LZH", ext: "lzh", also: "lha", slow: true }
+    Kind { format: .Cbz, family: .Archive, code: "CBZ", ext: "cbz", by_name: true }
+    Kind { format: .Cbr, family: .Archive, code: "CBR", ext: "cbr", by_name: true }
+    Kind { format: .Cb7, family: .Archive, code: "CB7", ext: "cb7", by_name: true }
+    Kind { format: .Cbt, family: .Archive, code: "CBT", ext: "cbt", by_name: true }
+    Kind { format: .Ttf, family: .Font, code: "TTF", ext: "ttf", from: .Some(.Font) }
+    Kind { format: .Otf, family: .Font, code: "OTF", ext: "otf", from: .Some(.Font) }
+    Kind { format: .Woff2, family: .Font, code: "WOFF2", ext: "woff2", from: .Some(.Font) }
+    Kind { format: .Woff, family: .Font, code: "WOFF", ext: "woff", from: .Some(.Font) }
+    Kind { format: .Ttc, family: .Font, code: "TTC", ext: "ttc", also: "otc" }
 ]

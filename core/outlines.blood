@@ -1,0 +1,647 @@
+/// The shapes of letters, and turning them from the curves of TrueType into those of PostScript and back.
+namespace transfuse
+
+/// A piece of an outline: 0 starts a ring, 1 is a line, 2 a curve with one handle (`a`) and 3 one with two.
+@derive(Copy)
+struct Curve { kind: u64, ax: f64 = 0.0, ay: f64 = 0.0, bx: f64 = 0.0, by: f64 = 0.0, x: f64, y: f64 }
+
+/// Whatever is needed to draw the letters of a font, from either kind.
+struct Shapes { glyf: Vec<u8> = [], loca: Vec<u8> = [], long: bool = false, count: u64, cff: Option<Cff> = .None }
+
+fn Font.shapes(f: Font) -> Shapes fails { Error } {
+    let count = HIGH.u16(f.table("maxp"), 4)
+    if f.has("CFF ") { let c = read_cff(f.table("CFF "))?; return Shapes { count: std.num.min<u64>(count, c.letters.len()), cff: .Some(move c) } }
+    if f.has("CFF2") { fail Error { message: "This font can change its weight in a way (CFF2) whose outlines can't be converted." } }
+    Shapes { glyf: f.table("glyf"), loca: f.table("loca"), long: HIGH.u16(f.table("head"), 50) == 1, count }
+}
+
+fn Shapes.outline(s: Shapes, i: u64) -> Vec<Curve> fails { Error } {
+    if s.cff is .Some(c) { return c.outline(i)? }
+    let out: Vec<Curve> = []
+    let left: u64 = 2000
+    s.gather(i, [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0], 0, mut left, mut out)?
+    out
+}
+
+priv fn fraction(d: [u8], at: u64) -> f64 { i16_at(d, at).to_f64() / 16384.0 }
+
+/// Adds a TrueType letter, moved and turned as `m` says. Letters can be made of others.
+priv fn Shapes.gather(s: Shapes, i: u64, m: [f64; 6], depth: u64, mut left: u64, mut out: Vec<Curve>) fails { Error } {
+    if depth > 8 || left == 0 || out.len() > 200000 { fail font_bad() }
+    left -= 1
+    let d = glyph_bytes(s.glyf, s.loca, s.long, i)
+    if d.len() < 10 { return }
+    if i16_at(d, 0) >= 0 {
+        let .Some(g) = read_glyph(d) else { fail font_bad() }
+        let from: u64 = 0
+        for e in g.ends { if e + 1 > from { ring(g.spots[from..e + 1], m, mut out) }; from = e + 1 }
+        return
+    }
+    let at: u64 = 10
+    loop {
+        let f = HIGH.u16(d, at)
+        let which = HIGH.u16(d, at + 2)
+        at += 4
+        let (dx, dy): (i64, i64) = (0, 0)
+        if (f & 1) != 0 { if at + 4 > d.len() { fail font_bad() }; dx = i16_at(d, at); dy = i16_at(d, at + 2); at += 4 }
+        else { if at + 2 > d.len() { fail font_bad() }; dx = signed8(d[at]); dy = signed8(d[at + 1]); at += 2 }
+        let t: [f64; 4] = [1.0f64, 0.0, 0.0, 1.0]
+        if (f & 8) != 0 { t = [fraction(d, at), 0.0, 0.0, fraction(d, at)]; at += 2 }
+        else if (f & 64) != 0 { t = [fraction(d, at), 0.0, 0.0, fraction(d, at + 2)]; at += 4 }
+        else if (f & 128) != 0 { t = [fraction(d, at), fraction(d, at + 2), fraction(d, at + 4), fraction(d, at + 6)]; at += 8 }
+        // Two points that have to meet instead of a distance: hardly any font does this.
+        if (f & 2) == 0 { fail Error { message: "This font places parts of its letters in a way that isn't supported." } }
+        let (x, y) = (dx.to_f64(), dy.to_f64())
+        if (f & 2048) != 0 { let (w, h) = (std.f64.sqrt(t[0] * t[0] + t[1] * t[1]), std.f64.sqrt(t[2] * t[2] + t[3] * t[3])); x *= w; y *= h }
+        s.gather(which, [t[0] * m[0] + t[1] * m[2], t[0] * m[1] + t[1] * m[3], t[2] * m[0] + t[3] * m[2], t[2] * m[1] + t[3] * m[3], x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]], depth + 1, mut left, mut out)?
+        if (f & 32) == 0 { break }
+    }
+}
+
+priv fn moved(s: Spot, m: [f64; 6]) -> (f64, f64) { let (x, y) = (s.x.to_f64(), s.y.to_f64()); (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]) }
+
+/// Between two handles in a row lies a point that isn't written down.
+priv fn ring(p: [Spot], m: [f64; 6], mut out: Vec<Curve>) {
+    let n = p.len()
+    let first: u64 = 0
+    while first < n && !p[first].on { first += 1 }
+    let start = if first < n { moved(p[first], m) } else { let (a, b) = (moved(p[0], m), moved(p[n - 1], m)); first = n - 1; ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0) }
+    out.push(Curve { kind: 0, x: start.0, y: start.1 })
+    let hold: Option<(f64, f64)> = .None
+    for k in 1..n + 1 {
+        let s = p[(first + k) % n]
+        let q = moved(s, m)
+        // Without any point on the line, the last handle also counts.
+        if s.on || (k == n && p[first].on) {
+            if hold is .Some(h) { out.push(Curve { kind: 2, ax: h.0, ay: h.1, x: q.0, y: q.1 }) } else { out.push(Curve { kind: 1, x: q.0, y: q.1 }) }
+            hold = .None
+        } else {
+            if hold is .Some(h) { out.push(Curve { kind: 2, ax: h.0, ay: h.1, x: (h.0 + q.0) / 2.0, y: (h.1 + q.1) / 2.0 }) }
+            hold = .Some(q)
+        }
+    }
+    if hold is .Some(h) { out.push(Curve { kind: 2, ax: h.0, ay: h.1, x: start.0, y: start.1 }) }
+}
+
+/// The same rings walked the other way: the two kinds of font disagree on which side is ink.
+priv fn turned(c: [Curve]) -> Vec<Curve> {
+    let out: Vec<Curve> = []
+    let from: u64 = 0
+    while from < c.len() {
+        let end = from + 1
+        while end < c.len() && c[end].kind != 0 { end += 1 }
+        out.push(Curve { kind: 0, x: c[end - 1].x, y: c[end - 1].y })
+        for k in 1..end - from {
+            let (e, before) = (c[end - k], c[end - k - 1])
+            out.push(if e.kind == 3 { Curve { kind: 3, ax: e.bx, ay: e.by, bx: e.ax, by: e.ay, x: before.x, y: before.y } } else { Curve { kind: e.kind, ax: e.ax, ay: e.ay, x: before.x, y: before.y } })
+        }
+        from = end
+    }
+    out
+}
+
+priv fn near(v: f64) -> i64 { std.num.clamp<f64>(std.f64.floor(v + 0.5), -32768.0, 32767.0).to_i64() }
+
+// --- PostScript outlines ---
+
+struct Cff { d: Vec<u8>, letters: Vec<(u64, u64)>, shared: Vec<(u64, u64)>, own: Vec<Vec<(u64, u64)>>, pick: Vec<u8> }
+
+/// A list of pieces with their places, and where it ends.
+priv fn index_at(d: [u8], at: u64) -> (Vec<(u64, u64)>, u64) fails { Error } {
+    let out: Vec<(u64, u64)> = []
+    if at + 2 > d.len() { fail font_bad() }
+    let n = HIGH.u16(d, at)
+    if n == 0 { return (out, at + 2) }
+    if at + 3 > d.len() { fail font_bad() }
+    let wide = d[at + 2].to_u64()
+    let base = at + 2 + (n + 1) * wide
+    if wide < 1 || wide > 4 || base > d.len() { fail font_bad() }
+    let from: u64 = 0
+    for i in 0..n + 1 {
+        let to = base
+        let v: u64 = 0
+        for k in 0..wide { v = (v << 8) | d[at + 3 + i * wide + k].to_u64() }
+        to += v
+        if i == 0 { from = to; if to > d.len() { fail font_bad() }; continue }
+        if to < from || to > d.len() { fail font_bad() }
+        out.push((from, to))
+        from = to
+    }
+    (out, from)
+}
+
+/// Names with numbers. Of a number in decimals only the start is needed here, so those give 0.
+priv fn dict_of(d: [u8]) -> Vec<(u64, Vec<i64>)> {
+    let out: Vec<(u64, Vec<i64>)> = []
+    let held: Vec<i64> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let b = d[at].to_u64()
+        at += 1
+        if b <= 21 { let op = b; if b == 12 { op = 1200 + (if at < d.len() { d[at].to_u64() } else { 0u64 }); at += 1 }; out.push((op, held.clone())); held.clear(); continue }
+        if b == 28 { held.push(i16_at(d, at)); at += 2 }
+        else if b == 29 { held.push(signed_of(HIGH.u32(d, at), 4)); at += 4 }
+        else if b == 30 { while at < d.len() && (d[at] & 15u8) != 15u8 && (d[at] >> 4) != 15u8 { at += 1 }; at += 1; held.push(0) }
+        else if b >= 32 && b <= 246 { held.push(b.to_i64() - 139) }
+        else if b >= 247 && b <= 254 { let c: i64 = if at < d.len() { d[at].to_i64() } else { 0 }; at += 1; held.push(if b < 251 { (b.to_i64() - 247) * 256 + c + 108 } else { -(b.to_i64() - 251) * 256 - c - 108 }) }
+    }
+    out
+}
+
+priv fn dict_get(dict: Vec<(u64, Vec<i64>)>, op: u64) -> Vec<u64> { let out: Vec<u64> = []; for e in dict { if e.0 == op { out.clear(); for v in e.1 { out.push(std.num.max<i64>(v, 0).to_u64()) } } }; out }
+
+fn read_cff(d: Vec<u8>) -> Cff fails { Error } {
+    if d.len() < 4 { fail font_bad() }
+    let (_, tops) = index_at(d, d[2].to_u64())?
+    let (top, texts) = index_at(d, tops)?
+    let (_, shares) = index_at(d, texts)?
+    let (shared, _) = index_at(d, shares)?
+    if top.len() == 0 { fail font_bad() }
+    let main = dict_of(d[top[0].0..top[0].1])
+    let place = dict_get(main, 17)
+    if place.len() != 1 || dict_get(main, 1206) == [1u64] { fail font_bad() }
+    let (letters, _) = index_at(d, place[0])?
+    let c = Cff { d: d.clone(), letters, shared, own: [], pick: [] }
+    // A font with many letters is split in parts that each have their own pieces to share.
+    let parts: Vec<Vec<(u64, Vec<i64>)>> = []
+    let list = dict_get(main, 1236)
+    if list.len() == 1 {
+        for p in index_at(d, list[0])?.0 { parts.push(dict_of(d[p.0..p.1])) }
+        let at = dict_get(main, 1237)
+        if at.len() != 1 || at[0] >= d.len() { fail font_bad() }
+        let (from, n) = (at[0], c.letters.len())
+        if d[from] == 0u8 { if from + 1 + n > d.len() { fail font_bad() }; c.pick = d[from + 1..from + 1 + n].to_vec() }
+        else {
+            c.pick = Vec.filled(n, 0u8)
+            for r in 0..HIGH.u16(d, from + 1) {
+                let at = from + 3 + r * 3
+                if at + 5 > d.len() { fail font_bad() }
+                for i in HIGH.u16(d, at)..std.num.max<u64>(HIGH.u16(d, at), std.num.min<u64>(HIGH.u16(d, at + 3), n)) { c.pick[i] = d[at + 2] }
+            }
+        }
+    } else { parts.push(move main) }
+    for p in parts {
+        let where_ = dict_get(p, 18)
+        if where_.len() != 2 || where_[0] + where_[1] > d.len() { c.own.push([]); continue }
+        let subs = dict_get(dict_of(d[where_[1]..where_[1] + where_[0]]), 19)
+        if subs.len() == 1 { let (list, _) = index_at(d, where_[1] + subs[0])?; c.own.push(move list) } else { c.own.push([]) }
+    }
+    c
+}
+
+/// Follows the small program that draws a letter.
+priv struct Hand { out: Vec<Curve> = [], held: Vec<f64> = [], x: f64 = 0.0, y: f64 = 0.0, marks: u64 = 0, first: bool = true, done: bool = false, left: u64 = 200000, keep: Vec<f64> }
+
+fn Cff.outline(c: Cff, i: u64) -> Vec<Curve> fails { Error } {
+    if i >= c.letters.len() { fail font_bad() }
+    let part: u64 = if c.pick.len() > 0 { c.pick[i].to_u64() } else { 0 }
+    let h = Hand { keep: Vec.filled(32, 0.0f64) }
+    c.follow(mut h, c.letters[i], part, 0)?
+    h.out
+}
+
+priv fn Hand.start(mut h: Hand, dx: f64, dy: f64) { h.x += dx; h.y += dy; h.out.push(Curve { kind: 0, x: h.x, y: h.y }) }
+priv fn Hand.line(mut h: Hand, dx: f64, dy: f64) { h.x += dx; h.y += dy; h.out.push(Curve { kind: 1, x: h.x, y: h.y }) }
+priv fn Hand.bend(mut h: Hand, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let (ax, ay) = (h.x + a, h.y + b)
+    let (bx, by) = (ax + c, ay + d)
+    h.x = bx + e
+    h.y = by + f
+    h.out.push(Curve { kind: 3, ax, ay, bx, by, x: h.x, y: h.y })
+}
+/// The first thing in front of a letter can be its width, which is known already.
+priv fn Hand.width(mut h: Hand, odd: bool) { if h.first && odd { let _ = try h.held.remove(0) }; h.first = false }
+
+priv fn Cff.follow(c: Cff, mut h: Hand, where_: (u64, u64), part: u64, depth: u64) fails { Error } {
+    if depth > 10 { fail font_bad() }
+    let (at, end) = where_
+    let d = c.d.view_of()
+    while at < end && !h.done {
+        if h.left == 0 { fail font_bad() }
+        h.left -= 1
+        let b = d[at].to_u64()
+        at += 1
+        if b >= 32 || b == 28 {
+            if b == 28 { h.held.push(i16_at(d, at).to_f64()); at += 2 }
+            else if b <= 246 { h.held.push(b.to_f64() - 139.0) }
+            else if b < 255 { let v: f64 = if at < end { d[at].to_f64() } else { 0.0 }; at += 1; h.held.push(if b < 251 { (b - 247).to_f64() * 256.0 + v + 108.0 } else { 0.0 - (b - 251).to_f64() * 256.0 - v - 108.0 }) }
+            else { h.held.push(signed_of(HIGH.u32(d, at), 4).to_f64() / 65536.0); at += 4 }
+            if h.held.len() > 513 { fail font_bad() }
+            continue
+        }
+        let n = h.held.len()
+        match b {
+            1 | 3 | 18 | 23 => { h.width(n % 2 == 1); h.marks += h.held.len() / 2 }
+            19 | 20 => { h.width(n % 2 == 1); h.marks += h.held.len() / 2; at += (h.marks + 7) / 8 }
+            21 => { h.width(n > 2); if h.held.len() < 2 { fail font_bad() }; h.start(h.held[0], h.held[1]) }
+            22 => { h.width(n > 1); if h.held.len() < 1 { fail font_bad() }; h.start(h.held[0], 0.0) }
+            4 => { h.width(n > 1); if h.held.len() < 1 { fail font_bad() }; h.start(0.0, h.held[0]) }
+            5 => { let i: u64 = 0; while i + 2 <= n { h.line(h.held[i], h.held[i + 1]); i += 2 } }
+            6 | 7 => for i in 0..n { if (i % 2 == 0) == (b == 6) { h.line(h.held[i], 0.0) } else { h.line(0.0, h.held[i]) } }
+            8 | 24 => {
+                let i: u64 = 0
+                while i + 6 <= n { h.six(i); i += 6 }
+                if b == 24 && i + 2 <= n { h.line(h.held[i], h.held[i + 1]) }
+            }
+            25 => { let i: u64 = 0; while i + 8 <= n { h.line(h.held[i], h.held[i + 1]); i += 2 }; if i + 6 <= n { h.six(i) } }
+            26 => { let i = n % 4; let dx = if i > 0 { h.held[0] } else { 0.0 }; if i > 1 { fail font_bad() }; while i + 4 <= n { h.bend(dx, h.held[i], h.held[i + 1], h.held[i + 2], 0.0, h.held[i + 3]); dx = 0.0; i += 4 } }
+            27 => { let i = n % 4; let dy = if i > 0 { h.held[0] } else { 0.0 }; if i > 1 { fail font_bad() }; while i + 4 <= n { h.bend(h.held[i], dy, h.held[i + 1], h.held[i + 2], h.held[i + 3], 0.0); dy = 0.0; i += 4 } }
+            30 | 31 => {
+                let (i, flat): (u64, bool) = (0, b == 31)
+                while i + 4 <= n {
+                    // The last one can end askew.
+                    let more = if n - i == 5 { h.held[i + 4] } else { 0.0 }
+                    let (p, q, r, s) = (h.held[i], h.held[i + 1], h.held[i + 2], h.held[i + 3])
+                    if flat { h.bend(p, 0.0, q, r, more, s) } else { h.bend(0.0, p, q, r, s, more) }
+                    flat = !flat
+                    i += 4
+                }
+            }
+            10 | 29 => {
+                let .Some(v) = h.held.try_pop() else { fail font_bad() }
+                let many = if b == 29 { c.shared.len() } else if part < c.own.len() { c.own[part].len() } else { 0 }
+                let bias: i64 = if many < 1240 { 107 } else if many < 33900 { 1131 } else { 32768 }
+                let i = v.to_i64() + bias
+                if i < 0 || i.to_u64() >= many { fail font_bad() }
+                c.follow(mut h, if b == 29 { c.shared[i.to_u64()] } else { c.own[part][i.to_u64()] }, part, depth + 1)?
+                continue
+            }
+            11 => return
+            14 => {
+                h.width(n == 1 || n == 5)
+                h.done = true
+                // An old way to put an accent on a letter, which names them as in 1985.
+                if h.held.len() >= 4 { fail Error { message: "This font builds letters in an old way (seac) that isn't supported." } }
+            }
+            12 => { let op = if at < end { d[at].to_u64() } else { 99 }; at += 1; if h.reckon(op)? { continue } }
+            _ => fail font_bad()
+        }
+        h.held.clear()
+        if h.out.len() > 200000 { fail font_bad() }
+    }
+}
+
+priv fn Hand.six(mut h: Hand, i: u64) { let v = [h.held[i], h.held[i + 1], h.held[i + 2], h.held[i + 3], h.held[i + 4], h.held[i + 5]]; h.bend(v[0], v[1], v[2], v[3], v[4], v[5]) }
+
+priv fn truth_of(v: bool) -> f64 { if v { 1.0 } else { 0.0 } }
+
+/// The rarer orders: very flat curves, and sums. True when what is held stays.
+priv fn Hand.reckon(mut h: Hand, op: u64) -> bool fails { Error } {
+    let n = h.held.len()
+    let need: u64 = match op { 34 => 7, 35 => 12, 36 => 9, 37 => 11, 3 | 4 | 10 | 11 | 12 | 15 | 20 | 24 | 28 | 30 => 2, 5 | 9 | 14 | 18 | 21 | 26 | 27 | 29 => 1, 22 => 4, 23 => 0, 0 => 0, _ => fail font_bad() }
+    if n < need { fail font_bad() }
+    if op >= 34 {
+        let v = h.held.clone()
+        let from = h.y
+        match op {
+            34 => { h.bend(v[0], 0.0, v[1], v[2], v[3], 0.0); h.bend(v[4], 0.0, v[5], from - h.y, v[6], 0.0) }
+            35 => { h.bend(v[0], v[1], v[2], v[3], v[4], v[5]); h.bend(v[6], v[7], v[8], v[9], v[10], v[11]) }
+            36 => { h.bend(v[0], v[1], v[2], v[3], v[4], 0.0); h.bend(v[5], 0.0, v[6], v[7], v[8], from - h.y - v[7]) }
+            _ => {
+                let (dx, dy) = (v[0] + v[2] + v[4] + v[6] + v[8], v[1] + v[3] + v[5] + v[7] + v[9])
+                h.bend(v[0], v[1], v[2], v[3], v[4], v[5])
+                if std.f64.abs(dx) > std.f64.abs(dy) { h.bend(v[6], v[7], v[8], v[9], v[10], 0.0 - dy) } else { h.bend(v[6], v[7], v[8], v[9], 0.0 - dx, v[10]) }
+            }
+        }
+        return false
+    }
+    if op == 0 { return true }
+    let b = if need > 0 { h.held.try_pop() ?? 0.0 } else { 0.0 }
+    let a = if need > 1 { h.held.try_pop() ?? 0.0 } else { 0.0 }
+    match op {
+        3 => h.held.push(truth_of(a != 0.0 && b != 0.0))
+        4 => h.held.push(truth_of(a != 0.0 || b != 0.0))
+        5 => h.held.push(truth_of(b == 0.0))
+        9 => h.held.push(std.f64.abs(b))
+        10 => h.held.push(a + b)
+        11 => h.held.push(a - b)
+        12 => h.held.push(if b == 0.0 { 0.0 } else { a / b })
+        14 => h.held.push(0.0 - b)
+        15 => h.held.push(truth_of(a == b))
+        18 => {}
+        20 => { if b < 0.0 || b >= 32.0 { fail font_bad() }; h.keep[b.to_u64()] = a }
+        21 => { if b < 0.0 || b >= 32.0 { fail font_bad() }; h.held.push(h.keep[b.to_u64()]) }
+        22 => { let y = h.held.try_pop() ?? 0.0; let x = h.held.try_pop() ?? 0.0; h.held.push(if a <= b { x } else { y }) }
+        23 => h.held.push(0.5)
+        24 => h.held.push(a * b)
+        26 => h.held.push(std.f64.sqrt(std.num.max<f64>(b, 0.0)))
+        27 => { h.held.push(b); h.held.push(b) }
+        28 => { h.held.push(b); h.held.push(a) }
+        29 => { let m = h.held.len(); let i: u64 = if b < 0.0 { 0 } else { b.to_u64() }; if i >= m { fail font_bad() }; h.held.push(h.held[m - 1 - i]) }
+        _ => {
+            // Turns the last `a` around by `b`.
+            let m = h.held.len()
+            if a < 0.0 || a.to_u64() > m { fail font_bad() }
+            let count = a.to_u64()
+            if count > 0 {
+                let part = h.held[m - count..m].to_vec()
+                let by = ((b.to_i64() % count.to_i64()) + count.to_i64()).to_u64() % count
+                for i in 0..count { h.held[m - count + (i + by) % count] = part[i] }
+            }
+        }
+    }
+    true
+}
+
+// --- From one kind to the other ---
+
+/// Tables that only mean something for the curves that were there, or for a font that can change its weight.
+const LEFT_BEHIND: [str; 21] = ["glyf", "loca", "CFF ", "CFF2", "VORG", "cvt ", "fpgm", "prep", "gasp", "hdmx", "VDMX", "LTSH", "fvar", "gvar", "avar", "cvar", "HVAR", "VVAR", "MVAR", "STAT", "DSIG"]
+
+/// PostScript curves to TrueType. Those can't be the same, so each becomes a few that stay within a thousandth of the size.
+fn to_quadratic(mut f: Font) fails { Error } {
+    let s = f.shapes()?
+    let head = f.table("head")
+    let slack = std.num.max<f64>(HIGH.u16(head, 18).to_f64() / 1000.0, 0.1)
+    let all: Vec<Vec<u8>> = []
+    let (points, rings): (u64, u64) = (0, 0)
+    let lefts: Vec<i64> = []
+    for i in 0..s.count {
+        let g = Glyph {}
+        let (x, y): (f64, f64) = (0.0, 0.0)
+        let from: u64 = 0
+        for c in turned(s.outline(i)?) {
+            if c.kind == 0 { close_ring(mut g, from); from = g.spots.len() }
+            if c.kind == 3 {
+                // How far off one curve would be shrinks with the third power of the number of pieces.
+                let (ex, ey) = (c.x - c.bx * 3.0 + c.ax * 3.0 - x, c.y - c.by * 3.0 + c.ay * 3.0 - y)
+                let off = std.f64.sqrt(ex * ex + ey * ey) * 0.0481125
+                let n: u64 = 1
+                while n < 16 && off / (n * n * n).to_f64() > slack { n += 1 }
+                for k in 0..n {
+                    let (t, u) = (k.to_f64() / n.to_f64(), (k + 1).to_f64() / n.to_f64())
+                    let (hx, px) = handle_of(x, c.ax, c.bx, c.x, t, u)
+                    let (hy, py) = handle_of(y, c.ay, c.by, c.y, t, u)
+                    g.spots.push(Spot { x: near(hx), y: near(hy), on: false })
+                    g.spots.push(Spot { x: near(px), y: near(py), on: true })
+                }
+            } else { g.spots.push(Spot { x: near(c.x), y: near(c.y), on: true }) }
+            x = c.x
+            y = c.y
+        }
+        close_ring(mut g, from)
+        if g.spots.len() > 65535 { fail font_bad() }
+        points = std.num.max<u64>(points, g.spots.len())
+        rings = std.num.max<u64>(rings, g.ends.len())
+        let frame = edges_of(g.spots)
+        lefts.push(frame[0])
+        all.push(write_glyph(g, frame))
+    }
+    let (glyf, loca, long) = join_glyphs(all)
+    f.drop(LEFT_BEHIND)
+    f.set("glyf", move glyf)
+    f.set("loca", move loca)
+    set16(mut head, 50, long)
+    set16(mut head, 52, 0)
+    f.set("head", move head)
+    let most: Vec<u8> = []
+    put32(mut most, 0x00010000)
+    for v in [s.count, points, rings, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0] { put16(mut most, v) }
+    f.set("maxp", move most)
+    f.no_names()
+    f.edges(lefts)
+    f.otto = false
+}
+
+priv fn curve_at(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 { let m = 1.0 - t; m * m * m * a + 3.0 * m * m * t * b + 3.0 * m * t * t * c + t * t * t * d }
+priv fn slope_at(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 { let m = 1.0 - t; 3.0 * (m * m * (b - a) + 2.0 * m * t * (c - b) + t * t * (d - c)) }
+
+/// One handle for the piece from `t` to `u`, about where its two edges would meet, and where the piece ends.
+priv fn handle_of(a: f64, b: f64, c: f64, d: f64, t: f64, u: f64) -> (f64, f64) {
+    let (from, to, w) = (curve_at(a, b, c, d, t), curve_at(a, b, c, d, u), (u - t) / 3.0)
+    ((3.0 * (from + slope_at(a, b, c, d, t) * w + to - slope_at(a, b, c, d, u) * w) - from - to) / 4.0, to)
+}
+
+/// Drops a last point that is the same as the first: the ring closes by itself.
+priv fn close_ring(mut g: Glyph, from: u64) {
+    let n = g.spots.len()
+    if n <= from { return }
+    if n > from + 1 && g.spots[n - 1].on && g.spots[n - 1].x == g.spots[from].x && g.spots[n - 1].y == g.spots[from].y { let _ = g.spots.try_pop() }
+    // A dot or a line leaves no ink.
+    if g.spots.len() < from + 3 { while g.spots.len() > from { let _ = g.spots.try_pop() }; return }
+    g.ends.push(g.spots.len() - 1)
+}
+
+/// Letters lose their names, which only matter to people who draw fonts.
+priv fn Font.no_names(mut f: Font) {
+    let post = f.table("post")
+    if post.len() < 32 { return }
+    let short = post[0..32].to_vec()
+    set16(mut short, 0, 3)
+    set16(mut short, 2, 0)
+    f.set("post", move short)
+}
+
+/// Where the ink of each letter starts.
+priv fn Font.edges(mut f: Font, lefts: Vec<i64>) {
+    let m = f.table("hmtx")
+    let wide = HIGH.u16(f.table("hhea"), 34)
+    for i in 0..lefts.len() { set16(mut m, if i < wide { i * 4 + 2 } else { wide * 4 + (i - std.num.min<u64>(i, wide)) * 2 }, half16(lefts[i])) }
+    f.set("hmtx", move m)
+}
+
+/// Writes a number as these small programs do.
+priv fn put_number(mut out: Vec<u8>, v: i64) {
+    if v >= -107 && v <= 107 { out.push((v + 139).to_u8()) }
+    else if v >= 108 && v <= 1131 { let u = (v - 108).to_u64(); out.push((247 + u / 256).to_u8()); out.push((u & 255).to_u8()) }
+    else if v <= -108 && v >= -1131 { let u = (-v - 108).to_u64(); out.push((251 + u / 256).to_u8()); out.push((u & 255).to_u8()) }
+    else { out.push(28u8); put16(mut out, half16(std.num.clamp<i64>(v, -32768, 32767))) }
+}
+
+priv fn put_index(mut out: Vec<u8>, list: Vec<Vec<u8>>) {
+    put16(mut out, list.len())
+    if list.len() == 0 { return }
+    out.push(4u8)
+    let at: u64 = 1
+    put32(mut out, at)
+    for x in list { at += x.len(); put32(mut out, at) }
+    for x in list { out.push_bytes(x) }
+}
+
+/// Five bytes, whatever the number, so that places can be filled in later.
+priv fn put_place(mut out: Vec<u8>, v: u64) { out.push(29u8); put32(mut out, v) }
+
+/// TrueType curves to PostScript. Those can say the same, up to half a unit from rounding.
+fn to_cubic(mut f: Font) fails { Error } {
+    let s = f.shapes()?
+    let m = f.table("hmtx")
+    let wide = std.num.max<u64>(HIGH.u16(f.table("hhea"), 34), 1)
+    let letters: Vec<Vec<u8>> = []
+    let lefts: Vec<i64> = []
+    for i in 0..s.count {
+        let out: Vec<u8> = []
+        put_number(mut out, HIGH.u16(m, std.num.min<u64>(i, wide - 1) * 4).to_i64())
+        let (x, y): (i64, i64) = (0, 0)
+        let (px, py): (f64, f64) = (0.0, 0.0)
+        let left: Option<i64> = .None
+        for c in turned(s.outline(i)?) {
+            let (nx, ny) = (near(c.x), near(c.y))
+            left = .Some(std.num.min<i64>(left ?? nx, nx))
+            if c.kind == 2 {
+                let (ax, ay) = (near(px + (c.ax - px) * 2.0 / 3.0), near(py + (c.ay - py) * 2.0 / 3.0))
+                let (bx, by) = (near(c.x + (c.ax - c.x) * 2.0 / 3.0), near(c.y + (c.ay - c.y) * 2.0 / 3.0))
+                for v in [ax - x, ay - y, bx - ax, by - ay, nx - bx, ny - by] { put_number(mut out, v) }
+                out.push(8u8)
+            } else if c.kind == 0 { put_number(mut out, nx - x); put_number(mut out, ny - y); out.push(21u8) }
+            else if ny == y { if nx != x { put_number(mut out, nx - x); out.push(6u8) } }
+            else if nx == x { put_number(mut out, ny - y); out.push(7u8) }
+            else { put_number(mut out, nx - x); put_number(mut out, ny - y); out.push(5u8) }
+            x = nx; y = ny; px = c.x; py = c.y
+        }
+        out.push(14u8)
+        letters.push(move out)
+        lefts.push(left ?? 0)
+    }
+    f.set("CFF ", cff_of(letters, f.known_as(6), HIGH.u16(f.table("head"), 18)))
+    f.drop(["glyf", "loca", "CFF2", "VORG", "cvt ", "fpgm", "prep", "gasp", "hdmx", "VDMX", "LTSH", "fvar", "gvar", "avar", "cvar", "HVAR", "VVAR", "MVAR", "STAT", "DSIG"])
+    let most: Vec<u8> = []
+    put32(mut most, 0x00005000)
+    put16(mut most, s.count)
+    f.set("maxp", move most)
+    let head = f.table("head")
+    set16(mut head, 50, 0)
+    f.set("head", move head)
+    f.no_names()
+    f.otto = true
+}
+
+/// A PostScript font whose letters go by number.
+priv fn cff_of(letters: Vec<Vec<u8>>, name: str, em: u64) -> Vec<u8> {
+    let out: Vec<u8> = [1u8, 0, 4, 4]
+    let safe = std.bytes.Bytes.new()
+    for i in 0..name.len() { let c = name.byte(i); if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' { if safe.len() < 63 { safe.push_byte(c) } } }
+    let title = if safe.len() == 0 { b"Font".to_vec() } else { std.bytes.Bytes.into_vec(move safe) }
+    put_index(mut out, [move title])
+    // The first two texts of its own are 391 and 392.
+    let texts: Vec<Vec<u8>> = [b"Adobe".to_vec(), b"Identity".to_vec()]
+    let scale: Vec<u8> = []
+    if em != 1000 {
+        // One unit as a part of the whole, in decimals: two figures to a byte.
+        let ten = "${1.0 / em.to_f64()}"
+        for v in [1u64, 0, 0, 1, 0, 0] {
+            if v == 0 { scale.push(139u8); continue }
+            let half_: Vec<u8> = []
+            for i in 0..ten.len() { let c = ten.byte(i); if c == '.' { half_.push(10u8) } else if c >= '0' && c <= '9' { half_.push(c - '0') } }
+            half_.push(15u8)
+            if half_.len() % 2 == 1 { half_.push(15u8) }
+            scale.push(30u8)
+            for i in 0..half_.len() / 2 { scale.push(half_[i * 2] * 16u8 + half_[i * 2 + 1]) }
+        }
+        scale.push(12u8); scale.push(7u8)
+    }
+    let n = letters.len()
+    let start: u64 = 0
+    // Twice, because the places follow from how long this is itself.
+    for _ in 0..2u64 {
+        let top: Vec<u8> = []
+        put_number(mut top, 391); put_number(mut top, 392); put_number(mut top, 0); top.push(12u8); top.push(30u8)
+        top.push_bytes(scale)
+        put_place(mut top, n); top.push(12u8); top.push(34u8)
+        let sizes: [u64; 2] = [if n > 1 { 5u64 } else { 1u64 }, 8]
+        put_place(mut top, start); top.push(15u8)
+        put_place(mut top, start + sizes[0]); top.push(12u8); top.push(37u8)
+        put_place(mut top, start + sizes[0] + sizes[1] + 25); top.push(17u8)
+        put_place(mut top, start + sizes[0] + sizes[1]); top.push(12u8); top.push(36u8)
+        let whole = out.clone()
+        put_index(mut whole, [move top])
+        put_index(mut whole, texts)
+        put_index(mut whole, [])
+        if start == 0 { start = whole.len(); continue }
+        // Which number each letter has: its own. Then which part it belongs to: the only one.
+        whole.push(2u8)
+        if n > 1 { put16(mut whole, 1); put16(mut whole, n - 2) }
+        whole.push(3u8); put16(mut whole, 1); put16(mut whole, 0); whole.push(0u8); put16(mut whole, n)
+        // That part, and its settings, of which it has none.
+        let part: Vec<u8> = []
+        put_place(mut part, 0); put_place(mut part, start); part.push(18u8)
+        let list: Vec<u8> = []
+        put_index(mut list, [move part])
+        while list.len() < 25 { list.push(0u8) }
+        whole.push_bytes(list)
+        put_index(mut whole, letters)
+        out = move whole
+    }
+    out
+}
+
+// --- For people ---
+
+/// A name from the font: 4 is the whole name and 6 the one for PostScript.
+fn Font.known_as(f: Font, id: u64) -> str {
+    let d = f.table("name")
+    let base = HIGH.u16(d, 4)
+    let best: str = ""
+    for i in 0..HIGH.u16(d, 2) {
+        let at = 6 + i * 12
+        if at + 12 > d.len() { break }
+        if HIGH.u16(d, at + 6) != id { continue }
+        let (size, from) = (HIGH.u16(d, at + 8), base + HIGH.u16(d, at + 10))
+        if from + size > d.len() { continue }
+        let raw = d[from..from + size]
+        if HIGH.u16(d, at) == 1 { if best.len() == 0 { best = std.text.from_utf8_lossy(raw) }; continue }
+        let text = std.bytes.Bytes.new()
+        for k in 0..size / 2 { let c = HIGH.u16(raw, k * 2); push_rune(mut text, if c >= 0xd800 && c < 0xe000 { 0xfffdu32 } else { c.to_u32() }) }
+        // English wins, but anything is better than nothing.
+        if HIGH.u16(d, at + 4) == 1033 || best.len() == 0 { best = text.to_str() ?? "" }
+    }
+    best
+}
+
+/// Which outline belongs to a letter, or 0.
+fn Font.letter(f: Font, c: u64) -> u64 {
+    let d = f.table("cmap")
+    let found: u64 = 0
+    for i in 0..HIGH.u16(d, 2) {
+        let at = HIGH.u32(d, 4 + i * 8 + 4)
+        let (platform, way) = (HIGH.u16(d, 4 + i * 8), HIGH.u16(d, at))
+        if platform == 1 { continue }
+        if way == 4 {
+            let n = HIGH.u16(d, at + 6) / 2
+            for k in 0..n {
+                let end = HIGH.u16(d, at + 14 + k * 2)
+                if end < c { continue }
+                let start = HIGH.u16(d, at + 16 + n * 2 + k * 2)
+                if start > c { break }
+                let delta = HIGH.u16(d, at + 16 + n * 4 + k * 2)
+                let slot = at + 16 + n * 6 + k * 2
+                let jump = HIGH.u16(d, slot)
+                if jump == 0 { found = (c + delta) & 65535 } else { let g = HIGH.u16(d, slot + jump + (c - start) * 2); found = if g == 0 { 0 } else { (g + delta) & 65535 } }
+                break
+            }
+        }
+        if way == 12 { for k in 0..std.num.min<u64>(HIGH.u32(d, at + 12), d.len() / 12) { let g = at + 16 + k * 12; if HIGH.u32(d, g) <= c && c <= HIGH.u32(d, g + 4) { found = HIGH.u32(d, g + 8) + c - HIGH.u32(d, g); break } } }
+        if found > 0 { return found }
+    }
+    found
+}
+
+priv fn spot_text(x: f64, y: f64) -> str { "${near(x)} ${-near(y)} " }
+
+/// A few letters side by side, as a drawing.
+fn Font.sample(f: Font) -> Vec<u8> fails { Error } {
+    let s = f.shapes()?
+    let picks: Vec<u64> = []
+    for c in [65u64, 97] { let g = f.letter(c); if g > 0 && g < s.count { picks.push(g) } }
+    if picks.len() < 2 { picks.clear(); for i in 1..s.count { if picks.len() < 3 && s.outline(i)?.len() > 0 { picks.push(i) } } }
+    let path: str = ""
+    let (right, low, high): (f64, f64, f64) = (0.0, 1.0e9, -1.0e9)
+    for g in picks {
+        let c = s.outline(g)?
+        let (from, to): (f64, f64) = (1.0e9, -1.0e9)
+        for e in c { from = std.num.min<f64>(from, e.x); to = std.num.max<f64>(to, e.x); low = std.num.min<f64>(low, e.y); high = std.num.max<f64>(high, e.y) }
+        if to < from { continue }
+        let dx = right - from
+        for e in c {
+            path.push(match e.kind { 0 => "M", 1 => "L", 2 => "Q", _ => "C" })
+            if e.kind >= 2 { path.push(spot_text(e.ax + dx, e.ay)) }
+            if e.kind == 3 { path.push(spot_text(e.bx + dx, e.by)) }
+            path.push(spot_text(e.x + dx, e.y))
+        }
+        path.push("z")
+        right += to - from + HIGH.u16(f.table("head"), 18).to_f64() * 0.06
+    }
+    if path.len() == 0 { fail font_bad() }
+    let tall = std.num.max<f64>(high - low, 1.0)
+    let wide = std.num.clamp<i64>(near(360.0 * right / tall), 60, 1200)
+    std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='${wide}' height='360' viewBox='0 ${-near(high)} ${near(right)} ${near(tall)}'><path fill='#fff' d='${path}'/></svg>")
+}

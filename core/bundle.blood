@@ -1,0 +1,430 @@
+/// Archives of every kind as one row of files, and files that are packed by themselves.
+namespace transfuse
+
+/// What packs a single file or a tar.
+@derive(Copy, Eq, Show)
+enum Packer { Gzip, Bzip, Xz, Zstd }
+
+const XZ_SIGN: [u8; 6] = [0xfdu8, 0x37, 0x7a, 0x58, 0x5a, 0]
+const ZSTD_SIGN: [u8; 4] = [0x28u8, 0xb5, 0x2f, 0xfd]
+
+fn press_of(d: [u8]) -> Option<Packer> {
+    if starts(d, b"\x1f\x8b\x08") { return .Some(.Gzip) }
+    if starts(d, b"BZh") && d.len() > 9 && (starts(d[4..d.len()], b"1AY&SY") || starts(d[4..d.len()], b"\x17rE8P\x90")) { return .Some(.Bzip) }
+    if starts(d, XZ_SIGN) { return .Some(.Xz) }
+    if starts(d, ZSTD_SIGN) { return .Some(.Zstd) }
+    .None
+}
+
+fn Format.press(f: Format) -> Option<Packer> {
+    match f { .Gz | .Tgz | .Svgz => .Some(.Gzip), .Bz2 | .Tbz => .Some(.Bzip), .Xz | .Txz => .Some(.Xz), .Zst | .Tzst => .Some(.Zstd), _ => .None }
+}
+
+/// What kind of file is packed in here: only the start is unpacked for that.
+fn pressed_kind(d: [u8], how: Packer) -> Format {
+    let head = first_bytes(d, how)
+    let tar = is_tar(head)
+    match how {
+        .Gzip => if tar { .Tgz } else if std.text.from_utf8_lossy(head).contains("<svg") { .Svgz } else { .Gz }
+        .Bzip => if tar { .Tbz } else { .Bz2 }
+        .Xz => if tar { .Txz } else { .Xz }
+        .Zstd => if tar { .Tzst } else { .Zst }
+    }
+}
+
+priv fn first_bytes(d: [u8], how: Packer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let piece = d[0..std.num.min<u64>(d.len(), 140000)]
+    match how {
+        .Gzip => { let g = std.compress.gzip.Decoder.new(); let _ = try g.push_bounded(piece, 8192, mut out); let _ = try g.push_bounded([], 8192, mut out); if out.len() == 0 { let _ = try g.finish_bounded(8192, mut out) } }
+        .Bzip => out = bunzip_some(d, MOST_UNPACKED, true) ?? []
+        .Xz => if d.len() > 24 { out = unlzma2_start(d, 12 + (d[12].to_u64() + 1) * 4) }
+        .Zstd => { let z = std.compress.zstd.Decoder.new(); let _ = try z.push_bounded(piece, 8192, mut out); let _ = try z.push_bounded([], 8192, mut out) }
+    }
+    out
+}
+
+fn unpress(d: [u8]) -> Vec<u8> fails { Error } {
+    let bad = Error { message: "This file is damaged and can't be unpacked." }
+    let .Some(how) = press_of(d) else { fail bad }
+    match how {
+        .Gzip => try { std.compress.gzip.decompress(d, MOST_UNPACKED)? } catch { _ => fail bad }
+        .Bzip => bunzip(d, MOST_UNPACKED)?
+        .Xz => try { xz.decompress(d, MOST_UNPACKED)? } catch { _ => fail bad }
+        .Zstd => try { std.compress.zstd.decompress(d, MOST_UNPACKED)? } catch { _ => fail bad }
+    }
+}
+
+/// Only gzip has room for a name.
+fn press(d: [u8], how: Packer, name: str) -> Vec<u8> {
+    match how {
+        .Gzip => {
+            let out: Vec<u8> = [0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+            if name.len() > 0 { out[3] = 8u8; out.push_bytes(std.bytes.of_str(name)); out.push(0u8) }
+            std.compress.deflate.deflate_into(d, mut out)
+            push_low(mut out, std.hash.crc32(d).to_u64(), 4)
+            push_low(mut out, d.len(), 4)
+            out
+        }
+        .Bzip => bzip(d)
+        .Xz => xz.compress(d)
+        .Zstd => std.compress.zstd.compress(d)
+    }
+}
+
+priv fn push_low(mut out: Vec<u8>, v: u64, n: u64) { for i in 0..n { out.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+priv fn gzip_name(d: [u8]) -> str {
+    if d.len() < 12 || (d[3] & 8u8) == 0u8 { return "" }
+    let at: u64 = 10
+    if (d[3] & 4u8) != 0u8 { at += 2 + LOW.u16(d, 10) }
+    let from = at
+    while at < d.len() && d[at] != 0u8 { at += 1 }
+    if from >= at { return "" }
+    old_name(d[from..at])
+}
+
+// --- ZIP ---
+
+priv fn zip_bad() -> Error { Error { message: "This ZIP archive is damaged and can't be opened." } }
+
+fn read_zip(d: [u8]) -> Vec<Packed> fails { Error } {
+    // The list of files stands at the end, with a note of any length behind it.
+    if d.len() < 22 { fail zip_bad() }
+    let at = d.len() - 22
+    let stop = at - std.num.min<u64>(at, 65536)
+    while LOW.u32(d, at) != 0x06054b50 { if at == stop { fail zip_bad() }; at -= 1 }
+    let (count, size, from) = (LOW.u16(d, at + 10), LOW.u32(d, at + 12), LOW.u32(d, at + 16))
+    if LOW.u16(d, at + 4) != 0 { fail Error { message: "This ZIP archive is one of several parts. Put them together first." } }
+    let end = at
+    if at >= 20 && LOW.u32(d, at - 20) == 0x07064b50 {
+        // Large ones keep the real numbers a little further to the front.
+        end = LOW.u32(d, at - 12)
+        if LOW.u32(d, end) != 0x06064b50 { fail zip_bad() }
+        count = LOW.u32(d, end + 32); size = LOW.u32(d, end + 40); from = LOW.u32(d, end + 48)
+    }
+    if from + size > end { fail zip_bad() }
+    // A program in front of it, as in files that unpack themselves, moves everything.
+    let shift = end - size - from
+    at = from + shift
+    let out: Vec<Packed> = []
+    let total: u64 = 0
+    for _ in 0..count {
+        if at + 46 > d.len() || LOW.u32(d, at) != 0x02014b50 { fail zip_bad() }
+        let (host, flags, how, stamp) = (d[at + 5], LOW.u16(d, at + 8), LOW.u16(d, at + 10), LOW.u32(d, at + 12))
+        let (sum, packed, full) = (LOW.u32(d, at + 16), LOW.u32(d, at + 20), LOW.u32(d, at + 24))
+        let (n, m, k) = (LOW.u16(d, at + 28), LOW.u16(d, at + 30), LOW.u16(d, at + 32))
+        let own = LOW.u32(d, at + 42)
+        if at + 46 + n + m + k > d.len() { fail zip_bad() }
+        let raw = d[at + 46..at + 46 + n]
+        let p = Packed { name: if (flags & 2048) != 0 { std.text.from_utf8_lossy(raw) } else { old_name(raw) }, time: dos_time(stamp) }
+        if host == 3u8 || host == 19u8 { p.mode = LOW.u32(d, at + 38) >> 16 }
+        let x = at + 46 + n
+        let last = x + m
+        while x + 4 <= last {
+            let (id, long) = (LOW.u16(d, x), LOW.u16(d, x + 2))
+            let v = x + 4
+            x = v + long
+            if x > last { break }
+            if id == 1 {
+                if full == 4294967295 && v + 8 <= x { full = LOW.u64(d, v); v += 8 }
+                if packed == 4294967295 && v + 8 <= x { packed = LOW.u64(d, v); v += 8 }
+                if own == 4294967295 && v + 8 <= x { own = LOW.u64(d, v) }
+            }
+            if id == 0x5455 && long >= 5 && (d[v] & 1u8) == 1u8 { p.time = LOW.u32(d, v + 1).to_i64() }
+        }
+        at = last + k
+        if (flags & 1) != 0 { fail locked_up() }
+        p.dir = p.name.ends_with("/") || p.name.ends_with("\\")
+        if full > MOST_UNPACKED || total + full > MOST_UNPACKED { fail unpack_big() }
+        total += full
+        if own > d.len() { fail zip_bad() }
+        let body = own + shift
+        if body + 30 > d.len() || LOW.u32(d, body) != 0x04034b50 { fail zip_bad() }
+        body += 30 + LOW.u16(d, body + 26) + LOW.u16(d, body + 28)
+        if body > d.len() || packed > d.len() - body { fail zip_bad() }
+        if !p.dir {
+            let part = d[body..body + packed]
+            p.data = match how {
+                0 => part.to_vec()
+                8 => try { std.compress.deflate.inflate(part, std.compress.deflate.Options { max_out: full })? } catch { _ => fail zip_bad() }
+                12 => bunzip(part, full)?
+                14 => { if part.len() < 9 { fail zip_bad() }; unlzma(part[9..part.len()], part[4], .Some(full))? }
+                93 => try { std.compress.zstd.decompress(part, full)? } catch { _ => fail zip_bad() }
+                95 => try { xz.decompress(part, full)? } catch { _ => fail zip_bad() }
+                _ => fail Error { message: "This ZIP archive uses a way of packing (number ${how}) that isn't supported." }
+            }
+            if p.data.len() != full || std.hash.crc32(p.data).to_u64() != sum { fail zip_bad() }
+            p.link = (p.mode & 61440) == 40960
+        }
+        out.push(move p)
+    }
+    out
+}
+
+fn Ends.u64(e: Ends, d: [u8], at: u64) -> u64 {
+    let (a, b) = (e.u32(d, at), e.u32(d, at + 4))
+    if e.big { (a << 32) | b } else { (b << 32) | a }
+}
+
+/// Seconds since 1970 as DOS wrote them, which starts in 1980 and has only even seconds.
+priv fn to_dos(time: i64) -> u64 {
+    if time < 315532800 || time > 4354819199 { return 0x00210000 }
+    let days = time / 86400
+    let s = (time - days * 86400).to_u64()
+    let (y, m, d) = date_of(days)
+    ((y - 1980).to_u64() << 25) | (m.to_u64() << 21) | (d.to_u64() << 16) | ((s / 3600) << 11) | ((s / 60 % 60) << 5) | (s % 60 / 2)
+}
+
+/// Names of things that are packed already. Packing them again only takes time.
+priv fn is_tight(name: str) -> bool {
+    for end in [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".mp3", ".m4a", ".mp4", ".ogg", ".opus", ".flac", ".zip", ".gz", ".xz", ".bz2", ".zst", ".7z", ".rar", ".docx", ".xlsx", ".pptx", ".epub"] { if lower(name).ends_with(end) { return true } }
+    false
+}
+
+fn write_zip(files: Vec<Packed>) -> Vec<u8> fails { Error } {
+    if files.len() > 65534 { fail Error { message: "There are too many files in this archive for a ZIP." } }
+    let (out, list): (Vec<u8>, Vec<u8>) = ([], [])
+    for f in files {
+        let name = if f.dir { "${f.name}/" } else { f.name.clone() }
+        let small: Vec<u8> = if f.dir || f.link || is_tight(name) { [] } else { std.compress.deflate.deflate(f.data) }
+        let tight = small.len() > 0 && small.len() < f.data.len()
+        let size = if tight { small.len() } else { f.data.len() }
+        let from = out.len()
+        let mode: u64 = if f.link { 41471 } else if f.dir { 16384 | (if f.mode == 0 { 493u64 } else { f.mode & 511 }) } else { 32768 | (if f.mode == 0 { 420u64 } else { f.mode & 511 }) }
+        let exact = f.time > 0 && f.time < 2147483648
+        // The same in front of the file and in the list at the end.
+        let head: Vec<u8> = []
+        push_low(mut head, 20, 2); push_low(mut head, 2048, 2); push_low(mut head, if tight { 8 } else { 0 }, 2)
+        push_low(mut head, to_dos(f.time), 4); push_low(mut head, std.hash.crc32(f.data).to_u64(), 4)
+        push_low(mut head, size, 4); push_low(mut head, f.data.len(), 4)
+        push_low(mut head, name.len(), 2); push_low(mut head, if exact { 9 } else { 0 }, 2)
+        push_low(mut out, 0x04034b50, 4)
+        out.push_bytes(head)
+        push_low(mut list, 0x02014b50, 4); push_low(mut list, 0x0314, 2)
+        list.push_bytes(head)
+        push_low(mut list, 0, 6); push_low(mut list, (mode << 16) | (if f.dir { 16u64 } else { 0u64 }), 4); push_low(mut list, from, 4)
+        out.push_bytes(std.bytes.of_str(name))
+        list.push_bytes(std.bytes.of_str(name))
+        if exact { for to in 0..2u64 {
+            let x: Vec<u8> = []
+            push_low(mut x, 0x5455, 2); push_low(mut x, 5, 2); push_low(mut x, 1, 1); push_low(mut x, f.time.to_u64(), 4)
+            if to == 0 { out.push_bytes(x) } else { list.push_bytes(x) }
+        } }
+        if tight { out.push_bytes(small) } else { out.push_bytes(f.data) }
+    }
+    let at = out.len()
+    out.push_bytes(list)
+    push_low(mut out, 0x06054b50, 4); push_low(mut out, 0, 4); push_low(mut out, files.len(), 2); push_low(mut out, files.len(), 2)
+    push_low(mut out, list.len(), 4); push_low(mut out, at, 4); push_low(mut out, 0, 2)
+    if out.len() > 4294967295 { fail unpack_big() }
+    out
+}
+
+// --- tar ---
+
+/// A number in figures of base 8, or in bytes when the first bit is set.
+priv fn tar_number(d: [u8]) -> Option<u64> {
+    if d[0] >= 128u8 { let v: u64 = 0; for i in std.num.max<u64>(d.len(), 7) - 7..d.len() { v = (v << 8) | d[i].to_u64() }; return .Some(v) }
+    let v: u64 = 0
+    let done = false
+    for b in d {
+        if b == ' ' || b == 0u8 { if v > 0 { done = true }; continue }
+        if done || b < '0' || b > '7' { return .None }
+        v = v * 8 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// Every block in front of a file carries the sum of its bytes.
+fn is_tar(d: [u8]) -> bool {
+    if d.len() < 512 || d[0] == 0u8 { return false }
+    let .Some(want) = tar_number(d[148..156]) else { return false }
+    let (sum, old): (u64, i64) = (256, 256)
+    for i in 0..512u64 { if i < 148 || i >= 156 { sum += d[i].to_u64(); old += signed8(d[i]) } }
+    sum == want || old == want.to_i64()
+}
+
+priv fn zero_name(d: [u8]) -> Vec<u8> { let n: u64 = 0; while n < d.len() && d[n] != 0u8 { n += 1 }; d[0..n].to_vec() }
+
+fn read_tar(d: [u8]) -> Vec<Packed> fails { Error } {
+    let bad = Error { message: "This TAR archive is damaged and can't be opened." }
+    let out: Vec<Packed> = []
+    let at: u64 = 0
+    // Said ahead of the file they are about, because they don't fit in its block.
+    let (long, target): (Vec<u8>, Vec<u8>) = ([], [])
+    let (real, when): (Option<u64>, Option<i64>) = (.None, .None)
+    while at + 512 <= d.len() {
+        let h = d[at..at + 512]
+        if h[0] == 0u8 && tar_number(h[148..156]) == .Some(0) { break }
+        if !is_tar(h) { fail bad }
+        let .Some(size) = tar_number(h[124..136]) else { fail bad }
+        let kind = h[156]
+        if real is .Some(v) { if kind != 'x' && kind != 'g' { size = v } }
+        at += 512
+        if size > d.len() - at { fail bad }
+        let body = d[at..at + size]
+        at = std.num.min<u64>(at + (size + 511) / 512 * 512, d.len())
+        if kind == 'L' { long = zero_name(body); continue }
+        if kind == 'K' { target = zero_name(body); continue }
+        if kind == 'x' {
+            // Lines such as `30 mtime=1773571200.5`, with their own length in front.
+            let from: u64 = 0
+            while from < body.len() {
+                let (n, k): (u64, u64) = (0, from)
+                while k < body.len() && body[k] >= '0' && body[k] <= '9' && n < 100000000 { n = n * 10 + (body[k] - '0').to_u64(); k += 1 }
+                if n == 0 || n > body.len() - from || k + 1 >= from + n { break }
+                let line = body[k + 1..from + n - 1]
+                from += n
+                let cut: u64 = 0
+                while cut < line.len() && line[cut] != '=' { cut += 1 }
+                if cut >= line.len() { continue }
+                let value = line[cut + 1..line.len()]
+                let text = std.text.from_utf8_lossy(value)
+                match std.text.from_utf8_lossy(line[0..cut]) {
+                    "path" => long = value.to_vec()
+                    "linkpath" => target = value.to_vec()
+                    "size" => if whole_of(text) is .Some(v) { if v >= 0 { real = .Some(v.to_u64()) } }
+                    "mtime" => when = whole_of(text[0..text.find(".") ?? text.len()])
+                    "GNU.sparse.major" => fail Error { message: "This TAR archive leaves out empty stretches in a way that isn't supported." }
+                    _ => {}
+                }
+            }
+            continue
+        }
+        let name = move long
+        long = []
+        if name.len() == 0 {
+            name = zero_name(h[0..100])
+            let front = zero_name(h[345..500])
+            if front.len() > 0 && starts(h[257..263], b"ustar\0") { front.push('/'); front.push_bytes(name); name = move front }
+        }
+        let to = move target
+        target = []
+        if to.len() == 0 { to = zero_name(h[157..257]) }
+        let p = Packed { name: old_name(name), time: when ?? (tar_number(h[136..148]) ?? 0).to_i64(), mode: (tar_number(h[100..108]) ?? 0) & 511 }
+        real = .None
+        when = .None
+        match kind {
+            0u8 | '0' | '7' => { p.data = body.to_vec(); if p.name.ends_with("/") { p.dir = true } }
+            '5' => p.dir = true
+            '2' => { p.link = true; p.data = move to }
+            // The same file under a second name.
+            '1' => { let first = old_name(to); let found = false; for q in out { if q.name == first { p.data = q.data.clone(); p.link = q.link; found = true } }; if !found { fail bad } }
+            'S' => fail Error { message: "This TAR archive leaves out empty stretches in a way that isn't supported." }
+            // Devices and the like hold nothing.
+            _ => continue
+        }
+        out.push(move p)
+    }
+    if out.len() == 0 && !(d.len() >= 1024 && d[0] == 0u8) { fail bad }
+    out
+}
+
+fn write_tar(files: Vec<Packed>) -> Vec<u8> fails { Error } {
+    let w = tar.Writer.with_options(tar.Options.raw())
+    let out: Vec<u8> = []
+    try {
+        for f in files {
+            let h = tar.Header.file(f.name, f.data.len())
+            h.mtime = std.num.max<i64>(f.time, 0)
+            h.mode = (if f.mode == 0 { 420u64 } else { f.mode & 511 }).to_u32()
+            if f.dir { h.path = "${f.name}/"; h.kind = .Directory; h.size = 0; if f.mode == 0 { h.mode = 493u32 } }
+            if f.link { h.kind = .Symlink; h.link = std.text.from_utf8_lossy(f.data); h.size = 0; h.mode = 511u32 }
+            if f.link || f.dir { w.write_entry(h, [], mut out)? } else { w.write_entry(h, f.data, mut out)? }
+        }
+        w.finish(mut out)?
+    } catch { _ => fail Error { message: "A name in this archive doesn't fit in a TAR." } }
+    out
+}
+
+// --- All of them ---
+
+/// Nothing may land outside the folder that the archive is unpacked in.
+priv fn safe_name(name: str) -> str {
+    let out: str = ""
+    for part in name.replace("\\", "/").replace("\0", "").split("/") {
+        if part.len() == 0 || part == "." || part == ".." || (out.len() == 0 && part.len() == 2 && part.ends_with(":")) { continue }
+        if out.len() > 0 { out.push("/") }
+        out.push(part)
+    }
+    out
+}
+
+/// Goes by what the file is, not by what it is called: many a `.cbr` is a ZIP.
+pub fn read_bundle(data: [u8], from: Format) -> Vec<Packed> fails { Error } {
+    if from.is_single() { return [Packed { name: safe_name(if from == .Gz { gzip_name(data) } else { "" }), data: unpress(data)? }] }
+    let found: Vec<Packed> = []
+    if starts(data, b"PK") { found = read_zip(data)? }
+    else if starts(data, SEVEN) { found = read_seven(data)? }
+    else if starts(data, b"Rar!\x1a\x07") { found = read_rar(data)? }
+    else if is_lha(data) { found = read_lha(data)? }
+    else if press_of(data) is .Some(_) { found = read_tar(unpress(data)?)? }
+    else { found = read_tar(data)? }
+    let out: Vec<Packed> = []
+    // When a name comes twice, the last one counts.
+    let seen = Map.new<str, u64>()
+    for f in found {
+        let name = safe_name(f.name)
+        if name.len() == 0 { continue }
+        let p = f.clone()
+        p.name = name.clone()
+        if (try seen.get(name)) is .Ok(i) { out[i] = move p } else { seen.insert(name, out.len()); out.push(move p) }
+    }
+    out
+}
+
+fn is_lha(d: [u8]) -> bool { d.len() > 21 && d[2] == '-' && d[3] == 'l' && (d[4] == 'h' || d[4] == 'z') && d[6] == '-' && d[20] < 4u8 }
+
+pub fn write_bundle(move files: Vec<Packed>, to: Format) -> Vec<u8> fails { Error } {
+    if to.is_single() {
+        let .Some(how) = to.press() else { fail unpack_bad() }
+        return press(files[0].data, how, files[0].name)
+    }
+    for i in 0..files.len() { if files[i].name.len() == 0 { files[i].name = "file" } }
+    if to == .Zip || to == .Cbz { return write_zip(files)? }
+    let whole = write_tar(files)?
+    if to.press() is .Some(how) { press(whole, how, "") } else { whole }
+}
+
+// --- Comic books ---
+
+/// Page 10 comes after page 9.
+priv fn page_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let low = lower(name)
+    let i: u64 = 0
+    while i < low.len() {
+        let c = low.byte(i)
+        if c < '0' || c > '9' { out.push_byte(c); i += 1; continue }
+        let from = i
+        while i < low.len() && low.byte(i) >= '0' && low.byte(i) <= '9' { i += 1 }
+        while from + 1 < i && low.byte(from) == '0' { from += 1 }
+        // Longer numbers are larger, so the length goes first.
+        for _ in i - from..12 { out.push_byte('0') }
+        for k in from..i { out.push_byte(low.byte(k)) }
+    }
+    out.to_str() ?? low
+}
+
+/// The pictures of a comic book in the order to read them.
+fn pages_of(data: [u8], from: Format) -> Vec<(Packed, Format)> fails { Error } {
+    let files = read_bundle(data, from)?
+    let order: Vec<(str, u64)> = []
+    for i in 0..files.len() { if !files[i].dir && !files[i].link && !files[i].name.contains("__MACOSX") { order.push((page_key(files[i].name), i)) } }
+    order.sort()
+    let out: Vec<(Packed, Format)> = []
+    for o in order { if detect(files[o.1].name, files[o.1].data) is .Some(f) { if f.family() == .Image { out.push((files[o.1].clone(), f)) } } }
+    if out.len() == 0 { fail Error { message: "There are no pictures in this comic book." } }
+    out
+}
+
+fn comic_pdf(data: [u8], from: Format) -> Vec<u8> fails { Error } {
+    let sheets: Vec<Sheet> = []
+    for p in pages_of(data, from)? {
+        if p.1 == .Jpeg { if jpeg_sheet(p.0.data) is .Some(s) { sheets.push(move s); continue } }
+        let sheet = try { picture_sheet(decode_image(p.0.data, p.1)?)? } catch { Error { .. } => fail Error { message: "The page ${p.0.name} in this comic book can't be read." } }
+        sheets.push(move sheet)
+    }
+    pictures_pdf(sheets)
+}

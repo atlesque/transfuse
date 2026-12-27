@@ -12,12 +12,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Names |
 |---|---|
-| Transfuse knows them | 143 |
-| New in stage 1 or 2 below | 267 |
+| Transfuse knows them | 172 |
+| New in stage 1 or 2 below | 238 |
 | Rare, to look at later | 621 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF and WK1 can only be opened, PDF gives only its text and is only saved from pictures. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA and font collections can only be opened, PDF gives only its text and is only saved from pictures. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,16 +28,14 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. ZIP, Tar, Gzip and the other archives, and zipped SVG
-2. Web fonts: WOFF to TTF and back
-3. PDF from documents
-4. More pictures
-5. 3D models
-6. More sound
-7. Markup and references
-8. Word and PowerPoint from before 2007, e-books, e-mail
-9. AVIF, JPEG XL, JPEG 2000 and camera raw
-10. Video
+1. PDF from documents
+2. More pictures
+3. 3D models
+4. More sound
+5. Markup and references
+6. Word and PowerPoint from before 2007, e-books, e-mail
+7. AVIF, JPEG XL, JPEG 2000 and camera raw
+8. Video
 
 ## Stage 1: what people use every day
 
@@ -60,7 +58,7 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
 | ☐ | AVIF | avif avifs | open | L | both |
-| ☐ | Zipped SVG | svgz | open, save | S | both |
+| ☑ | Zipped SVG | svgz | open, save | S | both |
 | ☐ | JPEG XL | jxl | open | L | ConvertX |
 
 ### Subtitles (new family)
@@ -75,20 +73,20 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | ZIP | zip jar apk ipa xpi | open, save | M | both |
-| ☐ | Tar | tar | open, save | S | convert |
-| ☐ | Gzip | gz gzip tar.gz | open, save | S | convert |
-| ☐ | 7-Zip | 7z | open | L | convert |
-| ☐ | Comic book, to PDF | cbz | open | S | both |
+| ☑ | ZIP | zip jar apk ipa xpi | open, save | M | both |
+| ☑ | Tar | tar | open, save | S | convert |
+| ☑ | Gzip | gz gzip tar.gz | open, save | S | convert |
+| ☑ | 7-Zip | 7z | open | L | convert |
+| ☑ | Comic book, to PDF | cbz | open | S | both |
 
 ### Fonts (new family)
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | TrueType | ttf ttc | open, save | M | both |
-| ☐ | OpenType | otf | open, save | S | both |
-| ☐ | Web font | woff | open, save | S | convert |
-| ☐ | Web font 2 | woff2 | open, save | L | convert |
+| ☑ | TrueType | ttf ttc | open, save | M | both |
+| ☑ | OpenType | otf | open, save | S | both |
+| ☑ | Web font | woff | open, save | S | convert |
+| ☑ | Web font 2 | woff2 | open, save | L | convert |
 
 ### Tables and data
 
@@ -201,12 +199,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | Bzip2 | bz2 tar.bz2 bzip2 | open, save | M | convert |
-| ☐ | XZ | xz tar.xz | open, save | L | convert |
-| ☐ | Zstandard | zst tar.zst | open, save | L | convert |
-| ☐ | RAR | rar cbr | open | L | both |
-| ☐ | LHA | lzh | open | M | convert |
-| ☐ | Other comic books | cbt cb7 | open | S | both |
+| ☑ | Bzip2 | bz2 tar.bz2 bzip2 | open, save | M | convert |
+| ☑ | XZ | xz tar.xz | open, save | L | convert |
+| ☑ | Zstandard | zst tar.zst | open, save | L | convert |
+| ☑ | RAR | rar cbr | open | L | both |
+| ☑ | LHA | lzh | open | M | convert |
+| ☑ | Other comic books | cbt cb7 | open | S | both |
 
 ### 3D models (new family)
 

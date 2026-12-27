@@ -1,0 +1,105 @@
+namespace transfuse
+
+priv const RHYME: str = "the cat sat on the mat, the cat ate the rat, the rat sat on the hat\n"
+
+/// What is in it, one line for each file.
+priv fn listing(d: [u8], f: Format) -> str fails { Error } {
+    let out: Vec<str> = []
+    for p in read_bundle(d, f)? { out.push("${p.name} ${p.dir} ${p.link} ${p.data.len()} ${p.time}\n") }
+    out.sort()
+    let text: str = ""
+    for l in out { text.push(l) }
+    text
+}
+
+test "archives from other programs give their files" {
+    let long = RHYME.repeat(6)
+    for s in [(SEVEN_SAMPLE, Format.SevenZip), (SEVEN_TEXT, .SevenZip), (RAR5_SAMPLE, .Rar), (RAR4_SAMPLE, .Rar), (RAR4_TEXT, .Rar), (LHA_SAMPLE, .Lha)] {
+        let d = unbase(s.0)
+        assert detect("x", d) == .Some(s.1)
+        let seen: u64 = 0
+        for p in read_bundle(d, s.1)? {
+            if p.dir { continue }
+            seen += 1
+            assert p.time == 1773565200
+            if p.name == "docs/a.txt" { assert std.text.from_utf8_lossy(p.data) == long } else {
+                // LHA doesn't say which letters it uses, and jLHA wrote Latin 1 where DOS is the guess.
+                assert p.name == (if s.1 == .Lha { "Θ b.txt" } else { "é b.txt" }) && p.data == b"two\n"
+            }
+        }
+        assert seen > 0
+    }
+}
+
+test "every archive gives back what went in" {
+    let noise: Vec<u8> = []
+    let v: u64 = 7
+    for _ in 0..70000u64 { v = (v * 48271) % 2147483647; noise.push((v & 255).to_u8()) }
+    let name: str = "a very long name "
+    let files: Vec<Packed> = [
+        Packed { name: "docs", dir: true, time: 1773571200, mode: 493 }
+        Packed { name: "docs/empty", time: 1773571201, mode: 420 }
+        Packed { name: "docs/日本 é.txt", data: std.bytes.of_str(RHYME.repeat(300)), time: 1773571203, mode: 493 }
+        Packed { name: "docs/${name.repeat(12)}.bin", data: move noise, time: 1, mode: 384 }
+        Packed { name: "docs/zeros", data: Vec.filled(100000, 0u8), time: 1773571200, mode: 420 }
+        Packed { name: "link", data: std.bytes.of_str("docs/zeros"), link: true, time: 1773571200 }
+    ]
+    let want: str = ""
+    for f in [Format.Zip, .Tar, .Tgz, .Tbz, .Txz, .Tzst] {
+        let made = write_bundle(files.clone(), f)?
+        assert detect("x", made) == .Some(f)
+        let back = read_bundle(made, f)?
+        assert back.len() == files.len()
+        for i in 0..files.len() {
+            let (a, b) = (files[i].clone(), back[i].clone())
+            if a.name != b.name || a.data != b.data || a.dir != b.dir || a.link != b.link || a.time != b.time || (a.mode & 511) != (if a.link { 0 } else { b.mode & 511 }) { std.r#test.fail_msg("${f.code()} ${b.name} ${b.time} ${b.mode}") }
+        }
+        // One of these can't be a single file.
+        assert !targets(f).contains(.Gz)
+        want = listing(made, f)?
+    }
+    assert want.contains("link false true 10")
+}
+
+test "a single file keeps its name where there is room for one" {
+    let gz = press(b"hello", .Gzip, "note.txt")
+    assert detect("x", gz) == .Some(.Gz)
+    assert listing(convert(gz, .Gz, .Zip)?, .Zip)? == "note.txt false false 5 0\n"
+    assert listing(convert(convert(gz, .Gz, .Bz2)?, .Bz2, .Tar)?, .Tar)? == "file false false 5 0\n"
+    for f in [Format.Gz, .Bz2, .Xz, .Zst] { for n in [0u64, 1, 5, 200000] {
+        let d: Vec<u8> = []
+        for i in 0..n { d.push(((i * i / 7) & 255).to_u8()) }
+        let made = write_bundle([Packed { name: "", data: d.clone() }], f)?
+        assert detect("x", made) == .Some(f)
+        assert unpress(made)? == d
+    } }
+    assert renamed("photos.tar.gz", .Zip) == "photos.zip" && renamed("photos.zip", .Tgz) == "photos.tar.gz" && renamed("a.csv.gz", .Xz) == "a.csv.xz"
+    assert Format.of_file("x.TAR.BZ2") == .Some(.Tbz) && Format.of_file("tar.gz") == .Some(.Gz)
+}
+
+test "nothing in an archive can leave its folder" {
+    let files: Vec<Packed> = [Packed { name: "../../etc/x", data: [1u8] }, Packed { name: "/abs", data: [2u8] }, Packed { name: "C:\\win\\y", data: [3u8] }, Packed { name: "..", dir: true }, Packed { name: "abs", data: [4u8] }]
+    assert listing(write_zip(files)?, .Zip)? == "abs false false 1 0\netc/x false false 1 0\nwin/y false false 1 0\n"
+}
+
+test "the pages of a comic book come in the order of their numbers" {
+    let pages = pages_of(specimen(.Cbz), .Cbz)?
+    assert pages.len() == 2 && pages[0].0.name == "page9.png" && pages[1].0.name == "page10.png"
+    let pdf = convert(specimen(.Cbt), .Cbt, .Pdf)?
+    assert std.text.from_utf8_lossy(pdf).contains("/Count 2")
+    assert portrait(specimen(.Cbr), .Cbr).note == "2 pages"
+    assert (try convert(write_zip([Packed { name: "a.txt", data: [65u8] }])?, .Cbz, .Pdf)) is .Err(_)
+}
+
+test "damaged archives never trap" {
+    let whole: Vec<Vec<u8>> = []
+    for s in [SEVEN_SAMPLE, SEVEN_TEXT, RAR5_SAMPLE, RAR4_SAMPLE, RAR4_TEXT, LHA_SAMPLE] { whole.push(unbase(s)) }
+    let files: Vec<Packed> = [Packed { name: "a.txt", data: std.bytes.of_str(RHYME.repeat(4)), time: 5 }, Packed { name: "b", dir: true }]
+    for f in [Format.Zip, .Tar, .Tgz, .Tbz, .Txz, .Tzst] { whole.push(write_bundle(files.clone(), f)?) }
+    verify.property(seed: 21, trials: 4000) { mut t =>
+        let d = whole[t.pick(whole.len())].clone()
+        hurt(mut t, mut d)
+        if detect("x", d) is .Some(f) { if f.family() == .Archive { let _ = try read_bundle(d, f) } }
+        true
+    }
+}

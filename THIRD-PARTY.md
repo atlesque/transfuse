@@ -28,6 +28,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## PPMd
+
+[`ppmd.blood`](core/ppmd.blood) follows PPMd variant H by Dmitry Shkarin, as used in 7-Zip by Igor Pavlov. Both put it in the public domain.
+
 ## QOA
 
 [`qoa.blood`](core/qoa.blood) follows the description and reference code of the [Quite OK Audio format](https://github.com/phoboslab/qoa).

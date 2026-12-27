@@ -1,0 +1,593 @@
+/// RAR archives, of the kind made since 2013 (RAR 5) and the one before (RAR 3 and 4).
+namespace transfuse
+
+priv fn rar_bad() -> Error { Error { message: "This RAR archive is damaged and can't be opened." } }
+priv fn rar_split() -> Error { Error { message: "This RAR archive is one of several parts. Put them together first." } }
+
+/// What the next file in a solid archive still needs from the ones before it.
+priv struct RarBox {
+    win: Vec<u8> = []
+    far: [u64; 4] = [0u64; 4]
+    last: u64 = 0
+    ready: bool = false
+    /// For letters, distances, their lowest bits, and lengths after a distance that was used before.
+    books: Vec<Codes> = []
+    lengths: Vec<u8> = []
+    low: u64 = 0, lows: u64 = 0
+    guess: Vec<Guess> = [], guessing: bool = false, mark: u8 = 2
+    kinds: Vec<u64> = [], spans: Vec<u64> = [], runs: Vec<u64> = [], used: u64 = 0
+    /// Changes to make once the file is whole.
+    jobs: Vec<Job> = []
+}
+
+/// `from` counts in the window. `a` and `b` are what the kind wants to know.
+@derive(Copy)
+priv struct Job { from: u64, size: u64, kind: u64, a: u64 = 0, b: u64 = 0 }
+
+priv const DELTA: u64 = 0
+priv const CALLS: u64 = 1
+priv const CALLS_JUMPS: u64 = 2
+priv const ARM_CALLS: u64 = 3
+priv const ITANIUM: u64 = 4
+priv const COLOURS: u64 = 5
+priv const SOUND_WAVES: u64 = 6
+
+priv fn RarBox.echo(mut r: RarBox, far: u64, long: u64) -> bool {
+    let n = r.win.len()
+    if far == 0 || far > n { return false }
+    for i in 0..long { r.win.push(r.win[n + i - far]) }
+    true
+}
+
+/// The lengths of all books. RAR 3 tells them as steps from the ones before.
+priv fn RarBox.read_books(mut r: RarBox, mut s: Sip, sizes: [u64], steps: bool) -> bool {
+    let small: Vec<u8> = []
+    while small.len() < 20 {
+        let l = s.bits(4)
+        if l == 15 { let n = s.bits(4); if n > 0 { for _ in 0..n + 2 { if small.len() < 20 { small.push(0u8) } }; continue } }
+        small.push(l.to_u8())
+    }
+    let .Some(c) = Codes.of(small) else { return false }
+    let total: u64 = 0
+    for n in sizes { total += n }
+    let out: Vec<u8> = []
+    while out.len() < total {
+        if s.dry() { return false }
+        let v = c.next(mut s)
+        if v < 16 { out.push(if steps { (r.lengths[out.len()] + v.to_u8()) & 15u8 } else { v.to_u8() }); continue }
+        if v < 18 && out.len() == 0 { return false }
+        let b = if v < 18 { out[out.len() - 1] } else { 0 }
+        for _ in 0..(if (v & 1) == 0 { s.bits(3) + 3 } else { s.bits(7) + 11 }) { if out.len() < total { out.push(b) } }
+    }
+    r.books = []
+    let at: u64 = 0
+    for n in sizes { let .Some(book) = Codes.of(out[at..at + n]) else { return false }; r.books.push(move book); at += n }
+    r.lengths = move out
+    r.ready = true
+    true
+}
+
+// --- RAR 5 ---
+
+priv fn long_slot(mut s: Sip, v: u64) -> u64 { if v < 8 { v + 2 } else { let n = v / 4 - 1; 2 + ((4 | (v & 3)) << n) + s.bits(n) } }
+
+priv fn few_bytes(mut s: Sip) -> u64 { let v: u64 = 0; for i in 0..s.bits(2) + 1 { v |= s.bits(8) << (i * 8) }; v }
+
+priv fn RarBox.five(mut r: RarBox, mut s: Sip, goal: u64) -> bool {
+    loop {
+        s.at = (s.at + 7) / 8 * 8
+        let flags = s.bits(8)
+        let sum = s.bits(8)
+        let (size, check): (u64, u64) = (0, 0x5a ^ flags)
+        if (flags & 24) == 24 { return false }
+        for i in 0..((flags >> 3) & 3) + 1 { let b = s.bits(8); size |= b << (i * 8); check ^= b }
+        if check != sum || size == 0 || s.at + size * 8 > s.end { return false }
+        let end = s.at + (size - 1) * 8 + (flags & 7) + 1
+        if (flags & 128) != 0 { if !r.read_books(mut s, [306u64, 64, 16, 44], false) { return false } }
+        if !r.ready || r.books.len() != 4 { return false }
+        while s.at < end {
+            if r.win.len() > goal { return false }
+            let v = r.books[0].next(mut s)
+            if v < 256 { r.win.push(v.to_u8()); continue }
+            if v == 256 {
+                let j = Job { from: r.win.len() + few_bytes(mut s), size: few_bytes(mut s), kind: s.bits(3) }
+                if j.kind > ARM_CALLS || r.jobs.len() > 65536 { return false }
+                if j.kind == DELTA { j.a = s.bits(5) + 1 }
+                r.jobs.push(j)
+                continue
+            }
+            if v == 257 { if r.last > 0 { if !r.echo(r.far[0], r.last) { return false } }; continue }
+            if v < 262 {
+                let i = v - 258
+                let far = r.far[i]
+                while i > 0 { r.far[i] = r.far[i - 1]; i -= 1 }
+                r.far[0] = far
+                let slot = r.books[3].next(mut s)
+                r.last = long_slot(mut s, slot)
+                if !r.echo(far, r.last) { return false }
+                continue
+            }
+            let long = long_slot(mut s, v - 262)
+            let slot = r.books[1].next(mut s)
+            let far = slot + 1
+            if slot >= 4 {
+                let n = slot / 2 - 1
+                far = 1 + ((2 | (slot & 1)) << n)
+                if n < 4 { far += s.bits(n) } else { if n > 4 { far += s.bits(n - 4) << 4 }; far += r.books[2].next(mut s) }
+            }
+            if far > 256 { long += 1; if far > 8192 { long += 1; if far > 262144 { long += 1 } } }
+            r.far = [far, r.far[0], r.far[1], r.far[2]]
+            r.last = long
+            if !r.echo(far, long) { return false }
+        }
+        if (flags & 64) != 0 { return true }
+        s.at = std.num.max<u64>(s.at, end)
+    }
+    false
+}
+
+// --- RAR 3 ---
+
+priv const LONGS: [u64; 28] = [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224]
+priv const NEAR: [u64; 8] = [0u64, 4, 8, 16, 32, 64, 128, 192]
+priv const NEAR_BITS: [u64; 8] = [2u64, 2, 3, 4, 5, 6, 6, 6]
+priv fn extra_bits(i: u64) -> u64 { if i < 8 { 0 } else { i / 4 - 1 } }
+
+/// Starts a block. The first bit says which of the two ways it was packed.
+priv fn RarBox.open(mut r: RarBox, mut s: Sip) -> bool {
+    s.at = (s.at + 7) / 8 * 8
+    r.guessing = s.peek(1) == 1
+    if !r.guessing {
+        r.low = 0; r.lows = 0
+        s.at += 1
+        if s.bits(1) == 0 || r.lengths.len() != 404 { r.lengths = Vec.filled(404, 0u8) }
+        return r.read_books(mut s, [299u64, 60, 17, 28], true)
+    }
+    let flags = s.bits(8)
+    let memory: u64 = if (flags & 32) != 0 { s.bits(8) + 1 } else { 0 }
+    if (flags & 64) != 0 { r.mark = s.bits(8).to_u8() }
+    if memory > 0 {
+        let order = (flags & 31) + 1
+        if order > 16 { order = 16 + (order - 16) * 3 }
+        if order == 1 { r.guess = []; return false }
+        let g = Guess.new(s.d, s.at / 8, order, memory * 1048576, true)
+        let _ = g.start()
+        r.guess = [move g]
+    } else {
+        if r.guess.len() == 0 { return false }
+        r.guess[0].at = s.at / 8
+        r.guess[0].dry = 0
+        let _ = r.guess[0].start()
+    }
+    r.ready = true
+    true
+}
+
+priv fn RarBox.letter(mut r: RarBox) -> Option<u8> { if r.guess.len() > 0 { r.guess[0].letter() } else { .None } }
+
+priv fn RarBox.three(mut r: RarBox, mut s: Sip, goal: u64) -> bool {
+    if r.guess.len() > 0 { r.guess[0].d = s.d.clone(); r.guess[0].at = 0 }
+    if !r.ready || r.guessing { if !r.open(mut s) { return false } }
+    // The last thing in a file is a sign that it ends, but some leave that out.
+    loop {
+        if r.win.len() > goal { return false }
+        if r.guessing {
+            let .Some(b) = r.letter() else { return r.win.len() == goal }
+            if b != r.mark { r.win.push(b); continue }
+            let .Some(what) = r.letter() else { return r.win.len() == goal }
+            match what {
+                0u8 => { s.at = r.guess[0].at * 8; if !r.open(mut s) { return false } }
+                2u8 => return true
+                3u8 => {
+                    let first = (r.letter() ?? 0).to_u64()
+                    let n = (first & 7) + 1
+                    if n == 7 { n = (r.letter() ?? 0).to_u64() + 7 } else if n == 8 { n = (r.letter() ?? 0).to_u64() * 256; n += (r.letter() ?? 0).to_u64() }
+                    let code: Vec<u8> = []
+                    for _ in 0..n { let .Some(c) = r.letter() else { return false }; code.push(c) }
+                    if !r.job(first, code) { return false }
+                }
+                4u8 => {
+                    let far: u64 = 0
+                    for _ in 0..3u64 { far = (far << 8) | (r.letter() ?? 0).to_u64() }
+                    if !r.echo(far + 2, (r.letter() ?? 0).to_u64() + 32) { return false }
+                }
+                5u8 => if !r.echo(1, (r.letter() ?? 0).to_u64() + 4) { return false }
+                _ => r.win.push(b)
+            }
+            continue
+        }
+        if s.dry() { return r.win.len() == goal }
+        let v = r.books[0].next(mut s)
+        if v < 256 { r.win.push(v.to_u8()); continue }
+        if v == 256 {
+            if s.bits(1) == 1 { if !r.open(mut s) { return false }; continue }
+            // The next file starts with new books or goes on with these.
+            r.ready = s.bits(1) == 0
+            return true
+        }
+        if v == 257 {
+            let first = s.bits(8)
+            let n = (first & 7) + 1
+            if n == 7 { n = s.bits(8) + 7 } else if n == 8 { n = s.bits(16) }
+            let code: Vec<u8> = []
+            for _ in 0..n { code.push(s.bits(8).to_u8()) }
+            if s.dry() || !r.job(first, code) { return false }
+            continue
+        }
+        if v == 258 { if r.last > 0 { if !r.echo(r.far[0], r.last) { return false } }; continue }
+        if v < 263 {
+            let i = v - 259
+            let far = r.far[i]
+            while i > 0 { r.far[i] = r.far[i - 1]; i -= 1 }
+            r.far[0] = far
+            let slot = r.books[3].next(mut s)
+            r.last = LONGS[slot] + 2 + s.bits(extra_bits(slot))
+            if !r.echo(far, r.last) { return false }
+            continue
+        }
+        let (far, long): (u64, u64) = (0, 2)
+        if v < 271 { far = NEAR[v - 263] + 1 + s.bits(NEAR_BITS[v - 263]) }
+        else {
+            long = LONGS[v - 271] + 3 + s.bits(extra_bits(v - 271))
+            let slot = r.books[1].next(mut s)
+            // Distances double every two steps, until they reach 128 KB. From there they go up evenly.
+            let n: u64 = if slot < 4 { 0 } else if slot < 34 { slot / 2 - 1 } else if slot < 48 { 16 } else { 18 }
+            far = 1 + (if slot < 4 { slot } else if slot < 34 { (2 | (slot & 1)) << n } else if slot < 48 { (slot - 32) << 16 } else { (slot - 44) << 18 })
+            if slot > 9 {
+                if n > 4 { far += s.bits(n - 4) << 4 }
+                if r.lows > 0 { r.lows -= 1; far += r.low }
+                else { let low = r.books[2].next(mut s); if low == 16 { r.lows = 15; far += r.low } else { far += low; r.low = low } }
+            } else { far += s.bits(n) }
+            if far >= 8192 { long += 1; if far >= 262144 { long += 1 } }
+        }
+        r.far = [far, r.far[0], r.far[1], r.far[2]]
+        r.last = long
+        if !r.echo(far, long) { return false }
+    }
+    false
+}
+
+/// A number in the small programs of RAR 3.
+priv fn rar_number(mut s: Sip) -> u64 {
+    match s.bits(2) {
+        0 => s.bits(4)
+        1 => { let v = s.bits(8); if v >= 16 { v } else { 0xffffff00 | (v << 4) | s.bits(4) } }
+        2 => s.bits(16)
+        _ => s.bits(32)
+    }
+}
+
+/// RAR 3 carries a small program for each change. Everyone uses the same six, so only those are known.
+priv fn RarBox.job(mut r: RarBox, first: u64, code: [u8]) -> bool {
+    let s = Sip.new(code)
+    let which = r.used
+    if (first & 128) != 0 { which = rar_number(mut s); if which == 0 { r.kinds = []; r.spans = []; r.runs = [] } else { which -= 1 } }
+    if which > r.kinds.len() || which > 1024 { return false }
+    r.used = which
+    let fresh = which == r.kinds.len()
+    if fresh { r.kinds.push(99); r.spans.push(0); r.runs.push(0) }
+    let from = rar_number(mut s) + (if (first & 64) != 0 { 258u64 } else { 0u64 })
+    if (first & 32) != 0 { r.spans[which] = rar_number(mut s) }
+    let j = Job { from: r.win.len() + from, size: r.spans[which], kind: 0 }
+    if (first & 16) != 0 { let mask = s.bits(7); for i in 0..7u64 { if ((mask >> i) & 1) == 1 { let v = rar_number(mut s); if i == 0 { j.a = v } else if i == 1 { j.b = v } } } }
+    if fresh {
+        let n = rar_number(mut s)
+        if n == 0 || n > 65536 { return false }
+        let body: Vec<u8> = []
+        for _ in 0..n { body.push(s.bits(8).to_u8()) }
+        let sum = std.hash.crc32(body)
+        for k in [(53u64, 0xad576887u32, CALLS), (57, 0x3cd7e57e, CALLS_JUMPS), (120, 0x3769893f, ITANIUM), (29, 0x0e06077d, DELTA), (149, 0x1c2c5dc8, COLOURS), (216, 0xbc85e701, SOUND_WAVES)] { if n == k.0 && sum == k.1 { r.kinds[which] = k.2 } }
+    }
+    j.kind = r.kinds[which]
+    if s.dry() || j.kind == 99 || r.jobs.len() > 65536 { return false }
+    r.jobs.push(j)
+    true
+}
+
+// --- Changes ---
+
+@overflow(wrap)
+priv fn minus8(a: u8, b: u8) -> u8 { a - b }
+@overflow(wrap)
+priv fn plus8(a: u8, b: u8) -> u8 { a + b }
+priv fn signed8(b: u8) -> i64 { if b > 127u8 { b.to_i64() - 256 } else { b.to_i64() } }
+
+/// `at` is where the piece starts in its file.
+priv fn change(d: [u8], j: Job, at: u64, five: bool) -> Vec<u8> {
+    let n = d.len()
+    let out = d.to_vec()
+    match j.kind {
+        DELTA => {
+            let k: u64 = 0
+            for c in 0..std.num.min<u64>(j.a, n) { let last: u8 = 0; let i = c; while i < n { last = minus8(last, d[k]); k += 1; out[i] = last; i += j.a } }
+        }
+        CALLS | CALLS_JUMPS => {
+            let i: u64 = 0
+            while i + 4 < n {
+                let b = d[i]
+                i += 1
+                if b != 0xe8u8 && !(b == 0xe9u8 && j.kind == CALLS_JUMPS) { continue }
+                let here = if five { (at + i) % 16777216 } else { at + i }
+                let to = LOW.u32(d, i)
+                let v = to
+                if to >= 2147483648 { if to + (here & 4294967295) >= 4294967296 { v = to + 16777216 } } else if to < 16777216 { v = to + 4294967296 - (here & 4294967295) }
+                for k in 0..4u64 { out[i + k] = ((v >> (k * 8)) & 255).to_u8() }
+                i += 4
+            }
+        }
+        ARM_CALLS => {
+            let i: u64 = 0
+            while i + 4 <= n {
+                if d[i + 3] == 0xebu8 { let v = (LOW.u32(d, i) & 16777215) + 16777216 - ((at + i) / 4) % 16777216; for k in 0..3u64 { out[i + k] = ((v >> (k * 8)) & 255).to_u8() } }
+                i += 4
+            }
+        }
+        ITANIUM => {
+            let masks: [u64; 16] = [4u64, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0]
+            let i: u64 = 0
+            while i + 21 < n {
+                let b = (d[i] & 31u8).to_u64()
+                if b >= 16 { for k in 0..3u64 { if ((masks[b - 16] >> k) & 1) == 1 {
+                    let from = k * 41 + 5
+                    if ((LOW.u32(out, i + (from + 37) / 8) >> ((from + 37) & 7)) & 15) != 5 { continue }
+                    let (p, up) = (i + (from + 13) / 8, (from + 13) & 7)
+                    let was = LOW.u32(out, p)
+                    let v = (((was >> up) & 0xfffff) + 0x100000 - ((at + i) / 16) % 0x100000) & 0xfffff
+                    put_back(mut out, p, ((was & (0xffffffff ^ (0xfffffu64 << up))) | (v << up)).to_u32())
+                } } }
+                i += 16
+            }
+        }
+        COLOURS => {
+            let wide = std.num.max<u64>(j.a, 3) - 3
+            let k: u64 = 0
+            for c in 0..3u64 {
+                let last: u8 = 0
+                let i = c
+                while i < n {
+                    let guess = last.to_i64()
+                    if i >= wide + 3 {
+                        let (a, b, corner) = (last.to_i64(), out[i - wide].to_i64(), out[i - wide - 3].to_i64())
+                        let p = a + b - corner
+                        let (pa, pb, pc) = (std.i64.abs(p - a), std.i64.abs(p - b), std.i64.abs(p - corner))
+                        guess = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { corner }
+                    }
+                    last = minus8(guess.to_u8(), d[k])
+                    k += 1
+                    out[i] = last
+                    i += 3
+                }
+            }
+            let i = j.b
+            while i + 2 < n { let g = out[i + 1]; out[i] = plus8(out[i], g); out[i + 2] = plus8(out[i + 2], g); i += 3 }
+        }
+        _ => {
+            let p: u64 = 0
+            for c in 0..std.num.min<u64>(j.a, n) {
+                let (last, step): (i64, i64) = (0, 0)
+                let (d1, d2, d3): (i64, i64, i64) = (0, 0, 0)
+                let (k1, k2, k3): (i64, i64, i64) = (0, 0, 0)
+                let off: [i64; 7] = [0i64; 7]
+                let (i, count): (u64, u64) = (c, 0)
+                while i < n {
+                    d3 = d2; d2 = step - d1; d1 = step
+                    let now = d[p]
+                    p += 1
+                    let v = ((((last * 8 + k1 * d1 + k2 * d2 + k3 * d3) >> 3) & 255) - now.to_i64()) & 255
+                    out[i] = v.to_u8()
+                    step = signed8(((v - last) & 255).to_u8())
+                    last = v
+                    let e = signed8(now) * 8
+                    off[0] += std.i64.abs(e)
+                    off[1] += std.i64.abs(e - d1); off[2] += std.i64.abs(e + d1)
+                    off[3] += std.i64.abs(e - d2); off[4] += std.i64.abs(e + d2)
+                    off[5] += std.i64.abs(e - d3); off[6] += std.i64.abs(e + d3)
+                    if (count & 31) == 0 {
+                        let best: u64 = 0
+                        for q in 1..7u64 { if off[q] < off[best] { best = q } }
+                        off = [0i64; 7]
+                        match best {
+                            1 => if k1 >= -16 { k1 -= 1 }
+                            2 => if k1 < 16 { k1 += 1 }
+                            3 => if k2 >= -16 { k2 -= 1 }
+                            4 => if k2 < 16 { k2 += 1 }
+                            5 => if k3 >= -16 { k3 -= 1 }
+                            6 => if k3 < 16 { k3 += 1 }
+                            _ => {}
+                        }
+                    }
+                    count += 1
+                    i += j.a
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Unpacks one file. Solid ones go on where the last one stopped.
+priv fn RarBox.file(mut r: RarBox, d: [u8], size: u64, solid: bool, five: bool) -> Vec<u8> fails { Error } {
+    if !solid {
+        r.win = []; r.far = [0u64; 4]; r.last = 0; r.ready = false; r.lengths = []; r.guess = []; r.guessing = false; r.mark = 2
+        r.kinds = []; r.spans = []; r.runs = []; r.used = 0
+    }
+    r.jobs = []
+    let from = r.win.len()
+    if from + size > MOST_UNPACKED { fail unpack_big() }
+    let s = Sip.new(d)
+    // An empty file can still say something about the next.
+    let ok = d.len() == 0 || (if five { r.five(mut s, from + size) } else { r.three(mut s, from + size) })
+    if !ok || r.win.len() != from + size { fail rar_bad() }
+    let out = r.win[from..from + size].to_vec()
+    for j in r.jobs {
+        if j.from < from || j.size > from + size - std.num.min<u64>(j.from, from + size) { fail rar_bad() }
+        let at = j.from - from
+        let made = change(out[at..at + j.size], j, at, five)
+        for i in 0..made.len() { out[at + i] = made[i] }
+    }
+    out
+}
+
+// --- The list of files ---
+
+/// Seven bits at a time, the lowest first.
+priv fn Belt.sevens(mut b: Belt) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in 0..9u64 {
+        let .Some(x) = b.uint(1) else { fail rar_bad() }
+        v |= (x & 127) << (i * 7)
+        if x < 128 { return v }
+    }
+    fail rar_bad()
+}
+
+fn read_rar(d: [u8]) -> Vec<Packed> fails { Error } {
+    if d.len() < 8 { fail rar_bad() }
+    if d[6] == 1u8 { read_rar5(d)? } else { read_rar3(d)? }
+}
+
+priv fn read_rar5(d: [u8]) -> Vec<Packed> fails { Error } {
+    let out: Vec<Packed> = []
+    let r = RarBox {}
+    let b = Belt { d: d.to_vec(), at: 8 }
+    let total: u64 = 0
+    while b.at < d.len() {
+        let .Some(sum) = b.uint(4) else { fail rar_bad() }
+        let start = b.at
+        let long = b.sevens()?
+        let head = b.at
+        if long > 2097152 || long > d.len() - head || std.hash.crc32(d[start..head + long]).to_u64() != sum { fail rar_bad() }
+        let kind = b.sevens()?
+        let flags = b.sevens()?
+        let extra = if (flags & 1) != 0 { b.sevens()? } else { 0 }
+        let size = if (flags & 2) != 0 { b.sevens()? } else { 0 }
+        let body = head + long
+        if size > d.len() - body || extra > long { fail rar_bad() }
+        if kind == 4 { fail locked_up() }
+        if kind == 5 { break }
+        if kind == 1 { if (b.sevens()? & 1) != 0 { fail rar_split() } }
+        if kind == 2 {
+            if (flags & 24) != 0 { fail rar_split() }
+            let own = b.sevens()?
+            let full = b.sevens()?
+            let mode = b.sevens()?
+            let p = Packed { name: "", dir: (own & 1) != 0 }
+            if (own & 2) != 0 { p.time = (b.uint(4) ?? 0).to_i64() }
+            let want: Option<u64> = if (own & 4) != 0 { b.uint(4) } else { .None }
+            let how = b.sevens()?
+            if b.sevens()? == 1 { p.mode = mode & 65535 }
+            let n = b.sevens()?
+            let .Some(at) = b.take(n) else { fail rar_bad() }
+            p.name = std.text.from_utf8_lossy(d[at..at + n])
+            // What is told after it: a password, a finer time, or that this is only a pointer.
+            b.at = body - extra
+            let (jump, to): (u64, str) = (0, "")
+            while b.at < body {
+                let m = b.sevens()?
+                let next = b.at + m
+                if next > body { fail rar_bad() }
+                match b.sevens()? {
+                    1 => fail locked_up()
+                    3 => { let f = b.sevens()?; if (f & 2) != 0 { p.time = if (f & 1) != 0 { (b.uint(4) ?? 0).to_i64() } else { ((b.uint(8) ?? 0) / 10000000).to_i64() - 11644473600 } } }
+                    5 => { jump = b.sevens()?; let _ = b.sevens()?; let m = b.sevens()?; let .Some(at) = b.take(m) else { fail rar_bad() }; to = std.text.from_utf8_lossy(d[at..at + m]) }
+                    _ => {}
+                }
+                b.at = next
+            }
+            if jump > 0 && jump < 4 { p.link = true; p.data = std.bytes.of_str(to) }
+            else if jump > 3 { for q in out { if q.name == to { p.data = q.data.clone() } } }
+            else if !p.dir {
+                if (own & 8) != 0 { fail rar_bad() }
+                total += full
+                if total > MOST_UNPACKED { fail unpack_big() }
+                let part = d[body..body + size]
+                if ((how >> 7) & 7) == 0 { if part.len() != full { fail rar_bad() }; p.data = part.to_vec() }
+                else {
+                    if (how & 63) != 0 { fail Error { message: "This RAR archive was packed in the way of RAR 7 for very large files, and that isn't supported." } }
+                    p.data = r.file(part, full, (how & 64) != 0, true)?
+                }
+                if want is .Some(w) { if std.hash.crc32(p.data).to_u64() != w { fail rar_bad() } }
+            }
+            out.push(move p)
+        }
+        b.at = body + size
+    }
+    out
+}
+
+/// RAR 3 writes a name twice when it isn't plain: in old letters, and how the real one differs.
+priv fn wide_name(old: [u8], code: [u8]) -> str {
+    let units: Vec<u64> = []
+    let (at, flags, held): (u64, u64, u64) = (1, 0, 0)
+    if code.len() == 0 { return old_name(old) }
+    let high = code[0].to_u64() << 8
+    while at < code.len() && units.len() < 4096 {
+        if held == 0 { flags = code[at].to_u64(); at += 1; held = 8; continue }
+        held -= 2
+        let kind = (flags >> held) & 3
+        let a = code[at].to_u64()
+        at += 1
+        if kind == 0 { units.push(a); continue }
+        if kind == 1 { units.push(a | high); continue }
+        let more: u64 = 0
+        if kind == 2 || a >= 128 { if at >= code.len() { break }; more = code[at].to_u64(); at += 1 }
+        if kind == 2 { units.push(a | (more << 8)); continue }
+        for _ in 0..(a & 127) + 2 { if units.len() < old.len() { let c = old[units.len()].to_u64(); units.push(if a >= 128 { ((c + more) & 255) | high } else { c }) } }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..units.len() {
+        let c = units[i]
+        if c >= 0xdc00 && c < 0xe000 { continue }
+        if c >= 0xd800 && c < 0xdc00 { let low: u64 = if i + 1 < units.len() { units[i + 1] } else { 0 }; c = if low >= 0xdc00 && low < 0xe000 { 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00 } else { 0xfffd } }
+        push_rune(mut out, c.to_u32())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_rar3(d: [u8]) -> Vec<Packed> fails { Error } {
+    let out: Vec<Packed> = []
+    let r = RarBox {}
+    let at: u64 = 7
+    let total: u64 = 0
+    while at + 7 <= d.len() {
+        let kind = d[at + 2]
+        let flags = LOW.u16(d, at + 3)
+        let head = LOW.u16(d, at + 5)
+        if head < 7 || head > d.len() - at { fail rar_bad() }
+        if kind == 0x73u8 { if (flags & 128) != 0 { fail locked_up() }; if (flags & 1) != 0 { fail rar_split() } }
+        if kind == 0x7bu8 { break }
+        let size: u64 = if (flags & 32768) != 0 || kind == 0x74u8 { LOW.u32(d, at + 7) } else { 0 }
+        if kind == 0x74u8 {
+            if head < 32 || (std.hash.crc32(d[at + 2..at + head]) & 65535u32).to_u64() != LOW.u16(d, at) { fail rar_bad() }
+            if (flags & 4) != 0 { fail locked_up() }
+            if (flags & 3) != 0 { fail rar_split() }
+            let full = LOW.u32(d, at + 11)
+            let n = LOW.u16(d, at + 26)
+            let from = at + 32
+            if (flags & 256) != 0 { size |= LOW.u32(d, at + 32) << 32; full |= LOW.u32(d, at + 36) << 32; from += 8 }
+            if from + n > at + head || size > d.len() - at - head { fail rar_bad() }
+            let raw = d[from..from + n]
+            let p = Packed { name: "", time: dos_time(LOW.u32(d, at + 20)), dir: (flags & 224) == 224 }
+            let cut = n
+            for i in 0..n { if raw[n - 1 - i] == 0u8 { cut = n - 1 - i } }
+            p.name = if (flags & 512) != 0 && cut < n { wide_name(raw[0..cut], raw[cut + 1..n]) } else { old_name(raw[0..cut]) }
+            p.name = p.name.replace("\\", "/")
+            if d[at + 15] == 3u8 { p.mode = LOW.u32(d, at + 28) & 65535 }
+            p.link = (p.mode & 61440) == 40960
+            let (ver, how) = (d[at + 24], d[at + 25])
+            let part = d[at + head..at + head + size]
+            if !p.dir {
+                total += full
+                if total > MOST_UNPACKED { fail unpack_big() }
+                if how == 0x30u8 { if size != full { fail rar_bad() }; p.data = part.to_vec() }
+                else if ver == 29u8 || ver == 36u8 { p.data = r.file(part, full, (flags & 16) != 0, false)? }
+                else { fail Error { message: "This RAR archive is from before RAR 3 (2002), and that isn't supported." } }
+                if std.hash.crc32(p.data).to_u64() != LOW.u32(d, at + 16) { fail rar_bad() }
+            }
+            out.push(move p)
+        }
+        if size > d.len() - at - head { break }
+        at += head + size
+    }
+    out
+}

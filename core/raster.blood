@@ -203,35 +203,41 @@ pub fn encode_ico(src: image.Image) -> Vec<u8> fails { image.Error } {
 
 // --- PDF ---
 
-/// One page the size of the picture at 96 pixels per inch, with a JPEG on it.
-pub fn picture_pdf(jpeg: [u8], w: u64, h: u64, gray: bool) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(jpeg.len() + 900)
+/// A JPEG that fills a page.
+struct Sheet { jpeg: Vec<u8>, w: u64, h: u64, gray: bool }
+
+pub fn picture_pdf(jpeg: [u8], w: u64, h: u64, gray: bool) -> Vec<u8> { pictures_pdf([Sheet { jpeg: jpeg.to_vec(), w, h, gray }]) }
+
+/// Pages the size of their picture at 96 pixels per inch.
+fn pictures_pdf(sheets: Vec<Sheet>) -> Vec<u8> {
+    let size: u64 = 900
+    let kids: str = ""
+    for i in 0..sheets.len() { size += sheets[i].jpeg.len() + 700; kids.push(if i == 0 { "${i * 3 + 3} 0 R" } else { " ${i * 3 + 3} 0 R" }) }
+    let out = std.bytes.Bytes.with_capacity(size)
     let at: Vec<u64> = []
     out.push_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    let (pw, ph) = (points(w), points(h))
-    let draw = "q ${pw} 0 0 ${ph} 0 0 cm /P Do Q"
-    let colour = if gray { "/DeviceGray" } else { "/DeviceRGB" }
-    let parts: Vec<str> = [
-        "<</Type/Catalog/Pages 2 0 R>>"
-        "<</Type/Pages/Kids[3 0 R]/Count 1>>"
-        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${pw} ${ph}]/Resources<</XObject<</P 5 0 R>>>>/Contents 4 0 R>>"
-        "<</Length ${draw.len()}>>\nstream\n${draw}\nendstream"
-        "<</Type/XObject/Subtype/Image/Width ${w}/Height ${h}/ColorSpace${colour}/BitsPerComponent 8/Filter/DCTDecode/Length ${jpeg.len()}>>\nstream\n"
-    ]
-    for i in 0..parts.len() {
+    at.push(out.len())
+    out.push_str("1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n")
+    at.push(out.len())
+    out.push_str("2 0 obj\n<</Type/Pages/Kids[${kids}]/Count ${sheets.len()}>>\nendobj\n")
+    for s in sheets {
+        let (pw, ph) = (points(s.w), points(s.h))
+        let n = at.len() + 1
+        let draw = "q ${pw} 0 0 ${ph} 0 0 cm /P Do Q"
         at.push(out.len())
-        out.push_str("${i + 1} 0 obj\n${parts[i]}")
-        if i == 4 { out.push_bytes(jpeg); out.push_str("\nendstream") }
-        out.push_str("\nendobj\n")
+        out.push_str("${n} 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${pw} ${ph}]/Resources<</XObject<</P ${n + 2} 0 R>>>>/Contents ${n + 1} 0 R>>\nendobj\n")
+        at.push(out.len())
+        out.push_str("${n + 1} 0 obj\n<</Length ${draw.len()}>>\nstream\n${draw}\nendstream\nendobj\n")
+        at.push(out.len())
+        let colour = if s.gray { "/DeviceGray" } else { "/DeviceRGB" }
+        out.push_str("${n + 2} 0 obj\n<</Type/XObject/Subtype/Image/Width ${s.w}/Height ${s.h}/ColorSpace${colour}/BitsPerComponent 8/Filter/DCTDecode/Length ${s.jpeg.len()}>>\nstream\n")
+        out.push_bytes(s.jpeg)
+        out.push_str("\nendstream\nendobj\n")
     }
     let table = out.len()
-    out.push_str("xref\n0 6\n0000000000 65535 f \n")
-    for p in at {
-        let digits = "${p}"
-        for _ in digits.len()..10 { out.push_byte('0') }
-        out.push_str("${digits} 00000 n \n")
-    }
-    out.push_str("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n${table}\n%%EOF\n")
+    out.push_str("xref\n0 ${at.len() + 1}\n0000000000 65535 f \n")
+    for p in at { out.push_str("${padded(p, 10)} 00000 n \n") }
+    out.push_str("trailer\n<</Size ${at.len() + 1}/Root 1 0 R>>\nstartxref\n${table}\n%%EOF\n")
     std.bytes.Bytes.into_vec(move out)
 }
 

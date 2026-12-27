@@ -4,8 +4,9 @@ namespace transfuse
 const JPEG_QUALITY: u32 = 88u32
 
 pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
-    if from == .Svg {
-        let s = try { svg.render(data, 0, 0)? } catch {
+    if from == .Svg || from == .Svgz {
+        let text = if from == .Svgz { unpress(data)? } else { data.to_vec() }
+        let s = try { svg.render(text, 0, 0)? } catch {
             _ => fail Error { message: "This SVG is damaged, or too large to draw." }
         }
         let w = s.width.to_u32()
@@ -32,14 +33,11 @@ pub fn encode_image(move src: image.Image, to: Format, quality: Quality) -> Vec<
     if to == .Heic { return encode_heic(src, quality)? }
     if to == .Tiff { return encode_tiff(src) }
     if to == .Tga { return encode_tga(src)? }
+    if to == .Pdf { return pictures_pdf([picture_sheet(move src)?]) }
     try {
         match to {
             .Ico => encode_ico(src)?
             .Icns => encode_icns(src)?
-            .Pdf => {
-                let (w, h) = (src.w.to_u64(), src.h.to_u64())
-                picture_pdf(image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)?, w, h, false)
-            }
             .Png => image.png_encode(src)?
             .Jpeg => image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)?
             .WebP => image.webp_encode(src)?
@@ -67,11 +65,18 @@ fn jpeg_way(d: [u8]) -> u64 {
 }
 
 /// Puts a JPEG on a page as it is, without compressing it again. None when it needs work first.
-fn jpeg_page(d: [u8]) -> Option<Vec<u8>> {
+fn jpeg_sheet(d: [u8]) -> Option<Sheet> {
     if jpeg_way(d) != 1 { return .None }
     let .Ok(h) = try image.inspect(d, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) else { return .None }
     if h.channels != 1u8 && h.channels != 3u8 { return .None }
-    .Some(picture_pdf(d, h.w.to_u64(), h.h.to_u64(), h.channels == 1u8))
+    .Some(Sheet { jpeg: d.to_vec(), w: h.w.to_u64(), h: h.h.to_u64(), gray: h.channels == 1u8 })
+}
+
+/// Any other picture becomes a JPEG on white first.
+fn picture_sheet(move src: image.Image) -> Sheet fails { Error } {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let jpeg = try { image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)? } catch { _ => fail Error { message: "This picture doesn't fit in a PDF file." } }
+    Sheet { jpeg: move jpeg, w, h, gray: false }
 }
 
 @derive(Copy)

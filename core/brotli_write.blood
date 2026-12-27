@@ -1,0 +1,319 @@
+/// Packs with Brotli, which WOFF2 fonts need. It looks for repeats and gives often used letters short codes.
+/// The word list that Brotli carries is left alone, because fonts hold no words.
+namespace transfuse
+
+priv struct Trickle { out: Vec<u8> = [], hold: u64 = 0, held: u64 = 0 }
+
+/// Adds `n` bits, the lowest first.
+@inline
+priv fn Trickle.put(mut p: Trickle, v: u64, n: u64) {
+    p.hold |= v << p.held
+    p.held += n
+    while p.held >= 8 { p.out.push((p.hold & 255).to_u8()); p.hold >>= 8; p.held -= 8 }
+}
+
+priv const INSERTS: [u64; 24] = [0u64, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+priv const INSERT_BITS: [u64; 24] = [0u64, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+priv const COPIES: [u64; 24] = [2u64, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+priv const COPY_BITS: [u64; 24] = [0u64, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+/// Where the codes begin for each eight kinds of insert and each eight kinds of copy.
+priv const CELLS_OF: [u64; 9] = [128u64, 192, 384, 256, 320, 512, 448, 576, 640]
+
+/// So many new letters from `at`, then a copy from `far` back. `code` says how far: 0 to 3 for one of the last four.
+@derive(Copy)
+priv struct Move { at: u64, fresh: u64, long: u64, far: u64, code: u64 }
+
+priv fn slot_in(table: [u64; 24], v: u64) -> u64 { let i: u64 = 23; while table[i] > v { i -= 1 }; i }
+
+/// The letters of the code, turned around because the lowest bit goes first.
+priv struct Tree { size: Vec<u8>, code: Vec<u64> }
+
+priv fn tree_of(often: [u64], most: u64) -> Tree {
+    let size = code_lengths(often, most)
+    let code = codes_for(size)
+    for i in 0..code.len() { let (v, t): (u64, u64) = (code[i], 0); for _ in 0..size[i].to_u64() { t = (t << 1) | (v & 1); v >>= 1 }; code[i] = t }
+    Tree { size, code }
+}
+
+/// Says which codes are used. A script of one letter takes no bits at all afterwards.
+priv fn Trickle.say(mut p: Trickle, mut s: Tree, wide: u64) {
+    let used: Vec<u64> = []
+    for i in 0..s.size.len() { if s.size[i] > 0u8 { used.push(i) } }
+    if used.len() < 3 {
+        p.put(1, 2)
+        if used.len() == 0 { used.push(0) }
+        p.put(used.len() - 1, 2)
+        for v in used { p.put(v, wide) }
+        if used.len() == 1 { s.size[used[0]] = 0u8 }
+        return
+    }
+    // The lengths in a row, with 17 for many zeros and 16 for more of the same.
+    let row: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let end = used[used.len() - 1] + 1
+    let before: u8 = 8
+    while i < end {
+        let l = s.size[i]
+        let n: u64 = 1
+        while i + n < end && s.size[i + n] == l { n += 1 }
+        if l == 0u8 {
+            if n >= 3 { n = std.num.min<u64>(n, 10); row.push((17, n - 3)) } else { n = 1; row.push((0, 0)) }
+            i += n
+            // Two in a row would mean something else.
+            if i < end && n > 1 && s.size[i] == 0u8 { row.push((0, 0)); i += 1 }
+            continue
+        }
+        if l == before && n >= 3 && (row.len() == 0 || row[row.len() - 1].0 != 16) { n = std.num.min<u64>(n, 6); row.push((16, n - 3)); i += n; continue }
+        row.push((l.to_u64(), 0))
+        before = l
+        i += 1
+    }
+    let often: Vec<u64> = Vec.filled(18, 0u64)
+    for r in row { often[r.0] += 1 }
+    let small = tree_of(often, 5)
+    p.put(0, 2)
+    let (left, kinds): (u64, u64) = (32, 0)
+    for l in small.size { if l > 0u8 { kinds += 1 } }
+    for k in [1u64, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if left == 0 { break }
+        let l = small.size[k].to_u64()
+        p.put([0u64, 7, 3, 2, 1, 15][l], [2u64, 4, 3, 2, 2, 4][l])
+        if l > 0 && kinds > 1 { left -= 32u64 >> l }
+    }
+    for r in row {
+        if kinds > 1 { p.put(small.code[r.0], small.size[r.0].to_u64()) }
+        if r.0 == 16 { p.put(r.1, 2) }
+        if r.0 == 17 { p.put(r.1, 3) }
+    }
+}
+
+priv const NO_PLACE: u32 = 4294967295
+
+/// Finds the way through `d` that takes the fewest bits, or nearly. For every place it keeps the cheapest way to get there.
+priv fn find_moves(d: [u8]) -> Vec<Move> {
+    let out: Vec<Move> = []
+    let n = d.len()
+    let first: Vec<u32> = Vec.filled(65536, NO_PLACE)
+    let before: Vec<u32> = Vec.filled(n, NO_PLACE)
+    let last: [u32; 4] = [4u32, 11, 15, 16]
+    let (from, open): (u64, u64) = (0, 0)
+    // A very large font is searched less well, or it would take minutes.
+    let tries: u64 = if n < 1500000 { 64 } else if n < 6000000 { 20 } else { 6 }
+    while from < n {
+        let size = std.num.min<u64>(n - from, 131072)
+        // What a letter costs goes by how often it is used around here.
+        let often: Vec<u64> = Vec.filled(256, 1u64)
+        for k in from..from + size { often[d[k].to_u64()] += 1 }
+        let price: Vec<f32> = []
+        for v in often { price.push(std.num.max<f64>(std.f64.log2((size + 256).to_f64() / v.to_f64()) * 0.85, 1.0).to_f32()) }
+        let cost: Vec<f32> = Vec.filled(size + 1, 1.0e30f32)
+        let long: Vec<u32> = Vec.filled(size + 1, 0u32)
+        let far: Vec<u32> = Vec.filled(size + 1, 0u32)
+        let lasts: Vec<[u32; 4]> = Vec.filled(size + 1, last)
+        cost[0] = 0.0
+        let i: u64 = 0
+        while i < size {
+            // How it got here decides which distances are still known.
+            if long[i] > 0u32 { let was = lasts[i - long[i].to_u64()]; lasts[i] = if far[i] == was[0] { was } else { [far[i], was[0], was[1], was[2]] } } else if i > 0 { lasts[i] = lasts[i - 1] }
+            let at = from + i
+            let room = std.num.min<u64>(size - i, 65536)
+            let now = cost[i]
+            let plain = now + price[d[at].to_u64()]
+            if plain < cost[i + 1] { cost[i + 1] = plain; long[i + 1] = 0u32 }
+            // A copy right behind a copy is a little cheaper than one behind new letters.
+            let start = now + (if long[i] > 0u32 || i == 0 { 4.0f32 } else { 5.5f32 })
+            let seen: u64 = 1
+            let known = lasts[i]
+            for q in 0..4u64 {
+                let k = known[q].to_u64()
+                if k > at || (room > seen && d[at + seen] != d[at + seen - k]) { continue }
+                let m = alike(d, at, k, room)
+                let base = start + (if q == 0 { 1.0f32 } else { 4.0f32 })
+                if m > seen { for l in seen + 1..m + 1 { if l > 64 && l < m { continue }; let c = base + long_bits(l); if c < cost[i + l] { cost[i + l] = c; long[i + l] = l.to_u32(); far[i + l] = k.to_u32() } }; seen = m }
+            }
+            if seen < 2 { seen = 2 }
+            if room >= 4 {
+                let c = first[mix4(d, at)]
+                for _ in 0..tries {
+                    if c == NO_PLACE || seen >= room { break }
+                    let k = at - c.to_u64()
+                    if k > 4194000 { break }
+                    if d[at - k + seen] == d[at + seen] {
+                        let m = alike(d, at, k, room)
+                        if m > seen {
+                            let base = start + 3.0 + (62 - std.u64.leading_zeros(k + 3)).to_f32()
+                            for l in seen + 1..m + 1 { if l > 64 && l < m { continue }; let c = base + long_bits(l); if c < cost[i + l] { cost[i + l] = c; long[i + l] = l.to_u32(); far[i + l] = k.to_u32() } }
+                            seen = m
+                        }
+                    }
+                    c = before[c.to_u64()]
+                }
+            }
+            note(d, mut first, mut before, at)
+            i += 1
+            // Long stretches of the same go in one step.
+            if seen > 400 {
+                let end = i - 1 + seen
+                while i < end { note(d, mut first, mut before, from + i); i += 1 }
+            }
+        }
+        // The best way is known from its end.
+        let steps: Vec<(u64, u64, u64)> = []
+        i = size
+        while i > 0 { if long[i] == 0u32 { i -= 1 } else { let l = long[i].to_u64(); steps.push((from + i - l, l, far[i].to_u64())); i -= l } }
+        while steps.try_pop() is .Some(t) {
+            let code: u64 = 16
+            for q in 0..4u64 { if code == 16 && last[q].to_u64() == t.2 { code = q } }
+            out.push(Move { at: open, fresh: t.0 - open, long: t.1, far: t.2, code })
+            // Only the very last one isn't written down again.
+            if code != 0 { last = [t.2.to_u32(), last[0], last[1], last[2]] }
+            open = t.0 + t.1
+        }
+        from += size
+    }
+    if open < n { out.push(Move { at: open, fresh: n - open, long: 0, far: 0, code: 0 }) }
+    out
+}
+
+@inline
+priv fn long_bits(l: u64) -> f32 { if l < 10 { 0.0 } else { COPY_BITS[slot_in(COPIES, l)].to_f32() + 1.0 } }
+@inline
+priv fn mix4(d: [u8], at: u64) -> u64 { let v = d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16); ((v * 2654435761) & 4294967295) >> 16 }
+@inline
+priv fn note(d: [u8], mut first: Vec<u32>, mut before: Vec<u32>, at: u64) { if at + 4 <= d.len() { let k = mix4(d, at); before[at] = first[k]; first[k] = at.to_u32() } }
+@inline
+priv fn alike(d: [u8], at: u64, far: u64, room: u64) -> u64 { let m: u64 = 0; while m < room && d[at + m] == d[at + m - far] { m += 1 }; m }
+
+// --- Letters by what came before them ---
+
+priv fn group8(b: u64) -> u64 { if b == 0 { 0 } else if b < 16 { 1 } else if b < 64 { 2 } else if b < 128 { 3 } else if b < 192 { 4 } else if b < 240 { 5 } else if b < 255 { 6 } else { 7 } }
+
+/// One of 64 kinds of place, by the letter before or the two before. Brotli knows four ways; the one for text is left out.
+@inline
+priv fn context_of(way: u64, one: u64, two: u64) -> u64 { if way == 0 { one & 63 } else if way == 1 { one >> 2 } else { (group8(one) << 3) | group8(two) } }
+
+/// `n` times its own logarithm, for the small numbers that come most.
+priv fn logs() -> Vec<f64> { let out: Vec<f64> = [0.0]; for i in 1..8192u64 { let v = i.to_f64(); out.push(v * std.f64.log2(v)) }; out }
+@inline
+priv fn worth_of(table: Vec<f64>, n: u64) -> f64 { if n < 8192 { table[n] } else { let v = n.to_f64(); v * std.f64.log2(v) } }
+
+/// About how many bits letters take when they share one tree, with the tree itself.
+priv fn bits_for(table: Vec<f64>, often: Vec<u64>, more: Vec<u64>) -> f64 {
+    let (sum, bits, used): (u64, f64, u64) = (0, 0.0, 0)
+    for i in 0..256u64 { let n = often[i] + more[i]; if n > 0 { sum += n; used += 1; bits -= worth_of(table, n) } }
+    bits + worth_of(table, sum) + (used * 5 + 12).to_f64()
+}
+
+/// Which kinds of place share a tree, and how often each letter comes in each tree. Joins two while that saves bits.
+priv struct Shared { way: u64, map: Vec<u64>, trees: Vec<Vec<u64>>, bits: f64 }
+
+priv fn share_trees(table: Vec<f64>, d: [u8], moves: [Move], way: u64) -> Shared {
+    let trees: Vec<Vec<u64>> = []
+    for _ in 0..64u64 { trees.push(Vec.filled(256, 0u64)) }
+    for m in moves { for k in m.at..m.at + m.fresh {
+        let (one, two): (u64, u64) = (if k > 0 { d[k - 1].to_u64() } else { 0 }, if k > 1 { d[k - 2].to_u64() } else { 0 })
+        trees[context_of(way, one, two)][d[k].to_u64()] += 1
+    } }
+    let none: Vec<u64> = Vec.filled(256, 0u64)
+    let own: Vec<f64> = []
+    for t in trees { own.push(bits_for(table, t, none)) }
+    let into: Vec<u64> = []
+    for i in 0..64u64 { into.push(i) }
+    let saved: Vec<f64> = Vec.filled(4096, 0.0f64)
+    for a in 0..64u64 { for b in a + 1..64 { saved[a * 64 + b] = own[a] + own[b] - bits_for(table, trees[a], trees[b]) } }
+    let left: u64 = 64
+    loop {
+        let (best, x, y): (f64, u64, u64) = (-1.0e18, 0, 0)
+        for a in 0..64u64 { if into[a] == a { for b in a + 1..64 { if into[b] == b && saved[a * 64 + b] > best { best = saved[a * 64 + b]; x = a; y = b } } } }
+        if left == 1 || best < 0.0 { break }
+        for i in 0..256u64 { trees[x][i] += trees[y][i] }
+        own[x] = bits_for(table, trees[x], none)
+        for i in 0..64u64 { if into[i] == y { into[i] = x } }
+        left -= 1
+        for k in 0..64u64 { if into[k] == k && k != x { let (a, b) = (std.num.min<u64>(k, x), std.num.max<u64>(k, x)); saved[a * 64 + b] = own[a] + own[b] - bits_for(table, trees[a], trees[b]) } }
+    }
+    let out = Shared { way, map: Vec.filled(64, 0u64), trees: [], bits: 0.0 }
+    for i in 0..64u64 { if into[i] == i { for k in 0..64u64 { if into[k] == i { out.map[k] = out.trees.len() } }; out.trees.push(trees[i].clone()); out.bits += own[i] } }
+    out
+}
+
+fn brotli_pack(d: [u8]) -> Vec<u8> {
+    let p = Trickle {}
+    // Copies may come from 4 MB back.
+    p.put(11, 4)
+    if d.len() == 0 { p.put(3, 2); p.put(0, 2); return p.out }
+    let moves = find_moves(d)
+    let table = logs()
+    let i: u64 = 0
+    while i < moves.len() {
+        // A piece ends after enough letters, so that its codes suit it.
+        let (end, size): (u64, u64) = (i, 0)
+        while end < moves.len() && (size == 0 || size + moves[end].fresh + moves[end].long < 50000) { size += moves[end].fresh + moves[end].long; end += 1 }
+        p.piece(table, d, moves[i..end], size, end == moves.len())
+        i = end
+    }
+    if p.held > 0 { p.put(0, 8 - p.held) }
+    p.out
+}
+
+priv fn Trickle.piece(mut p: Trickle, table: Vec<f64>, d: [u8], moves: [Move], size: u64, last: bool) {
+    p.put(if last { 1 } else { 0 }, 1)
+    if last { p.put(0, 1) }
+    let nibbles: u64 = if size <= 65536 { 4 } else if size <= 1048576 { 5 } else { 6 }
+    p.put(nibbles - 4, 2)
+    p.put(size - 1, nibbles * 4)
+    if !last { p.put(0, 1) }
+    let best = share_trees(table, d, moves, 0)
+    for way in [1u64, 3] { let other = share_trees(table, d, moves, way); if other.bits < best.bits { best = move other } }
+    // One kind of block each for letters, moves and distances, and plain distances.
+    p.put(0, 3); p.put(0, 6); p.put(best.way, 2)
+    let many = best.trees.len()
+    if many == 1 { p.put(0, 1) }
+    else {
+        let n = 63 - std.u64.leading_zeros(many - 1)
+        p.put(1, 1); p.put(n, 3); p.put(many - 1 - (1u64 << n), n)
+        p.put(0, 1)
+        let often: Vec<u64> = Vec.filled(many, 0u64)
+        for v in best.map { often[v] += 1 }
+        let t = tree_of(often, 15)
+        p.say(mut t, n + 1)
+        for v in best.map { p.put(t.code[v], t.size[v].to_u64()) }
+        p.put(0, 1)
+    }
+    // And one tree for distances.
+    p.put(0, 1)
+    let steps: Vec<u64> = Vec.filled(704, 0u64)
+    let ways: Vec<u64> = Vec.filled(64, 0u64)
+    let codes: Vec<(u64, u64, u64, u64)> = []
+    for m in moves {
+        let a = slot_in(INSERTS, m.fresh)
+        let b = if m.long == 0 { 0 } else { slot_in(COPIES, m.long) }
+        // The same distance as last time doesn't have to be said for short ones.
+        let quiet = m.code == 0 && m.long > 0 && a < 8 && b < 16
+        let step = (if quiet { (b >> 3) * 64 } else { CELLS_OF[(a >> 3) * 3 + (b >> 3)] }) + ((a & 7) << 3) + (b & 7)
+        steps[step] += 1
+        let way: u64 = 99
+        if m.long > 0 && !quiet { way = if m.code < 4 { m.code } else { let v = m.far + 3; let n = 62 - std.u64.leading_zeros(v); 14 + n * 2 + ((v >> n) & 1) }; ways[way] += 1 }
+        codes.push((step, a, b, way))
+    }
+    let l: Vec<Tree> = []
+    for t in best.trees { l.push(tree_of(t, 15)) }
+    let (s, w) = (tree_of(steps, 15), tree_of(ways, 15))
+    for i in 0..l.len() { p.say(mut l[i], 8) }
+    p.say(mut s, 10); p.say(mut w, 6)
+    for i in 0..moves.len() {
+        let (m, c) = (moves[i], codes[i])
+        p.put(s.code[c.0], s.size[c.0].to_u64())
+        p.put(m.fresh - INSERTS[c.1], INSERT_BITS[c.1])
+        if m.long > 0 { p.put(m.long - COPIES[c.2], COPY_BITS[c.2]) }
+        for k in m.at..m.at + m.fresh {
+            let v = d[k].to_u64()
+            let t = best.map[context_of(best.way, if k > 0 { d[k - 1].to_u64() } else { 0 }, if k > 1 { d[k - 2].to_u64() } else { 0 })]
+            p.put(l[t].code[v], l[t].size[v].to_u64())
+        }
+        if c.3 < 99 {
+            p.put(w.code[c.3], w.size[c.3].to_u64())
+            if c.3 >= 16 { let v = m.far + 3; let n = 62 - std.u64.leading_zeros(v); p.put(v & ((1u64 << n) - 1), n) }
+        }
+    }
+}
