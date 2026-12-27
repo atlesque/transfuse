@@ -1,0 +1,243 @@
+/// RTF: text with commands in between, as WordPad, TextEdit and every word processor write it.
+/// The reading of words and groups is ported from anydoc by Firecrawl (MIT), see THIRD-PARTY.md.
+namespace transfuse
+
+/// What holds until the end of the group.
+@derive(Copy)
+struct Mood {
+    bold: bool = false
+    slant: bool = false
+    page: u64 = 1252
+    /// How many letters after a `\u` stand in for it.
+    spare: u64 = 1
+    hidden: bool = false
+    /// 0 the text itself, 1 the label of a list item, 2 the command of a field, 3 a link's words.
+    into: u8 = 0
+    /// Set where a group starts, until its first command.
+    fresh: bool = false
+}
+
+/// Groups that hold something else than the text.
+const RTF_ASIDE: [str; 59] = [
+    "fonttbl", "colortbl", "stylesheet", "info", "object", "header", "footer", "headerl", "headerr", "headerf", "footerl", "footerr", "footerf",
+    "ftnsep", "ftnsepc", "aftnsep", "aftnsepc", "xmlnstbl", "themedata", "colorschememapping", "datastore", "latentstyles", "listtable",
+    "listoverridetable", "rsidtbl", "generator", "filetbl", "revtbl", "datafield", "bkmkstart", "bkmkend", "annotation", "atnid", "atnauthor", "template",
+    "pict", "objdata", "blipuid", "nonshppict", "wgrffmtfilter", "pgdsctbl", "docvar", "sp", "sn", "sv", "shpinst", "shprslt", "background", "userprops",
+    "operator", "author", "title", "subject", "keywords", "doccomm", "creatim", "revtim", "expandedcolortbl", "mmathPr"
+]
+
+priv fn rtf_aside(name: str) -> bool { for a in RTF_ASIDE { if a == name { return true } }; false }
+
+priv fn page_of(charset: u64, own: u64) -> u64 {
+    match charset {
+        0 => 1252, 77 => 10000, 128 => 932, 129 => 949, 130 => 1361, 134 => 936, 136 => 950, 161 => 1253, 162 => 1254, 163 => 1258
+        177 => 1255, 178 => 1256, 186 => 1257, 204 => 1251, 222 => 874, 238 => 1250, 255 => 437, _ => own
+    }
+}
+
+pub fn read_rtf(d: [u8]) -> str fails { Error } {
+    if !starts(d, b"{\\rtf") { fail Error { message: "This RTF is damaged and can't be read." } }
+    let p = Prose.new()
+    let m = Mood {}
+    let stack: Vec<Mood> = []
+    // Fonts say which alphabet their text is in, styles which level of heading they are.
+    let fonts: Vec<(u64, u64)> = []
+    let titles: Vec<(u64, u64)> = []
+    let (own, font, style): (u64, u64, u64) = (1252, 0, 0)
+    // The depth of the group that lists the fonts, or the styles. Zero outside.
+    let (in_fonts, in_styles): (u64, u64) = (0, 0)
+    // What the paragraph under way is.
+    let (title, level, listed, tabled): (u64, u64, bool, bool) = (0, 0, false, false)
+    // Between `\trowd` and `\row` everything belongs to a table, also when the paragraphs don't say so.
+    let rowing = false
+    let (label, field): (std.bytes.Bytes, std.bytes.Bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (table, row): (bool, bool) = (false, false)
+    // The links under way: how deep their group is, and where they go.
+    let links: Vec<(u64, str)> = []
+    let notes: Vec<u64> = []
+    // Whether a note has just begun. Its own number is gone, and so should be the space behind it.
+    let opened = false
+    let word = std.bytes.Bytes.new()
+    let (skip, half): (u64, u32) = (0, 0)
+    let i: u64 = 0
+    while i <= d.len() {
+        // A plain letter, or one written as a number in the alphabet of the font.
+        let c: u8 = if i < d.len() { d[i] } else { 0 }
+        let plain = i < d.len() && c != '{' && c != '}' && c != '\\'
+        let coded = i + 3 < d.len() && c == '\\' && d[i + 1] == '\''
+        if plain || coded {
+            let b = c
+            if coded { b = (hex_digit(d[i + 2]) ?? 0) * 16 + (hex_digit(d[i + 3]) ?? 0); i += 4 } else { i += 1 }
+            if plain && (c == '\r' || c == '\n' || c == 0) { continue }
+            m.fresh = false
+            if skip > 0 { skip -= 1; continue }
+            if m.hidden && m.into == 0 { continue }
+            letter_of(mut word, b, m.page)
+            continue
+        }
+        // Any command ends the run of letters before it.
+        let (name, value, given): (str, i64, bool) = ("", 0, false)
+        let symbol: u8 = 0
+        if c == '\\' && i + 1 < d.len() {
+            i += 1
+            if rtf_letter(d[i]) {
+                let from = i
+                while i < d.len() && rtf_letter(d[i]) && i - from < 40 { i += 1 }
+                name = std.text.from_utf8_slice(d[from..i]) ?? ""
+                let minus = i + 1 < d.len() && d[i] == '-' && d[i + 1] >= '0' && d[i + 1] <= '9'
+                if minus { i += 1 }
+                while i < d.len() && d[i] >= '0' && d[i] <= '9' { if value < 100000000 { value = value * 10 + (d[i] - '0').to_i64() }; given = true; i += 1 }
+                if minus { value = -value }
+                if i < d.len() && d[i] == ' ' { i += 1 }
+            } else { symbol = d[i]; i += 1 }
+        } else { i += 1 }
+        let number = if value < 0 { 0 } else { value.to_u64() }
+
+        if name == "u" {
+            // Two halves make one letter outside the common ones.
+            let code = ((value + 65536) % 65536).to_u32()
+            skip = m.spare
+            m.fresh = false
+            if m.hidden && m.into == 0 { continue }
+            if code >= 55296u32 && code < 56320u32 { half = code; continue }
+            push_rune(mut word, if half > 0u32 && code >= 56320u32 && code < 57344u32 { 65536u32 + ((half - 55296u32) << 10) + (code - 56320u32) } else { code })
+            half = 0
+            continue
+        }
+        skip = 0
+        if word.len() > 0 {
+            let said = word.to_str() ?? ""
+            if opened && m.into == 0 { said = said.trim_start(); opened = said.len() == 0 }
+            word.clear()
+            match m.into {
+                1 => label.push_str(said)
+                2 => field.push_str(said)
+                _ => {
+                    let within = tabled || rowing
+                    if within && !table && notes.len() == 0 { p.block(""); p.table_open(); table = true }
+                    if !within && table && notes.len() == 0 { p.table_close(); table = false; row = false }
+                    if table && !row { p.row_open(); p.cell_open(); row = true }
+                    p.text(said, m.bold && title == 0, m.slant)
+                }
+            }
+        }
+        if i > d.len() { break }
+
+        if c == '{' { stack.push(m); m.fresh = true; continue }
+        if c == '}' {
+            if stack.len() > 0 { m = stack[stack.len() - 1]; stack.truncate(stack.len() - 1) }
+            let deep = stack.len()
+            if deep < in_fonts { in_fonts = 0 }
+            if deep < in_styles { in_styles = 0 }
+            if links.len() > 0 && deep < links[links.len() - 1].0 { let to = links[links.len() - 1].1.clone(); links.truncate(links.len() - 1); p.link_close(to) }
+            if notes.len() > 0 && deep < notes[notes.len() - 1] { notes.truncate(notes.len() - 1); p.text(")", false, false) }
+            continue
+        }
+        if symbol != 0 {
+            // `\*` says that the group may be skipped by who doesn't know its name.
+            if symbol == '*' { m.hidden = true; continue }
+            m.fresh = false
+            if m.hidden { continue }
+            if symbol == '~' || symbol == '_' || symbol == '\\' || symbol == '{' || symbol == '}' { word.push_byte(if symbol == '~' { ' ' } else if symbol == '_' { '-' } else { symbol }) }
+            if symbol != '\r' && symbol != '\n' { continue }
+            name = "par"
+        }
+        let first = m.fresh || m.hidden
+        m.fresh = false
+        let on = !given || value != 0
+        let deep = stack.len()
+
+        // Raw bytes, which may look like anything.
+        if name == "bin" { i = std.num.min<u64>(i + number, d.len()); continue }
+        if name == "ansicpg" { own = number; m.page = number; for s in 0..stack.len() { stack[s].page = number }; continue }
+        if name == "mac" { own = 10000; m.page = 10000; continue }
+        if name == "pc" { own = 437; m.page = 437; continue }
+        if name == "pca" { own = 850; m.page = 850; continue }
+        if name == "fonttbl" { in_fonts = deep }
+        if name == "stylesheet" { in_styles = deep }
+        if in_fonts > 0 && name == "f" { font = number }
+        if in_fonts > 0 && name == "fcharset" { fonts.push((font, page_of(number, own))) }
+        if in_styles > 0 && name == "s" { style = number }
+        if in_styles > 0 && name == "outlinelevel" && number < 6 { titles.push((style, number + 1)) }
+        if name == "listtext" || name == "pntext" { m.into = 1; m.hidden = false; label.clear(); continue }
+        if name == "fldinst" { m.into = 2; m.hidden = false; field.clear(); continue }
+        if name == "fldrslt" {
+            let to = address(field.to_str() ?? "")
+            field.clear()
+            if to.len() > 0 && !m.hidden { p.link_open(); links.push((deep, move to)) }
+            continue
+        }
+        // These are the text, although they come in groups that may be skipped.
+        if name == "footnote" || name == "shptxt" { m.hidden = false; m.into = 0 }
+        if first && rtf_aside(name) { m.hidden = true; m.into = 0; continue }
+        if m.hidden { continue }
+        // A label brings its own layout, which says nothing about the paragraph.
+        if m.into != 0 { continue }
+
+        if name == "footnote" { p.text(" (", false, false); notes.push(deep); opened = true }
+        else if name == "b" { m.bold = on }
+        else if name == "i" { m.slant = on }
+        else if name == "plain" { m.bold = false; m.slant = false; m.page = own }
+        else if name == "f" { m.page = own; for f in fonts { if f.0 == number { m.page = f.1 } } }
+        else if name == "uc" { m.spare = std.num.min<u64>(number, 8) }
+        else if name == "v" { m.hidden = on }
+        else if name == "pard" { title = 0; level = 0; listed = false; tabled = false; label.clear() }
+        else if name == "s" { for t in titles { if t.0 == number { title = t.1 } } }
+        else if name == "outlinelevel" { if number < 6 { title = number + 1 } }
+        else if name == "ls" { listed = number > 0 }
+        else if name == "ilvl" { level = std.num.min<u64>(number, 8) }
+        else if name == "intbl" { tabled = true }
+        else if name == "trowd" { rowing = true }
+        else if name == "line" || name == "lbr" || name == "softline" || name == "page" || name == "column" { p.brk() }
+        else if name == "tab" || name == "enspace" || name == "emspace" || name == "qmspace" || name == "nestcell" || name == "nestrow" { p.text(" ", false, false) }
+        else if name == "emdash" { word.push_str("—") }
+        else if name == "endash" { word.push_str("–") }
+        else if name == "lquote" { word.push_str("‘") }
+        else if name == "rquote" { word.push_str("’") }
+        else if name == "ldblquote" { word.push_str("“") }
+        else if name == "rdblquote" { word.push_str("”") }
+        else if name == "bullet" { word.push_str("•") }
+        else if name == "par" || name == "sect" {
+            if notes.len() > 0 { p.text(" ", false, false); continue }
+            // An empty line after a table belongs to what follows.
+            if !tabled && !rowing && table { p.table_close(); table = false; row = false }
+            p.block(rtf_lead(title, level, listed, mut label))
+        }
+        else if name == "cell" {
+            if !table { p.block(""); p.table_open(); table = true }
+            if !row { p.row_open(); p.cell_open(); row = true }
+            p.cell_close()
+            p.cell_open()
+        }
+        else if name == "row" { rowing = false; if table { p.row_close(); row = false } }
+    }
+    if table { p.table_close() }
+    p.block(rtf_lead(title, level, listed, mut label))
+    p.finish()
+}
+
+priv fn rtf_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// What the paragraph starts with. The label that the writer put before a list item says whether the list counts.
+priv fn rtf_lead(title: u64, level: u64, listed: bool, mut label: std.bytes.Bytes) -> str {
+    let mark = (label.to_str() ?? "").trim()
+    label.clear()
+    if title > 0 { return hashes(title) }
+    if !listed && mark.len() == 0 { return "" }
+    let digits = (std.num.parse_u64(mark) ?? 0) > 0
+    let last = if mark.len() > 1 { mark.byte(mark.len() - 1) } else { 0 }
+    "${spaces(level * 3)}${if last == '.' || last == ')' || digits { "1. " } else { "- " }}"
+}
+
+/// Where `HYPERLINK "https://…"` goes. Empty for other fields and for places in the document itself.
+priv fn address(field: str) -> str {
+    let at = field.find("HYPERLINK") ?? field.len()
+    let rest = field[at..field.len()].clone()
+    let from: u64 = 0
+    while from < rest.len() && rest.byte(from) != '"' { from += 1 }
+    let to = from + 1
+    while to < rest.len() && rest.byte(to) != '"' { to += 1 }
+    if to >= rest.len() { return "" }
+    let found = rest[from + 1..to].clone()
+    if found.contains(":") { found } else { "" }
+}

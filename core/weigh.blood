@@ -8,7 +8,7 @@ pub struct Weight { bytes: u64, exact: bool }
 pub enum Taste {
     Nothing
     /// Full-width bands from all over the picture.
-    Picture { part: image.Image, share: f64, w: u64, h: u64, icon: u64 }
+    Picture { part: image.Image, share: f64, w: u64, h: u64, icon: u64, mac: u64 }
     /// A few stretches of the sound. `total` is the size of all samples.
     Sound { part: flac.Audio, share: f64, total: u64 }
     /// Small enough to convert whole.
@@ -63,19 +63,21 @@ priv fn soften(mut d: Vec<u8>, from: u64, long: u64, step: u64, ways: u64) {
 
 priv fn bands(move src: image.Image) -> Taste {
     let (w, h) = (src.w.to_u64(), src.h.to_u64())
-    if w * h <= MOST_PIXELS { return .Picture { part: move src, share: 1.0, w, h, icon: 0 } }
+    if w * h <= MOST_PIXELS { return .Picture { part: move src, share: 1.0, w, h, icon: 0, mac: 0 } }
     // Whole steps of 16 rows, so the blocks of a JPEG fall as they do in the full picture.
     let tall = std.num.max<u64>(MOST_PIXELS / BANDS / w / 16, 1) * 16
-    if tall * BANDS >= h { return .Picture { part: move src, share: 1.0, w, h, icon: 0 } }
+    if tall * BANDS >= h { return .Picture { part: move src, share: 1.0, w, h, icon: 0, mac: 0 } }
     // An icon is made from the whole picture, but it is small: weigh it right away.
     let icon: u64 = 0
     if (try encode_ico(src)) is .Ok(made) { icon = made.len() }
+    let mac: u64 = 0
+    if (try encode_icns(src)) is .Ok(made) { mac = made.len() }
     let some: Vec<u8> = Vec.with_capacity<u8>(tall * BANDS * w * 4)
     for i in 0..BANDS {
         let from = (h - tall) * i / (BANDS - 1) / 16 * 16
         for k in from * w * 4..(from + tall) * w * 4 { some.push(src.pixels[k]) }
     }
-    .Picture { part: image.Image { w: src.w, h: (tall * BANDS).to_u32(), pixels: move some }, share: (tall * BANDS).to_f64() / h.to_f64(), w, h, icon }
+    .Picture { part: image.Image { w: src.w, h: (tall * BANDS).to_u32(), pixels: move some }, share: (tall * BANDS).to_f64() / h.to_f64(), w, h, icon, mac }
 }
 
 /// The size of `data` as a `to`, or none when it can't become one.
@@ -83,7 +85,7 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
     match t {
         .Nothing => .None
         .Whole => whole(data, from, to, quality)
-        .Picture { part, share, w, h, icon } => {
+        .Picture { part, share, w, h, icon, mac } => {
             // A JPEG goes into a PDF as it is.
             if (from == .Jpeg && to == .Pdf) || share == 1.0 { return whole(data, from, to, quality) }
             // Blood's GIF writer stops here.
@@ -91,6 +93,7 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             if to == .Ppm { return .Some(Weight { bytes: w * h * 3, exact: false }) }
             if to == .Bmp { return .Some(Weight { bytes: w * h * 4, exact: false }) }
             if to == .Ico { return if icon > 0 { .Some(Weight { bytes: icon, exact: true }) } else { .None } }
+            if to == .Icns { return if mac > 0 { .Some(Weight { bytes: mac, exact: true }) } else { .None } }
             let .Ok(made) = try encode_image(image.Image { w: part.w, h: part.h, pixels: part.pixels.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
         }
@@ -107,8 +110,11 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
                 let front: u64 = if to != .M4a { std.num.min<u64>(ogg_front(made), made.len()) } else { 1100 }
                 return .Some(Weight { bytes: ((made.len() - front).to_f64() / share).to_u64() + front + extra, exact: false })
             }
-            if to != .Flac { return .Some(Weight { bytes: total + (total & 1) + extra + (if to == .Wav { 44 } else { 54 }), exact: true }) }
-            let .Ok(made) = try flac.encode(part.format, part.pcm_le) else { return .None }
+            // These three keep every sample as it is, behind a header.
+            if to == .Wav { return .Some(Weight { bytes: total + (total & 1) + extra + 44, exact: true }) }
+            if to == .Aiff { return .Some(Weight { bytes: total + (total & 1) + extra + 54, exact: true }) }
+            if to == .Au { return .Some(Weight { bytes: total + 24, exact: true }) }
+            let .Ok(made) = try write_audio(flac.Audio { format: part.format, pcm_le: part.pcm_le.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64() + extra, exact: false })
         }
     }

@@ -1,37 +1,45 @@
 /// Office files are zipped XML: Excel sheets become rows, Word documents become Markdown.
 namespace transfuse
 
-priv fn broken(kind: str) -> Error { Error { message: "This ${kind} is damaged, or locked with a password." } }
+fn broken(kind: str) -> Error { Error { message: "This ${kind} is damaged, or locked with a password." } }
 
-/// XLSX or DOCX, told apart by what is inside the zip.
+/// What kind of document a zip holds, told by what is inside.
 fn office_kind(data: [u8]) -> Option<Format> {
     let .Ok(z) = try zip.Archive.from_bytes(data) else { return .None }
     if z.find("xl/workbook.xml") is .Some(_) { return .Some(.Xlsx) }
     if z.find("word/document.xml") is .Some(_) { return .Some(.Docx) }
+    if z.find("ppt/presentation.xml") is .Some(_) { return .Some(.Pptx) }
+    if z.find("META-INF/container.xml") is .Some(_) { return .Some(.Epub) }
+    if z.find("content.xml") is .None { return .None }
+    // OpenDocument files name themselves. Templates do too, with something added.
+    let mime = std.text.from_utf8_lossy(entry(z, "mimetype"))
+    if mime.contains("opendocument.spreadsheet") { return .Some(.Ods) }
+    if mime.contains("opendocument.presentation") { return .Some(.Odp) }
+    if mime.contains("opendocument.text") { return .Some(.Odt) }
     .None
 }
 
-priv fn entry(z: zip.Archive, path: str) -> Vec<u8> { z.bytes(path, zip.Options.default()) ?? [] }
+fn entry(z: zip.Archive, path: str) -> Vec<u8> { z.bytes(path, zip.Options.default()) ?? [] }
 
 /// Calls for every tag and text of an XML part. The scanner takes the whole part at once.
-priv fn xml_scan(data: [u8]) -> xml.Scanner {
+fn xml_scan(data: [u8]) -> xml.Scanner {
     let s = xml.Scanner.with_options(xml.Options { max_token_bytes: 67108864, reject_duplicate_attrs: false })
     s.push(data)
     s.finish()
     s
 }
 
-priv fn xml_next(mut s: xml.Scanner) -> Option<xml.Token> {
+fn xml_next(mut s: xml.Scanner) -> Option<xml.Token> {
     let .Ok(step) = try s.next() else { return .None }
     match step { .Token { token } => .Some(token), _ => .None }
 }
 
-priv fn xml_attr(t: xml.Token, s: xml.Scanner, name: str) -> str {
+fn xml_attr(t: xml.Token, s: xml.Scanner, name: str) -> str {
     if t.attr(s.buffer(), name) is .Some(a) { a.value(s.buffer()) } else { "" }
 }
 
 /// What a relationship id points to, such as `rId3` to `worksheets/sheet1.xml`.
-priv fn relation(rels: [u8], id: str) -> str {
+fn relation(rels: [u8], id: str) -> str {
     let s = xml_scan(rels)
     while xml_next(mut s) is .Some(t) {
         if (t.kind is .StartTag | .EmptyTag) && t.named(s.buffer(), "Relationship") && xml_attr(t, s, "Id") == id { return xml_attr(t, s, "Target") }
@@ -111,7 +119,7 @@ pub fn read_xlsx(data: [u8]) -> Vec<Vec<Node>> fails { Error } {
 }
 
 /// Excel writes 0.1 + 0.2 as 0.30000000000000004. Fifteen digits is what it shows.
-priv fn number(v: str) -> Node {
+fn number(v: str) -> Node {
     if !is_number(v, true) { return .Str(v.clone()) }
     if v.len() < 17 { return .Num(v.clone()) }
     let .Ok(f) = try std.num.parse_f64(v) else { return .Num(v.clone()) }
@@ -179,7 +187,7 @@ priv fn date_styles(data: [u8]) -> Vec<bool> {
     out
 }
 
-priv fn looks_dated(code: str) -> bool {
+fn looks_dated(code: str) -> bool {
     let quoted = false
     for i in 0..code.len() {
         let c = code.byte(i)
@@ -190,7 +198,7 @@ priv fn looks_dated(code: str) -> bool {
 }
 
 /// Days since the end of 1899 as `2026-12-23`, with the time when there is one.
-priv fn date_text(v: str, from_1904: bool) -> str {
+fn date_text(v: str, from_1904: bool) -> str {
     let f = std.num.parse_f64(v) ?? -1.0
     if !(f >= 0.0 && f < 2958466.0) { return v.clone() }
     let secs = (f * 86400.0 + 0.5).to_u64() + if from_1904 { 1462 * 86400 } else { 0 }
@@ -212,8 +220,8 @@ priv fn date_text(v: str, from_1904: bool) -> str {
 
 priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
-priv const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-priv const OFFICE: str = "http://schemas.openxmlformats.org"
+const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const OFFICE: str = "http://schemas.openxmlformats.org"
 
 /// One sheet. Numbers stay numbers and text stays text, so Excel changes nothing on opening.
 pub fn write_xlsx(rows: [Vec<Node>]) -> Vec<u8> fails { Error } {

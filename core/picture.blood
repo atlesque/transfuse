@@ -16,6 +16,9 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
     if from == .Tga { return decode_tga(data)? }
     if from == .Heic { return decode_heic(data)? }
     if from == .Ico { return decode_ico(data)? }
+    if from == .Icns { return decode_icns(data)? }
+    if from == .Psd { return decode_psd(data)? }
+    if from == .Ppm { return decode_ppm(data)? }
     let got = try { image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? } catch {
         image.Error.PixelLimit { w, h } => fail Error { message: "This picture is too large (${w} × ${h} pixels)." }
         image.Error.Unsupported => fail Error { message: "This kind of ${from.code()} isn't supported yet." }
@@ -32,6 +35,7 @@ pub fn encode_image(move src: image.Image, to: Format, quality: Quality) -> Vec<
     try {
         match to {
             .Ico => encode_ico(src)?
+            .Icns => encode_icns(src)?
             .Pdf => {
                 let (w, h) = (src.w.to_u64(), src.h.to_u64())
                 picture_pdf(image.jpeg_encode_420(image.flatten_rgba(src, 0xffffffu32)?, JPEG_QUALITY)?, w, h, false)

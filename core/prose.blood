@@ -128,7 +128,11 @@ pub fn Prose.finish(mut p: Prose) -> str {
 // --- Web pages ---
 
 /// The readable part of a page. Forgiving: whatever isn't understood is skipped.
-pub fn read_html(text: str) -> str {
+pub fn read_html(text: str) -> str { read_page(text, false) }
+
+/// `book` is for the chapters of an EPUB. Those are strict XML, where any tag may close itself, and their links to
+/// each other lead nowhere outside the book.
+fn read_page(text: str, book: bool) -> str {
     let d = std.bytes.of_str(text)
     let p = Prose.new()
     let (bold, slant, title, quote, code, pre): (u64, u64, u64, u64, u64, bool) = (0, 0, 0, 0, 0, false)
@@ -160,6 +164,7 @@ pub fn read_html(text: str) -> str {
         let name = lower(std.text.from_utf8_slice(d[from..to]) ?? "")
         let tag = d[to..end]
         i = std.num.min<u64>(end + 1, d.len())
+        if book && !close && d[end - 1] == '/' && name != "br" && name != "hr" && name != "img" { continue }
         if !close && (name == "script" || name == "style" || name == "head" || name == "template" || name == "svg" || name == "noscript") {
             i = after_close(d, i, name)
             continue
@@ -184,7 +189,7 @@ pub fn read_html(text: str) -> str {
         }
         else if name == "a" {
             if close { if links.len() > 0 { let to = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to.len() > 0 { p.link_close(to) } } }
-            else { let to = html_attr(tag, "href"); if to.len() > 0 { p.link_open() }; links.push(move to) }
+            else { let to = html_attr(tag, "href"); if book && !to.contains(":") { to = "" }; if to.len() > 0 { p.link_open() }; links.push(move to) }
         }
         else if name == "img" { let alt = html_attr(tag, "alt"); if alt.len() > 0 { p.text(alt, false, false) } }
         else if name == "ul" || name == "ol" {

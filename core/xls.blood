@@ -1,0 +1,243 @@
+/// Excel files from before 2007: a small file system with one long list of records in it.
+/// The reading of records and strings is ported from anydoc by Firecrawl (MIT), see THIRD-PARTY.md.
+namespace transfuse
+
+/// How every Office file from before 2007 starts.
+const COMPOUND: [u8; 8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+const LOW: Ends = Ends { big: false }
+const NOWHERE: u64 = 4294967290
+
+/// Where the parts of a compound file are.
+struct Cabinet {
+    /// Size of a sector, and which sector follows which.
+    size: u64
+    next: Vec<u32>
+    /// The same for the parts that are too small for a sector, and what holds them.
+    small_next: Vec<u32>
+    small: Vec<u8>
+    names: Vec<(str, u64, u64)>
+}
+
+priv fn follow(d: [u8], next: [u32], size: u64, first: u64, most: u64, base: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = first
+    let steps: u64 = 0
+    while at < next.len() && steps <= next.len() && out.len() < most {
+        let from = base + at * size
+        if from >= d.len() { break }
+        for k in from..std.num.min<u64>(from + size, d.len()) { if out.len() < most { out.push(d[k]) } }
+        at = next[at].to_u64()
+        steps += 1
+    }
+    out
+}
+
+priv fn cabinet(d: [u8]) -> Option<Cabinet> {
+    if d.len() < 1536 || !starts(d, COMPOUND) { return .None }
+    let shift = LOW.u16(d, 30)
+    if shift != 9 && shift != 12 { return .None }
+    let size = 1u64 << shift.to_u32()
+    // The table of sectors is itself spread over sectors. The first 109 are in the header, the rest in a chain.
+    let tables: Vec<u64> = []
+    for i in 0..109u64 { let t = LOW.u32(d, 76 + i * 4); if t < NOWHERE { tables.push(t) } }
+    let more = LOW.u32(d, 68)
+    let steps: u64 = 0
+    while more < NOWHERE && steps * size < d.len() {
+        let from = (more + 1) * size
+        if from + size > d.len() { break }
+        for i in 0..size / 4 - 1 { let t = LOW.u32(d, from + i * 4); if t < NOWHERE { tables.push(t) } }
+        more = LOW.u32(d, from + size - 4)
+        steps += 1
+    }
+    let next: Vec<u32> = []
+    for t in tables {
+        let from = (t + 1) * size
+        if from + size > d.len() || next.len() * size > d.len() + size * size { break }
+        for i in 0..size / 4 { next.push(LOW.u32(d, from + i * 4).to_u32()) }
+    }
+    let c = Cabinet { size, next: move next, small_next: [], small: [], names: [] }
+    let list = follow(d, c.next, size, LOW.u32(d, 48), 16777216, size)
+    let root: (u64, u64) = (NOWHERE, 0)
+    for i in 0..list.len() / 128 {
+        let at = i * 128
+        let n = std.num.min<u64>(LOW.u16(list, at + 64), 64) / 2
+        let name = std.bytes.Bytes.new()
+        for k in 0..std.num.max<u64>(n, 1) - 1 { push_rune(mut name, LOW.u16(list, at + k * 2).to_u32()) }
+        let (first, long) = (LOW.u32(list, at + 116), LOW.u32(list, at + 120))
+        if list[at + 66] == 5 { root = (first, long) }
+        if list[at + 66] == 2 { c.names.push((lower(name.to_str() ?? ""), first, long)) }
+    }
+    c.small = follow(d, c.next, size, root.0, root.1, size)
+    let links = follow(d, c.next, size, LOW.u32(d, 60), d.len(), size)
+    for i in 0..links.len() / 4 { c.small_next.push(LOW.u32(links, i * 4).to_u32()) }
+    .Some(c)
+}
+
+priv fn Cabinet.part(c: Cabinet, d: [u8], name: str) -> Option<Vec<u8>> {
+    for n in c.names {
+        if n.0 != name { continue }
+        return .Some(if n.2 < 4096 { follow(c.small, c.small_next, 64, n.1, n.2, 0) } else { follow(d, c.next, c.size, n.1, n.2, c.size) })
+    }
+    .None
+}
+
+priv fn workbook(d: [u8]) -> Option<Vec<u8>> {
+    let .Some(c) = cabinet(d) else { return .None }
+    if c.part(d, "workbook") is .Some(w) { return .Some(w) }
+    c.part(d, "book")
+}
+
+fn is_xls(d: [u8]) -> bool { workbook(d) is .Some(_) }
+
+/// Reads through a record and the ones that continue it.
+struct Tape { d: Vec<u8>, breaks: Vec<u64>, at: u64 }
+
+/// Text of `count` letters. Where a record was cut, the kind of letters is said anew.
+priv fn Tape.words(mut t: Tape, count: u64, move wide: bool, page: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let half: u32 = 0
+    for _ in 0..count {
+        if t.at >= t.d.len() { break }
+        if page == 0 { for b in t.breaks { if b == t.at { wide = (t.d[t.at] & 1u8) == 1; t.at += 1; break } } }
+        if wide {
+            let code = LOW.u16(t.d, t.at).to_u32()
+            t.at += 2
+            if code >= 55296u32 && code < 56320u32 { half = code; continue }
+            push_rune(mut out, if half > 0u32 && code >= 56320u32 && code < 57344u32 { 65536u32 + ((half - 55296u32) << 10) + (code - 56320u32) } else { code })
+            half = 0
+        } else if t.at < t.d.len() {
+            if page == 0 { push_rune(mut out, t.d[t.at].to_u32()) } else { letter_of(mut out, t.d[t.at], page) }
+            t.at += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// A string with its length and kind in front. `page` is 0 for files from 1997 on.
+priv fn Tape.string(mut t: Tape, short: bool, page: u64) -> str {
+    let n = if short { LOW.u16(t.d, t.at) & 255 } else { LOW.u16(t.d, t.at) }
+    t.at += if short { 1 } else { 2 }
+    if page != 0 { return t.words(n, false, page) }
+    if t.at >= t.d.len() { return "" }
+    let flags = t.d[t.at]
+    t.at += 1
+    // Styles inside the text, and reading aids for Japanese.
+    let (runs, extra): (u64, u64) = (0, 0)
+    if (flags & 8u8) != 0 { runs = LOW.u16(t.d, t.at); t.at += 2 }
+    if (flags & 4u8) != 0 { extra = LOW.u32(t.d, t.at); t.at += 4 }
+    let said = t.words(n, (flags & 1u8) == 1, 0)
+    t.at += runs * 4 + extra
+    said
+}
+
+priv fn one(d: [u8]) -> Tape { Tape { d: d.to_vec(), breaks: [], at: 0 } }
+
+/// Numbers are often packed in four bytes: a whole number or the top half of a fraction, maybe times a hundred.
+priv fn unpacked(k: u64) -> f64 {
+    let v = if (k & 2) != 0 { let n = (k >> 2).to_i64(); (if n >= 536870912 { n - 1073741824 } else { n }).to_f64() } else { std.f64.from_bits((k & 0xfffffffc) << 32) }
+    if (k & 1) != 0 { v / 100.0 } else { v }
+}
+
+/// The first visible sheet, as rows of values.
+pub fn read_xls(data: [u8]) -> Vec<Vec<Node>> fails { Error } {
+    let .Some(d) = workbook(data) else { fail broken("XLS") }
+    if LOW.u16(d, 0) != 0x809 { fail Error { message: "This XLS is from before Excel 5 and can't be read." } }
+    let page: u64 = if LOW.u16(d, 4) == 0x600 { 0 } else { 1252 }
+    let words: Vec<str> = []
+    let dated: Vec<u64> = []
+    let shapes: Vec<u64> = []
+    let sheet: u64 = 0
+    let old_dates = false
+    let at: u64 = 0
+    // The first part describes the workbook.
+    while at + 4 <= d.len() {
+        let (kind, size) = (LOW.u16(d, at), LOW.u16(d, at + 2))
+        let from = at + 4
+        let to = std.num.min<u64>(from + size, d.len())
+        at = from + size
+        if kind == 0x0a { break }
+        else if kind == 0x2f { fail Error { message: "This XLS is locked with a password." } }
+        else if kind == 0x42 && page != 0 { page = std.num.max<u64>(LOW.u16(d, from), 1) }
+        else if kind == 0x22 { old_dates = LOW.u16(d, from) == 1 }
+        else if kind == 0x85 && size >= 8 { if sheet == 0 && (d[from + 4] & 3u8) == 0 && d[from + 5] == 0 { sheet = LOW.u32(d, from) } }
+        else if kind == 0x41e && size > 2 {
+            let t = one(d[from + 2..to])
+            if looks_dated(t.string(page != 0, page)) { dated.push(LOW.u16(d, from)) }
+        }
+        else if kind == 0xe0 { shapes.push(LOW.u16(d, from + 2)) }
+        else if kind == 0xfc && page == 0 {
+            let t = one(d[from..to])
+            while at + 4 <= d.len() && LOW.u16(d, at) == 0x3c {
+                t.breaks.push(t.d.len())
+                let end = std.num.min<u64>(at + 4 + LOW.u16(d, at + 2), d.len())
+                for b in d[at + 4..end] { t.d.push(b) }
+                at = end
+            }
+            let n = LOW.u32(t.d, 4)
+            t.at = 8
+            while words.len() < n && t.at < t.d.len() { words.push(t.string(false, 0)) }
+        }
+    }
+    if sheet == 0 || LOW.u16(d, sheet) != 0x809 { fail Error { message: "This XLS holds no sheet with cells." } }
+    let rows: Vec<Vec<Node>> = []
+    let cells: u64 = 0
+    // A formula that gives text has it in the next record.
+    let waiting: Option<(u64, u64)> = .None
+    let deep: u64 = 0
+    at = sheet + 4 + LOW.u16(d, sheet + 2)
+    while at + 4 <= d.len() {
+        let (kind, size) = (LOW.u16(d, at), LOW.u16(d, at + 2))
+        let from = at + 4
+        let to = std.num.min<u64>(from + size, d.len())
+        at = from + size
+        // Charts inside a sheet are lists of their own.
+        if kind == 0x809 { deep += 1; continue }
+        if kind == 0x0a { if deep == 0 { break }; deep -= 1; continue }
+        if deep > 0 { continue }
+        let (r, c, shape) = (LOW.u16(d, from), LOW.u16(d, from + 2), LOW.u16(d, from + 4))
+        let found: Vec<(u64, Node)> = []
+        if kind == 0xfd && size >= 10 { let k = LOW.u32(d, from + 6); if k < words.len() { found.push((c, Node.Str(words[k].clone()))) } }
+        else if (kind == 0x204 || kind == 0xd6) && size >= 8 { let t = one(d[from + 6..to]); found.push((c, Node.Str(t.string(false, page)))) }
+        else if kind == 0x203 && to >= from + 14 { found.push((c, shown(std.f64.from_bits(std.bytes.load_u64_le(d, from + 6)), shape, shapes, dated, old_dates))) }
+        else if kind == 0x27e && size >= 10 { found.push((c, shown(unpacked(LOW.u32(d, from + 6)), shape, shapes, dated, old_dates))) }
+        else if kind == 0xbd && size >= 6 { for k in 0..(to - from - 6) / 6 { found.push((c + k, shown(unpacked(LOW.u32(d, from + 6 + k * 6)), LOW.u16(d, from + 4 + k * 6), shapes, dated, old_dates))) } }
+        else if kind == 0x205 && to >= from + 8 { found.push((c, if d[from + 7] == 0 { Node.Bool(d[from + 6] != 0) } else { Node.Str(mistake(d[from + 6])) })) }
+        else if kind == 0x06 && to >= from + 14 {
+            if LOW.u16(d, from + 12) != 65535 { found.push((c, shown(std.f64.from_bits(std.bytes.load_u64_le(d, from + 6)), shape, shapes, dated, old_dates))) }
+            else if d[from + 6] == 0 { waiting = .Some((r, c)) }
+            else if d[from + 6] == 1 { found.push((c, Node.Bool(d[from + 8] != 0))) }
+            else if d[from + 6] == 2 { found.push((c, Node.Str(mistake(d[from + 8])))) }
+        }
+        else if kind == 0x207 && waiting is .Some(w) {
+            let t = one(d[from..to])
+            r = w.0
+            found.push((w.1, Node.Str(t.string(false, page))))
+            waiting = .None
+        }
+        for f in found {
+            if f.0 >= 256 { continue }
+            while rows.len() <= r { rows.push([]) }
+            cells += std.num.max<u64>(f.0 + 1, rows[r].len()) - rows[r].len()
+            if cells > 16777216 { fail broken("XLS") }
+            while rows[r].len() <= f.0 { rows[r].push(.Null) }
+            rows[r][f.0] = f.1.clone()
+        }
+    }
+    let kept: Vec<Vec<Node>> = []
+    for row in move rows { let full = false; for c in row { if c != Node.Null { full = true } }; if full { kept.push(move row) } }
+    kept
+}
+
+/// A number, or a date when the cell shows it as one.
+priv fn shown(v: f64, shape: u64, shapes: [u64], dated: [u64], old_dates: bool) -> Node {
+    let id = if shape < shapes.len() { shapes[shape] } else { 0 }
+    if (id >= 14 && id <= 22) || (id >= 45 && id <= 47) || among(dated, id) { return .Str(date_text("${v}", old_dates)) }
+    if v == std.f64.floor(v) && std.f64.abs(v) < 1000000000000000.0 { return .Num("${v.to_i64()}") }
+    number("${v}")
+}
+
+priv fn among(list: [u64], n: u64) -> bool { for x in list { if x == n { return true } }; false }
+
+priv fn mistake(code: u8) -> str {
+    match code { 0 => "#NULL!", 7 => "#DIV/0!", 15 => "#VALUE!", 23 => "#REF!", 29 => "#NAME?", 36 => "#NUM!", _ => "#N/A" }
+}

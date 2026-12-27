@@ -18,6 +18,10 @@ pub struct Pair { key: str, value: Node }
 pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
     match from {
         .Xlsx => rows_of(read_xlsx(data)?)
+        .Xls => rows_of(read_xls(data)?)
+        .Ods => rows_of(read_ods(data)?)
+        .Jsonl => read_json_lines(utf8(data)?)?
+        .Ini => read_ini(utf8(data)?)
         .Csv => read_table(data, csv.Options.rfc4180())?
         .Tsv => read_table(data, csv.Options.tsv())?
         .Json => read_json(utf8(data)?)?
@@ -34,9 +38,15 @@ pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
 
 pub fn write_data(n: Node, to: Format) -> Vec<u8> fails { Error } {
     if to == .Xlsx { return write_xlsx(table_of(n)?)? }
+    if to == .Ods { return write_ods(table_of(n)?)? }
     let out = std.bytes.Bytes.new()
     match to {
         .Json => { put_json(mut out, n, 0, true); out.push_byte('\n') }
+        .Jsonl => match n {
+            .List(items) => for x in items { put_json(mut out, x, 0, false); out.push_byte('\n') }
+            _ => { put_json(mut out, n, 0, false); out.push_byte('\n') }
+        }
+        .Ini => put_ini(mut out, n)?
         .Yaml => put_yaml(mut out, n, 0, false)
         .Toml => put_toml(mut out, n)?
         .Csv => put_table(mut out, n, csv.Options.rfc4180())?
@@ -53,6 +63,89 @@ priv fn read_json(text: str) -> Node fails { Error } {
         bad => fail Error { message: "This JSON has a mistake: ${bad.format()}" }
     }
     from_json(v)
+}
+
+/// One JSON value on every line.
+priv fn read_json_lines(text: str) -> Node fails { Error } {
+    let out: Vec<Node> = []
+    let line: u64 = 0
+    for one in text.lines() {
+        line += 1
+        if one.trim().len() == 0 { continue }
+        let v = try { std.json.Value.parse(one)? } catch { bad => fail Error { message: "Line ${line} of this JSONL has a mistake: ${bad.format()}" } }
+        out.push(from_json(v))
+    }
+    .List(move out)
+}
+
+/// `[section]` and `name = value`. Everything before the first section stands on its own.
+priv fn read_ini(text: str) -> Node {
+    let out: Vec<Pair> = []
+    let part: Vec<Pair> = []
+    let title: str = ""
+    let started = false
+    for one in text.lines() {
+        let line = one.trim()
+        if line.len() == 0 || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+        if line.byte(0) == '[' && line.ends_with("]") {
+            let done = move part
+            part = []
+            if started { put_part(mut out, title, move done) } else { for p in move done { out.push(move p) } }
+            title = line[1..line.len() - 1].trim()
+            started = true
+            continue
+        }
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) != '=' && line.byte(at) != ':' { at += 1 }
+        let key = line[0..at].trim()
+        let value: str = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
+        let quoted = value.len() >= 2 && (value.byte(0) == '"' || value.byte(0) == '\'') && value.byte(value.len() - 1) == value.byte(0)
+        part.push(Pair { key: move key, value: if quoted { .Str(value[1..value.len() - 1].clone()) } else { cell(move value) } })
+    }
+    if started { put_part(mut out, title, move part) } else { for p in move part { out.push(move p) } }
+    .Map(move out)
+}
+
+/// A section can come in pieces.
+priv fn put_part(mut out: Vec<Pair>, title: str, move part: Vec<Pair>) {
+    for i in 0..out.len() {
+        if out[i].key != title { continue }
+        if out[i].value is .Map(have) {
+            let all = have.clone()
+            for p in move part { all.push(move p) }
+            out[i].value = .Map(move all)
+            return
+        }
+    }
+    out.push(Pair { key: title.clone(), value: .Map(move part) })
+}
+
+/// Sections one level deep. Rows of a table become sections with a number.
+priv fn put_ini(mut out: std.bytes.Bytes, n: Node) fails { Error } {
+    let own: Vec<Pair> = []
+    let pairs: [Pair] = match n {
+        .Map(pairs) => pairs.view_of()
+        .List(items) => {
+            for i in 0..items.len() { own.push(Pair { key: "${i + 1}", value: items[i].clone() }) }
+            own.view_of()
+        }
+        _ => fail Error { message: "INI needs named values, and this file holds a single one." }
+    }
+    for p in pairs { if !(p.value is .Map(_)) { put_ini_line(mut out, p) } }
+    for p in pairs {
+        let .Map(kids) = p.value else { continue }
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_str("[${p.key.replace("\n", " ")}]\n")
+        for k in kids { put_ini_line(mut out, k) }
+    }
+}
+
+/// An INI value is one line. Nested values are kept as JSON, and quotes keep the spaces at the ends.
+priv fn put_ini_line(mut out: std.bytes.Bytes, p: Pair) {
+    let said = cell_text(p.value).replace("\r", "").replace("\n", " ")
+    let odd = said.trim().len() != said.len() || (p.value is .Str(_) && cell(said.clone()) != Node.Str(said.clone()))
+    out.push_str(p.key.replace("\n", " ").replace("=", " "))
+    out.push_str(if odd { " = \"${said}\"\n" } else { " = ${said}\n" })
 }
 
 priv fn from_json(v: std.json.Value) -> Node {
@@ -155,7 +248,7 @@ priv fn read_table(data: [u8], opts: csv.Options) -> Node fails { Error } {
 }
 
 /// The first row names the columns, as in a table file.
-priv fn rows_of(rows: Vec<Vec<Node>>) -> Node {
+fn rows_of(rows: Vec<Vec<Node>>) -> Node {
     let out: Vec<Node> = []
     let wide: u64 = 0
     for r in rows { wide = std.num.max<u64>(wide, r.len()) }
@@ -393,7 +486,7 @@ pub fn columns(items: [Node]) -> Vec<str> {
 }
 
 /// The names of the columns, then a line for every row.
-priv fn table_of(n: Node) -> Vec<Vec<Node>> fails { Error } {
+fn table_of(n: Node) -> Vec<Vec<Node>> fails { Error } {
     let single: Vec<Node> = []
     let rows: [Node] = match n {
         .List(items) => items.view_of()

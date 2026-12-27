@@ -388,7 +388,11 @@ test "titles and covers go along to every kind of sound" {
         assert back.all("TRACKNUMBER") == ["3"] && back.all("TRACKTOTAL") == ["12"]
         assert back.all("ARTIST") == (if to == .Flac || to == .Ogg || to == .Opus { ["An", "Li"] } else { ["An/Li"] })
         // Through every other format and the shortcut for MP3, which hides behind WAV.
-        for next in targets(to) { assert read_notes(convert(made, to, next)?, next).all("TITLE") == n.all("TITLE") }
+        for next in targets(to) {
+            // These two have no place for words.
+            if next == .Au || next == .Qoa { continue }
+            assert read_notes(convert(made, to, next)?, next).all("TITLE") == n.all("TITLE")
+        }
         if quicken(made, to) is .Some(quick) { assert read_notes(quick.0, quick.1).cover == n.cover }
         assert read_notes(bare, to).none()
     }

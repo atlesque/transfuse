@@ -4,7 +4,7 @@ Convert files on your own device. Transfuse runs in the browser without uploadin
 
 **Try it: [transfuse.atlesque.dev](https://transfuse.atlesque.dev)**
 
-![Transfuse with an SVG loaded: the file on the left, its picture printed in blood in the middle, and twelve formats with their sizes and a choice of quality on the right](docs/transfuse.jpg)
+![Transfuse with an SVG loaded: the file on the left, its picture printed in blood in the middle, and thirteen formats with their sizes and a choice of quality on the right](docs/transfuse.jpg)
 
 The scene in the middle is your file. It starts as one body of liquid, 2,304 drops that move together. Open a file and the drops flow apart and print it. The file you have is on the left. What it can become is on the right, with the size of each.
 
@@ -12,11 +12,12 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 
 | From | To |
 |---|---|
-| PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, BMP, TGA, QOI, PPM | any of the others, or PDF |
-| SVG | any of the pictures above, or PDF |
-| CSV, XLSX, JSON, YAML, TOML, TSV | any of the others, or a Markdown table |
-| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF | any of the others |
-| Markdown, HTML, DOCX | HTML, Markdown or plain text (not DOCX) |
+| PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
+| SVG, PSD (Photoshop, also PSB) | any of the pictures above, or PDF |
+| XLSX, ODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI | any of the others, or a Markdown table |
+| XLS (Excel before 2007) | any of the tables above, or a Markdown table |
+| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF, AU, QOA | any of the others |
+| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | HTML, Markdown or plain text |
 | PDF | plain text |
 
 HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
@@ -37,6 +38,16 @@ Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 - **Writing OPUS** ([`opus_write.blood`](core/opus_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with the official encoder at the same size. A calculation again, not a listening test.
 
 In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A, OGG or OPUS in about one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
+
+## Adding a format
+
+Every format is one row in [`kinds.blood`](core/kinds.blood). That row says how to recognise it, what can be saved as it, and where it stands in the lists. The interface, the command line and the sizes all follow from the table.
+
+1. Add the name to `Format` and a row to `FORMATS`.
+2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown or sound samples. A writer does the reverse.
+3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood) or [`sound.blood`](core/sound.blood).
+
+So a new format needs no code for each pair: with one reader it can become everything its family can. The test "every row of the table does what it says" makes a file of every kind, recognises it and converts it to all its targets. It fails as soon as the table and the code disagree. For a format that can only be read, add a small sample to [`kinds_tests.blood`](core/kinds_tests.blood).
 
 ## How it is put together
 
@@ -82,7 +93,10 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
-- AVIF, copy-protected songs and the old DOC and XLS can't be read yet. Transfuse says so when you open one.
+- AVIF, copy-protected songs, and Word and PowerPoint files from before 2007 can't be read yet. Transfuse says so when you open one.
+- Documents keep their words, headings, lists, tables, links, bold and italics. Pictures and page layout are left out. Notes appear in brackets where they are mentioned, and speaker notes as quotes.
+- Of a spreadsheet, only the first sheet is read, and only the values, not the formulas.
+- AU and QOA have no place for song titles or covers.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
 - Blood's native windows don't accept dropped files yet. The browser version does.
@@ -99,4 +113,4 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 
 ## Licence
 
-[MIT](LICENSE). `web/host/vendor` contains Blood's browser host with small changes marked `transfuse`, under [its own MIT licence](web/host/vendor/LICENSE). Plus Jakarta Sans is under the [Open Font Licence](web/host/fonts/OFL.txt).
+[MIT](LICENSE). Some readers are ported from other open source projects, listed in [THIRD-PARTY.md](THIRD-PARTY.md). `web/host/vendor` contains Blood's browser host with small changes marked `transfuse`, under [its own MIT licence](web/host/vendor/LICENSE). Plus Jakarta Sans is under the [Open Font Licence](web/host/fonts/OFL.txt).

@@ -1,0 +1,241 @@
+/// Pictures from other corners: Photoshop (PSD), Mac icons (ICNS) and the Netpbm family (PPM, PGM, PBM, PAM).
+/// Written from their published descriptions.
+namespace transfuse
+
+const BIG_END: Ends = Ends { big: true }
+
+priv fn huge(w: u64, h: u64) -> bool { w == 0 || h == 0 || w > 300000 || h > 300000 || w * h > image.MAX_RASTER_PIXELS }
+
+/// PackBits: a count, then that many bytes, or one byte to repeat. Fills `out` up to `most` bytes.
+priv fn packbits(d: [u8], from: u64, to: u64, mut out: Vec<u8>, most: u64) {
+    let i = from
+    while i + 1 < to && out.len() < most {
+        let n = d[i].to_u64()
+        i += 1
+        if n < 128 { for _ in 0..n + 1 { if i < to && out.len() < most { out.push(d[i]) }; i += 1 } }
+        else if n > 128 { for _ in 0..257 - n { if out.len() < most { out.push(d[i]) } }; i += 1 }
+    }
+    while out.len() < most { out.push(0u8) }
+}
+
+/// The finished picture that Photoshop keeps beside the layers.
+pub fn decode_psd(d: [u8]) -> image.Image fails { Error } {
+    let e = BIG_END
+    let bad = Error { message: "This PSD is damaged and can't be read." }
+    if d.len() < 30 || !starts(d, b"8BPS") { fail bad }
+    let large = e.u16(d, 4) == 2
+    let (ways, h, w, bits, mode) = (e.u16(d, 12), e.u32(d, 14), e.u32(d, 18), e.u16(d, 22), e.u16(d, 24))
+    if huge(w, h) { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
+    if ways == 0 || ways > 56 { fail bad }
+    let need: u64 = match mode { 1 | 8 | 2 => 1, 3 => 3, 4 => 4, _ => 0 }
+    if need == 0 || (bits != 8 && bits != 16) || ways < need { fail Error { message: "This kind of PSD isn't supported yet. Save it as 8-bit RGB first." } }
+    let colours: u64 = 30
+    let at = 30 + e.u32(d, 26)
+    at += 4 + e.u32(d, at)
+    // The layers. A negative count says that the first extra channel is what's see-through.
+    let head = if large { 8u64 } else { 4u64 }
+    let size = if large { e.u32(d, at + 4) } else { e.u32(d, at) }
+    let count = at + head * 2
+    let see = size >= head + 2 && e.u16(d, count) >= 32768 && ways > need
+    at += head + size
+    if at + 2 > d.len() { fail bad }
+    let packing = e.u16(d, at)
+    at += 2
+    let row = w * bits / 8
+    let used = need + (if see { 1 } else { 0 })
+    let planes: Vec<u8> = Vec.with_capacity<u8>(row * h * used)
+    if packing == 0 {
+        for k in at..at + row * h * used { planes.push(if k < d.len() { d[k] } else { 0u8 }) }
+    } else if packing == 1 {
+        let wide = if large { 4u64 } else { 2u64 }
+        let from = at + ways * h * wide
+        for y in 0..h * used {
+            let long = if large { e.u32(d, at + y * 4) } else { e.u16(d, at + y * 2) }
+            let to = std.num.min<u64>(from + long, d.len())
+            packbits(d, std.num.min<u64>(from, d.len()), to, mut planes, (y + 1) * row)
+            from += long
+        }
+    } else { fail Error { message: "This PSD is packed in a way that isn't supported yet." } }
+    let (step, plane) = (bits / 8, row * h)
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h {
+        let v = planes[i * step]
+        let a: u8 = if see { planes[need * plane + i * step] } else { 255 }
+        let (r, g, b): (u8, u8, u8) = (v, v, v)
+        if mode == 2 {
+            let k = v.to_u64()
+            r = d[std.num.min<u64>(colours + k, d.len() - 1)]
+            g = d[std.num.min<u64>(colours + 256 + k, d.len() - 1)]
+            b = d[std.num.min<u64>(colours + 512 + k, d.len() - 1)]
+        }
+        if need > 1 { g = planes[plane + i * step]; b = planes[plane * 2 + i * step] }
+        if mode == 4 {
+            // Ink, stored the wrong way round: 255 is none.
+            let k = planes[plane * 3 + i * step].to_u64()
+            r = ((r.to_u64() * k + 127) / 255).to_u8(); g = ((g.to_u64() * k + 127) / 255).to_u8(); b = ((b.to_u64() * k + 127) / 255).to_u8()
+        }
+        // The colours were laid on white where the picture is see-through. This takes the white off again.
+        if a > 0 && a < 255 { r = bare(r, a); g = bare(g, a); b = bare(b, a) }
+        out.push(r); out.push(g); out.push(b); out.push(a)
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+priv fn bare(c: u8, a: u8) -> u8 {
+    let v = c.to_i64() * 255 - (255 - a.to_i64()) * 255
+    let n = (v + a.to_i64() / 2) / a.to_i64()
+    std.num.clamp<i64>(n, 0, 255).to_u8()
+}
+
+// --- Mac icons ---
+
+/// The largest picture in the file.
+pub fn decode_icns(d: [u8]) -> image.Image fails { Error } {
+    let e = BIG_END
+    let bad = Error { message: "This ICNS is damaged and can't be read." }
+    let best: Option<image.Image> = .None
+    let old = false
+    let at: u64 = 8
+    while at + 8 <= d.len() {
+        let size = e.u32(d, at + 4)
+        if size < 8 || at + size > d.len() { break }
+        let part = d[at + 8..at + size]
+        if starts(part, b"\x89PNG") {
+            if (try image.decode(part, image.Caps.default())) is .Ok(i) {
+                let larger = match best { .Some(have) => i.w > have.w, .None => true }
+                if larger { best = .Some(i) }
+            }
+        } else if starts(part, b"\x00\x00\x00\x0cjP") { old = true }
+        at += size
+    }
+    if best is .Some(i) { return i }
+    // Before 2007 the colours and the see-through part were kept apart.
+    for k in [(128u64, b"it32", b"t8mk"), (48u64, b"ih32", b"h8mk"), (32u64, b"il32", b"l8mk"), (16u64, b"is32", b"s8mk")] {
+        let (from, to) = icns_part(d, k.1)
+        if to == from { continue }
+        if k.0 == 128 { from = std.num.min<u64>(from + 4, to) }
+        let n = k.0 * k.0
+        let planes: Vec<u8> = []
+        let i = from
+        while i < to && planes.len() < n * 3 {
+            let c = d[i].to_u64()
+            i += 1
+            if c >= 128 { if i < to { for _ in 0..c - 125 { planes.push(d[i]) } }; i += 1 }
+            else { for _ in 0..c + 1 { if i < to { planes.push(d[i]) }; i += 1 } }
+        }
+        while planes.len() < n * 3 { planes.push(0u8) }
+        let (mask, end) = icns_part(d, k.2)
+        let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+        for p in 0..n { out.push(planes[p]); out.push(planes[n + p]); out.push(planes[n * 2 + p]); out.push(if mask + p < end { d[mask + p] } else { 255u8 }) }
+        return image.Image { w: k.0.to_u32(), h: k.0.to_u32(), pixels: move out }
+    }
+    if old { fail Error { message: "This ICNS holds JPEG 2000 pictures, which can't be read yet." } }
+    fail bad
+}
+
+/// Where a part of the icon starts and ends. Both 0 when it isn't there.
+priv fn icns_part(d: [u8], name: [u8]) -> (u64, u64) {
+    let at: u64 = 8
+    while at + 8 <= d.len() {
+        let size = BIG_END.u32(d, at + 4)
+        if size < 8 || at + size > d.len() { break }
+        if starts(d[at..d.len()], name) { return (at + 8, at + size) }
+        at += size
+    }
+    (0, 0)
+}
+
+/// An icon in every size a Mac asks for, up to the size of the picture.
+pub fn encode_icns(src: image.Image) -> Vec<u8> fails { image.Error } {
+    let most = std.num.max<u32>(src.w, src.h)
+    let out = std.bytes.Bytes.new()
+    out.push_str("icns")
+    out.push_u32_be(0u32)
+    let made: Vec<u8> = []
+    let last: u32 = 0
+    for k in [("ic11", 32u32), ("ic12", 64u32), ("ic07", 128u32), ("ic13", 256u32), ("ic08", 256u32), ("ic14", 512u32), ("ic09", 512u32), ("ic10", 1024u32)] {
+        // Smaller pictures still get an icon of 128 pixels, as sharp as it can be.
+        if k.1 > 128u32 && k.1 / 2u32 >= most { break }
+        if k.1 != last { made = image.png_encode(squared(src, k.1)?)?; last = k.1 }
+        out.push_str(k.0)
+        out.push_u32_be((made.len() + 8).to_u32())
+        out.push_bytes(made)
+    }
+    let done = std.bytes.Bytes.into_vec(move out)
+    let n = done.len()
+    for i in 0..4u64 { done[4 + i] = ((n >> ((3 - i) * 8)) & 255).to_u8() }
+    done
+}
+
+// --- Netpbm ---
+
+/// `P1` to `P7`, a space or line, then a number or a remark.
+fn is_ppm(d: [u8]) -> bool {
+    if d.len() < 8 || d[0] != 'P' || d[1] < '1' || d[1] > '7' { return false }
+    if d[2] != '\n' && d[2] != '\r' && d[2] != ' ' && d[2] != '\t' { return false }
+    let i: u64 = 3
+    while i < d.len() && d[i] <= 32 { i += 1 }
+    i < d.len() && (d[i] == '#' || (d[i] >= '1' && d[i] <= '9' && d[1] != '7') || (d[1] == '7' && starts(d[i..d.len()], b"WIDTH")))
+}
+
+/// The next number, past spaces and remarks. `one` stops after a single digit.
+priv fn ppm_number(d: [u8], mut at: u64, one: bool) -> Option<u64> {
+    while at < d.len() && (d[at] <= 32 || d[at] == '#') {
+        if d[at] == '#' { while at < d.len() && d[at] != '\n' { at += 1 } } else { at += 1 }
+    }
+    let n: u64 = 0
+    let from = at
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' && at - from < 9 { n = n * 10 + (d[at] - '0').to_u64(); at += 1; if one { break } }
+    if at == from { .None } else { .Some(n) }
+}
+
+pub fn decode_ppm(d: [u8]) -> image.Image fails { Error } {
+    let bad = Error { message: "This PPM is damaged and can't be read." }
+    if !is_ppm(d) { fail bad }
+    let kind = (d[1] - '0').to_u64()
+    let at: u64 = 2
+    let (w, h, top, ways): (u64, u64, u64, u64) = (0, 0, 1, if kind == 3 || kind == 6 { 3 } else { 1 })
+    if kind == 7 {
+        let found = false
+        while at < d.len() {
+            let end = at
+            while end < d.len() && d[end] != '\n' { end += 1 }
+            let line = std.text.from_utf8_lossy(d[at..end]).trim()
+            at = std.num.min<u64>(end + 1, d.len())
+            if line == "ENDHDR" { found = true; break }
+            let cut = line.find(" ") ?? line.len()
+            let value = std.num.parse_u64(line[cut..line.len()].trim()) ?? 0
+            if line.starts_with("WIDTH") { w = value } else if line.starts_with("HEIGHT") { h = value } else if line.starts_with("DEPTH") { ways = value } else if line.starts_with("MAXVAL") { top = value }
+        }
+        if !found { fail bad }
+    } else {
+        w = ppm_number(d, mut at, false) ?? 0
+        h = ppm_number(d, mut at, false) ?? 0
+        if kind != 1 && kind != 4 { top = ppm_number(d, mut at, false) ?? 0 }
+        // One space, and then the pixels.
+        if kind > 3 { at += 1 }
+    }
+    if ways == 0 || ways > 4 || top == 0 || top > 65535 { fail bad }
+    if huge(w, h) { fail Error { message: "This picture is too large (${w} × ${h} pixels)." } }
+    let deep: u64 = if top > 255 { 2 } else { 1 }
+    let row = if kind == 4 { (w + 7) / 8 } else { w * ways * deep }
+    // The text kinds need at least a digit for every value.
+    if kind > 3 && at + row * h > d.len() || kind < 4 && at + w * h * ways > d.len() { fail bad }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    let v: [u8; 4] = [0, 0, 0, 255]
+    for y in 0..h { for x in 0..w {
+        for k in 0..ways {
+            let n: u64 = 0
+            if kind < 4 { let .Some(got) = ppm_number(d, mut at, kind == 1) else { fail bad }; n = got }
+            else if kind == 4 { n = ((d[at + y * row + x / 8] >> (7 - x % 8).to_u8()) & 1u8).to_u64() }
+            else { let o = at + y * row + (x * ways + k) * deep; n = if deep == 2 { BIG_END.u16(d, o) } else { d[o].to_u64() } }
+            // In black and white, 1 is black.
+            if kind == 1 || kind == 4 { n = 1 - std.num.min<u64>(n, 1) }
+            v[k] = ((std.num.min<u64>(n, top) * 255 + top / 2) / top).to_u8()
+        }
+        let grey = ways < 3
+        out.push(v[0]); out.push(if grey { v[0] } else { v[1] }); out.push(if grey { v[0] } else { v[2] })
+        out.push(if ways == 2 { v[1] } else if ways == 4 { v[3] } else { 255u8 })
+    } }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}

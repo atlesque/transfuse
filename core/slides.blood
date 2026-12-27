@@ -1,0 +1,200 @@
+/// PowerPoint: the words on every slide, in order, as Markdown.
+/// Ported in part from anydoc by Firecrawl (MIT), see THIRD-PARTY.md.
+namespace transfuse
+
+/// `../media/a.xml` seen from `ppt/slides/` is `ppt/media/a.xml`.
+fn beside(folder: str, target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    let at = folder.clone()
+    let rest = target.clone()
+    while rest.starts_with("../") {
+        rest = rest[3..rest.len()].clone()
+        // Drop the last folder: `ppt/slides/` becomes `ppt/`.
+        let i = std.num.max<u64>(at.len(), 1) - 1
+        while i > 0 && at.byte(i - 1) != '/' { i -= 1 }
+        at = at[0..std.num.min<u64>(i, at.len())].clone()
+    }
+    "${at}${rest}"
+}
+
+pub fn read_pptx(data: [u8]) -> str fails { Error } {
+    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken("PPTX") }
+    let deck = entry(z, "ppt/presentation.xml")
+    let rels = entry(z, "ppt/_rels/presentation.xml.rels")
+    let p = Prose.new()
+    let slides: u64 = 0
+    let s = xml_scan(deck)
+    while xml_next(mut s) is .Some(t) {
+        if !(t.kind is .StartTag | .EmptyTag) || !t.named(s.buffer(), "sldId") { continue }
+        // Every slide has a number of its own and a relationship. Both are called id; only the second leads somewhere.
+        let to = relation(rels, link_id(t, s))
+        if to.len() == 0 { continue }
+        let path = beside("ppt/", to)
+        let cut = path.len()
+        while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+        let (folder, name) = (path[0..cut].clone(), path[cut..path.len()].clone())
+        let body = entry(z, path)
+        if body.len() == 0 { continue }
+        slides += 1
+        let near = entry(z, "${folder}_rels/${name}.rels")
+        slide(mut p, body, near, false)
+        // What the speaker says is on a page of its own.
+        let r = xml_scan(near)
+        while xml_next(mut r) is .Some(link) {
+            if !(link.kind is .StartTag | .EmptyTag) || !xml_attr(link, r, "Type").ends_with("/notesSlide") { continue }
+            slide(mut p, entry(z, beside(folder, xml_attr(link, r, "Target"))), [], true)
+        }
+    }
+    if slides == 0 { fail broken("PPTX") }
+    p.finish()
+}
+
+/// The `r:id` of a tag that may also have a plain `id`.
+priv fn link_id(t: xml.Token, s: xml.Scanner) -> str {
+    let raw = std.text.from_utf8_lossy(s.buffer()[t.body_start..t.body_end])
+    let at = raw.find(":id=") ?? raw.len()
+    if at + 6 > raw.len() { return "" }
+    let from = at + 5
+    let to = from
+    while to < raw.len() && raw.byte(to) != raw.byte(at + 4) { to += 1 }
+    raw[from..to].clone()
+}
+
+priv fn slide(mut p: Prose, body: [u8], rels: [u8], spoken: bool) {
+    let (role, inside, title, bullet, level, skip): (str, bool, bool, u8, u64, u64) = ("", false, false, 0, 0, 0)
+    let (bold, slant): (bool, bool) = (false, false)
+    let (link, props, listed): (str, bool, bool) = ("", false, false)
+    let linked = false
+    let s = xml_scan(body)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let open = t.kind is .StartTag
+                // The same thing again for programs that don't know the first way.
+                if t.named(b, "Fallback") { if open { skip += 1 }; continue }
+                if skip > 0 { continue }
+                if t.named(b, "sp") || t.named(b, "graphicFrame") { role = ""; title = false; listed = false }
+                else if t.named(b, "ph") {
+                    role = xml_attr(t, s, "type")
+                    title = role == "title" || role == "ctrTitle"
+                    // The main text of a slide has bullets unless it says otherwise.
+                    listed = role == "body" || role == "obj" || role.len() == 0
+                }
+                else if t.named(b, "p") { bullet = 0; level = 0; if !open { p.block("") } }
+                else if t.named(b, "pPr") { level = std.num.min<u64>(std.num.parse_u64(xml_attr(t, s, "lvl")) ?? 0, 8) }
+                else if t.named(b, "buNone") { bullet = 1 }
+                else if t.named(b, "buChar") || t.named(b, "buBlip") { bullet = 2 }
+                else if t.named(b, "buAutoNum") { bullet = 3 }
+                else if t.named(b, "r") { bold = false; slant = false; link = "" }
+                else if t.named(b, "rPr") {
+                    let (heavy, tilted) = (xml_attr(t, s, "b"), xml_attr(t, s, "i"))
+                    bold = heavy == "1" || heavy == "true"
+                    slant = tilted == "1" || tilted == "true"
+                    props = open
+                }
+                else if t.named(b, "hlinkClick") && props { let to = relation(rels, link_id(t, s)); link = if to.contains(":") { move to } else { "" } }
+                else if t.named(b, "t") { inside = open }
+                else if t.named(b, "br") { p.brk() }
+                else if t.named(b, "tbl") && open { p.table_open() }
+                else if t.named(b, "tr") && open { p.row_open() }
+                else if t.named(b, "tc") { p.cell_open(); if !open { p.cell_close() } }
+            }
+            .Text => if inside && skip == 0 && role != "sldNum" && role != "dt" && role != "ftr" && role != "hdr" {
+                linked = link.len() > 0
+                if linked { p.link_open() }
+                p.text(xml.decode(t.content(b)), bold && !title, slant)
+                if linked { p.link_close(link) }
+            }
+            .EndTag => {
+                if t.named(b, "Fallback") { skip = std.num.max<u64>(skip, 1) - 1; continue }
+                if skip > 0 { continue }
+                if t.named(b, "t") { inside = false }
+                else if t.named(b, "rPr") { props = false }
+                else if t.named(b, "p") {
+                    let mark: str = if spoken { "> " } else if title { "## " }
+                        else if bullet == 3 { "${spaces(level * 3)}1. " }
+                        else if bullet == 2 || (bullet == 0 && listed) { "${spaces(level * 3)}- " }
+                        else { "" }
+                    p.block(mark)
+                }
+                else if t.named(b, "tc") { p.cell_close() }
+                else if t.named(b, "tr") { p.row_close() }
+                else if t.named(b, "tbl") { p.table_close() }
+            }
+            _ => {}
+        }
+    }
+    p.block("")
+}
+
+// --- Books ---
+
+/// The chapters of an EPUB in reading order. Every chapter is a web page.
+pub fn read_epub(data: [u8]) -> str fails { Error } {
+    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken("EPUB") }
+    if z.find("META-INF/encryption.xml") is .Some(_) && z.find("META-INF/rights.xml") is .Some(_) { fail Error { message: "This EPUB is copy-protected." } }
+    let root: str = ""
+    let c = xml_scan(entry(z, "META-INF/container.xml"))
+    while xml_next(mut c) is .Some(t) { if root.len() == 0 && (t.kind is .StartTag | .EmptyTag) && t.named(c.buffer(), "rootfile") { root = xml_attr(t, c, "full-path") } }
+    let cut = root.len()
+    while cut > 0 && root.byte(cut - 1) != '/' { cut -= 1 }
+    let folder = root[0..cut].clone()
+    let parts: Vec<(str, str)> = []
+    let order: Vec<str> = []
+    let title: str = ""
+    let naming = false
+    let s = xml_scan(entry(z, root))
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if t.named(b, "item") { parts.push((xml_attr(t, s, "id"), xml_attr(t, s, "href"))) }
+                else if t.named(b, "itemref") { order.push(xml_attr(t, s, "idref")) }
+                naming = t.named(b, "title") && t.kind is .StartTag && title.len() == 0
+            }
+            .Text => if naming { title = xml.decode(t.content(b)) }
+            .EndTag => naming = false
+            _ => {}
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for id in order { for part in parts {
+        if part.0 != id { continue }
+        let page = entry(z, beside(folder, percent(part.1)))
+        if page.len() == 0 { continue }
+        let text = read_page(std.text.from_utf8_lossy(page), true)
+        if text.len() == 0 { continue }
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_str(text)
+        break
+    } }
+    if out.len() == 0 { fail broken("EPUB") }
+    let text = out.to_str() ?? ""
+    // The title, unless the book opens with it.
+    let name = title.trim()
+    if name.len() == 0 || text.starts_with("# ${name}") { return text }
+    let p = Prose.new()
+    p.text(name, false, false)
+    p.block("# ")
+    "${p.finish()}\n${text}"
+}
+
+/// `a%20b.html` is `a b.html`.
+fn percent(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if hex_digit(s.byte(i + 1)) is .Some(a) { if hex_digit(s.byte(i + 2)) is .Some(b) { out.push_byte(a * 16 + b); i += 3; continue } }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}

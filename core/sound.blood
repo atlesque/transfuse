@@ -15,6 +15,8 @@ pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
     if from == .M4a { return read_m4a(data)? }
     if from == .Ogg { return read_ogg(data)? }
     if from == .Opus { return read_opus(data)? }
+    if from == .Au { return read_au(data)? }
+    if from == .Qoa { return read_qoa(data)? }
     read_wav(data)?
 }
 
@@ -30,6 +32,8 @@ pub fn write_audio(move a: flac.Audio, to: Format, quality: Quality) -> Vec<u8> 
     if to == .M4a { return write_m4a(a, quality)? }
     if to == .Ogg { return write_ogg(a, quality)? }
     if to == .Opus { return write_opus(a, quality)? }
+    if to == .Au { return write_au(a)? }
+    if to == .Qoa { return write_qoa(a)? }
     write_wav(a)
 }
 

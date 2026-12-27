@@ -4,6 +4,7 @@
 Needs ffmpeg and tiffcp (from libtiff). Usage: scripts/verify.py build/transfuse
 """
 import csv, json, math, os, struct, re, shutil, subprocess, sys, tempfile, tomllib, wave, zipfile
+import xml.dom.minidom
 
 tool = os.path.abspath(sys.argv[1])
 work = tempfile.mkdtemp(prefix="transfuse-")
@@ -384,6 +385,47 @@ if make("notes.html", "again.md"):
     check("html -> md", got == "# Notes\n\nSome **bold** text.\n\n\\<script>alert(1)\\</script>\n" or got.startswith("# Notes\n\nSome **bold** text."), repr(got))
 if make("notes.md", "notes.txt"):
     check("md -> txt", open("notes.txt").read().startswith("Notes\n"), repr(open("notes.txt").read()))
+
+# Kinds that ffmpeg makes or opens as well.
+for name, fmt in [("n.pgm", "gray"), ("n.pbm", "monob"), ("n.pam", "rgba"), ("deep.ppm", "rgb48be")]:
+    ffmpeg("-i", "photo.png", "-pix_fmt", fmt, "-frames:v", "1", "-update", "1", name)
+    if make(name, name + ".png"):
+        # ffmpeg's 16-bit file is not an exact multiple of the 8-bit one, so there one step is rounding.
+        off = max(abs(a - b) for a, b in zip(pixels(name + ".png"), pixels(name)))
+        check(f"{name} -> png", off <= (name == "deep.ppm"), f"off by {off}")
+if make("photo.png", "icon.icns"):
+    data = open("icon.icns", "rb").read()
+    check("png -> icns", data[:4] == b"icns" and struct.unpack(">I", data[4:8])[0] == len(data))
+    if shutil.which("sips"):
+        check("  opens in macOS", "pixelWidth: 512" in subprocess.run(["sips", "-g", "pixelWidth", "icon.icns"], capture_output=True, text=True).stdout)
+if shutil.which("sips"):
+    subprocess.run(["sips", "-s", "format", "psd", "photo.png", "--out", "photo.psd"], capture_output=True, check=True)
+    if make("photo.psd", "from-psd.png"):
+        score = psnr(original, pixels("from-psd.png"))
+        check("psd -> png", score >= 45, f"{score:.1f} dB")
+ffmpeg("-f", "lavfi", "-i", "sine=440:d=2,volume=4", "-ac", "2", "-ar", "44100", "plain.wav")
+samples = lambda path: struct.unpack("<176400h", ffmpeg("-i", path, "-f", "s16le", "-"))
+if make("plain.wav", "plain.au"):
+    check("wav -> au", samples("plain.au") == samples("plain.wav"), "same samples")
+if make("plain.wav", "plain.qoa") and make("plain.qoa", "back.wav"):
+    check("wav -> qoa", max(abs(a - b) for a, b in zip(samples("plain.qoa"), samples("plain.wav"))) < 200)
+    check("qoa -> wav", samples("back.wav") == samples("plain.qoa"), "same samples as ffmpeg")
+rows = [{"name": "Li", "n": 1.5, "ok": True}, {"name": " two  spaces", "n": -3, "ok": False}]
+json.dump(rows, open("rows.json", "w"))
+for to in ["ods", "jsonl"]:
+    if make("rows.json", f"rows.{to}") and make(f"rows.{to}", f"rows-{to}.json"):
+        check(f"json -> {to} -> json", json.load(open(f"rows-{to}.json")) == rows)
+z = zipfile.ZipFile("rows.ods")
+first = z.infolist()[0]
+check("ods is well formed", first.filename == "mimetype" and first.compress_type == 0 and z.testzip() is None
+      and all(xml.dom.minidom.parseString(z.read(n)) for n in z.namelist() if n.endswith(".xml")))
+if shutil.which("textutil"):
+    open("page.html", "w").write("<p>One <b>bold</b> caf&eacute; &#26085;</p><ul><li>a</li><li>b</li></ul><table><tr><td>1</td><td>2</td></tr></table>")
+    for to in ["rtf", "odt"]:
+        subprocess.run(["textutil", "-convert", to, "page.html", "-output", f"page.{to}"], check=True)
+        if make(f"page.{to}", f"page-{to}.md"):
+            got = open(f"page-{to}.md").read()
+            check(f"{to} from macOS -> md", got.startswith("One **bold** café 日\n\n- a\n- b\n") and "| 1 | 2 |" in got, repr(got))
 
 before = open("out.jpg", "rb").read()
 check("never replaces a file", run("photo.png", "out.jpg").returncode == 1 and open("out.jpg", "rb").read() == before)

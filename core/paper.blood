@@ -17,6 +17,11 @@ blockquote{margin-left:0;padding-left:1rem;border-left:3px solid #b5122b}
 pub fn read_prose(data: [u8], from: Format) -> str fails { Error } {
     match from {
         .Docx => read_docx(data)?
+        .Pptx => read_pptx(data)?
+        .Odt => read_odf(data, "ODT")?
+        .Odp => read_odf(data, "ODP")?
+        .Epub => read_epub(data)?
+        .Rtf => read_rtf(data)?
         .Html => read_html(utf8(data)?)
         _ => utf8(data)?
     }

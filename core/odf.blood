@@ -1,0 +1,287 @@
+/// OpenDocument, the format of LibreOffice: text (ODT), slides (ODP) and sheets (ODS).
+/// Ported in part from anydoc by Firecrawl (MIT), see THIRD-PARTY.md.
+namespace transfuse
+
+/// What a named style says about its text. Empty means that it leaves it to its parent.
+struct Dress { name: str, parent: str, weight: str, slant: str }
+
+struct Wardrobe {
+    dresses: Vec<Dress>
+    /// `list style/level` for every level that counts instead of showing bullets.
+    counted: Vec<str>
+}
+
+priv fn Wardrobe.add(mut w: Wardrobe, data: [u8]) {
+    let list: str = ""
+    let last = false
+    let s = xml_scan(data)
+    while xml_next(mut s) is .Some(t) {
+        if !(t.kind is .StartTag | .EmptyTag) { continue }
+        let b = s.buffer()
+        if t.named(b, "style") {
+            w.dresses.push(Dress { name: xml_attr(t, s, "name"), parent: xml_attr(t, s, "parent-style-name"), weight: "", slant: "" })
+            last = true
+        }
+        else if t.named(b, "default-style") || t.named(b, "list-style") { last = false; list = xml_attr(t, s, "name") }
+        else if t.named(b, "list-level-style-number") && xml_attr(t, s, "num-format").len() > 0 { w.counted.push("${list}/${xml_attr(t, s, "level")}") }
+        else if t.named(b, "text-properties") && last && w.dresses.len() > 0 {
+            let at = w.dresses.len() - 1
+            w.dresses[at].weight = xml_attr(t, s, "font-weight")
+            w.dresses[at].slant = xml_attr(t, s, "font-style")
+        }
+    }
+}
+
+/// Whether a style makes text bold and slanted, given what surrounds it.
+priv fn Wardrobe.look(w: Wardrobe, name: str, around: (bool, bool)) -> (bool, bool) {
+    let (weight, slant): (str, str) = ("", "")
+    let at = name.clone()
+    // Styles can lean on each other, but not in circles.
+    for _ in 0..12u64 {
+        if at.len() == 0 { break }
+        let next: str = ""
+        for d in w.dresses { if d.name == at {
+            if weight.len() == 0 { weight = d.weight.clone() }
+            if slant.len() == 0 { slant = d.slant.clone() }
+            next = d.parent.clone()
+        } }
+        at = move next
+    }
+    let heavy = weight == "bold" || weight == "600" || weight == "700" || weight == "800" || weight == "900"
+    (if weight.len() == 0 { around.0 } else { heavy }, if slant.len() == 0 { around.1 } else { slant == "italic" || slant == "oblique" })
+}
+
+/// Parts that are not the text itself.
+priv fn aside(t: xml.Token, b: [u8]) -> bool {
+    t.named(b, "tracked-changes") || t.named(b, "annotation") || t.named(b, "note-citation") || t.named(b, "forms") || t.named(b, "desc") || t.named(b, "title")
+}
+
+priv fn locked(z: zip.Archive) -> bool { std.text.from_utf8_lossy(entry(z, "META-INF/manifest.xml")).contains("encryption-data") }
+
+/// Headings, lists, tables, links, bold and italics of an ODT or ODP. Notes with slides become quotes.
+pub fn read_odf(data: [u8], kind: str) -> str fails { Error } {
+    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken(kind) }
+    if locked(z) { fail Error { message: "This ${kind} is locked with a password." } }
+    let body = entry(z, "content.xml")
+    if body.len() == 0 { fail broken(kind) }
+    let w = Wardrobe { dresses: [], counted: [] }
+    w.add(entry(z, "styles.xml"))
+    w.add(body)
+    let p = Prose.new()
+    let looks: Vec<(bool, bool)> = []
+    let lists: Vec<str> = []
+    let links: Vec<str> = []
+    let (inside, away, title, note, spoken): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    // Whether the next paragraph starts a list item, and whether the frame around it holds a slide's title.
+    let (item, headline) = (false, false)
+    let started = false
+    let s = xml_scan(body)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        // Styles come first in the file and hold nothing to read.
+        if t.named(b, "body") { started = t.kind is .StartTag; continue }
+        if !started { continue }
+        let lead: str = if title > 0 && looks.len() < 2 { hashes(title) }
+            else if spoken > 0 { "> " }
+            else if item && lists.len() > 0 {
+                let deep = lists.len()
+                let mark = if w.counted.contains("${lists[deep - 1]}/${deep}") { "1. " } else { "- " }
+                "${spaces((deep - 1) * 3)}${mark}"
+            }
+            else { "" }
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let open = t.kind is .StartTag
+                if aside(t, b) { if open { away += 1 }; continue }
+                if away > 0 { continue }
+                if t.named(b, "p") || t.named(b, "h") {
+                    if !open { continue }
+                    // A paragraph can hold a frame with paragraphs of its own.
+                    if note == 0 { p.block(lead) }
+                    inside += 1
+                    title = if t.named(b, "h") { std.num.clamp<u64>(std.num.parse_u64(xml_attr(t, s, "outline-level")) ?? 1, 1, 6) } else if headline { 2 } else { 0 }
+                    looks = [w.look(xml_attr(t, s, "style-name"), (false, false))]
+                }
+                else if t.named(b, "span") && open { let now = if looks.len() > 0 { looks[looks.len() - 1] } else { (false, false) }; looks.push(w.look(xml_attr(t, s, "style-name"), now)) }
+                else if (t.named(b, "s") || t.named(b, "tab")) && inside > 0 { p.text(" ", false, false) }
+                else if t.named(b, "line-break") && inside > 0 { p.brk() }
+                else if t.named(b, "a") && open {
+                    let to = xml_attr(t, s, "href")
+                    // Links to a place in the document itself don't survive.
+                    if !to.contains(":") || inside == 0 { to = "" }
+                    if to.len() > 0 { p.link_open() }
+                    links.push(move to)
+                }
+                else if t.named(b, "note") && open { if inside > 0 { p.text(" (", false, false) }; note += 1 }
+                else if t.named(b, "list") && open {
+                    let style = xml_attr(t, s, "style-name")
+                    if style.len() == 0 && lists.len() > 0 { style = lists[lists.len() - 1].clone() }
+                    lists.push(move style)
+                }
+                else if (t.named(b, "list-item") || t.named(b, "list-header")) && open { item = t.named(b, "list-item") }
+                else if t.named(b, "frame") { headline = xml_attr(t, s, "class") == "title" }
+                else if t.named(b, "notes") && open { spoken += 1 }
+                else if t.named(b, "table") && open { p.table_open() }
+                else if t.named(b, "table-row") && open { p.row_open() }
+                else if t.named(b, "table-cell") || t.named(b, "covered-table-cell") {
+                    p.cell_open()
+                    if !open { p.cell_close() }
+                }
+            }
+            .Text => if inside > 0 && away == 0 {
+                let look = if looks.len() > 0 { looks[looks.len() - 1] } else { (false, false) }
+                p.text(xml.decode(t.content(b)), look.0 && title == 0, look.1)
+            }
+            .EndTag => {
+                if aside(t, b) { away = std.num.max<u64>(away, 1) - 1; continue }
+                if away > 0 { continue }
+                if t.named(b, "p") || t.named(b, "h") {
+                    inside = std.num.max<u64>(inside, 1) - 1
+                    if note == 0 {
+                        p.block(if title > 0 { hashes(title) } else { move lead })
+                        item = false
+                        title = 0
+                    }
+                }
+                else if t.named(b, "span") { if looks.len() > 1 { looks.truncate(looks.len() - 1) } }
+                else if t.named(b, "a") { if links.len() > 0 { let to = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to.len() > 0 { p.link_close(to) } } }
+                else if t.named(b, "note") { note = std.num.max<u64>(note, 1) - 1; if inside > 0 { p.text(")", false, false) } }
+                else if t.named(b, "list") { if lists.len() > 0 { lists.truncate(lists.len() - 1) }; item = false }
+                else if t.named(b, "frame") { headline = false }
+                else if t.named(b, "notes") { spoken = std.num.max<u64>(spoken, 1) - 1 }
+                else if t.named(b, "table") { p.table_close() }
+                else if t.named(b, "table-row") { p.row_close() }
+                else if t.named(b, "table-cell") { p.cell_close() }
+                else if t.named(b, "covered-table-cell") { p.cell_close() }
+            }
+            _ => {}
+        }
+    }
+    p.finish()
+}
+
+// --- Sheets ---
+
+/// How many cells repeats may add. A few bytes can ask for billions.
+const MOST_CELLS: u64 = 4000000
+
+/// The first sheet, as rows of values.
+pub fn read_ods(data: [u8]) -> Vec<Vec<Node>> fails { Error } {
+    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken("ODS") }
+    if locked(z) { fail Error { message: "This ODS is locked with a password." } }
+    let body = entry(z, "content.xml")
+    if body.len() == 0 { fail broken("ODS") }
+    let rows: Vec<Vec<Node>> = []
+    let row: Vec<Node> = []
+    let text = std.bytes.Bytes.new()
+    let kind: str = ""
+    let value: str = ""
+    let (inside, away, empty, times, again, cells, tables): (u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 1, 1, 0, 0)
+    let s = xml_scan(body)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let open = t.kind is .StartTag
+                if aside(t, b) { if open { away += 1 }; continue }
+                if away > 0 { continue }
+                if t.named(b, "table") && open { tables += 1 }
+                else if t.named(b, "table-row") && open {
+                    row = []
+                    empty = 0
+                    times = std.num.parse_u64(xml_attr(t, s, "number-rows-repeated")) ?? 1
+                }
+                else if t.named(b, "table-cell") || t.named(b, "covered-table-cell") {
+                    again = std.num.max<u64>(std.num.parse_u64(xml_attr(t, s, "number-columns-repeated")) ?? 1, 1)
+                    kind = xml_attr(t, s, "value-type")
+                    value = if kind == "date" { xml_attr(t, s, "date-value") } else if kind == "boolean" { xml_attr(t, s, "boolean-value") } else if kind == "string" { xml_attr(t, s, "string-value") } else { xml_attr(t, s, "value") }
+                    text.clear()
+                    // Blanks only count when something follows.
+                    if !open { empty = std.num.min<u64>(empty + again, 16384) }
+                }
+                else if t.named(b, "p") && open { if text.len() > 0 { text.push_byte('\n') }; inside += 1 }
+                else if (t.named(b, "s") || t.named(b, "tab")) && inside > 0 { text.push_byte(' ') }
+                else if t.named(b, "line-break") && inside > 0 { text.push_byte('\n') }
+            }
+            .Text => if inside > 0 && away == 0 { xml.decode_into(t.content(b), mut text) }
+            .EndTag => {
+                if aside(t, b) { away = std.num.max<u64>(away, 1) - 1; continue }
+                if away > 0 { continue }
+                if t.named(b, "p") { inside = std.num.max<u64>(inside, 1) - 1 }
+                else if t.named(b, "table-cell") || t.named(b, "covered-table-cell") {
+                    let said = text.to_str() ?? ""
+                    let node: Node = if kind == "float" || kind == "percentage" || kind == "currency" { number(value) }
+                        else if kind == "boolean" { Node.Bool(value == "true") }
+                        else if kind == "date" { Node.Str(value.replace("T", " ")) }
+                        else if value.len() > 0 && kind == "string" { Node.Str(value.clone()) }
+                        else if said.len() > 0 { Node.Str(move said) }
+                        else { Node.Null }
+                    if node == Node.Null { empty = std.num.min<u64>(empty + again, 16384); continue }
+                    let wide = std.num.min<u64>(again, 1024)
+                    cells += empty + wide
+                    if cells > MOST_CELLS || row.len() + empty + wide > 16384 { fail Error { message: "This ODS sheet is too large to open here." } }
+                    for _ in 0..empty { row.push(.Null) }
+                    empty = 0
+                    for _ in 0..wide { row.push(node.clone()) }
+                }
+                else if t.named(b, "table-row") {
+                    if row.len() == 0 { continue }
+                    let n = std.num.clamp<u64>(times, 1, 1048576)
+                    cells += (n - 1) * row.len()
+                    if cells > MOST_CELLS { fail Error { message: "This ODS sheet is too large to open here." } }
+                    for _ in 1..n { rows.push(row.clone()) }
+                    let done = move row
+                    row = []
+                    rows.push(move done)
+                }
+                else if t.named(b, "table") { break }
+            }
+            _ => {}
+        }
+    }
+    if tables == 0 { fail broken("ODS") }
+    rows
+}
+
+const OASIS: str = "urn:oasis:names:tc:opendocument:xmlns"
+
+/// One sheet. Numbers stay numbers and text stays text.
+pub fn write_ods(rows: [Vec<Node>]) -> Vec<u8> fails { Error } {
+    if rows.len() > 1048576 { fail Error { message: "An ODS sheet holds 1,048,576 rows at most." } }
+    let b = std.bytes.Bytes.new()
+    b.push_str("${XML_HEAD}<office:document-content xmlns:office=\"${OASIS}:office:1.0\" xmlns:table=\"${OASIS}:table:1.0\" xmlns:text=\"${OASIS}:text:1.0\" office:version=\"1.3\"><office:body><office:spreadsheet><table:table table:name=\"Sheet1\">")
+    for r in rows {
+        b.push_str("<table:table-row>")
+        for c in r {
+            match c {
+                .Null => b.push_str("<table:table-cell/>")
+                .Num(t) => b.push_str("<table:table-cell office:value-type=\"float\" office:value=\"${t}\"><text:p>${t}</text:p></table:table-cell>")
+                .Bool(v) => { let word: str = if v { "true" } else { "false" }; b.push_str("<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"${word}\"><text:p>${word}</text:p></table:table-cell>") }
+                other => {
+                    b.push_str("<table:table-cell office:value-type=\"string\">")
+                    for line in cell_text(other).split("\n") {
+                        b.push_str("<text:p>")
+                        // The format folds runs of spaces, so all but the first are written out.
+                        let bare = std.bytes.Bytes.new()
+                        xml.escape_text(mut bare, line)
+                        let shown = (bare.to_str() ?? "").replace("  ", " <text:s/>")
+                        b.push_str(if shown.starts_with(" ") { "<text:s/>${shown[1..shown.len()]}" } else { shown })
+                        b.push_str("</text:p>")
+                    }
+                    b.push_str("</table:table-cell>")
+                }
+            }
+        }
+        b.push_str("</table:table-row>")
+    }
+    b.push_str("</table:table></office:spreadsheet></office:body></office:document-content>")
+    let kind = "application/vnd.oasis.opendocument.spreadsheet"
+    let z = zip.Archive.new()
+    try {
+        // This one comes first and unpacked, so that anyone can tell what the file is.
+        z.put("mimetype", std.bytes.of_str(kind), .Stored)?
+        z.put("META-INF/manifest.xml", std.bytes.of_str("${XML_HEAD}<manifest:manifest xmlns:manifest=\"${OASIS}:manifest:1.0\" manifest:version=\"1.3\"><manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.3\" manifest:media-type=\"${kind}\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>"), .Deflated)?
+        z.put("content.xml", b, .Deflated)?
+    } catch { _ => fail Error { message: "This table doesn't fit in an ODS file." } }
+    z.to_bytes()
+}

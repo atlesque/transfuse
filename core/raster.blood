@@ -162,24 +162,29 @@ fn smaller(src: image.Image, w: u32, h: u32, how: image.Filter) -> image.Image f
     image.resample(image.Image { w: hw.to_u32(), h: hh.to_u32(), pixels: move out }, w, h, how)?
 }
 
+/// The picture as large as fits in a square, in the middle of it.
+fn squared(src: image.Image, edge: u32) -> image.Image fails { image.Error } {
+    let most = std.num.max<u32>(src.w, src.h)
+    let w = std.num.max<u32>(src.w * edge / most, 1u32)
+    let h = std.num.max<u32>(src.h * edge / most, 1u32)
+    let small = smaller(src, w, h, if most > edge { .Box } else { .Bilinear })?
+    let square: Vec<u8> = Vec.filled(edge.to_u64() * edge.to_u64() * 4, 0u8)
+    let left = ((edge - w) / 2u32).to_u64()
+    let top = ((edge - h) / 2u32).to_u64()
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() * 4 { square[((top + y) * edge.to_u64() + left) * 4 + x] = small.pixels[y * w.to_u64() * 4 + x] }
+    }
+    image.Image { w: edge, h: edge, pixels: move square }
+}
+
 pub fn encode_ico(src: image.Image) -> Vec<u8> fails { image.Error } {
     let most = std.num.max<u32>(src.w, src.h)
     let shapes: Vec<Vec<u8>> = []
     let sides: Vec<u32> = []
     for side in [16u32, 32u32, 48u32, 256u32] {
         if side > most && side != 16u32 && !(side == 256u32 && most > 48u32) { continue }
-        // Fit inside the square, at most as large as it is, and centre it.
         let edge = if side == 256u32 { std.num.min<u32>(most, 256u32) } else { side }
-        let w = std.num.max<u32>(src.w * edge / most, 1u32)
-        let h = std.num.max<u32>(src.h * edge / most, 1u32)
-        let small = smaller(src, w, h, if most > edge { .Box } else { .Bilinear })?
-        let square: Vec<u8> = Vec.filled(edge.to_u64() * edge.to_u64() * 4, 0u8)
-        let left = ((edge - w) / 2u32).to_u64()
-        let top = ((edge - h) / 2u32).to_u64()
-        for y in 0..h.to_u64() {
-            for x in 0..w.to_u64() * 4 { square[((top + y) * edge.to_u64() + left) * 4 + x] = small.pixels[y * w.to_u64() * 4 + x] }
-        }
-        shapes.push(image.png_encode(image.Image { w: edge, h: edge, pixels: move square })?)
+        shapes.push(image.png_encode(squared(src, edge)?)?)
         sides.push(edge)
     }
     let out = std.bytes.Bytes.new()

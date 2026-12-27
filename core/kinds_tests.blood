@@ -1,0 +1,180 @@
+namespace transfuse
+
+// Samples of the kinds that Transfuse only reads. The others are made on the spot.
+
+/// A zip with these parts.
+priv fn zipped(parts: [(str, str)]) -> Vec<u8> {
+    let z = zip.Archive.new()
+    for p in parts { let _ = try z.put(p.0, std.bytes.of_str(p.1), .Stored) }
+    z.to_bytes()
+}
+
+priv fn open_document(kind: str, body: str) -> Vec<u8> {
+    let head = "<x:styles><s:style s:name='B'><s:text-properties f:font-weight='bold'/></s:style><t:list-style s:name='N'><t:list-level-style-number t:level='1' s:num-format='1'/></t:list-style></x:styles>"
+    zipped([("mimetype", "application/vnd.oasis.opendocument.${kind}"), ("content.xml", "<x:document-content>${head}<x:body>${body}</x:body></x:document-content>")])
+}
+
+/// Two strings cut over records, a packed number, a date and a formula that gives text.
+const OLD_SHEET: str = "090808000006050000000000e00014000000000000000000000000000000000000000000e000140000000e000000000000000000000000000000000085000a007c000000000002005331fc0021000400000004000000040000576f72640300004e756d0300004461790500004375743c00050001e5652c670a000000090808000006100000000000fd000a0000000000000000000000fd000a0000000100000001000000fd000a0000000200000002000000fd000a00010000000000030000007e020a000100010000008b13000003020e00010002000100000000000082e64006001600020000000000000000000000ffff0000000000000000070207000400006d6164650a000000"
+
+/// Puts a workbook in the small file system that Excel used before 2007.
+priv fn compound(book: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(1536 + 4096, 0u8)
+    for i in 0..8u64 { out[i] = COMPOUND[i] }
+    for i in 0..book.len() { out[1536 + i] = book[i] }
+    let put = std.bytes.Bytes.from_vec(move out)
+    put.put_u16_le(30, 9u16)
+    put.put_u32_le(48, 1u32); put.put_u32_le(60, 4294967294u32); put.put_u32_le(68, 4294967294u32)
+    for i in 0..109u64 { put.put_u32_le(76 + i * 4, if i == 0 { 0u32 } else { 4294967295u32 }) }
+    // Sector 0 says what follows what, 1 is the list of names, and the workbook takes 2 to 9.
+    for i in 0..128u64 { put.put_u32_le(512 + i * 4, if i == 0 { 4294967293u32 } else if i == 1 || i == 9 { 4294967294u32 } else if i < 9 { (i + 1).to_u32() } else { 4294967295u32 }) }
+    let name = "Workbook"
+    for i in 0..name.len() { put.put_u16_le(1024 + i * 2, name.byte(i).to_u16()) }
+    put.put_u16_le(1024 + 64, 18u16); put.put_u16_le(1024 + 66, 2u16)
+    put.put_u32_le(1024 + 116, 2u32); put.put_u32_le(1024 + 120, 4096u32)
+    std.bytes.Bytes.into_vec(move put)
+}
+
+/// Two pixels: red, and blue that is half see-through on white.
+const PHOTOSHOP: str = "384250530001000000000000000400000001000000020008000300000000000000000000000600000002ffff0000ff7f007f00ffff80"
+
+const RTF: str = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 A;}{\\f1\\fcharset204 B;}}{\\stylesheet{\\s1\\outlinelevel0 h;}}\\pard\\s1 Caf\\'e9\\par\\pard One {\\b bold} \\f1\\'c4\\'e0\\f0  \\u26085?{\\*\\footnote note}\\par{\\field{\\*\\fldinst HYPERLINK \"https://a.b/\"}{\\fldrslt link}}\\par{\\listtext 1.}\\ls1 first\\par\\pard\\trowd\\intbl a\\cell b\\cell\\row\\trowd\\intbl c\\cell\\cell\\row\\pard{\\pict\\bin3 }}{}end}"
+
+/// A small file of this kind, or nothing for kinds that can be made from others.
+priv fn specimen(f: Format) -> Vec<u8> {
+    match f {
+        .Svg => std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><path d='M0 0L9 9z'/></svg>")
+        .Psd => unhex(PHOTOSHOP)
+        .Xls => compound(unhex(OLD_SHEET))
+        .Rtf => std.bytes.of_str(RTF)
+        .Docx => zipped([("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>")])
+        .Odt => open_document("text", "<t:h t:outline-level='2'>Top</t:h><t:p>One<t:s/><t:span t:style-name='B'>bold</t:span><t:note><t:note-citation>1</t:note-citation><t:note-body><t:p>note</t:p></t:note-body></t:note></t:p><t:list t:style-name='N'><t:list-item><t:p>first</t:p><t:list><t:list-item><t:p>deeper</t:p></t:list-item></t:list></t:list-item></t:list>")
+        .Odp => open_document("presentation", "<d:page><d:frame p:class='title'><d:text-box><t:p>Slide</t:p></d:text-box></d:frame><p:notes><t:p>say this</t:p></p:notes></d:page>")
+        .Pptx => zipped([
+            ("ppt/presentation.xml", "<p:presentation><p:sldIdLst><p:sldId id=\"256\" r:id=\"r1\"/></p:sldIdLst></p:presentation>")
+            ("ppt/_rels/presentation.xml.rels", "<R><Relationship Id=\"r1\" Target=\"slides/slide1.xml\"/></R>")
+            ("ppt/slides/slide1.xml", "<p:sld><p:sp><p:ph type=\"title\"/><a:p><a:r><a:t>Slide</a:t></a:r></a:p></p:sp><p:sp><p:ph idx=\"1\"/><a:p><a:pPr lvl=\"1\"/><a:r><a:rPr b=\"1\"/><a:t>point</a:t></a:r></a:p></p:sp></p:sld>")
+            ("ppt/slides/_rels/slide1.xml.rels", "<R><Relationship Id=\"r1\" Type=\"x/notesSlide\" Target=\"../notesSlides/n1.xml\"/></R>")
+            ("ppt/notesSlides/n1.xml", "<p:notes><a:p><a:r><a:t>say this</a:t></a:r></a:p></p:notes>")
+        ])
+        .Epub => zipped([
+            ("META-INF/container.xml", "<container><rootfile full-path=\"O/b.opf\"/></container>")
+            ("O/b.opf", "<package><title>Book</title><item id=\"a\" href=\"one%20.html\"/><item id=\"b\" href=\"two.html\"/><itemref idref=\"b\"/><itemref idref=\"a\"/></package>")
+            ("O/one .html", "<html><body><p>last <a href=\"two.html\">page</a></p></body></html>")
+            ("O/two.html", "<html><body><a id=\"x\"/><h1>First</h1></body></html>")
+        ])
+        .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
+        _ => []
+    }
+}
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push((hex_digit(text.byte(i * 2)) ?? 0) * 16u8 + (hex_digit(text.byte(i * 2 + 1)) ?? 0)) }
+    out
+}
+
+priv fn words_of(f: Format) -> str fails { Error } { utf8(convert(specimen(f), f, .Markdown)?)? }
+
+test "every row of the table does what it says" {
+    let names = Set.new<str>()
+    for i in 0..FORMATS.len() {
+        let k = FORMATS[i]
+        // One row for every format, and no name twice.
+        assert k.format.row() == i
+        assert names.insert(k.ext.clone())
+        if k.also.len() > 0 { for other in k.also.split(" ") { assert names.insert(other.clone()); assert Format.from_name(other) == .Some(k.format) } }
+        // Whatever can be opened can become something, and the other way round.
+        assert k.opens == (targets(k.format).len() > 0)
+        // A file of this kind: a sample, or made from the first other kind that can become one.
+        let data = specimen(k.format)
+        if data.len() == 0 {
+            assert k.from != .None
+            for source in FORMATS {
+                if data.len() > 0 || source.format == k.format || !targets(source.format).contains(k.format) { continue }
+                let start = match source.family {
+                    .Image => image.png_encode(image.Image { w: 40u32, h: 20u32, pixels: Vec.filled(3200, 200u8) })?
+                    .Data => std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"b\": \" é\"}]")
+                    .Document => std.bytes.of_str("# Title\n\nSome *text*.\n")
+                    .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(8000, 9u8) }, .Wav, .Good)?
+                }
+                let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Audio => .Wav }
+                data = if known == k.format { move start } else { convert(start, known, k.format)? }
+            }
+        }
+        assert data.len() > 0
+        assert detect("x.${k.ext}", data) == .Some(k.format)
+        // Without its name only text can hide.
+        if !k.by_name { assert detect("x", data) == .Some(k.format) }
+        // It opens, unless this is the PDF without words.
+        if !k.opens || k.format == .Pdf { continue }
+        for to in targets(k.format) { assert convert(data, k.format, to)?.len() > 0 }
+        assert portrait(data, k.format).note.len() > 0
+    }
+}
+
+test "documents from other programs keep their words and shape" {
+    assert words_of(.Odt)? == "## Top\n\nOne **bold** (note)\n\n1. first\n   - deeper\n"
+    assert words_of(.Odp)? == "## Slide\n\n> say this\n"
+    assert words_of(.Pptx)? == "## Slide\n\n   - **point**\n\n> say this\n"
+    assert words_of(.Epub)? == "# Book\n\n# First\n\nlast page\n"
+    assert words_of(.Rtf)? == "# Café\n\nOne **bold** Да 日 (note)\n\n[link](https://a.b/)\n\n1. first\n\n| a | b |\n| --- | --- |\n| c |  |\n\nend\n"
+}
+
+test "an old Excel sheet gives its rows" {
+    assert utf8(convert(specimen(.Xls), .Xls, .Csv)?)? == "Word,Num,Day\nCut日本,12.5,2026-03-15\nmade,,\n"
+}
+
+test "a Photoshop picture loses the white behind it" {
+    assert decode_image(specimen(.Psd), .Psd)?.pixels == unhex("ff0000ff0000ff80")
+}
+
+test "the Netpbm family is read in all its kinds" {
+    for p in [("P1\n# x\n2 1\n10", "000000ffffffffff"), ("P2 2 1 4 0 2", "000000ff808080ff"), ("P3\n2 1\n255\n255 0 0  0 0 255", "ff0000ff0000ffff"), ("P7\nWIDTH 1\nHEIGHT 2\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\nA@B0", "4141414042424230")] {
+        assert decode_image(std.bytes.of_str(p.0), .Ppm)?.pixels == unhex(p.1)
+    }
+    assert detect("x", b"P1 is my favourite") is .None
+}
+
+test "tables survive ODS, INI and JSONL" {
+    let rows = "[\n  {\n    \"a\": 1.10,\n    \"b\": \"  two  spaces\\nand a line\",\n    \"c\": true\n  },\n  {\n    \"a\": 2,\n    \"b\": \"007\",\n    \"c\": null\n  }\n]\n"
+    let start = std.bytes.of_str(rows)
+    for to in [Format.Ods, Format.Jsonl] { assert utf8(convert(convert(start, .Json, to)?, to, .Json)?)? == rows }
+    let ini = "name = \"12 \"\nport = 80\n\n[one]\non = true\nlist = [1, 2]\n"
+    assert utf8(write_data(read_data(std.bytes.of_str("; x\nname=\"12 \"\nport: 80\n[one]\non=true\n[two]\n[one]\nlist=[1, 2]"), .Ini)?, .Ini)?)? == "${ini}\n[two]\n"
+}
+
+test "AU keeps every sample and QOA stays close" {
+    let pcm: Vec<u8> = []
+    for i in 0..12000u64 { let v = (std.f64.sin(i.to_f64() / 9.0) * 9000.0).to_i64(); pcm.push((v & 255).to_u8()); pcm.push(((v >> 8) & 255).to_u8()) }
+    let a = flac.Audio { format: flac.Format { sample_rate: 44100u32, channels: 2u8, bits_per_sample: 16u8 }, pcm_le: move pcm }
+    assert read_au(write_au(a)?)?.pcm_le == a.pcm_le
+    let back = read_qoa(write_qoa(a)?)?
+    assert back.format == a.format && back.pcm_le.len() == a.pcm_le.len()
+    let noise: i64 = 0
+    for i in 0..12000u64 { let d = level(back.pcm_le, i * 2, 2) - level(a.pcm_le, i * 2, 2); noise += d * d }
+    assert noise / 12000 < 10000
+}
+
+test "damaged files of the new kinds fail instead of trapping" {
+    let kinds = [Format.Psd, Format.Xls, Format.Rtf, Format.Odt, Format.Odp, Format.Pptx, Format.Epub, Format.Icns, Format.Ods, Format.Ppm, Format.Au, Format.Qoa, Format.Ini, Format.Jsonl]
+    let whole: Vec<Vec<u8>> = []
+    for f in kinds {
+        let d = specimen(f)
+        if d.len() == 0 {
+            d = if f.family() == .Image { convert(image.png_encode(image.Image { w: 9u32, h: 9u32, pixels: Vec.filled(324, 99u8) })?, .Png, f)? }
+                else if f.family() == .Audio { write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 2u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(400, 77u8) }, f, .Good)? }
+                else { convert(b"a,b\n1,x\n,y\n", .Csv, f)? }
+        }
+        whole.push(move d)
+    }
+    verify.property(seed: 11, trials: 1500) { mut t =>
+        let n = t.pick(kinds.len())
+        let d = whole[n].clone()
+        for _ in 0..t.pick(5) + 1 { let at = t.pick(d.len()); d[at] = t.pick(256).to_u8() }
+        if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }
+        let _ = try convert(d, kinds[n], targets(kinds[n])[0])
+        let _ = detect("x", d)
+        true
+    }
+}

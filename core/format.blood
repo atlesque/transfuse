@@ -1,17 +1,6 @@
 /// The formats Transfuse knows, how to recognise them, and which can become which.
 namespace transfuse
 
-@derive(Copy, Eq, Show)
-pub enum Family { Image, Data, Document, Audio }
-
-@derive(Copy, Eq, Show)
-pub enum Format {
-    Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Bmp, Tga, Qoi, Ppm, Svg,
-    Csv, Tsv, Xlsx, Json, Yaml, Toml,
-    Markdown, Html, Docx, Pdf, Text,
-    Wav, Flac, Aiff, Mp3, M4a, Ogg, Opus,
-}
-
 /// How much detail to keep, for formats that leave some out.
 @derive(Copy, Eq, Show)
 pub enum Quality { Small, Good, Best }
@@ -22,91 +11,56 @@ pub const QUALITIES: [Quality; 3] = [.Small, .Good, .Best]
 @derive(Eq, Show)
 pub struct Error { message: str }
 
-pub const ALL: [Format; 30] = [
-    .Png, .Jpeg, .Heic, .WebP, .Gif, .Svg, .Tiff, .Ico, .Bmp, .Tga, .Qoi, .Ppm,
-    .Csv, .Xlsx, .Json, .Yaml, .Toml, .Tsv,
-    .Pdf, .Docx, .Markdown, .Html, .Text,
-    .Mp3, .M4a, .Ogg, .Opus, .Wav, .Flac, .Aiff,
-]
-
-pub fn Format.family(f: Format) -> Family {
-    match f {
-        .Png | .Jpeg | .Heic | .WebP | .Gif | .Tiff | .Ico | .Bmp | .Tga | .Qoi | .Ppm | .Svg => .Image
-        .Csv | .Tsv | .Xlsx | .Json | .Yaml | .Toml => .Data
-        .Markdown | .Html | .Docx | .Pdf | .Text => .Document
-        .Wav | .Flac | .Aiff | .Mp3 | .M4a | .Ogg | .Opus => .Audio
-    }
+/// The row of a format. The test makes sure that every format has one.
+fn Format.row(f: Format) -> u64 {
+    for i in 0..FORMATS.len() { if FORMATS[i].format == f { return i } }
+    0
 }
+
+pub fn Format.family(f: Format) -> Family { FORMATS[f.row()].family }
 
 /// The short code printed large on a label.
-pub fn Format.code(f: Format) -> str {
-    match f {
-        .Png => "PNG", .Jpeg => "JPG", .Heic => "HEIC", .WebP => "WEBP", .Gif => "GIF", .Bmp => "BMP"
-        .Tiff => "TIFF", .Ico => "ICO", .Tga => "TGA", .Qoi => "QOI", .Ppm => "PPM", .Svg => "SVG"
-        .Csv => "CSV", .Tsv => "TSV", .Xlsx => "XLSX", .Json => "JSON", .Yaml => "YAML", .Toml => "TOML"
-        .Markdown => "MD", .Html => "HTML", .Docx => "DOCX", .Pdf => "PDF", .Text => "TXT"
-        .Wav => "WAV", .Flac => "FLAC", .Aiff => "AIFF", .Mp3 => "MP3", .M4a => "M4A", .Ogg => "OGG", .Opus => "OPUS"
-    }
-}
+pub fn Format.code(f: Format) -> str { FORMATS[f.row()].code.clone() }
+pub fn Format.extension(f: Format) -> str { FORMATS[f.row()].ext.clone() }
 
-pub fn Format.extension(f: Format) -> str {
-    match f {
-        .Png => "png", .Jpeg => "jpg", .Heic => "heic", .WebP => "webp", .Gif => "gif", .Bmp => "bmp"
-        .Tiff => "tiff", .Ico => "ico", .Tga => "tga", .Qoi => "qoi", .Ppm => "ppm", .Svg => "svg"
-        .Csv => "csv", .Tsv => "tsv", .Xlsx => "xlsx", .Json => "json", .Yaml => "yaml", .Toml => "toml"
-        .Markdown => "md", .Html => "html", .Docx => "docx", .Pdf => "pdf", .Text => "txt"
-        .Wav => "wav", .Flac => "flac", .Aiff => "aiff", .Mp3 => "mp3", .M4a => "m4a", .Ogg => "ogg", .Opus => "opus"
-    }
-}
+/// Whether this format comes in more than one quality here.
+pub fn Format.has_quality(f: Format) -> bool { FORMATS[f.row()].graded }
 
 /// Reads a format from an extension or name, such as `jpeg` or `yml`. Ignores ASCII case.
 pub fn Format.from_name(name: str) -> Option<Format> {
     let low = lower(name)
-    if low == "jpeg" { return .Some(.Jpeg) }
-    if low == "heif" || low == "hif" { return .Some(.Heic) }
-    if low == "tif" { return .Some(.Tiff) }
-    if low == "aif" || low == "aifc" { return .Some(.Aiff) }
-    if low == "htm" { return .Some(.Html) }
-    if low == "yml" { return .Some(.Yaml) }
-    if low == "markdown" { return .Some(.Markdown) }
-    if low == "wave" { return .Some(.Wav) }
-    if low == "m4b" { return .Some(.M4a) }
-    if low == "oga" { return .Some(.Ogg) }
-    for f in ALL { if f.extension() == low { return .Some(f) } }
+    for k in FORMATS {
+        if k.ext == low { return .Some(k.format) }
+        for other in k.also.split(" ") { if other == low { return .Some(k.format) } }
+    }
     .None
 }
 
-/// Whether this format comes in more than one quality here.
-pub fn Format.has_quality(f: Format) -> bool { f == .Mp3 || f == .M4a || f == .Ogg || f == .Opus || f == .Heic }
-
 /// Everything `f` can become, best first. Empty when `f` can only be written.
 pub fn targets(f: Format) -> Vec<Format> {
-    let all: Vec<Format> = match f.family() {
-        .Image => [.Jpeg, .Png, .Heic, .WebP, .Pdf, .Tiff, .Gif, .Ico, .Bmp, .Tga, .Qoi, .Ppm]
-        .Data => [.Xlsx, .Csv, .Json, .Yaml, .Toml, .Tsv, .Markdown]
-        .Audio => [.Mp3, .M4a, .Ogg, .Opus, .Flac, .Wav, .Aiff]
-        .Document => match f {
-            .Markdown | .Html | .Docx => [.Html, .Markdown, .Text]
-            .Pdf => [.Text]
-            _ => []
-        }
-    }
     let out: Vec<Format> = []
-    for t in all { if t != f { out.push(t) } }
+    let own = FORMATS[f.row()]
+    if !own.opens { return out }
+    // A PDF only gives up its words.
+    if f == .Pdf { return [.Text] }
+    for k in FORMATS {
+        if k.format == f { continue }
+        if k.from == .Some(own.family) || k.and_from == .Some(own.family) { out.push(k.format) }
+    }
     out
 }
 
-/// Every format this family can read, the best known first.
+/// Every format this family can read.
 pub fn opens(family: Family) -> Vec<Format> {
     let out: Vec<Format> = []
-    for f in ALL { if f.family() == family && targets(f).len() > 0 { out.push(f) } }
+    for k in FORMATS { if k.family == family && k.opens { out.push(k.format) } }
     out
 }
 
 /// Every format this family can be saved as.
 pub fn saves(family: Family) -> Vec<Format> {
     let out: Vec<Format> = []
-    for t in ALL { for f in opens(family) { if targets(f).contains(t) && !out.contains(t) { out.push(t) } } }
+    for k in FORMATS { if k.from == .Some(family) || k.and_from == .Some(family) { out.push(k.format) } }
     out
 }
 
@@ -117,46 +71,37 @@ pub fn stranger(name: str, data: [u8]) -> str {
         if starts(brand, b"avi") { return "AVIF pictures" }
         return "MP4 videos"
     }
-    if starts(data, b"8BPS") { return "Photoshop files" }
     if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
-    if starts(data, b"\xd0\xcf\x11\xe0") { return "Office files from before 2007" }
+    if starts(data, COMPOUND) { return "Word and PowerPoint files from before 2007" }
     if starts(data, b"PK\x03\x04") { return "ZIP files" }
     let ext = lower(extension_of(name) ?? "")
     if ext.len() > 0 && ext.len() < 8 { "${ext.clone()} files" } else { "" }
 }
 
+/// Whether `data` starts with these bytes, given in hexadecimal.
+priv fn has_sign(data: [u8], sign: str) -> bool {
+    if data.len() * 2 < sign.len() { return false }
+    for i in 0..sign.len() / 2 { if data[i] != (hex_digit(sign.byte(i * 2)) ?? 0) * 16 + (hex_digit(sign.byte(i * 2 + 1)) ?? 0) { return false } }
+    true
+}
+
 /// Recognises a file from its first bytes, falling back to its extension.
 pub fn detect(name: str, data: [u8]) -> Option<Format> {
-    if starts(data, b"\x89PNG") { return .Some(.Png) }
-    if starts(data, b"\xff\xd8\xff") { return .Some(.Jpeg) }
-    if starts(data, b"GIF8") { return .Some(.Gif) }
-    if starts(data, b"qoif") { return .Some(.Qoi) }
-    if starts(data, b"fLaC") { return .Some(.Flac) }
-    if starts(data, b"II*\x00") || starts(data, b"MM\x00*") || starts(data, b"MM\x00+") || starts(data, b"II+\x00") { return .Some(.Tiff) }
-    if starts(data, b"\x00\x00\x01\x00") && data.len() > 22 { return .Some(.Ico) }
-    if starts(data, b"FORM") && data.len() >= 12 && starts(data[8..12], b"AIF") { return .Some(.Aiff) }
+    // Containers can hold many things, so these take a closer look.
     if starts(data, b"PK\x03\x04") { return office_kind(data) }
+    if starts(data, COMPOUND) { return if is_xls(data) { .Some(.Xls) } else { .None } }
     if is_heic(data) { return .Some(.Heic) }
     if is_m4a(data) { return .Some(.M4a) }
     if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else { .Ogg }) }
+    if is_ppm(data) { return .Some(.Ppm) }
+    for k in FORMATS {
+        if k.sign.len() > 0 && k.at < data.len() { for sign in k.sign.split(" ") { if has_sign(data[k.at..data.len()], sign) { return .Some(k.format) } } }
+    }
     if is_mp3(data) { return .Some(.Mp3) }
-    if starts(data, b"%PDF-") { return .Some(.Pdf) }
-    if starts(data, b"RIFF") && data.len() >= 12 {
-        if data[8] == 'W' && data[9] == 'E' && data[10] == 'B' { return .Some(.WebP) }
-        if data[8] == 'W' && data[9] == 'A' && data[10] == 'V' { return .Some(.Wav) }
-    }
-    if starts(data, b"BM") && data.len() >= 26 { return .Some(.Bmp) }
-    if starts(data, b"P6") || starts(data, b"P3") { return .Some(.Ppm) }
-    if extension_of(name) is .Some(ext) {
-        if Format.from_name(ext) is .Some(f) {
-            // Binary formats that got this far carry the wrong extension.
-            match f {
-                .Svg | .Tga | .Csv | .Tsv | .Json | .Yaml | .Toml | .Markdown | .Html | .Text => return .Some(f)
-                _ => {}
-            }
-        }
-    }
-    .None
+    let .Some(ext) = extension_of(name) else { return .None }
+    let .Some(f) = Format.from_name(ext) else { return .None }
+    // Binary formats that got this far carry the wrong extension.
+    if FORMATS[f.row()].by_name { .Some(f) } else { .None }
 }
 
 /// `photo.final.png` and `.WebP` give `photo.final.webp`.
