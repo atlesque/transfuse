@@ -368,6 +368,16 @@ zipped("letter.docx", {
 if make("letter.docx", "letter.md"):
     got = open("letter.md").read()
     check("docx -> md", got == "# Hello\n\nSome **bold** text & a [link](https://example.com)\n\n1. one\n\n| a | b |\n| --- | --- |\n", repr(got))
+open("report.md", "w").write("# Report\n\nSome **bold** & a [link](https://e.com/?a=1&b=2).\n\n1. one\n1. two\n   - inner\n\n| a | b |\n| --- | --- |\n| 1 | café |\n")
+if make("report.md", "report.docx") and make("report.docx", "report-back.md"):
+    z = zipfile.ZipFile("report.docx")
+    check("docx is well formed", z.testzip() is None and all(xml.dom.minidom.parseString(z.read(n)) for n in z.namelist()))
+    named = set(re.findall(r'PartName="/([^"]+)"', z.read("[Content_Types].xml").decode()))
+    check("  names all its parts", named == {n for n in z.namelist() if n.endswith(".xml") and n != "[Content_Types].xml"})
+    check("md -> docx -> md", open("report-back.md").read() == open("report.md").read(), repr(open("report-back.md").read()))
+    if shutil.which("textutil"):
+        page = subprocess.run(["textutil", "-convert", "html", "-stdout", "report.docx"], capture_output=True, text=True).stdout
+        check("  opens in macOS", "<b>bold</b>" in page and 'href="https://e.com/?a=1&amp;b=2"' in page and ">one</li>" in page and "<table" in page and "café" in page)
 settings = {"title": "Transfuse", "owner": {"name": "An", "ports": [80, 443], "live": True, "ratio": 0.5}}
 json.dump(settings, open("settings.json", "w"))
 if make("settings.json", "settings.toml"):

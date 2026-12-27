@@ -70,7 +70,7 @@ const FORMATS: [Kind; 43] = [
     Kind { format: .Yaml, family: .Data, code: "YAML", ext: "yaml", also: "yml", from: .Some(.Data), by_name: true }
     Kind { format: .Toml, family: .Data, code: "TOML", ext: "toml", from: .Some(.Data), by_name: true }
     Kind { format: .Ini, family: .Data, code: "INI", ext: "ini", also: "cfg", from: .Some(.Data), by_name: true }
-    Kind { format: .Docx, family: .Document, code: "DOCX", ext: "docx", also: "docm" }
+    Kind { format: .Docx, family: .Document, code: "DOCX", ext: "docx", also: "docm", from: .Some(.Document) }
     Kind { format: .Odt, family: .Document, code: "ODT", ext: "odt" }
     Kind { format: .Rtf, family: .Document, code: "RTF", ext: "rtf", sign: "7b5c727466" }
     Kind { format: .Epub, family: .Document, code: "EPUB", ext: "epub" }

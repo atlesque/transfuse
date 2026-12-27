@@ -17,7 +17,7 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | XLSX, ODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI | any of the others, or a Markdown table |
 | XLS (Excel before 2007) | any of the tables above, or a Markdown table |
 | MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF, AU, QOA | any of the others |
-| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | HTML, Markdown or plain text |
+| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), HTML, Markdown or plain text |
 | PDF | plain text |
 
 HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
@@ -39,6 +39,10 @@ Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 
 In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A, OGG or OPUS in about one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
 
+## What comes next
+
+The [roadmap](ROADMAP.md) lists the formats that other open source converters know and this one doesn't yet. The rule for all of them: it works offline, in the browser and in the apps, without a server.
+
 ## Adding a format
 
 Every format is one row in [`kinds.blood`](core/kinds.blood). That row says how to recognise it, what can be saved as it, and where it stands in the lists. The interface, the command line and the sizes all follow from the table.
@@ -46,6 +50,8 @@ Every format is one row in [`kinds.blood`](core/kinds.blood). That row says how 
 1. Add the name to `Format` and a row to `FORMATS`.
 2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown or sound samples. A writer does the reverse.
 3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood) or [`sound.blood`](core/sound.blood).
+
+Writers of documents can start from [`parts.blood`](core/parts.blood), which takes any document apart into headings, paragraphs, lists and tables.
 
 So a new format needs no code for each pair: with one reader it can become everything its family can. The test "every row of the table does what it says" makes a file of every kind, recognises it and converts it to all its targets. It fails as soon as the table and the code disagree. For a format that can only be read, add a small sample to [`kinds_tests.blood`](core/kinds_tests.blood).
 

@@ -27,7 +27,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
         .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)
         .Document => match from {
             .Pdf => pdf_text(data)?
-            _ => write_prose(read_prose(data, from)?, to)
+            _ => write_prose(read_prose(data, from)?, to)?
         }
     }
 }

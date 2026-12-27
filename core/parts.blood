@@ -1,0 +1,179 @@
+/// A document taken apart: Markdown as a row of paragraphs, lists and tables, for writers that lay out their own.
+namespace transfuse
+
+/// Text in one style. `link` is empty, or where it leads.
+pub struct Run {
+    text: str
+    bold: bool = false
+    slant: bool = false
+    struck: bool = false
+    code: bool = false
+    link: str = ""
+    /// A new line within the paragraph, without text.
+    brk: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Para, Heading, Code, Rule, Table }
+
+pub struct Part {
+    shape: Shape
+    /// 1 to 6 for a heading.
+    level: u64 = 0
+    /// How deep it stands in lists (0 is outside) and in quotes.
+    depth: u64 = 0
+    quote: u64 = 0
+    /// Whether it opens an item, and so gets the bullet or number.
+    marked: bool = false
+    /// The list it stands in, counted from 0, whether that one is numbered, and from where.
+    list: u64 = 0
+    ordered: bool = false
+    start: u64 = 1
+    runs: Vec<Run> = []
+    /// The cells of a table. The first row holds the headings.
+    rows: Vec<Vec<Vec<Run>>> = []
+    aligns: Vec<md.Align> = []
+}
+
+@derive(Copy)
+priv struct Level { list: u64, ordered: bool, start: u64, marked: bool }
+
+/// Puts a part where the lists and quotes around it say.
+priv fn placed(shape: Shape, quote: u64, mut levels: Vec<Level>) -> Part {
+    let p = Part { shape, quote, depth: levels.len() }
+    if levels.len() > 0 {
+        let at = levels.len() - 1
+        p.list = levels[at].list
+        p.ordered = levels[at].ordered
+        p.start = levels[at].start
+        p.marked = !levels[at].marked
+        levels[at].marked = true
+    }
+    p
+}
+
+/// An item that opens with something that can't carry its bullet gets an empty paragraph for it.
+priv fn settle(mut out: Vec<Part>, quote: u64, mut levels: Vec<Level>) {
+    if levels.len() > 0 && !levels[levels.len() - 1].marked { out.push(placed(.Para, quote, mut levels)) }
+}
+
+/// Adds what the reader of a line of Markdown reports.
+priv struct Ink { runs: Vec<Run> = [], bold: u64 = 0, slant: u64 = 0, struck: u64 = 0, link: str = "" }
+
+priv fn Ink.say(mut k: Ink, text: [u8], code: bool) {
+    if text.len() == 0 { return }
+    k.runs.push(Run { text: std.text.from_utf8_lossy(text), bold: k.bold > 0, slant: k.slant > 0, struck: k.struck > 0, code, link: k.link.clone() })
+}
+
+priv fn Ink.take(mut k: Ink, piece: md.Inline) {
+    match piece {
+        .Text { text } => k.say(text, false)
+        .Code { text } => k.say(text, true)
+        // Only a line break has a meaning everywhere. Other tags are shown, as on the web page.
+        .Html { text } => if starts(text, b"<br") { k.runs.push(Run { text: "", brk: true }) } else { k.say(text, false) }
+        .Autolink { kind, text, safe } => {
+            let to = std.text.from_utf8_lossy(text)
+            if safe { k.link = if kind == .Email { "mailto:${to}" } else if kind == .Www { "http://${to}" } else { to } }
+            k.say(text, false)
+            k.link = ""
+        }
+        .Open { tag } => match tag { .Em => k.slant += 1, .Strong => k.bold += 1, .Del => k.struck += 1 }
+        .Close { tag } => match tag { .Em => k.slant -= 1, .Strong => k.bold -= 1, .Del => k.struck -= 1 }
+        .Link { dest, safe, .. } => if safe { k.link = std.text.from_utf8_lossy(dest) }
+        .EndLink => k.link = ""
+        // Of a picture only its description is left.
+        .Image { .. } | .EndImage => {}
+        .Break { kind } => if kind == .Hard { k.runs.push(Run { text: "", brk: true }) } else { k.say(b" ", false) }
+    }
+}
+
+pub fn parts_of(markdown: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let levels: Vec<Level> = []
+    let (quote, lists): (u64, u64) = (0, 0)
+    md.parse_events(markdown, .Gfm, |batch, mut inlines| {
+        for event in batch.events {
+            match event {
+                .Quote { count } => { settle(mut out, quote, mut levels); quote += count }
+                .EndQuote { count } => quote -= count
+                .EndList { count, .. } => { settle(mut out, quote, mut levels); for _ in 0..count { let _ = try levels.pop() } }
+                .EndItem => settle(mut out, quote, mut levels)
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        settle(mut out, quote, mut levels)
+                        levels.push(Level { list: lists, ordered: kind is .Ordered { .. }, start: if kind is .Ordered { start } { start } else { 1 }, marked: false })
+                        lists += 1
+                    } else if levels.len() > 0 { levels[levels.len() - 1].marked = false }
+                    if task != .None {
+                        let p = placed(.Para, quote, mut levels)
+                        p.runs.push(Run { text: if task == .Checked { "☑ " } else { "☐ " } })
+                        out.push(move p)
+                    }
+                }
+                .Heading { level, text } => {
+                    settle(mut out, quote, mut levels)
+                    let k = Ink {}
+                    inlines.parse(text.slice(batch.text), |piece| k.take(piece))
+                    out.push(Part { shape: .Heading, level, quote, runs: move k.runs })
+                }
+                .Para { text, .. } => {
+                    let k = Ink {}
+                    inlines.parse(text.slice(batch.text), |piece| k.take(piece))
+                    let last = out.len()
+                    // The box of a task stands in front of its text.
+                    if last > 0 && levels.len() > 0 && out[last - 1].marked && out[last - 1].list == levels[levels.len() - 1].list && out[last - 1].runs.len() == 1 && (out[last - 1].runs[0].text == "☑ " || out[last - 1].runs[0].text == "☐ ") {
+                        for r in k.runs { out[last - 1].runs.push(r.clone()) }
+                    } else {
+                        let p = placed(.Para, quote, mut levels)
+                        p.runs = move k.runs
+                        out.push(move p)
+                    }
+                }
+                .Rule => { settle(mut out, quote, mut levels); out.push(Part { shape: .Rule, quote }) }
+                .Code { text, .. } | .Raw { text } => {
+                    settle(mut out, quote, mut levels)
+                    let shape: Shape = if event is .Raw { .. } { .Para } else { .Code }
+                    let p = placed(shape, quote, mut levels)
+                    let first = true
+                    for line in std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().split("\n") {
+                        if !first { p.runs.push(Run { text: "", brk: true }) }
+                        first = false
+                        if line.len() > 0 { p.runs.push(Run { text: line.clone(), code: shape == .Code }) }
+                    }
+                    out.push(move p)
+                }
+                .Table { text, layout } => {
+                    settle(mut out, quote, mut levels)
+                    let table = text.slice(batch.text)
+                    let p = Part { shape: .Table, quote, depth: levels.len() }
+                    let head: Vec<Vec<Run>> = []
+                    for c in layout.start..layout.end {
+                        let k = Ink {}
+                        inlines.parse_cell(batch.columns[c].cell.slice(table), |piece| k.take(piece))
+                        head.push(move k.runs)
+                        p.aligns.push(batch.columns[c].align)
+                    }
+                    p.rows.push(move head)
+                    let at = layout.body
+                    while at < table.len() {
+                        let end = at
+                        while end < table.len() && table[end] != '\n' { end += 1 }
+                        let line = table[at..end]
+                        at = end + 1
+                        let spans: Vec<md.Span> = []
+                        md.split_table_row(line, mut spans)
+                        let row: Vec<Vec<Run>> = []
+                        for c in 0..p.aligns.len() {
+                            let k = Ink {}
+                            if c < spans.len() { inlines.parse_cell(spans[c].slice(line), |piece| k.take(piece)) }
+                            row.push(move k.runs)
+                        }
+                        p.rows.push(move row)
+                    }
+                    out.push(move p)
+                }
+            }
+        }
+    })
+    out
+}
