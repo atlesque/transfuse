@@ -24,7 +24,21 @@ pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
         .Ini => read_ini(utf8(data)?)
         .Csv => read_table(data, csv.Options.rfc4180())?
         .Tsv => read_table(data, csv.Options.tsv())?
-        .Json => read_json(utf8(data)?)?
+        .Json | .GeoJson | .Har => read_json(utf8(data)?)?
+        .Json5 => read_json5(utf8(data)?)?
+        .Xml => read_xml(data)?
+        .Toon => read_toon(utf8(data)?)?
+        .Vcf => read_vcf(data)?
+        .Ics => read_ics(data)?
+        .Fods => rows_of(read_fods(data)?)
+        .Bson => read_bson(data)?
+        .Nbt => node_of_tag(read_nbt(data)?.1)
+        .Snbt => node_of_tag(read_snbt(utf8(data)?)?)
+        .Sqlite => read_sqlite(data)?
+        .Osm => read_osm(data)?
+        .Dbf => read_dbf(data)?
+        .Dif => rows_of(read_dif(letters_of(data))?)
+        .Wk1 => rows_of(read_wk1(data)?)
         .Toml => {
             let doc = try { toml.parse(utf8(data)?)? } catch {
                 toml.Error { line, msg, .. } => fail Error { message: "TOML line ${line}: ${msg}" }
@@ -39,6 +53,17 @@ pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
 pub fn write_data(n: Node, to: Format) -> Vec<u8> fails { Error } {
     if to == .Xlsx { return write_xlsx(table_of(n)?)? }
     if to == .Ods { return write_ods(table_of(n)?)? }
+    match to {
+        .Fods => return write_fods(table_of(n)?)?
+        .Xml => return write_xml(n)
+        .Toon => return write_toon(n)
+        .Vcf => return write_vcf(n)?
+        .Ics => return write_ics(n)?
+        .Bson => return write_bson(n)?
+        .Nbt => return write_nbt("", root_tag(n))?
+        .Snbt => return write_snbt(root_tag(n))
+        _ => {}
+    }
     let out = std.bytes.Bytes.new()
     match to {
         .Json => { put_json(mut out, n, 0, true); out.push_byte('\n') }

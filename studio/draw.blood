@@ -33,22 +33,24 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if !s.lit_by_host {
             v.col("scene", ui.Box.fill()) { mut v => v.tris(paint_scene(s.motion, s.motion.stage(w, h))) }
         }
-        if transfuse.is_wide(w) { wide_page(s, mut v, w) } else { tall_page(s, mut v, w, h) }
+        if transfuse.is_wide(w) { wide_page(s, mut v, w, h) } else { tall_page(s, mut v, w, h) }
     }
 }
 
-priv fn wide_page(s: State, mut v: ui.View<Msg>, w: f32) {
+priv fn wide_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
     v.col("page", ui.Box { h: .Fill, pad: ui.Insets.all(transfuse.EDGE) }) { mut v =>
         masthead(s, mut v, true)
         v.space()
-        let .Some(f) = s.file else { welcome(s, mut v, std.num.min<f32>(w - transfuse.EDGE * 2.0, 1080.0), 4); return }
-        let tall = std.num.max<f32>(panel_height((transfuse.targets(f.format).len() + 2) / 3, graded(f.format)), 310.0)
+        let .Some(f) = s.file else { welcome(s, mut v, std.num.min<f32>(w - transfuse.EDGE * 2.0, 1080.0), true); return }
+        // A long list of formats scrolls inside its panel when the window is too low for it.
+        let full = panel_height((transfuse.targets(f.format).len() + 2) / 3, graded(f.format))
+        let tall = std.num.max<f32>(std.num.min<f32>(full, h - transfuse.EDGE * 2.0 - 64.0), 310.0)
         v.row("panels", ui.Box { align: .Center }) { mut v =>
             panel(mut v, "from", transfuse.SOURCE_WIDTH, 310.0, 24.0) { mut v => source(s, f, mut v, transfuse.SOURCE_WIDTH - 48.0) }
             v.col("middle", ui.Box { w: .Fill, h: .Fixed(tall), justify: .End, align: .Center }) { mut v =>
                 trouble(s, mut v, w - transfuse.SOURCE_WIDTH - transfuse.TARGET_WIDTH - transfuse.EDGE * 2.0 - 32.0)
             }
-            panel(mut v, "to", transfuse.TARGET_WIDTH, tall, 24.0) { mut v => outcome(s, f, mut v, transfuse.TARGET_WIDTH - 48.0, 3, true) }
+            panel(mut v, "to", transfuse.TARGET_WIDTH, tall, 24.0) { mut v => outcome(s, f, mut v, transfuse.TARGET_WIDTH - 48.0, 3, if tall < full { tall - panel_height(0, graded(f.format)) } else { 0.0 }, true) }
         }
         v.space()
     }
@@ -59,16 +61,16 @@ priv fn tall_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
     v.scroll("page", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
         masthead(s, mut v, false)
         // The scene shows through here.
-        let dock = if s.file is .Some(_) { transfuse.SHEET_HEIGHT } else { 350.0 }
+        let dock = if s.file is .Some(_) { transfuse.SHEET_HEIGHT } else { transfuse.welcome_height(false) }
         v.spacer("air", .Fixed(1.0), .Fixed(std.num.max<f32>(h - dock - 56.0, 150.0)))
         v.col("dock", ui.Box { align: .Center }) { mut v =>
             v.col("fit", ui.Box { w: .Fixed(inner), gap: 10.0, align: .Center }) { mut v =>
-                let .Some(f) = s.file else { welcome(s, mut v, inner, 1); return }
+                let .Some(f) = s.file else { welcome(s, mut v, inner, false); return }
                 trouble(s, mut v, inner)
                 panel(mut v, "from", inner, 78.0, 16.0) { mut v => source_strip(s, f, mut v, inner - 32.0) }
                 let per = std.num.clamp<u64>(((inner - 32.0) / 76.0).to_u64(), 3, 6)
                 let rows = (transfuse.targets(f.format).len() + per - 1) / per
-                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0 + (if graded(f.format) { GRADES } else { 0.0 }), 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, false) }
+                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0 + (if graded(f.format) { GRADES } else { 0.0 }), 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, 0.0, false) }
             }
         }
     }
@@ -162,18 +164,21 @@ priv fn ghost(s: State, mut v: ui.View<Msg>, key: str, label: str, w: f32, h: f3
 
 // --- Before a file is chosen ---
 
-priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, across: u64) {
+priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, wide: bool) {
     v.col("welcome", ui.Box { gap: 26.0, align: .Center }) { mut v =>
         trouble(s, mut v, std.num.min<f32>(w, 520.0))
         v.row("start", ui.Box { justify: .Center, gap: 10.0 }) { mut v =>
             pill(s, mut v, "pick", "Choose a file", 180.0, .Pick)
             ghost(s, mut v, "try", "Try a sample", 140.0, 50.0, .Try)
         }
-        v.col("kinds", ui.Box { w: .Fixed(w), gap: 22.0 }) { mut v =>
-            let each = (w - 28.0 * (across - 1).to_f32()) / across.to_f32()
-            for r in 0..4 / across {
-                v.row_ix(r, ui.Box { gap: 28.0 }) { mut v =>
-                    for c in 0..across { kind(s, mut v, r * across + c, each) }
+        v.col("kinds", ui.Box { w: .Fixed(w), gap: if wide { 20.0 } else { 16.0 } }) { mut v =>
+            let gap: f32 = if wide { 28.0 } else { 20.0 }
+            let across = transfuse.across(wide)
+            let each = (w - gap * (across - 1).to_f32()) / across.to_f32()
+            let last = transfuse.FAMILIES.len()
+            for r in 0..(last + across - 1) / across {
+                v.row_ix(r, ui.Box { gap }) { mut v =>
+                    for i in r * across..std.num.min<u64>((r + 1) * across, last) { kind(s, mut v, i, each, wide) }
                 }
             }
         }
@@ -181,42 +186,37 @@ priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, across: u64) {
 }
 
 /// What one family of files can come from, and what it can become.
-priv fn kind(s: State, mut v: ui.View<Msg>, i: u64, w: f32) {
-    let (family, name): (transfuse.Family, str) = match i {
-        0 => (.Image, "Pictures")
-        1 => (.Data, "Tables and data")
-        2 => (.Document, "Documents")
-        _ => (.Audio, "Sound")
-    }
+priv fn kind(s: State, mut v: ui.View<Msg>, i: u64, w: f32, wide: bool) {
+    let family = transfuse.FAMILIES[i]
+    let name = match family { .Image => "Pictures", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles" }
     v.col_ix(i, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v =>
         line(mut v, "name", name, 15.0, s.bold, BONE, .Left)
-        air(mut v, "a", 2.0)
-        codes(s, mut v, "opens", "Opens", transfuse.opens(family), w)
-        air(mut v, "b", 3.0)
-        codes(s, mut v, "saves", "Saves as", transfuse.saves(family), w)
+        if !wide { short_list(s, mut v, "opens", transfuse.opens(family), w); return }
+        codes(s, mut v, "open", "Opens", transfuse.opens(family), w)
+        codes(s, mut v, "save", "Saves as", transfuse.saves(family), w)
     }
 }
 
-/// A label and a list of formats that wraps beside it.
 priv fn codes(s: State, mut v: ui.View<Msg>, key: str, label: str, list: Vec<transfuse.Format>, w: f32) {
-    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
-        v.text_box("label", label, .Fixed(58.0), .Fixed(18.0), v.style(type_style(12.5, s.plain, ASH, .Left)))
-        v.col("list", ui.Box { w: .Fixed(w - 66.0) }) { mut v =>
-            let text: str = ""
-            let n: u64 = 0
-            let most = ((w - 66.0) / 7.6).to_u64()
-            for f in list {
-                if text.len() > 0 && text.len() + 2 + f.code().len() > most {
-                    v.text_box("l${n}", text, .Fill, .Fixed(18.0), v.style(type_style(12.5, s.plain, BONE, .Left)))
-                    text = ""
-                    n += 1
-                }
-                if text.len() > 0 { text.push("  ") }
-                text.push(f.code())
-            }
-            v.text_box("l${n}", text, .Fill, .Fixed(18.0), v.style(type_style(12.5, s.plain, BONE, .Left)))
-        }
+    v.row(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text_box("label", label, .Fixed(56.0), .Fixed(18.0), v.style(type_style(12.5, s.plain, ASH, .Left)))
+        short_list(s, mut v, "list", list, w - 60.0)
     }
+}
+
+/// The first formats of a list, as many as fit on a line, and how many more there are.
+priv fn short_list(s: State, mut v: ui.View<Msg>, key: str, list: Vec<transfuse.Format>, w: f32) {
+    let most = (w / 7.9).to_u64()
+    let text: str = ""
+    for i in 0..list.len() {
+        let code = list[i].code()
+        let rest = list.len() - i - 1
+        let tail = if rest > 0 { "  +${rest}" } else { "" }
+        if i > 0 && text.len() + 2 + code.len() + tail.len() > most { text.push("  +${list.len() - i}"); break }
+        if i > 0 { text.push("  ") }
+        text.push(code)
+    }
+    v.text_box(key, text, .Fixed(w), .Fixed(18.0), v.style(type_style(12.5, s.plain, BONE, .Left)))
 }
 
 // --- With a file ---
@@ -245,7 +245,7 @@ priv fn source_strip(s: State, f: Sample, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
-priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, roomy: bool) {
+priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room: f32, roomy: bool) {
     let to = s.target ?? f.format
     let size = s.size_of(to)
     if roomy {
@@ -267,9 +267,16 @@ priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room
         }
         air(mut v, "b", 10.0)
     }
-    vials(s, f, mut v, w, per, 56.0)
+    // On a phone a long list would push the button off the screen, so there it comes first.
+    let early = !roomy && transfuse.targets(f.format).len() > per * 4
+    if early { go(s, mut v, to, w); air(mut v, "e", 10.0) }
+    if room > 0.0 { v.scroll("list", ui.Box { w: .Fixed(w), h: .Fixed(room) }) { mut v => vials(s, f, mut v, w, per, 56.0) } } else { vials(s, f, mut v, w, per, 56.0) }
     if to.has_quality() { air(mut v, "d", 10.0); grades(s, mut v, w) }
     v.space()
+    if !early { go(s, mut v, to, w) }
+}
+
+priv fn go(s: State, mut v: ui.View<Msg>, to: transfuse.Format, w: f32) {
     if s.result is .Some(_) { pill(s, mut v, "save", "Save again", w, .Save) } else { pill(s, mut v, "convert", "Convert to ${to.code()}", w, .Convert) }
 }
 

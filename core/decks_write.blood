@@ -208,6 +208,6 @@ pub fn write_odp(markdown: str) -> Vec<u8> fails { Error } {
     for p in [("Title", "28", " fo:font-weight=\"bold\""), ("Body", "18", ""), ("Strong", "18", " fo:font-weight=\"bold\"")] {
         looks.push("<style:style style:name=\"${p.0}\" style:family=\"paragraph\"><style:paragraph-properties fo:margin-bottom=\"0.2cm\"/><style:text-properties style:font-name=\"Main\" fo:font-size=\"${p.1}pt\"${p.2}/></style:style>")
     }
-    od_pack("presentation", "${XML_HEAD}<office:document-content${od_names()}>${OD_FONTS}<office:automatic-styles>${looks}${od_looks(16)}</office:automatic-styles><office:body><office:presentation>${o.b.to_str() ?? ""}</office:presentation></office:body></office:document-content>",
+    od_pack("presentation", "${XML_HEAD}<office:document-content${od_names()}>${OD_FONTS}<office:automatic-styles>${looks}${od_looks(16, true)}</office:automatic-styles><office:body><office:presentation>${o.b.to_str() ?? ""}</office:presentation></office:body></office:document-content>",
         "${XML_HEAD}<office:document-styles${od_names()}>${OD_FONTS}<office:styles/><office:automatic-styles><style:page-layout style:name=\"Wide\"><style:page-layout-properties fo:page-width=\"28cm\" fo:page-height=\"15.75cm\" fo:margin=\"0cm\" style:print-orientation=\"landscape\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Plain\" style:page-layout-name=\"Wide\"/></office:master-styles></office:document-styles>")?
 }

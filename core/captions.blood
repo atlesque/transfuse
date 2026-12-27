@@ -1,0 +1,319 @@
+/// Closed captions of American television (SCC): pairs of letters and orders for a small screen of 15 rows of 32 letters,
+/// as CEA-608 describes them. Only the first channel is read.
+namespace transfuse
+
+/// The letters that stand where ASCII has others, and the two sets that need an order of their own.
+priv const CAP_ODD: [(u8, u32); 10] = [(0x2a, 225), (0x5c, 233), (0x5e, 237), (0x5f, 243), (0x60, 250), (0x7b, 231), (0x7c, 247), (0x7d, 209), (0x7e, 241), (0x7f, 9608)]
+priv const CAP_SPECIAL: [u32; 16] = [174, 176, 189, 191, 8482, 162, 163, 9834, 224, 160, 232, 226, 234, 238, 244, 251]
+priv const CAP_MORE: [u32; 64] = [
+    193, 201, 211, 218, 220, 252, 8216, 161, 42, 39, 8212, 169, 8480, 8226, 8220, 8221, 192, 194, 199, 200, 202, 203, 235, 206, 207, 239, 212, 217, 249, 219, 171, 187,
+    195, 227, 205, 204, 236, 210, 242, 213, 245, 123, 125, 92, 94, 95, 124, 126, 196, 228, 214, 246, 223, 165, 164, 166, 197, 229, 216, 248, 9484, 9488, 9492, 9496
+]
+/// The row each address stands for: the first letter's low bits, twice.
+priv const CAP_ROWS: [u64; 16] = [11, 11, 1, 2, 3, 4, 12, 13, 14, 15, 5, 6, 7, 8, 9, 10]
+
+priv const CAP_WIDE: u64 = 32
+
+@derive(Copy, Eq)
+priv struct CapCell { letter: u32 = 0, slant: bool = false, under: bool = false }
+
+priv struct CapScreen { cells: Vec<CapCell> }
+
+priv fn CapScreen.new() -> CapScreen { CapScreen { cells: Vec.filled(480, CapCell {}) } }
+priv fn CapScreen.clear(mut s: CapScreen) { for i in 0..480u64 { s.cells[i] = CapCell {} } }
+
+/// The rows with something on them.
+priv fn CapScreen.runs(s: CapScreen, only: Option<u64>) -> Vec<Run> {
+    let k = CueInk.new()
+    for r in 0..15u64 {
+        if only is .Some(x) { if x != r { continue } }
+        let (first, last): (u64, u64) = (CAP_WIDE, 0)
+        for c in 0..CAP_WIDE { let l = s.cells[r * CAP_WIDE + c].letter; if l > 32u32 { first = std.num.min<u64>(first, c); last = c + 1 } }
+        if last == 0 { continue }
+        if k.runs.len() + k.text.len() > 0 { k.brk() }
+        for c in first..last {
+            let cell = s.cells[r * CAP_WIDE + c]
+            if cell.letter > 32u32 { k.look("i", cell.slant); k.look("u", cell.under) }
+            push_rune(mut k.text, if cell.letter == 0u32 { 32u32 } else { cell.letter })
+        }
+    }
+    k.done()
+}
+
+@derive(Copy, Eq)
+priv enum CapWay { Pop, Roll, Paint }
+
+priv struct CapReader {
+    shown: CapScreen
+    hidden: CapScreen
+    way: CapWay = .Pop
+    row: u64 = 14
+    col: u64 = 0
+    slant: bool = false
+    under: bool = false
+    /// Since when what is shown stands there.
+    since: Option<u64> = .None
+    out: Vec<Cue> = []
+}
+
+/// Whatever is on the screen goes away or changes now.
+priv fn CapReader.end(mut c: CapReader, now: u64) {
+    let .Some(from) = c.since else { return }
+    let runs = c.shown.runs(if c.way == .Roll { .Some(c.row) } else { .None })
+    if runs.len() > 0 && now > from { c.out.push(Cue { from, to: now, runs: move runs }) }
+    c.since = .None
+}
+
+priv fn CapReader.letter(mut c: CapReader, code: u32, now: u64) {
+    let cell = CapCell { letter: code, slant: c.slant, under: c.under }
+    let at = c.row * CAP_WIDE + std.num.min<u64>(c.col, CAP_WIDE - 1)
+    if c.way == .Pop { c.hidden.cells[at] = cell } else { if c.since is .None { c.since = .Some(now) }; c.shown.cells[at] = cell }
+    c.col = std.num.min<u64>(c.col + 1, CAP_WIDE)
+}
+
+priv fn CapReader.back(mut c: CapReader) {
+    if c.col == 0 { return }
+    c.col -= 1
+    let at = c.row * CAP_WIDE + c.col
+    if c.way == .Pop { c.hidden.cells[at] = CapCell {} } else { c.shown.cells[at] = CapCell {} }
+}
+
+priv fn CapReader.order(mut c: CapReader, a: u8, b: u8, now: u64) {
+    // An address: which row to write on, how far from the side, and in which look.
+    if b >= 0x40 {
+        let to = CAP_ROWS[(a & 7u8).to_u64() * 2 + (if (b & 0x20u8) != 0 { 1 } else { 0 })] - 1
+        if c.way == .Roll && to != c.row {
+            for k in 0..CAP_WIDE { let had = c.shown.cells[c.row * CAP_WIDE + k]; c.shown.cells[to * CAP_WIDE + k] = had; c.shown.cells[c.row * CAP_WIDE + k] = CapCell {} }
+        }
+        c.row = to
+        let kind = ((b >> 1) & 15u8).to_u64()
+        c.under = (b & 1u8) != 0
+        c.slant = kind == 7
+        c.col = if kind >= 8 { (kind - 8) * 4 } else { 0 }
+        return
+    }
+    if a == 0x11 && b >= 0x30 { c.letter(CAP_SPECIAL[(b - 0x30).to_u64()], now); return }
+    if a == 0x11 && b >= 0x20 { c.letter(32u32, now); c.under = (b & 1u8) != 0; c.slant = (b & 14u8) == 14; return }
+    if (a == 0x12 || a == 0x13) && b >= 0x20 {
+        // It comes after a plain letter for old sets, and takes its place.
+        c.back()
+        c.letter(CAP_MORE[(b - 0x20).to_u64() + (if a == 0x13 { 32 } else { 0 })], now)
+        return
+    }
+    if a == 0x17 && b >= 0x21 && b <= 0x23 { c.col = std.num.min<u64>(c.col + (b - 0x20).to_u64(), CAP_WIDE - 1); return }
+    if a != 0x14 { return }
+    match b {
+        0x20 => { if c.way != .Pop { c.end(now) }; c.way = .Pop }
+        0x21 => c.back()
+        0x24 => for k in std.num.min<u64>(c.col, CAP_WIDE)..CAP_WIDE { if c.way == .Pop { c.hidden.cells[c.row * CAP_WIDE + k] = CapCell {} } else { c.shown.cells[c.row * CAP_WIDE + k] = CapCell {} } }
+        0x25 | 0x26 | 0x27 => { if c.way != .Roll { c.end(now); c.shown.clear(); c.hidden.clear(); c.way = .Roll; c.row = 14; c.col = 0 } }
+        0x29 => { if c.way != .Paint { c.end(now) }; c.way = .Paint }
+        0x2c => { c.end(now); c.shown.clear() }
+        0x2d => if c.way == .Roll { c.end(now); c.shown.clear(); c.col = 0; c.slant = false; c.under = false }
+        0x2e => c.hidden.clear()
+        0x2f => {
+            c.end(now)
+            c.way = .Pop
+            let was = std.mem.replace(mut c.shown, CapScreen.new())
+            c.shown = std.mem.replace(mut c.hidden, move was)
+            c.since = .Some(now)
+        }
+        _ => {}
+    }
+}
+
+/// `01:02:03:04`, counted in pictures of which there are 29.97 a second. With `;` some numbers are skipped to keep pace.
+priv fn cap_frame(text: str) -> Option<u64> {
+    if text.len() != 11 { return .None }
+    let part: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 { for k in 0..2u64 { let c = text.byte(i * 3 + k); if c < '0' || c > '9' { return .None }; part[i] = part[i] * 10 + (c - '0').to_u64() } }
+    let minutes = part[0] * 60 + part[1]
+    let n = (minutes * 60 + part[2]) * 30 + part[3]
+    .Some(if text.byte(8) == ';' || text.byte(8) == ',' { n - std.num.min<u64>(n, 2 * (minutes - minutes / 10)) } else { n })
+}
+
+fn read_scc(text: str) -> Vec<Cue> fails { Error } {
+    if !text.trim().starts_with("Scenarist_SCC") { fail Error { message: "This SCC doesn't start the way one should." } }
+    let c = CapReader { shown: CapScreen.new(), hidden: CapScreen.new() }
+    let now: u64 = 0
+    for one in text.lines() {
+        let line = one.trim().replace("\t", " ")
+        let at: u64 = 0
+        while at < line.len() && line.byte(at) != ' ' { at += 1 }
+        let .Some(frame) = cap_frame(line[0..at]) else { continue }
+        // Orders are sent twice, in case one gets lost.
+        let last: (u8, u8) = (0, 0)
+        for word in line[at..line.len()].clone().split(" ") {
+            if word.len() != 4 { continue }
+            let v: [u8; 4] = [0, 0, 0, 0]
+            for i in 0..4u64 { v[i] = hex_digit(word.byte(i)) ?? 0 }
+            // The top bit only guards against noise.
+            let (a, b) = ((v[0] * 16 + v[1]) & 127u8, (v[2] * 16 + v[3]) & 127u8)
+            now = frame * 1001 / 30
+            frame += 1
+            if a >= 0x10 && a < 0x20 {
+                if last.0 == a && last.1 == b { last = (0, 0); continue }
+                last = (a, b)
+                // The second channel has this bit.
+                if (a & 8u8) == 0 && b >= 0x20 { c.order(a, b, now) }
+                continue
+            }
+            last = (0, 0)
+            for x in [a, b] {
+                if x < 0x20 { continue }
+                let code = x.to_u32()
+                for o in CAP_ODD { if o.0 == x { code = o.1 } }
+                c.letter(code, now)
+            }
+        }
+    }
+    c.end(now + 5000)
+    c.out.clone()
+}
+
+// --- Writing ---
+
+/// The orders on their way out, two letters at a time.
+priv struct CapWriter { words: Vec<(u8, u8)>, half: Option<u8> }
+
+priv fn CapWriter.letter(mut w: CapWriter, x: u8) {
+    if w.half is .Some(a) { w.words.push((a, x)); w.half = .None } else { w.half = .Some(x) }
+}
+priv fn CapWriter.order(mut w: CapWriter, a: u8, b: u8) {
+    if w.half is .Some(x) { w.words.push((x, 0)); w.half = .None }
+    w.words.push((a, b))
+    w.words.push((a, b))
+}
+
+/// Writes one letter. False when captions don't have it.
+priv fn CapWriter.rune(mut w: CapWriter, c: u32) -> bool {
+    for o in CAP_ODD { if o.1 == c { w.letter(o.0); return true } }
+    if c == 8217u32 || c == 39u32 { w.letter(0x27); return true }
+    if c >= 32u32 && c < 127u32 && c != 42u32 && c != 92u32 && c != 94u32 && c != 95u32 && c != 96u32 && c < 123u32 { w.letter(c.to_u8()); return true }
+    for i in 0..16u64 { if CAP_SPECIAL[i] == c { w.order(0x11, 0x30u8 + i.to_u8()); return true } }
+    for i in 0..64u64 { if CAP_MORE[i] == c {
+        w.letter(cap_like(c))
+        w.order(if i < 32 { 0x12 } else { 0x13 }, 0x20u8 + (i % 32).to_u8())
+        return true
+    } }
+    if c == 8230u32 { for _ in 0..3u64 { w.letter('.') }; return true }
+    if c == 8211u32 || c == 8208u32 || c == 8209u32 { w.letter('-'); return true }
+    if c == 9835u32 { w.order(0x11, 0x37); return true }
+    false
+}
+
+/// What an old set shows instead.
+priv fn cap_like(c: u32) -> u8 {
+    for g in [("A", "ÁÀÂÃÄÅ"), ("a", "ãäå"), ("E", "ÉÈÊË"), ("e", "ë"), ("I", "ÍÌÎÏ"), ("i", "ìï"), ("O", "ÓÒÔÕÖØ"), ("o", "òõöø"), ("U", "ÚÙÛÜ"), ("u", "ùü"), ("C", "Ç©"), ("s", "ß"), ("\"", "“”«»"), ("'", "‘"), ("!", "¡"), ("(", "{"), (")", "}"), ("/", "\\|¦")] {
+        for x in g.1.chars() { if x == c { return g.0.byte(0) } }
+    }
+    '-'
+}
+
+priv struct CapWord { text: Vec<u32>, slant: bool }
+
+/// Puts the words of a cue on lines of at most 32 letters.
+priv fn cap_lines(runs: [Run]) -> Vec<Vec<CapWord>> {
+    let out: Vec<Vec<CapWord>> = [[]]
+    let used: u64 = 0
+    let slant = false
+    // Whether the last word goes on in the next run. A change of look shows as a space, so it waits for one.
+    let open = false
+    for r in runs {
+        if r.brk { open = false }
+        if r.brk { if out[out.len() - 1].len() > 0 { out.push([]); used = 0; slant = false }; continue }
+        let words_ = r.text.replace("\u{a0}", " ").split(" ")
+        for at in 0..words_.len() {
+            let word = words_[at].clone()
+            let letters_: Vec<u32> = []
+            for c in word.chars() { let code: u32 = c; if code > 32u32 { letters_.push(code) } }
+            if letters_.len() == 0 { if at > 0 || word.len() == 0 { open = false }; continue }
+            let line = out.len() - 1
+            if at == 0 && open && out[line].len() > 0 && used + letters_.len() <= CAP_WIDE + 1 {
+                let end = out[line].len() - 1
+                used += letters_.len()
+                for c in letters_ { out[line][end].text.push(c) }
+                open = words_.len() == 1
+                continue
+            }
+            open = at + 1 == words_.len()
+            while letters_.len() > 0 {
+                let piece = letters_.slice(0, std.num.min<u64>(letters_.len(), 30))
+                letters_ = letters_.slice(piece.len(), letters_.len())
+                // A change of look takes a place of its own.
+                let need = piece.len() + 1 + (if r.slant != slant { 1 } else { 0 })
+                if used + need > CAP_WIDE + 1 { out.push([]); used = 0; slant = false; need = piece.len() + 1 + (if r.slant { 1 } else { 0 }) }
+                used += need
+                slant = r.slant
+                let last = out.len() - 1
+                out[last].push(CapWord { text: move piece, slant })
+            }
+        }
+    }
+    if out[out.len() - 1].len() == 0 && out.len() > 1 { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn cap_byte(x: u8) -> str {
+    let ones: u8 = 0
+    for i in 0..7u8 { ones += (x >> i) & 1u8 }
+    let v = if ones % 2 == 0 { x | 128u8 } else { x }
+    let digits_ = "0123456789abcdef"
+    let (h, l) = ((v >> 4).to_u64(), (v & 15u8).to_u64())
+    "${digits_[h..h + 1]}${digits_[l..l + 1]}"
+}
+
+priv fn cap_count(ms: u64) -> u64 { (ms * 30 + 500) / 1001 }
+
+fn put_scc(mut b: std.bytes.Bytes, cues: [Cue]) fails { Error } {
+    b.push_str("Scenarist_SCC V1.0\n")
+    // The first picture that is still free, and when what is shown has to go.
+    let free: u64 = 0
+    let gone: Option<u64> = .None
+    for cue in cues {
+        let lines = cap_lines(cue.runs)
+        let from: u64 = if lines.len() > 15 { lines.len() - 15 } else { 0 }
+        let w = CapWriter { words: [], half: .None }
+        w.order(0x14, 0x20)
+        w.order(0x14, 0x2e)
+        for i in from..lines.len() {
+            let wide: u64 = 0
+            let turn = false
+            for word in lines[i] { wide += word.text.len() + 1 + (if word.slant != turn { 1 } else { 0 }); turn = word.slant }
+            let side = (CAP_WIDE + 1 - std.num.min<u64>(wide, CAP_WIDE + 1)) / 2
+            let row = 15 - (lines.len() - 1 - i)
+            for k in 0..16u64 { if CAP_ROWS[k] == row && (k != 1) {
+                w.order(0x10u8 + (k / 2).to_u8(), 0x50u8 + (side / 4 * 2).to_u8() + (if k % 2 == 1 { 0x20u8 } else { 0u8 }))
+            } }
+            if side % 4 > 0 { w.order(0x17, 0x20u8 + (side % 4).to_u8()) }
+            let now = false
+            let first = true
+            for word in lines[i] {
+                if word.slant != now { w.order(0x11, if word.slant { 0x2e } else { 0x20 }); now = word.slant }
+                else if !first { w.letter(' ') }
+                first = false
+                for c in word.text { if !w.rune(c) { fail Error { message: "SCC only has the letters of Western European languages, and this file uses others." } } }
+            }
+        }
+        if w.half is .Some(x) { w.words.push((x, 0)); w.half = .None }
+        // The text is sent ahead, so that the order to show it falls on the right picture.
+        let show = cap_count(cue.from)
+        let start = std.num.max<u64>(if show > w.words.len() { show - w.words.len() } else { 0 }, free)
+        if gone is .Some(g) {
+            if g + 2 <= start { b.push_str("\n${cap_time(g)}\t942c 942c\n") }
+            else if g < show { let at = std.num.min<u64>((std.num.max<u64>(g, start) - start) / 2 * 2, w.words.len()); if cap_apart(w.words, at) { let _ = try w.words.insert(at, (0x14, 0x2c)); let _ = try w.words.insert(at, (0x14, 0x2c)); if start >= free + 2 { start -= 2 } } }
+        }
+        w.order(0x14, 0x2f)
+        b.push_str("\n${cap_time(start)}\t")
+        for i in 0..w.words.len() { if i > 0 { b.push_byte(' ') }; b.push_str("${cap_byte(w.words[i].0)}${cap_byte(w.words[i].1)}") }
+        b.push_byte('\n')
+        free = start + w.words.len()
+        gone = .Some(std.num.max<u64>(cap_count(cue.to), free))
+    }
+    if gone is .Some(g) { b.push_str("\n${cap_time(g)}\t942c 942c\n") }
+}
+
+/// Whether an order can stand here without parting two that belong together.
+priv fn cap_apart(words: [(u8, u8)], at: u64) -> bool { at == 0 || at >= words.len() || words[at].0 >= 0x20 || words[at].0 != words[at - 1].0 || words[at].1 != words[at - 1].1 }
+
+priv fn cap_time(n: u64) -> str { "${padded(n / 108000, 2)}:${padded(n / 1800 % 60, 2)}:${padded(n / 30 % 60, 2)}:${padded(n % 30, 2)}" }

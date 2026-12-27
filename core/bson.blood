@@ -1,0 +1,307 @@
+/// BSON, the JSON in bytes of MongoDB. What JSON has no word for is written as MongoDB itself does: `{"$$oid": "..."}`.
+namespace transfuse
+
+priv fn bson_bad() -> Error { Error { message: "This BSON is damaged and can't be read." } }
+
+/// Reads bytes from front to back and says so when there are too few.
+struct Belt { d: Vec<u8>, at: u64 = 0, big: bool = false }
+
+fn Belt.take(mut b: Belt, n: u64) -> Option<u64> {
+    if n > b.d.len() - std.num.min<u64>(b.at, b.d.len()) { return .None }
+    let from = b.at
+    b.at += n
+    .Some(from)
+}
+
+/// A number of up to eight bytes, without its sign.
+fn Belt.uint(mut b: Belt, n: u64) -> Option<u64> {
+    let .Some(from) = b.take(n) else { return .None }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b.d[from + (if b.big { i } else { n - 1 - i })].to_u64() }
+    .Some(v)
+}
+
+/// The same with its sign.
+fn Belt.int(mut b: Belt, n: u64) -> Option<i64> {
+    let .Some(v) = b.uint(n) else { return .None }
+    .Some(signed_of(v, n))
+}
+
+fn signed_of(v: u64, bytes: u64) -> i64 {
+    if bytes == 8 { return if v >= 9223372036854775808 { -((18446744073709551615 - v).to_i64()) - 1 } else { v.to_i64() } }
+    let half = 1u64 << (bytes * 8 - 1)
+    if v >= half { v.to_i64() - (half * 2).to_i64() } else { v.to_i64() }
+}
+
+fn bits_of(v: i64) -> u64 { if v >= 0 { v.to_u64() } else { 18446744073709551615 - (-(v + 1)).to_u64() } }
+
+/// A whole number in text, if it is one and it fits.
+fn whole_of(t: str) -> Option<i64> { let v: Option<i64> = try std.num.parse_i64(t); v }
+
+/// A number with a point as JSON writes it. JSON has no word for the ones that aren't numbers.
+fn point(f: f64) -> Node {
+    if f != f { return .Str("NaN") }
+    if f > 1.7976931348623157e308 { return .Str("Infinity") }
+    if f < -1.7976931348623157e308 { return .Str("-Infinity") }
+    .Num("${f}")
+}
+
+priv fn marked_(key: str, value: Node) -> Node { .Map([Pair { key: key.clone(), value: value.clone() }]) }
+
+fn hex_text(d: [u8]) -> str { let b = std.bytes.Bytes.new(); for x in d { b.push_hex(x.to_u64(), 2, .Lower) }; b.to_str() ?? "" }
+
+/// One document gives a map. `mongodump` puts many in a file, and those give a list.
+pub fn read_bson(data: [u8]) -> Node fails { Error } {
+    let b = Belt { d: data.to_vec() }
+    let out: Vec<Node> = []
+    while b.at < b.d.len() { out.push(b.document(false, 0)?) }
+    if out.len() == 1 { out[0].clone() } else { .List(move out) }
+}
+
+priv fn Belt.zero_text(mut b: Belt) -> str fails { Error } {
+    let from = b.at
+    while b.at < b.d.len() && b.d[b.at] != 0 { b.at += 1 }
+    if b.at >= b.d.len() { fail bson_bad() }
+    b.at += 1
+    std.text.from_utf8_lossy(b.d[from..b.at - 1])
+}
+
+priv fn Belt.long_text(mut b: Belt) -> str fails { Error } {
+    let n = b.uint(4) ?? 0
+    if n == 0 { fail bson_bad() }
+    let .Some(from) = b.take(n) else { fail bson_bad() }
+    std.text.from_utf8_lossy(b.d[from..from + n - 1])
+}
+
+priv fn Belt.document(mut b: Belt, list: bool, depth: u64) -> Node fails { Error } {
+    let from = b.at
+    let .Some(size) = b.uint(4) else { fail bson_bad() }
+    if size < 5 || size > b.d.len() - from || b.d[from + size - 1] != 0 { fail bson_bad() }
+    if depth > 200 { fail Error { message: "This BSON is nested too deeply." } }
+    let end = from + size - 1
+    let pairs: Vec<Pair> = []
+    let items: Vec<Node> = []
+    while b.at < end {
+        let kind = b.d[b.at]
+        b.at += 1
+        let key = b.zero_text()?
+        let value = b.bson_value(kind, depth)?
+        if b.at > end { fail bson_bad() }
+        if list { items.push(move value) } else { pairs.push(Pair { key: move key, value: move value }) }
+    }
+    b.at = end + 1
+    if list { .List(move items) } else { .Map(move pairs) }
+}
+
+priv fn Belt.bson_value(mut b: Belt, kind: u8, depth: u64) -> Node fails { Error } {
+    match kind {
+        1 => { let .Some(v) = b.uint(8) else { fail bson_bad() }; let n = point(std.f64.from_bits(v)); if n is .Str(_) { marked_("$$numberDouble", n) } else { move n } }
+        2 => .Str(b.long_text()?)
+        3 => b.document(false, depth + 1)?
+        4 => b.document(true, depth + 1)?
+        5 => {
+            let n = b.uint(4) ?? 0
+            let .Some(sub) = b.uint(1) else { fail bson_bad() }
+            let .Some(from) = b.take(n) else { fail bson_bad() }
+            let bytes = std.enc.base64_str(b.d[from..from + n], .Standard)
+            marked_("$$binary", .Map([Pair { key: "base64", value: .Str(move bytes) }, Pair { key: "subType", value: .Str(hex_text([sub.to_u8()])) }]))
+        }
+        6 => marked_("$$undefined", .Bool(true))
+        7 => { let .Some(from) = b.take(12) else { fail bson_bad() }; marked_("$$oid", .Str(hex_text(b.d[from..from + 12]))) }
+        8 => { let .Some(v) = b.uint(1) else { fail bson_bad() }; .Bool(v != 0) }
+        9 => { let .Some(v) = b.int(8) else { fail bson_bad() }; marked_("$$date", if moment(v) is .Some(t) { Node.Str(t.clone()) } else { marked_("$$numberLong", .Str("${v}")) }) }
+        10 => .Null
+        11 => { let p = b.zero_text()?; let o = b.zero_text()?; marked_("$$regularExpression", .Map([Pair { key: "pattern", value: .Str(move p) }, Pair { key: "options", value: .Str(move o) }])) }
+        12 => {
+            let of = b.long_text()?
+            let .Some(from) = b.take(12) else { fail bson_bad() }
+            marked_("$$dbPointer", .Map([Pair { key: "$$ref", value: .Str(move of) }, Pair { key: "$$id", value: marked_("$$oid", .Str(hex_text(b.d[from..from + 12]))) }]))
+        }
+        13 => marked_("$$code", .Str(b.long_text()?))
+        14 => marked_("$$symbol", .Str(b.long_text()?))
+        15 => { let _ = b.uint(4); let code = b.long_text()?; let scope = b.document(false, depth + 1)?; .Map([Pair { key: "$$code", value: .Str(move code) }, Pair { key: "$$scope", value: move scope }]) }
+        16 => { let .Some(v) = b.int(4) else { fail bson_bad() }; .Num("${v}") }
+        17 => { let i = b.uint(4) ?? 0; let .Some(t) = b.uint(4) else { fail bson_bad() }; marked_("$$timestamp", .Map([Pair { key: "t", value: .Num("${t}") }, Pair { key: "i", value: .Num("${i}") }])) }
+        18 => { let .Some(v) = b.int(8) else { fail bson_bad() }; .Num("${v}") }
+        19 => { let low = b.uint(8) ?? 0; let .Some(high) = b.uint(8) else { fail bson_bad() }; marked_("$$numberDecimal", .Str(decimal_text(high, low))) }
+        255 => marked_("$$minKey", .Num("1"))
+        127 => marked_("$$maxKey", .Num("1"))
+        _ => fail bson_bad()
+    }
+}
+
+/// A decimal number of 34 digits in 16 bytes.
+priv fn decimal_text(high: u64, low: u64) -> str {
+    let sign: str = if high >> 63 == 1 { "-" } else { "" }
+    let top = (high >> 58) & 31
+    if top == 31 { return "NaN" }
+    if top == 30 { return "${sign}Infinity" }
+    let odd = (high >> 61) & 3 == 3
+    let power = (if odd { (high >> 47) & 16383 } else { (high >> 49) & 16383 }).to_i64() - 6176
+    let (h, l) = (if odd { 0 } else { high & 562949953421311 }, if odd { 0 } else { low })
+    // Long division in pieces of 32 bits.
+    let parts: Vec<u64> = [h >> 32, h & 4294967295, l >> 32, l & 4294967295]
+    let back: Vec<u8> = []
+    loop {
+        let (rest, any): (u64, bool) = (0, false)
+        for i in 0..4u64 { let v = (rest << 32) | parts[i]; parts[i] = v / 10; rest = v % 10; if parts[i] > 0 { any = true } }
+        back.push('0' + rest.to_u8())
+        if !any || back.len() > 40 { break }
+    }
+    let digits: str = ""
+    for i in 0..back.len() { digits.push(std.text.from_utf8_lossy([back[back.len() - 1 - i]])) }
+    let n = digits.len().to_i64()
+    let shown = power + n - 1
+    if power > 0 || shown < -6 {
+        let tail: str = if n > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "${sign}${digits[0..1]}${tail}E${if shown >= 0 { "+" } else { "" }}${shown}"
+    }
+    if power == 0 { return "${sign}${digits}" }
+    let point_ = n + power
+    if point_ > 0 { let at = point_.to_u64(); return "${sign}${digits[0..at]}.${digits[at..digits.len()]}" }
+    let zeros: str = ""
+    for _ in 0..(-point_).to_u64() { zeros.push("0") }
+    "${sign}0.${zeros}${digits}"
+}
+
+/// The other way round. None when it has more digits than fit.
+priv fn decimal_bits(text: str) -> Option<(u64, u64)> {
+    let t = lower(text.trim())
+    let minus = t.starts_with("-")
+    if minus || t.starts_with("+") { t = t[1..t.len()].clone() }
+    let sign: u64 = if minus { 1u64 << 63 } else { 0 }
+    if t == "nan" { return .Some((31u64 << 58, 0)) }
+    if t == "infinity" || t == "inf" { return .Some((sign | (30u64 << 58), 0)) }
+    let power: i64 = 0
+    if (try t.find("e")) is .Ok(at) { power = std.num.parse_i64(t[at + 1..t.len()].clone().replace("+", "")) ?? 99999; t = t[0..at].clone() }
+    if (try t.find(".")) is .Ok(at) { power -= (t.len() - at - 1).to_i64(); t = t.replace(".", "") }
+    while t.len() > 1 && t.starts_with("0") { t = t[1..t.len()].clone() }
+    if t.len() == 0 || t.len() > 34 || power < -6176 || power > 6111 { return .None }
+    let parts: Vec<u64> = [0, 0, 0, 0]
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let carry = (c - '0').to_u64()
+        for k in 0..4u64 { let v = parts[3 - k] * 10 + carry; parts[3 - k] = v & 4294967295; carry = v >> 32 }
+    }
+    .Some((sign | ((power + 6176).to_u64() << 49) | (parts[0] << 32) | parts[1], (parts[2] << 32) | parts[3]))
+}
+
+pub fn write_bson(n: Node) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    match n {
+        .Map(pairs) => put_bson(mut out, pairs)?
+        .List(items) => {
+            if all_maps(items) { for x in items { if x is .Map(pairs) { put_bson(mut out, pairs)? } } }
+            else { put_bson(mut out, [Pair { key: "rows", value: n.clone() }])? }
+        }
+        _ => put_bson(mut out, [Pair { key: "value", value: n.clone() }])?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn put_bson(mut out: std.bytes.Bytes, pairs: [Pair]) fails { Error } {
+    let from = out.len()
+    out.push_u32_le(0u32)
+    for p in pairs {
+        let at = out.len()
+        out.push_byte(0u8)
+        // A zero would end the name.
+        out.push_str(p.key.replace("\0", ""))
+        out.push_byte(0u8)
+        let kind = put_bson_value(mut out, p.value)?
+        out.set(at, kind)
+    }
+    out.push_byte(0u8)
+    if out.len() - from > 2147483647 { fail Error { message: "This is too large for BSON." } }
+    out.put_u32_le(from, (out.len() - from).to_u32())
+}
+
+priv fn put_long_text(mut out: std.bytes.Bytes, t: str) {
+    out.push_u32_le((t.len() + 1).to_u32())
+    out.push_str(t)
+    out.push_byte(0u8)
+}
+
+/// The value of a name in a map, as text.
+priv fn at_name(pairs: [Pair], key: str) -> str { for p in pairs { if p.key == key { return cell_text(p.value) } }; "" }
+
+/// Writes a value and returns what kind it is.
+priv fn put_bson_value(mut out: std.bytes.Bytes, n: Node) -> u8 fails { Error } {
+    match n {
+        .Null => 10u8
+        .Bool(b) => { out.push_byte(if b { 1u8 } else { 0u8 }); 8u8 }
+        .Str(t) => { put_long_text(mut out, t); 2u8 }
+        .Num(t) => {
+            if whole_of(t) is .Some(v) {
+                if v >= -2147483648 && v <= 2147483647 { out.push_u32_le((bits_of(v) & 4294967295).to_u32()); return 16u8 }
+                out.push_u64_le(bits_of(v))
+                return 18u8
+            }
+            out.push_u64_le(std.f64.to_bits(std.num.parse_f64(t) ?? 0.0))
+            1u8
+        }
+        .List(items) => {
+            let own: Vec<Pair> = []
+            for i in 0..items.len() { own.push(Pair { key: "${i}", value: items[i].clone() }) }
+            put_bson(mut out, own)?
+            4u8
+        }
+        .Map(pairs) => {
+            if pairs.len() > 0 && pairs.len() <= 2 && pairs[0].key.starts_with("$$") { let from = out.len(); if put_bson_word(mut out, pairs) is .Some(kind) { return kind }; out.truncate(from) }
+            put_bson(mut out, pairs)?
+            3u8
+        }
+    }
+}
+
+/// The kinds that JSON has no word for. None when it isn't quite one of them.
+priv fn put_bson_word(mut out: std.bytes.Bytes, pairs: [Pair]) -> Option<u8> {
+    let said = cell_text(pairs[0].value)
+    let inner: Vec<Pair> = if pairs[0].value is .Map(m) { m.clone() } else { [] }
+    if pairs.len() == 2 { return .None }
+    match pairs[0].key {
+        "$$oid" => {
+            if said.len() != 24 { return .None }
+            for i in 0..12u64 { let .Some(a) = hex_digit(said.byte(i * 2)) else { return .None }; let .Some(b) = hex_digit(said.byte(i * 2 + 1)) else { return .None }; out.push_byte(a * 16u8 + b) }
+            .Some(7u8)
+        }
+        "$$date" => {
+            let ms: i64 = 0
+            if inner.len() == 1 { let .Some(v) = whole_of(at_name(inner, "$$numberLong")) else { return .None }; ms = v }
+            else { let .Some(s) = stamp_of(said) else { return .None }; ms = s.millis() }
+            out.push_u64_le(bits_of(ms))
+            .Some(9u8)
+        }
+        "$$binary" => {
+            let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(at_name(inner, "base64")), .Standard) else { return .None }
+            let sub = at_name(inner, "subType")
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_byte(((std.num.parse_u64_radix(sub, 16u8) ?? 0) & 255).to_u8())
+            out.push_bytes(bytes)
+            .Some(5u8)
+        }
+        "$$regularExpression" => {
+            for k in ["pattern", "options"] { out.push_str(at_name(inner, k).replace("\0", "")); out.push_byte(0u8) }
+            .Some(11u8)
+        }
+        "$$timestamp" => {
+            for k in ["i", "t"] { let .Some(v) = whole_of(at_name(inner, k)) else { return .None }; out.push_u32_le((bits_of(v) & 4294967295).to_u32()) }
+            .Some(17u8)
+        }
+        "$$numberDecimal" => { let .Some(d) = decimal_bits(said) else { return .None }; out.push_u64_le(d.1); out.push_u64_le(d.0); .Some(19u8) }
+        "$$numberLong" => { let .Some(v) = whole_of(said) else { return .None }; out.push_u64_le(bits_of(v)); .Some(18u8) }
+        "$$numberInt" => { let .Some(v) = whole_of(said) else { return .None }; out.push_u32_le((bits_of(v) & 4294967295).to_u32()); .Some(16u8) }
+        "$$numberDouble" => {
+            let f = if said == "NaN" { std.f64.from_bits(9221120237041090560) } else if said == "Infinity" { std.f64.from_bits(9218868437227405312) } else if said == "-Infinity" { std.f64.from_bits(18442240474082181120) } else { let .Ok(v) = try std.num.parse_f64(said) else { return .None }; v }
+            out.push_u64_le(std.f64.to_bits(f))
+            .Some(1u8)
+        }
+        "$$undefined" => .Some(6u8)
+        "$$minKey" => .Some(255u8)
+        "$$maxKey" => .Some(127u8)
+        "$$code" => { put_long_text(mut out, said); .Some(13u8) }
+        "$$symbol" => { put_long_text(mut out, said); .Some(14u8) }
+        _ => .None
+    }
+}

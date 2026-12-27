@@ -3,20 +3,25 @@
 ///
 /// To add a format:
 /// 1. Name it in `Format` and give it a row below. Its place among the rows is its place in the lists.
-/// 2. Read it: a line in `decode_image`, `read_data`, `read_prose` or `read_audio`, whichever fits its family.
-/// 3. Write it: a line in `encode_image`, `write_data`, `write_prose` or `write_audio`.
+/// 2. Read it: a line in `decode_image`, `read_data`, `read_prose`, `read_audio` or `read_cues`, whichever fits its family.
+/// 3. Write it: a line in `encode_image`, `write_data`, `write_prose`, `write_audio` or `write_cues`.
 /// The test "every row of the table does what it says" fails until the row and the code agree.
 namespace transfuse
 
 @derive(Copy, Eq, Show)
-pub enum Family { Image, Data, Document, Audio }
+pub enum Family { Image, Data, Document, Audio, Subtitle }
+
+/// The families in the order of the opening panel.
+pub const FAMILIES: [Family; 5] = [.Image, .Data, .Document, .Audio, .Subtitle]
 
 @derive(Copy, Eq, Show)
 pub enum Format {
     Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg,
-    Csv, Tsv, Xlsx, Xls, Ods, Json, Jsonl, Yaml, Toml, Ini,
+    Csv, Tsv, Xlsx, Xls, Ods, Fods, Json, Jsonl, Json5, Yaml, Toml, Ini, Xml, Toon, Vcf, Ics,
+    Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
     Markdown, Html, Docx, Odt, Rtf, Epub, Pptx, Odp, Pdf, Text,
     Wav, Flac, Aiff, Au, Mp3, M4a, Ogg, Opus, Qoa,
+    Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc,
 }
 
 struct Kind {
@@ -25,6 +30,8 @@ struct Kind {
     /// The short code printed large on a label.
     code: str
     ext: str
+    /// What stands behind the dot when several kinds share it and `ext` is only a name for this one.
+    dot: str = ""
     /// Other extensions and names for the same thing, with spaces between.
     also: str = ""
     /// Bytes that give the format away, in hexadecimal, and where they stand in the file. Without them a format is known
@@ -44,7 +51,7 @@ struct Kind {
     slow: bool = false
 }
 
-const FORMATS: [Kind; 43] = [
+const FORMATS: [Kind; 72] = [
     Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image) }
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
@@ -60,9 +67,9 @@ const FORMATS: [Kind; 43] = [
     Kind { format: .Tga, family: .Image, code: "TGA", ext: "tga", from: .Some(.Image), by_name: true }
     Kind { format: .Qoi, family: .Image, code: "QOI", ext: "qoi", sign: "716f6966", from: .Some(.Image) }
     Kind { format: .Ppm, family: .Image, code: "PPM", ext: "ppm", also: "pnm pgm pbm pam", from: .Some(.Image) }
-    Kind { format: .Xlsx, family: .Data, code: "XLSX", ext: "xlsx", also: "xlsm", from: .Some(.Data) }
-    Kind { format: .Xls, family: .Data, code: "XLS", ext: "xls" }
-    Kind { format: .Ods, family: .Data, code: "ODS", ext: "ods", from: .Some(.Data) }
+    Kind { format: .Xlsx, family: .Data, code: "XLSX", ext: "xlsx", also: "xlsm xltx xltm", from: .Some(.Data) }
+    Kind { format: .Xls, family: .Data, code: "XLS", ext: "xls", also: "xlt" }
+    Kind { format: .Ods, family: .Data, code: "ODS", ext: "ods", also: "ots", from: .Some(.Data) }
     Kind { format: .Csv, family: .Data, code: "CSV", ext: "csv", from: .Some(.Data), by_name: true }
     Kind { format: .Tsv, family: .Data, code: "TSV", ext: "tsv", also: "tab", from: .Some(.Data), by_name: true }
     Kind { format: .Json, family: .Data, code: "JSON", ext: "json", from: .Some(.Data), by_name: true }
@@ -70,6 +77,22 @@ const FORMATS: [Kind; 43] = [
     Kind { format: .Yaml, family: .Data, code: "YAML", ext: "yaml", also: "yml", from: .Some(.Data), by_name: true }
     Kind { format: .Toml, family: .Data, code: "TOML", ext: "toml", from: .Some(.Data), by_name: true }
     Kind { format: .Ini, family: .Data, code: "INI", ext: "ini", also: "cfg", from: .Some(.Data), by_name: true }
+    Kind { format: .Xml, family: .Data, code: "XML", ext: "xml", from: .Some(.Data), by_name: true }
+    Kind { format: .Toon, family: .Data, code: "TOON", ext: "toon", from: .Some(.Data), by_name: true }
+    Kind { format: .Vcf, family: .Data, code: "VCF", ext: "vcf", also: "vcard", from: .Some(.Data), by_name: true }
+    Kind { format: .Ics, family: .Data, code: "ICS", ext: "ics", also: "ical ifb", from: .Some(.Data), by_name: true }
+    Kind { format: .Fods, family: .Data, code: "FODS", ext: "fods", from: .Some(.Data), by_name: true }
+    Kind { format: .Sqlite, family: .Data, code: "DB", ext: "sqlite", also: "sqlite3 db db3", sign: "53514c69746520666f726d6174203300" }
+    Kind { format: .Bson, family: .Data, code: "BSON", ext: "bson", from: .Some(.Data), by_name: true }
+    Kind { format: .Nbt, family: .Data, code: "NBT", ext: "nbt", also: "schem schematic litematic mcstructure", from: .Some(.Data), by_name: true }
+    Kind { format: .Snbt, family: .Data, code: "SNBT", ext: "snbt", from: .Some(.Data), by_name: true }
+    Kind { format: .Json5, family: .Data, code: "JSON5", ext: "json5", also: "jsonc", by_name: true }
+    Kind { format: .GeoJson, family: .Data, code: "GEO", ext: "geojson", by_name: true }
+    Kind { format: .Osm, family: .Data, code: "PBF", ext: "pbf", by_name: true }
+    Kind { format: .Har, family: .Data, code: "HAR", ext: "har", by_name: true }
+    Kind { format: .Dbf, family: .Data, code: "DBF", ext: "dbf", by_name: true }
+    Kind { format: .Dif, family: .Data, code: "DIF", ext: "dif", by_name: true }
+    Kind { format: .Wk1, family: .Data, code: "WK1", ext: "wk1", also: "wks", by_name: true }
     Kind { format: .Docx, family: .Document, code: "DOCX", ext: "docx", also: "docm", from: .Some(.Document) }
     Kind { format: .Odt, family: .Document, code: "ODT", ext: "odt", from: .Some(.Document) }
     Kind { format: .Rtf, family: .Document, code: "RTF", ext: "rtf", sign: "7b5c727466", from: .Some(.Document) }
@@ -78,7 +101,7 @@ const FORMATS: [Kind; 43] = [
     Kind { format: .Odp, family: .Document, code: "ODP", ext: "odp", from: .Some(.Document) }
     Kind { format: .Html, family: .Document, code: "HTML", ext: "html", also: "htm xhtml", from: .Some(.Document), by_name: true }
     Kind { format: .Markdown, family: .Document, code: "MD", ext: "md", also: "markdown", from: .Some(.Document), and_from: .Some(.Data), by_name: true }
-    Kind { format: .Text, family: .Document, code: "TXT", ext: "txt", also: "text", opens: false, from: .Some(.Document), by_name: true }
+    Kind { format: .Text, family: .Document, code: "TXT", ext: "txt", also: "text", opens: false, from: .Some(.Document), and_from: .Some(.Subtitle), by_name: true }
     Kind { format: .Mp3, family: .Audio, code: "MP3", ext: "mp3", from: .Some(.Audio), graded: true, slow: true }
     Kind { format: .M4a, family: .Audio, code: "M4A", ext: "m4a", also: "m4b", from: .Some(.Audio), graded: true, slow: true }
     Kind { format: .Ogg, family: .Audio, code: "OGG", ext: "ogg", also: "oga", from: .Some(.Audio), graded: true, slow: true }
@@ -88,4 +111,17 @@ const FORMATS: [Kind; 43] = [
     Kind { format: .Aiff, family: .Audio, code: "AIFF", ext: "aiff", also: "aif aifc", sign: "414946", at: 8, from: .Some(.Audio) }
     Kind { format: .Au, family: .Audio, code: "AU", ext: "au", also: "snd", sign: "2e736e64", from: .Some(.Audio) }
     Kind { format: .Qoa, family: .Audio, code: "QOA", ext: "qoa", sign: "716f6166", from: .Some(.Audio) }
+    Kind { format: .Srt, family: .Subtitle, code: "SRT", ext: "srt", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Vtt, family: .Subtitle, code: "VTT", ext: "vtt", also: "webvtt", sign: "574542565454", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Ass, family: .Subtitle, code: "ASS", ext: "ass", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Ssa, family: .Subtitle, code: "SSA", ext: "ssa", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Sub, family: .Subtitle, code: "SUB", ext: "sub", also: "microdvd", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .SubViewer, family: .Subtitle, code: "SUBV", ext: "subviewer", dot: "sub", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Mpsub, family: .Subtitle, code: "MPSUB", ext: "mpsub", dot: "sub", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Mpl2, family: .Subtitle, code: "MPL2", ext: "mpl", also: "mpl2", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Lrc, family: .Subtitle, code: "LRC", ext: "lrc", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Sbv, family: .Subtitle, code: "SBV", ext: "sbv", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Smi, family: .Subtitle, code: "SAMI", ext: "smi", also: "sami", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Ttml, family: .Subtitle, code: "TTML", ext: "ttml", also: "dfxp", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Scc, family: .Subtitle, code: "SCC", ext: "scc", sign: "5363656e6172697374", from: .Some(.Subtitle), by_name: true }
 ]

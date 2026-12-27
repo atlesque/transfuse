@@ -1,0 +1,300 @@
+/// SQLite databases: every table with its rows. Written from the description of the file format on sqlite.org.
+namespace transfuse
+
+/// How a database starts.
+const LITE: [u8; 16] = b"SQLite format 3\0"
+priv const MOST_VALUES: u64 = 8000000
+
+priv fn lite_bad() -> Error { Error { message: "This SQLite database is damaged and can't be read." } }
+
+priv enum Held { Null, Whole(i64), Real(f64), Words(str), Blob(Vec<u8>) }
+
+/// `room` is what a page has for its own data.
+priv struct Lite { d: Vec<u8>, page: u64, room: u64, wide: u64, values: u64 = 0 }
+
+priv struct LiteColumn { name: str, real: bool = false, id: bool = false, ghost: bool = false, other: Held = .Null }
+
+/// A number of one to nine bytes with seven bits in each, and the place after it.
+priv fn lite_number(d: [u8], at: u64) -> (u64, u64) {
+    let v: u64 = 0
+    for i in 0..9u64 {
+        if at + i >= d.len() { return (v, d.len() + 1) }
+        let b = d[at + i].to_u64()
+        if i == 8 { return ((v << 8) | b, at + 9) }
+        v = (v << 7) | (b & 127)
+        if b < 128 { return (v, at + i + 1) }
+    }
+    (v, at + 9)
+}
+
+pub fn read_sqlite(data: [u8]) -> Node fails { Error } {
+    if data.len() < 512 || !starts(data, LITE) { fail lite_bad() }
+    let high = Ends { big: true }
+    let size = high.u16(data, 16)
+    if size == 1 { size = 65536 }
+    if size < 512 || (size & (size - 1)) != 0 { fail lite_bad() }
+    let l = Lite { d: data.to_vec(), page: size, room: size - data[20].to_u64(), wide: high.u32(data, 56) }
+    if l.room < 480 { fail lite_bad() }
+    let tables: Vec<Pair> = []
+    for row in l.rows(1, false)? {
+        let r = row.1
+        if r.len() < 5 { continue }
+        let .Words(kind) = r[0] else { continue }
+        let .Words(name) = r[1] else { continue }
+        let .Whole(root) = r[3] else { continue }
+        let .Words(sql) = r[4] else { continue }
+        // Tables of SQLite itself, and tables that a program makes up as it goes.
+        if kind != "table" || name.starts_with("sqlite_") || root <= 0 { continue }
+        let (columns_, bare) = lite_columns(sql)
+        let rows: Vec<Node> = []
+        for one in l.rows(root.to_u64(), bare)? {
+            let pairs: Vec<Pair> = []
+            let at: u64 = 0
+            for c in columns_ {
+                if c.ghost { continue }
+                let held: Held = if at < one.1.len() { one.1[at].clone() } else { c.other.clone() }
+                at += 1
+                if c.id && held is .Null { held = .Whole(one.0) }
+                pairs.push(Pair { key: c.name.clone(), value: held.node(c.real) })
+            }
+            rows.push(.Map(if bare { lite_ordered(sql, move pairs) } else { move pairs }))
+        }
+        tables.push(Pair { key: name.clone(), value: .List(move rows) })
+    }
+    .Map(move tables)
+}
+
+priv fn Held.node(h: Held, real: bool) -> Node {
+    match h {
+        .Null => .Null
+        // To save space, whole numbers are kept as such in a column for others.
+        .Whole(v) => .Num(if real { "${v}.0" } else { "${v}" })
+        .Real(f) => point(f)
+        .Words(t) => .Str(t.clone())
+        .Blob(b) => .Str(std.enc.base64_str(b, .Standard))
+    }
+}
+
+/// All rows of a tree of pages, in order. Tables without a number for every row are kept as an index.
+priv fn Lite.rows(mut l: Lite, root: u64, index: bool) -> Vec<(i64, Vec<Held>)> fails { Error } {
+    let out: Vec<(i64, Vec<Held>)> = []
+    // Pages to go, last one first. A row of an index can stand between two pages.
+    let todo: Vec<(u64, u64)> = [(root, 0)]
+    let seen = Set.new<u64>()
+    let high = Ends { big: true }
+    while todo.try_pop() is .Some(next) {
+        if next.1 > 0 { out.push((0, l.record(next.1 - 1, index)?.1)); continue }
+        let n = next.0
+        if n == 0 || n > l.d.len() / l.page || !seen.insert(n) { fail lite_bad() }
+        let base = (n - 1) * l.page
+        let head = if n == 1 { base + 100 } else { base }
+        let kind = l.d[head]
+        let inner = kind == 5 || kind == 2
+        if kind != (if index { if inner { 2u8 } else { 10u8 } } else if inner { 5u8 } else { 13u8 }) { fail lite_bad() }
+        let count = high.u16(l.d, head + 3)
+        let list = head + (if inner { 12 } else { 8 })
+        if list + count * 2 > base + l.page { fail lite_bad() }
+        if inner { todo.push((high.u32(l.d, head + 8), 0)) }
+        for k in 0..count {
+            // Pages still to read go on the pile from last to first.
+            let i = if inner { count - 1 - k } else { k }
+            let at = base + high.u16(l.d, list + i * 2)
+            if at + 4 > base + l.page { fail lite_bad() }
+            if !inner { out.push(l.record(at, index)?); continue }
+            if index { todo.push((0, at + 4 + 1)) }
+            todo.push((high.u32(l.d, at), 0))
+        }
+    }
+    out
+}
+
+/// One row, with what didn't fit on its page.
+priv fn Lite.record(mut l: Lite, at: u64, index: bool) -> (i64, Vec<Held>) fails { Error } {
+    let (size, from) = lite_number(l.d, at)
+    let id: u64 = 0
+    if !index { let (v, next) = lite_number(l.d, from); id = v; from = next }
+    if size > l.d.len() { fail lite_bad() }
+    let most = if index { (l.room - 12) * 64 / 255 - 23 } else { l.room - 35 }
+    let here = size
+    if size > most {
+        let least = (l.room - 12) * 32 / 255 - 23
+        here = least + (size - least) % (l.room - 4)
+        if here > most { here = least }
+    }
+    if from + here + (if here < size { 4 } else { 0 }) > l.d.len() { fail lite_bad() }
+    let own: Vec<u8> = Vec.with_capacity<u8>(size)
+    for i in from..from + here { own.push(l.d[i]) }
+    if here < size {
+        let high = Ends { big: true }
+        let page = high.u32(l.d, from + here)
+        while own.len() < size {
+            if page == 0 || page > l.d.len() / l.page { fail lite_bad() }
+            let base = (page - 1) * l.page
+            let n = std.num.min<u64>(size - own.len(), l.room - 4)
+            for i in base + 4..base + 4 + n { own.push(l.d[i]) }
+            page = high.u32(l.d, base)
+        }
+    }
+    let (head, k) = lite_number(own, 0)
+    if head > size { fail lite_bad() }
+    let place = head
+    let out: Vec<Held> = []
+    while k < head {
+        let (kind, next) = lite_number(own, k)
+        k = next
+        let long: u64 = if kind < 5 { kind } else if kind == 5 { 6 } else if kind < 8 { 8 } else if kind < 12 { 0 } else { (kind - 12) / 2 }
+        if long > size - place { fail lite_bad() }
+        l.values += 1
+        if l.values > MOST_VALUES { fail Error { message: "This database is too large to open here." } }
+        let v: u64 = 0
+        if kind > 0 && kind < 8 { for i in 0..long { v = (v << 8) | own[place + i].to_u64() } }
+        out.push(if kind == 0 || kind == 10 || kind == 11 { Held.Null }
+            else if kind == 7 { Held.Real(std.f64.from_bits(v)) }
+            else if kind < 7 { Held.Whole(signed_of(v, long)) }
+            else if kind < 10 { Held.Whole((kind - 8).to_i64()) }
+            else if kind % 2 == 0 { Held.Blob(own[place..place + long].to_vec()) }
+            else { Held.Words(l.words(own[place..place + long])) })
+        place += long
+    }
+    (signed_of(id, 8), move out)
+}
+
+priv fn Lite.words(l: Lite, d: [u8]) -> str {
+    if l.wide != 2 && l.wide != 3 { return std.text.from_utf8_lossy(d) }
+    let marked: Vec<u8> = if l.wide == 2 { [255u8, 254u8] } else { [254u8, 255u8] }
+    for b in d { marked.push(b) }
+    letters_of(marked)
+}
+
+// --- What a table looks like ---
+
+/// Cuts SQL in words. Names lose their quotes and get a mark in front, brackets and commas stand alone.
+priv fn sql_words(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < sql.len() {
+        let c = sql.byte(i)
+        if c <= 32 { i += 1; continue }
+        if c == '-' && i + 1 < sql.len() && sql.byte(i + 1) == '-' { while i < sql.len() && sql.byte(i) != '\n' { i += 1 }; continue }
+        if c == '/' && i + 1 < sql.len() && sql.byte(i + 1) == '*' { i += 2; while i + 1 < sql.len() && !(sql.byte(i) == '*' && sql.byte(i + 1) == '/') { i += 1 }; i += 2; continue }
+        if c == '"' || c == '`' || c == '[' || c == '\'' {
+            let end: u8 = if c == '[' { ']' } else { c }
+            let b = std.bytes.Bytes.new()
+            b.push_byte(if c == '\'' { '\'' } else { '"' })
+            i += 1
+            while i < sql.len() {
+                if sql.byte(i) == end { if i + 1 < sql.len() && sql.byte(i + 1) == end && end != ']' { i += 1 } else { break } }
+                b.push_byte(sql.byte(i))
+                i += 1
+            }
+            i += 1
+            out.push(b.into_str_lossy())
+            continue
+        }
+        let from = i
+        if c == '(' || c == ')' || c == ',' || c == ';' { i += 1 }
+        else { while i < sql.len() && sql.byte(i) > 32 && sql.byte(i) != '(' && sql.byte(i) != ')' && sql.byte(i) != ',' && sql.byte(i) != ';' && sql.byte(i) != '"' && sql.byte(i) != '\'' && sql.byte(i) != '`' && sql.byte(i) != '[' { i += 1 } }
+        out.push(std.text.from_utf8_lossy(std.bytes.of_str(sql)[from..i]))
+    }
+    out
+}
+
+priv fn sql_name(word: str) -> str { if word.starts_with("\"") || word.starts_with("'") { word[1..word.len()].clone() } else { word.clone() } }
+
+/// The pieces between the outer brackets of CREATE TABLE, and whether it says WITHOUT ROWID.
+priv fn sql_pieces(sql: str) -> (Vec<Vec<str>>, bool) {
+    let out: Vec<Vec<str>> = []
+    let piece: Vec<str> = []
+    let (deep, over): (u64, bool) = (0, false)
+    let tail: str = ""
+    for w in sql_words(sql) {
+        if over { tail = "${tail} ${upper(w)}"; continue }
+        if w == "(" { deep += 1; if deep == 1 { continue } }
+        if w == ")" { if deep <= 1 { over = true; continue }; deep -= 1 }
+        if deep == 0 { continue }
+        if w == "," && deep == 1 { let done = move piece; piece = []; out.push(move done); continue }
+        piece.push(w.clone())
+    }
+    if piece.len() > 0 { out.push(move piece) }
+    (move out, tail.contains(" WITHOUT ROWID"))
+}
+
+priv fn sql_rule(word: str) -> bool { let w = upper(word); w == "PRIMARY" || w == "UNIQUE" || w == "CHECK" || w == "FOREIGN" || w == "CONSTRAINT" }
+
+/// The names between the brackets after PRIMARY KEY.
+priv fn sql_keys(piece: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let (inside, fresh): (bool, bool) = (false, false)
+    for i in 1..piece.len() {
+        if !inside { if piece[i] == "(" && upper(piece[i - 1]) == "KEY" { inside = true; fresh = true }; continue }
+        if piece[i] == ")" { break }
+        if piece[i] == "," { fresh = true; continue }
+        if fresh { out.push(sql_name(piece[i])); fresh = false }
+    }
+    out
+}
+
+/// The columns in the order of the file, and whether the rows have no number.
+priv fn lite_columns(sql: str) -> (Vec<LiteColumn>, bool) {
+    let out: Vec<LiteColumn> = []
+    let keys: Vec<str> = []
+    let (pieces, bare) = sql_pieces(sql)
+    for p in pieces {
+        if p.len() == 0 { continue }
+        if sql_rule(p[0]) { for i in 0..p.len() { if upper(p[i]) == "PRIMARY" { keys = sql_keys(p) } }; continue }
+        // The kind is every word up to the first rule.
+        let kind: str = ""
+        let at: u64 = 1
+        while at < p.len() {
+            let w = upper(p[at])
+            if sql_rule(p[at]) || w == "NOT" || w == "NULL" || w == "DEFAULT" || w == "COLLATE" || w == "REFERENCES" || w == "GENERATED" || w == "AS" { break }
+            kind = if kind.len() > 0 { "${kind} ${w}" } else { move w }
+            at += 1
+        }
+        let c = LiteColumn { name: sql_name(p[0]), real: !kind.contains("INT") && !kind.contains("CHAR") && !kind.contains("CLOB") && !kind.contains("TEXT") && !kind.contains("BLOB") && (kind.contains("REAL") || kind.contains("FLOA") || kind.contains("DOUB")) }
+        for i in at..p.len() {
+            let w = upper(p[i])
+            if w == "PRIMARY" { keys = [c.name.clone()]; if kind == "INTEGER" && !(i + 2 < p.len() && upper(p[i + 2]) == "DESC") { c.id = true } }
+            // Worked out when somebody asks, unless it says STORED.
+            if w == "AS" { c.ghost = true }
+            if w == "STORED" { c.ghost = false }
+            if w == "DEFAULT" && i + 1 < p.len() { c.other = sql_value(p[i + 1..p.len()]) }
+        }
+        if out.len() < 32768 { c.real = c.real && !c.id; if kind != "INTEGER" { c.id = false }; out.push(move c) }
+    }
+    if keys.len() == 1 && !bare { for i in 0..out.len() { if lower(out[i].name) == lower(keys[0]) && lite_integer(pieces, out[i].name) { out[i].id = true } } }
+    if !bare { return (move out, false) }
+    // The key comes first in these.
+    let sorted: Vec<LiteColumn> = []
+    for k in keys { for c in out { if lower(c.name) == lower(k) { let one = c.clone(); one.id = false; sorted.push(move one) } } }
+    for c in out { let among = false; for k in keys { if lower(c.name) == lower(k) { among = true } }; if !among { sorted.push(c.clone()) } }
+    (move sorted, true)
+}
+
+/// `id INTEGER` and `PRIMARY KEY (id)` further on also make the number of the row.
+priv fn lite_integer(pieces: [Vec<str>], name: str) -> bool {
+    for p in pieces { if p.len() > 1 && !sql_rule(p[0]) && sql_name(p[0]) == name { return upper(p[1]) == "INTEGER" && (p.len() == 2 || sql_rule(p[2]) || upper(p[2]) == "NOT" || upper(p[2]) == "DEFAULT" || upper(p[2]) == "NULL") } }
+    false
+}
+
+/// What rows from before the column was added have in it.
+priv fn sql_value(words: [str]) -> Held {
+    let w = words[0].clone()
+    let i: u64 = 0
+    while w == "(" && i + 1 < words.len() { i += 1; w = words[i].clone() }
+    if w.starts_with("'") || w.starts_with("\"") { return .Words(sql_name(w)) }
+    if w.starts_with("+") { w = w[1..w.len()].clone() }
+    if upper(w) == "TRUE" { return .Whole(1) }
+    if upper(w) == "FALSE" { return .Whole(0) }
+    if whole_of(w) is .Some(v) { return .Whole(v) }
+    if (try std.num.parse_f64(w)) is .Ok(f) { return .Real(f) }
+    .Null
+}
+
+/// Puts the columns back in the order of the table.
+priv fn lite_ordered(sql: str, move pairs: Vec<Pair>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let (pieces, _) = sql_pieces(sql)
+    for p in pieces { if p.len() > 0 && !sql_rule(p[0]) { let name = sql_name(p[0]); for q in pairs { if q.key == name { out.push(q.clone()); break } } } }
+    out
+}

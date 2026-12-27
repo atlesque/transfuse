@@ -100,15 +100,17 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if is_mp3(data) { return .Some(.Mp3) }
     let .Some(ext) = extension_of(name) else { return .None }
     let .Some(f) = Format.from_name(ext) else { return .None }
+    if f == .Sub { return .Some(sub_kind(data)) }
     // Binary formats that got this far carry the wrong extension.
     if FORMATS[f.row()].by_name { .Some(f) } else { .None }
 }
 
 /// `photo.final.png` and `.WebP` give `photo.final.webp`.
 pub fn renamed(name: str, to: Format) -> str {
+    let own = FORMATS[to.row()]
     let at = dot_of(name) ?? name.len()
     let stem = name[0..at].clone()
-    "${stem}.${to.extension()}"
+    "${stem}.${if own.dot.len() > 0 { own.dot.clone() } else { own.ext.clone() }}"
 }
 
 priv fn dot_of(name: str) -> Option<u64> {

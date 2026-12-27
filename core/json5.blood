@@ -1,0 +1,139 @@
+/// JSON as people write it by hand: with comments, commas at the end, and names without quotes (JSON5 and JSONC).
+namespace transfuse
+
+priv struct Loose { d: Vec<u8>, at: u64 = 0 }
+
+pub fn read_json5(text: str) -> Node fails { Error } {
+    let s = Loose { d: std.bytes.of_str(text) }
+    let n = s.value(0)?
+    s.skip()?
+    if s.at < s.d.len() { return s.stop("something after the end")? }
+    n
+}
+
+priv fn Loose.stop(s: Loose, what: str) -> Node fails { Error } {
+    let line: u64 = 1
+    for i in 0..std.num.min<u64>(s.at, s.d.len()) { if s.d[i] == '\n' { line += 1 } }
+    fail Error { message: "Line ${line} has a mistake: ${what}." }
+}
+
+priv fn Loose.now(s: Loose) -> u8 { if s.at < s.d.len() { s.d[s.at] } else { 0u8 } }
+
+/// Goes past spaces and comments.
+priv fn Loose.skip(mut s: Loose) fails { Error } {
+    loop {
+        let c = s.now()
+        if s.at >= s.d.len() { return }
+        if c == ' ' || (c >= 9 && c <= 13) { s.at += 1; continue }
+        // Spaces of other kinds, and the mark at the start of some files.
+        if starts(s.d[s.at..s.d.len()], b"\xc2\xa0") { s.at += 2; continue }
+        if starts(s.d[s.at..s.d.len()], b"\xef\xbb\xbf") || starts(s.d[s.at..s.d.len()], b"\xe2\x80\xa8") || starts(s.d[s.at..s.d.len()], b"\xe2\x80\xa9") { s.at += 3; continue }
+        if c != '/' { return }
+        let next: u8 = if s.at + 1 < s.d.len() { s.d[s.at + 1] } else { 0 }
+        if next == '/' { while s.at < s.d.len() && s.d[s.at] != '\n' { s.at += 1 } }
+        else if next == '*' {
+            let end = std.bytes.find(s.d, s.at + 2, s.d.len(), b"*/")
+            if end >= s.d.len() { let _ = s.stop("a comment never ends")? }
+            s.at = end + 2
+        }
+        else { return }
+    }
+}
+
+priv fn loose_letter(c: u8) -> bool { (c | 32u8) >= 'a' && (c | 32u8) <= 'z' && c < 128 || c == '_' || c == '$' || c >= 128 }
+
+priv fn Loose.word(mut s: Loose) -> str {
+    let from = s.at
+    while s.at < s.d.len() && (loose_letter(s.d[s.at]) || (s.d[s.at] >= '0' && s.d[s.at] <= '9')) { s.at += 1 }
+    std.text.from_utf8_lossy(s.d[from..s.at])
+}
+
+priv fn Loose.value(mut s: Loose, depth: u64) -> Node fails { Error } {
+    if depth > 200 { return s.stop("it is nested too deeply")? }
+    s.skip()?
+    let c = s.now()
+    if c == '{' {
+        s.at += 1
+        let out: Vec<Pair> = []
+        loop {
+            s.skip()?
+            if s.now() == '}' { s.at += 1; return .Map(move out) }
+            let key = if s.now() == '"' || s.now() == '\'' { s.text()? } else { s.word() }
+            if key.len() == 0 && s.now() != ':' { return s.stop("a name is missing")? }
+            s.skip()?
+            if s.now() != ':' { return s.stop("a colon is missing")? }
+            s.at += 1
+            let value = s.value(depth + 1)?
+            out.push(Pair { key: move key, value: move value })
+            s.skip()?
+            if s.now() == ',' { s.at += 1 } else if s.now() != '}' { return s.stop("a comma or bracket is missing")? }
+        }
+    }
+    if c == '[' {
+        s.at += 1
+        let out: Vec<Node> = []
+        loop {
+            s.skip()?
+            if s.now() == ']' { s.at += 1; return .List(move out) }
+            out.push(s.value(depth + 1)?)
+            s.skip()?
+            if s.now() == ',' { s.at += 1 } else if s.now() != ']' { return s.stop("a comma or bracket is missing")? }
+        }
+    }
+    if c == '"' || c == '\'' { return .Str(s.text()?) }
+    let minus = c == '-'
+    if c == '-' || c == '+' { s.at += 1 }
+    if (s.now() >= '0' && s.now() <= '9') || s.now() == '.' {
+        let from = s.at
+        while s.at < s.d.len() && ((s.d[s.at] >= '0' && s.d[s.at] <= '9') || loose_letter(s.d[s.at]) || s.d[s.at] == '.' || ((s.d[s.at] == '+' || s.d[s.at] == '-') && (s.d[s.at - 1] | 32u8) == 'e')) { s.at += 1 }
+        let t = std.text.from_utf8_lossy(s.d[from..s.at])
+        if lower(t).starts_with("0x") {
+            let v: u64 = 0
+            if t.len() < 3 || t.len() > 17 { return s.stop("a number that makes no sense")? }
+            for i in 2..t.len() { let .Some(h) = hex_digit(t.byte(i)) else { return s.stop("a number that makes no sense")? }; v = v * 16 + h.to_u64() }
+            return .Num(if minus { "-${v}" } else { "${v}" })
+        }
+        // JSON wants digits on both sides of the point.
+        if t.starts_with(".") { t = "0${t}" }
+        t = t.replace(".e", ".0e").replace(".E", ".0E")
+        if t.ends_with(".") { t.push("0") }
+        if minus { t = "-${t}" }
+        if !is_number(t, true) { return s.stop("a number that makes no sense")? }
+        return .Num(move t)
+    }
+    let word = s.word()
+    if word == "Infinity" || word == "NaN" { return .Str(if minus { "-${word}" } else { move word }) }
+    if c == '-' || c == '+' { return s.stop("a number that makes no sense")? }
+    match word { "true" => .Bool(true), "false" => .Bool(false), "null" => .Null, _ => s.stop("a value is missing")? }
+}
+
+priv fn Loose.text(mut s: Loose) -> str fails { Error } {
+    let quote = s.now()
+    s.at += 1
+    let out = std.bytes.Bytes.new()
+    let half: u32 = 0
+    loop {
+        if s.at >= s.d.len() || s.now() == '\n' { let _ = s.stop("a quote never closes")? }
+        let c = s.now()
+        s.at += 1
+        if c == quote { break }
+        if c != '\\' { out.push_byte(c); continue }
+        let e = s.now()
+        s.at += 1
+        match e {
+            'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), 'r' => out.push_byte('\r'), 'b' => out.push_byte(8u8), 'f' => out.push_byte(12u8), 'v' => out.push_byte(11u8), '0' => out.push_byte(0u8)
+            '\n' => {}
+            '\r' => if s.now() == '\n' { s.at += 1 }
+            'x' | 'u' => {
+                let code: u32 = 0
+                for _ in 0..(if e == 'x' { 2u64 } else { 4u64 }) { let .Some(h) = hex_digit(s.now()) else { let _ = s.stop("a letter code that makes no sense")?; break }; code = code * 16 + h.to_u32(); s.at += 1 }
+                // Letters beyond 65535 come in two halves.
+                if code >= 55296u32 && code < 56320u32 { half = code; continue }
+                push_rune(mut out, if half > 0u32 && code >= 56320u32 && code < 57344u32 { 65536u32 + ((half - 55296u32) << 10) + (code - 56320u32) } else { code })
+                half = 0
+            }
+            _ => out.push_byte(e)
+        }
+    }
+    out.into_str_lossy()
+}

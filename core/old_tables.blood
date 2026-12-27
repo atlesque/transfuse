@@ -1,0 +1,200 @@
+/// Tables from the eighties and nineties: dBASE (DBF), Lotus 1-2-3 (WK1) and DIF.
+namespace transfuse
+
+/// Text in the alphabet of the machine it was made on.
+priv fn paged(d: [u8], page: u64) -> str {
+    if page == 65001 { return std.text.from_utf8_lossy(d) }
+    let out = std.bytes.Bytes.new()
+    for b in d { letter_of(mut out, b, page) }
+    out.to_str() ?? ""
+}
+
+/// The number in the header that says which alphabet a dBASE file uses.
+priv fn dbf_page(mark: u8) -> u64 {
+    match mark { 1 | 9 | 11 | 13 | 15 | 17 | 21 | 24 | 25 | 27 => 437, 2 | 8 | 10 | 14 | 16 | 18 | 20 | 22 | 26 | 29 | 37 | 55 => 850, 4 => 10000, 200 => 1250, 201 => 1251, 203 => 1253, 202 => 1254, 204 => 1257, _ => 1252 }
+}
+
+/// Every field is a column. Long notes stand in another file, so those stay empty.
+pub fn read_dbf(data: [u8]) -> Node fails { Error } {
+    let bad = "This DBF is damaged and can't be read."
+    if data.len() < 33 { fail Error { message: bad.clone() } }
+    let (count, head, size) = (LOW.u32(data, 4), LOW.u16(data, 8), LOW.u16(data, 10))
+    if head < 33 || head > data.len() || size == 0 { fail Error { message: bad.clone() } }
+    let page = dbf_page(data[29])
+    // The newest kind of dBASE has longer names.
+    let (at, step, long): (u64, u64, u64) = if data[0] & 7 == 4 { (68, 48, 32) } else { (32, 32, 11) }
+    // Name, kind, size, digits after the point, place in the row.
+    let fields: Vec<(str, u8, u64, u64, u64)> = []
+    let place: u64 = 1
+    while at + step <= head && data[at] != 13 {
+        let n: u64 = 0
+        while n < long && data[at + n] != 0 { n += 1 }
+        let kind = data[at + long]
+        let wide = data[at + (if step == 48 { 33 } else { 16 })].to_u64()
+        let digits_ = data[at + (if step == 48 { 34 } else { 17 })].to_u64()
+        // Text can be longer than 255.
+        if kind == 'C' && digits_ > 0 { wide += digits_ * 256 }
+        // Columns that programs keep for themselves.
+        if kind != '0' { fields.push((paged(data[at..at + n], page).trim(), kind, wide, digits_, place)) }
+        place += wide
+        at += step
+    }
+    if fields.len() == 0 || place > size + 255 { fail Error { message: bad.clone() } }
+    let rows: Vec<Node> = []
+    for r in 0..count {
+        let from = head + r * size
+        if from + size > data.len() || data[from] == 26 { break }
+        // A star marks a row that was taken out.
+        if data[from] == '*' { continue }
+        let row: Vec<Pair> = []
+        for f in fields {
+            let end = std.num.min<u64>(from + f.4 + f.2, from + size)
+            row.push(Pair { key: f.0.clone(), value: if from + f.4 >= end { Node.Null } else { dbf_value(data[from + f.4..end], f.1, f.3, page) } })
+        }
+        rows.push(.Map(move row))
+    }
+    .List(move rows)
+}
+
+priv fn dbf_value(d: [u8], kind: u8, places: u64, page: u64) -> Node {
+    let binary = kind == 'I' || kind == '+' || kind == 'Y' || kind == 'B' || kind == 'O' || kind == 'T' || kind == '@'
+    if binary && d.len() >= 4 {
+        let v = Belt { d: d.to_vec() }
+        if kind == 'I' { return .Num("${v.int(4) ?? 0}") }
+        // dBASE 7 turns the sign around, so that numbers sort as text.
+        if kind == '+' { v.big = true; return .Num("${signed_of((v.uint(4) ?? 0) ^ 2147483648, 4)}") }
+        if d.len() < 8 { return .Null }
+        if kind == 'Y' {
+            let n = v.int(8) ?? 0
+            let u = bits_of(if n < 0 && n > -9223372036854775807 { -n } else { n })
+            return .Num("${if n < 0 { "-" } else { "" }}${u / 10000}.${padded(u % 10000, 4)}")
+        }
+        if kind == 'B' || kind == 'O' {
+            let bits = v.uint(8) ?? 0
+            if kind == 'O' { v.at = 0; v.big = true; bits = v.uint(8) ?? 0; bits = if bits >> 63 == 1 { bits ^ (1u64 << 63) } else { 18446744073709551615 - bits } }
+            return point(std.f64.from_bits(bits))
+        }
+        // Days since 4713 BC and thousandths of a second.
+        let (day, ms) = (v.uint(4) ?? 0, v.uint(4) ?? 0)
+        if day < 1721426 || day > 5373484 { return .Null }
+        let .Some(t) = moment((day.to_i64() - 2440588) * 86400000 + (std.num.min<u64>(ms, 86399999) / 1000 * 1000).to_i64()) else { return .Null }
+        return .Str(t.replace("T", " ").replace("Z", ""))
+    }
+    let zero = std.bytes.find_byte(d, 0, d.len(), 0u8)
+    let text = paged(d[0..zero], page)
+    let bare = text.trim()
+    if bare.len() == 0 { return .Null }
+    match kind {
+        'N' | 'F' => {
+            let t = if bare.starts_with(".") { "0${bare}" } else if bare.starts_with("-.") { "-0${bare[1..bare.len()]}" } else { bare.clone() }
+            if t.ends_with(".") { t = t[0..t.len() - 1].clone() }
+            // Stars mean that the number didn't fit.
+            if is_number(t, true) { .Num(move t) } else { .Null }
+        }
+        'D' => if bare.len() == 8 && is_number("1${bare}", false) { .Str("${bare[0..4]}-${bare[4..6]}-${bare[6..8]}") } else { .Null }
+        'L' => match upper(bare) { "T" | "Y" => .Bool(true), "F" | "N" => .Bool(false), _ => .Null }
+        // Notes, pictures and the like are only a number here.
+        'M' | 'G' | 'P' | 'W' | 'Q' | 'V' => if kind == 'V' || kind == 'Q' { .Str(move bare) } else { .Null }
+        _ => { let n = text.len(); while n > 0 && text.byte(n - 1) == ' ' { n -= 1 }; .Str(text[0..n].clone()) }
+    }
+}
+
+/// Lines in pairs: what comes, and its value.
+pub fn read_dif(text: str) -> Vec<Vec<Node>> fails { Error } {
+    let bad = Error { message: "This DIF is damaged and can't be read." }
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }) }
+    let at: u64 = 0
+    while at < lines.len() && upper(lines[at].trim()) != "DATA" { at += 1 }
+    if at + 3 > lines.len() || upper(lines[0].trim()) != "TABLE" { fail bad.clone() }
+    at += 3
+    let rows: Vec<Vec<Node>> = []
+    while at + 1 < lines.len() {
+        let head = lines[at].trim()
+        let said = lines[at + 1].clone()
+        at += 2
+        let kind: str = head.clone()
+        let value: str = ""
+        if (try head.find(",")) is .Ok(comma) { kind = head[0..comma].clone().trim(); value = head[comma + 1..head.len()].clone().trim() }
+        if kind == "-1" {
+            if upper(said.trim()) == "EOD" { return rows }
+            rows.push([])
+            continue
+        }
+        if rows.len() == 0 { fail bad.clone() }
+        let word = upper(said.trim())
+        let node: Node = if kind == "1" {
+            // Text can hold line ends of its own.
+            let t = said.clone()
+            if t.starts_with("\"") { while (t.len() < 2 || !dif_closed(t)) && at < lines.len() { t = "${t}\n${lines[at]}"; at += 1 } }
+            if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 { t = t[1..t.len() - 1].clone().replace("\"\"", "\"") }
+            if t.len() == 0 { Node.Null } else { Node.Str(move t) }
+        } else if kind == "0" {
+            if word == "TRUE" { Node.Bool(true) } else if word == "FALSE" { Node.Bool(false) } else if word == "NA" || word == "ERROR" { Node.Null }
+            else { number(if value.starts_with(".") { "0${value}" } else { value.replace(",", ".") }) }
+        } else { fail bad.clone() }
+        rows[rows.len() - 1].push(move node)
+    }
+    if rows.len() == 0 { fail bad.clone() }
+    rows
+}
+
+/// Whether the text after the first quote ends with a quote that isn't half of a pair.
+priv fn dif_closed(t: str) -> bool {
+    let n: u64 = 0
+    let i = t.len()
+    while i > 1 && t.byte(i - 1) == '"' { n += 1; i -= 1 }
+    n % 2 == 1
+}
+
+/// Records of a kind, a size and what they hold.
+pub fn read_wk1(data: [u8]) -> Vec<Vec<Node>> fails { Error } {
+    let bad = Error { message: "This WK1 is damaged and can't be read." }
+    let rows: Vec<Vec<Node>> = []
+    let at: u64 = 0
+    // Where the text of the last formula goes.
+    let (row, column): (u64, u64) = (0, 0)
+    let (ended, cells): (bool, u64) = (false, 0)
+    while at + 4 <= data.len() {
+        let (kind, size) = (LOW.u16(data, at), LOW.u16(data, at + 2))
+        at += 4
+        if size > data.len() - at { fail bad.clone() }
+        let d = data[at..at + size]
+        at += size
+        if kind == 1 { ended = true; break }
+        if kind != 12 && (kind < 13 || kind > 16) && kind != 51 { continue }
+        if size < 6 { if kind == 12 { continue }; fail bad.clone() }
+        let words = 5u64
+        if kind != 51 { column = LOW.u16(d, 1); row = LOW.u16(d, 3) } else if LOW.u16(d, 1) != column || LOW.u16(d, 3) != row { continue }
+        if row > 16383 || column > 255 { continue }
+        // Bits 4 to 6 say how it is shown, and 7 means in a special way.
+        let shape = (d[0] >> 4) & 7
+        let kind_ = d[0] & 15
+        let dated = shape == 7 && (kind_ == 2 || kind_ == 3 || kind_ == 4 || (kind_ >= 7 && kind_ <= 10) || kind_ == 11 || kind_ == 12)
+        let node: Node = .Null
+        if kind == 13 { if size < 7 { fail bad.clone() }; let v = signed_of(LOW.u16(d, 5), 2); node = if dated && v >= 0 { Node.Str(date_text("${v}", false)) } else { Node.Num("${v}") } }
+        else if kind == 14 || kind == 16 {
+            if size < 13 { fail bad.clone() }
+            let b = Belt { d: d[5..13].to_vec() }
+            let f = std.f64.from_bits(b.uint(8) ?? 0)
+            node = if f - f != 0.0 { Node.Null } else if dated && f >= 0.0 { Node.Str(date_text("${f}", false)) } else if f == std.f64.floor(f) && std.f64.abs(f) < 1000000000000000.0 { Node.Num("${f.to_i64()}") } else { number("${f}") }
+        }
+        else if kind == 15 || kind == 51 {
+            let end = std.bytes.find_byte(d, words, d.len(), 0u8)
+            let t = paged(d[words..end], 437)
+            // The first sign says where the text stands in its cell.
+            if t.len() > 0 && (t.byte(0) == '\'' || t.byte(0) == '"' || t.byte(0) == '^' || t.byte(0) == '\\') { t = t[1..t.len()].clone() }
+            if t.len() > 0 { node = Node.Str(move t) }
+        }
+        if node == Node.Null { continue }
+        while rows.len() <= row { rows.push([]) }
+        cells += column + 1
+        if cells > MOST_CELLS { fail bad.clone() }
+        while rows[row].len() <= column { rows[row].push(.Null) }
+        rows[row][column] = move node
+    }
+    if !ended { fail bad.clone() }
+    let kept: Vec<Vec<Node>> = []
+    for r in move rows { if r.len() > 0 { kept.push(move r) } }
+    kept
+}

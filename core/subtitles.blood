@@ -1,0 +1,842 @@
+/// Subtitles: every reader gives cues, every writer prints them. Of the looks only bold, italics, underlining and
+/// strikethrough go along; places, colours and fonts stay behind.
+namespace transfuse
+
+pub struct Cue {
+    /// When it comes and goes, in milliseconds.
+    from: u64
+    to: u64
+    runs: Vec<Run> = []
+    /// Who says it, where the file tells.
+    voice: str = ""
+}
+
+pub fn read_cues(data: [u8], from: Format) -> Vec<Cue> fails { Error } {
+    if from == .Sub && starts(data, b"\0\0\x01\xba") { fail Error { message: "This SUB holds pictures of text, as on a DVD. Those can't be read." } }
+    let text = letters_of(data)
+    let out = match from {
+        .Srt => cues_with_arrows(text, false)
+        .Vtt => cues_with_arrows(text, true)
+        .Ass | .Ssa => read_ass(text)
+        .Sub => read_microdvd(text)
+        .Mpl2 => read_mpl2(text)
+        .Mpsub => read_mpsub(text)
+        .Lrc => read_lrc(text)
+        .Smi => read_smi(text)
+        .Ttml => read_ttml(text)
+        .Scc => read_scc(text)?
+        _ => cues_with_commas(text)
+    }
+    if out.len() == 0 { fail Error { message: "There are no subtitles in this ${from.code()} that can be read." } }
+    // Players expect them in order, and not every file has them so.
+    out.sort_by({ (a: Cue, b: Cue) -> Ordering => a.from.cmp(b.from) })
+    out
+}
+
+pub fn write_cues(cues: [Cue], to: Format) -> Vec<u8> fails { Error } {
+    let b = std.bytes.Bytes.new()
+    match to {
+        .Srt => for i in 0..cues.len() { b.push_str("${i + 1}\n${clock_text(cues[i].from, 2, ",", 3)} --> ${clock_text(cues[i].to, 2, ",", 3)}\n${cue_tags(cues[i].runs, false)}\n\n") }
+        .Vtt => {
+            b.push_str("WEBVTT\n")
+            for c in cues {
+                let who: str = if c.voice.len() > 0 { "<v ${web_text(c.voice)}>" } else { "" }
+                b.push_str("\n${clock_text(c.from, 2, ".", 3)} --> ${clock_text(c.to, 2, ".", 3)}\n${who}${cue_tags(c.runs, true)}\n")
+            }
+        }
+        .Ass | .Ssa => put_ass(mut b, cues, to == .Ass)
+        .Sub => {
+            // The first line tells players how many pictures a second to count with.
+            b.push_str("{1}{1}25.000\n")
+            for c in cues { b.push_str("{${(c.from + 20) / 40}}{${(c.to + 20) / 40}}${piped(c.runs, true)}\n") }
+        }
+        .Mpl2 => for c in cues { b.push_str("[${(c.from + 50) / 100}][${(c.to + 50) / 100}]${piped(c.runs, false)}\n") }
+        .Mpsub => {
+            b.push_str("FORMAT=TIME\n")
+            let last: i64 = 0
+            for c in cues {
+                // Every line counts from the end of the one before it.
+                let (from, to_) = (((c.from + 5) / 10).to_i64(), ((c.to + 5) / 10).to_i64())
+                b.push_str("\n${hundredths(from - last)} ${hundredths(to_ - from)}\n${cue_plain(c.runs, "\n")}\n")
+                last = to_
+            }
+        }
+        .Lrc => for i in 0..cues.len() {
+            let c = cues[i]
+            b.push_str("[${song_time(c.from)}]${cue_plain(c.runs, " ")}\n")
+            // An empty line takes the words away, unless the next ones are there already.
+            if i + 1 == cues.len() || cues[i + 1].from > c.to + 20 { b.push_str("[${song_time(c.to)}]\n") }
+        }
+        .Sbv => for c in cues { b.push_str("${clock_text(c.from, 1, ".", 3)},${clock_text(c.to, 1, ".", 3)}\n${cue_plain(c.runs, "\n")}\n\n") }
+        .Smi => put_smi(mut b, cues)
+        .Ttml => put_ttml(mut b, cues)
+        .Scc => put_scc(mut b, cues)?
+        .Text => for c in cues { b.push_str(cue_plain(c.runs, "\n")); b.push_byte('\n') }
+        _ => {
+            b.push_str("[INFORMATION]\n[TITLE]\n[AUTHOR]\n[SOURCE]\n[PRG]\n[FILEPATH]\n[DELAY]0\n[CD TRACK]0\n[COMMENT]\n[END INFORMATION]\n[SUBTITLE]\n[COLF]&HFFFFFF,[STYLE]no,[SIZE]18,[FONT]Arial\n")
+            for c in cues { b.push_str("${clock_text(c.from, 2, ".", 2)},${clock_text(c.to, 2, ".", 2)}\n${cue_plain(c.runs, "[br]")}\n\n") }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Which of the kinds that share `.sub` this is.
+fn sub_kind(data: [u8]) -> Format {
+    let text = letters_of(data[0..std.num.min<u64>(data.len(), 4096)])
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("{") { return .Sub }
+        if l.starts_with("[INFORMATION]") || l.starts_with("[SUBTITLE]") || comma_times(l) is .Some(_) { return .SubViewer }
+        if l.starts_with("FORMAT=") || l.starts_with("TITLE=") { return .Mpsub }
+        if square_pair(l) is .Some(_) { return .Mpl2 }
+    }
+    .Sub
+}
+
+/// Text in whatever alphabet: Unicode in its usual forms, or else that of Western Windows.
+fn letters_of(data: [u8]) -> str {
+    let wide = starts(data, b"\xff\xfe")
+    if wide || starts(data, b"\xfe\xff") {
+        let out = std.bytes.Bytes.new()
+        let e = Ends { big: !wide }
+        let half: u32 = 0
+        for i in 1..data.len() / 2 {
+            let code = e.u16(data, i * 2).to_u32()
+            if code >= 55296u32 && code < 56320u32 { half = code; continue }
+            push_rune(mut out, if half > 0u32 && code >= 56320u32 && code < 57344u32 { 65536u32 + ((half - 55296u32) << 10) + (code - 56320u32) } else { code })
+            half = 0
+        }
+        return out.to_str() ?? ""
+    }
+    let from: u64 = if starts(data, b"\xef\xbb\xbf") { 3 } else { 0 }
+    let rest = data[from..data.len()]
+    std.text.from_utf8_slice(rest) ?? std.text.from_windows_1252(rest)
+}
+
+// --- Time ---
+
+/// `1:02:03.450`, `02:03,45` or `3.5` in milliseconds.
+fn clock(text: str) -> Option<u64> {
+    let (total, now, seen, colons): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { if seen > 8 { return .None }; now = now * 10 + (c - '0').to_u64(); seen += 1 }
+        else if c == ':' { if seen == 0 || colons == 2 { return .None }; total = (total + now) * 60; now = 0; seen = 0; colons += 1 }
+        else if c == '.' || c == ',' { break }
+        else { return .None }
+        i += 1
+    }
+    if seen == 0 { return .None }
+    let (part, unit): (u64, u64) = (0, 100)
+    i += 1
+    while i < n {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        part += (c - '0').to_u64() * unit
+        unit = unit / 10
+        i += 1
+    }
+    .Some((total + now) * 1000 + part)
+}
+
+fn padded(n: u64, wide: u64) -> str {
+    let s = "${n}"
+    while s.len() < wide { s = "0${s}" }
+    s
+}
+
+/// Hours, minutes, seconds and a fraction of so many digits.
+fn clock_text(ms: u64, hours: u64, mark: str, digits: u64) -> str {
+    let t = if digits == 2 { (ms + 5) / 10 * 10 } else { ms }
+    let part = if digits == 2 { t % 1000 / 10 } else { t % 1000 }
+    "${padded(t / 3600000, hours)}:${padded(t / 60000 % 60, 2)}:${padded(t / 1000 % 60, 2)}${mark}${padded(part, digits)}"
+}
+
+/// Songs count in minutes, however long they are.
+priv fn song_time(ms: u64) -> str { let t = (ms + 5) / 10; "${padded(t / 6000, 2)}:${padded(t / 100 % 60, 2)}.${padded(t % 100, 2)}" }
+
+priv fn hundredths(n: i64) -> str {
+    let size = (if n < 0 { -n } else { n }).to_u64()
+    let sign: str = if n < 0 { "-" } else { "" }
+    "${sign}${size / 100}.${padded(size % 100, 2)}"
+}
+
+// --- Text and its looks ---
+
+/// Text under way, with the looks it has at this point.
+struct CueInk { runs: Vec<Run> = [], text: std.bytes.Bytes, bold: bool = false, slant: bool = false, under: bool = false, struck: bool = false }
+
+fn CueInk.new() -> CueInk { CueInk { text: std.bytes.Bytes.new() } }
+
+fn CueInk.flush(mut k: CueInk) {
+    if k.text.len() == 0 { return }
+    k.runs.push(Run { text: std.text.from_utf8_lossy(k.text), bold: k.bold, slant: k.slant, under: k.under, struck: k.struck })
+    k.text.clear()
+}
+
+/// Takes the spaces off the end of the line.
+priv fn CueInk.snip(mut k: CueInk) {
+    k.flush()
+    while k.runs.len() > 0 {
+        let last = k.runs.len() - 1
+        if k.runs[last].brk || !k.runs[last].text.ends_with(" ") { return }
+        let text = k.runs[last].text.clone()
+        let n = text.len()
+        while n > 0 && text.byte(n - 1) == ' ' { n -= 1 }
+        if n > 0 { k.runs[last].text = text[0..n].clone(); return }
+        let _ = k.runs.try_pop()
+    }
+}
+
+fn CueInk.brk(mut k: CueInk) { k.snip(); k.runs.push(Run { text: "", brk: true }) }
+
+/// Whether this is the start of a line.
+priv fn CueInk.fresh(k: CueInk) -> bool { k.text.len() == 0 && (k.runs.len() == 0 || k.runs[k.runs.len() - 1].brk) }
+
+/// Turns a look on or off. Returns whether the tag is one of these.
+fn CueInk.look(mut k: CueInk, tag: str, on: bool) -> bool {
+    if tag == "b" || tag == "strong" { if k.bold != on { k.flush(); k.bold = on } }
+    else if tag == "i" || tag == "em" { if k.slant != on { k.flush(); k.slant = on } }
+    else if tag == "u" { if k.under != on { k.flush(); k.under = on } }
+    else if tag == "s" || tag == "strike" || tag == "del" { if k.struck != on { k.flush(); k.struck = on } }
+    else { return false }
+    true
+}
+
+/// What came of it, without empty lines at either end.
+fn CueInk.done(mut k: CueInk) -> Vec<Run> {
+    k.snip()
+    let runs = move k.runs
+    k.runs = []
+    let last = runs.len()
+    while last > 0 && blank_run(runs[last - 1]) { last -= 1 }
+    let first: u64 = 0
+    while first < last && blank_run(runs[first]) { first += 1 }
+    runs.slice(first, last)
+}
+
+priv fn blank_run(r: Run) -> bool { r.brk || r.text.trim().len() == 0 }
+
+/// Text with tags such as `<i>`. `web` text also has `&amp;` and the like. Returns the speaker too.
+priv fn cue_marked(lines: [str], web: bool) -> (Vec<Run>, str) {
+    let k = CueInk.new()
+    let voice: str = ""
+    for at in 0..lines.len() {
+        if at > 0 { k.brk() }
+        let d = std.bytes.of_str(if web { entities(lines[at]) } else { lines[at].clone() })
+        // Tags are looked for in the text as it was written, or `&lt;i>` would become one.
+        let raw = std.bytes.of_str(lines[at])
+        let src: [u8] = if web { raw.view_of() } else { d.view_of() }
+        let i: u64 = 0
+        while i < src.len() {
+            let c = src[i]
+            if c == '<' {
+                let end = i + 1
+                while end < src.len() && src[end] != '>' { end += 1 }
+                let open = i + 1 < src.len() && src[i + 1] != '/'
+                let from = std.num.min<u64>(if open { i + 1 } else { i + 2 }, src.len())
+                let stop = from
+                while stop < end && ((src[stop] | 32u8) >= 'a' && (src[stop] | 32u8) <= 'z' || (src[stop] >= '0' && src[stop] <= '9')) { stop += 1 }
+                let name = if from <= stop { lower(std.text.from_utf8_lossy(src[from..stop])) } else { "" }
+                if end < src.len() && (k.look(name, open) || name == "font" || name == "c" || name == "v" || name == "lang" || name == "ruby" || name == "rt" || (web && name.len() > 0 && name.byte(0) <= '9')) {
+                    if name == "v" && open && voice.len() == 0 {
+                        // `<v.loud Mary>`: what comes after the first space is the name.
+                        while stop < end && src[stop] != ' ' { stop += 1 }
+                        voice = entities(std.text.from_utf8_lossy(src[stop..end]).trim())
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            // Some players took these from another format.
+            if !web && c == '{' && i + 1 < src.len() && src[i + 1] == '\\' {
+                let end = i
+                while end < src.len() && src[end] != '}' { end += 1 }
+                if end < src.len() { ass_looks(mut k, src[i + 1..end]); i = end + 1; continue }
+            }
+            if web && c == '&' {
+                let end = i
+                while end < src.len() && end < i + 12 && src[end] != ';' { end += 1 }
+                if end < src.len() && src[end] == ';' {
+                    let word = std.text.from_utf8_lossy(src[i..end + 1])
+                    k.text.push_str(if word == "&lrm;" || word == "&rlm;" { "" } else { entities(word) })
+                    i = end + 1
+                    continue
+                }
+            }
+            k.text.push_byte(c)
+            i += 1
+        }
+    }
+    (k.done(), voice)
+}
+
+fn web_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// Bold and the like as tags. Lines without anything would end a cue early, so they are left out.
+priv fn cue_tags(runs: [Run], web: bool) -> str {
+    let out: str = ""
+    for r in runs {
+        if r.brk { if out.len() > 0 && !out.ends_with("\n") { out.push("\n") }; continue }
+        let (open, close): (str, str) = ("", "")
+        for t in [(r.bold, "b"), (r.slant, "i"), (r.under, "u"), (r.struck && !web, "s")] { if t.0 { open.push("<${t.1}>"); close = "</${t.1}>${close}" } }
+        let text = if web { web_text(r.text) } else { r.text.clone() }
+        if out.len() == 0 || out.ends_with("\n") { text = text.trim_start() }
+        out.push("${open}${text}${close}")
+    }
+    out
+}
+
+fn cue_plain(runs: [Run], brk: str) -> str {
+    let out: str = ""
+    let fresh = true
+    for r in runs {
+        if r.brk { if !fresh { out.push(brk); fresh = true }; continue }
+        if r.text.len() > 0 { out.push(r.text); fresh = false }
+    }
+    if fresh && out.ends_with(brk) && brk.len() > 0 { out[0..out.len() - brk.len()].clone() } else { out }
+}
+
+// --- SRT, WebVTT, SBV and SubViewer ---
+
+/// `00:00:01,000 --> 00:00:02,000`, with what may stand behind it.
+priv fn arrow_times(line: str) -> Option<(u64, u64)> {
+    let .Ok(at) = try line.find("-->") else { return .None }
+    let .Some(from) = clock(line[0..at].trim()) else { return .None }
+    let rest = line[at + 3..line.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) > 32 { end += 1 }
+    let .Some(to) = clock(rest[0..end]) else { return .None }
+    .Some((from, to))
+}
+
+/// `0:00:01.000,0:00:02.000`.
+priv fn comma_times(line: str) -> Option<(u64, u64)> {
+    let .Ok(at) = try line.find(",") else { return .None }
+    if !line[0..at].contains(":") { return .None }
+    let .Some(from) = clock(line[0..at].trim()) else { return .None }
+    let .Some(to) = clock(line[at + 1..line.len()].trim()) else { return .None }
+    .Some((from, to))
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    s.len() > 0
+}
+
+/// SRT and WebVTT. In an SRT a cue lasts until the next times, so that empty lines inside it survive.
+priv fn cues_with_arrows(text: str, web: bool) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let .Some(when) = arrow_times(lines[i]) else { i += 1; continue }
+        i += 1
+        let own: Vec<str> = []
+        while i < lines.len() && arrow_times(lines[i]) is .None && !(web && lines[i].trim().len() == 0) { own.push(lines[i].clone()); i += 1 }
+        // The number of the next cue stands after an empty line, or right away when this one says nothing.
+        if !web && i < lines.len() && own.len() > 0 && all_digits(own[own.len() - 1].trim()) && (own.len() == 1 || own[own.len() - 2].trim().len() == 0) { own.truncate(own.len() - 1) }
+        let (runs, voice) = cue_marked(own, web)
+        if runs.len() > 0 && when.1 >= when.0 { out.push(Cue { from: when.0, to: when.1, runs: move runs, voice: move voice }) }
+    }
+    out
+}
+
+priv fn cues_with_commas(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("[br]", "\n").split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let .Some(when) = comma_times(lines[i].trim()) else { i += 1; continue }
+        i += 1
+        let own: Vec<str> = []
+        while i < lines.len() && lines[i].trim().len() > 0 && comma_times(lines[i].trim()) is .None { own.push(lines[i].clone()); i += 1 }
+        let (runs, _) = cue_marked(own, false)
+        if runs.len() > 0 && when.1 >= when.0 { out.push(Cue { from: when.0, to: when.1, runs: move runs }) }
+    }
+    out
+}
+
+// --- MicroDVD, MPL2 and MPsub ---
+
+/// Two numbers in brackets at the start of a line, and where the text begins.
+priv fn number_pair(line: str, open: u8, close: u8) -> Option<(u64, Option<u64>, u64)> {
+    let at: u64 = 0
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for n in 0..2u64 {
+        if at >= line.len() || line.byte(at) != open { return .None }
+        let end = at + 1
+        while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' { end += 1 }
+        if end >= line.len() || line.byte(end) != close || end - at > 10 { return .None }
+        let v: Option<u64> = if end == at + 1 { .None } else { .Some(std.num.parse_u64(line[at + 1..end]) ?? 0) }
+        if n == 0 { first = v } else { second = v }
+        at = end + 1
+    }
+    let .Some(from) = first else { return .None }
+    .Some((from, second, at))
+}
+
+priv fn square_pair(line: str) -> Option<(u64, Option<u64>, u64)> { number_pair(line, '[', ']') }
+
+/// Lines apart with `|`, and slanted ones with a slash in front.
+priv fn piped(runs: [Run], curly: bool) -> str {
+    let out: str = ""
+    let fresh = true
+    for i in 0..runs.len() {
+        if runs[i].brk { if !fresh { out.push("|"); fresh = true }; continue }
+        if fresh {
+            // A look counts for the whole line, so all of the line has to have it.
+            let (bold, slant, under) = (true, true, true)
+            let k = i
+            while k < runs.len() && !runs[k].brk { bold = bold && runs[k].bold; slant = slant && runs[k].slant; under = under && runs[k].under; k += 1 }
+            if curly {
+                let looks: str = ""
+                for t in [(bold, "b"), (slant, "i"), (under, "u")] { if t.0 { if looks.len() > 0 { looks.push(",") }; looks.push(t.1) } }
+                if looks.len() > 0 { out.push("{y:${looks}}") }
+            } else if slant { out.push("/") }
+        }
+        out.push(runs[i].text.replace("|", "¦"))
+        fresh = false
+    }
+    out
+}
+
+priv fn read_microdvd(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    // Films run at this speed, and a file that doesn't say was made for one.
+    let speed: f64 = 23.976
+    let first = true
+    for one in text.lines() {
+        let line = one.trim()
+        let .Some(p) = number_pair(line, '{', '}') else { continue }
+        let rest = line[p.2..line.len()].clone()
+        if first {
+            first = false
+            if p.0 <= 1 { if (try std.num.parse_f64(rest.trim())) is .Ok(told) { if told >= 5.0 && told <= 240.0 { speed = told }; continue } }
+        }
+        let k = CueInk.new()
+        let whole: str = ""
+        let row: u64 = 0
+        for part in rest.split("|") {
+            if row > 0 { k.brk() }
+            row += 1
+            let own: str = part.clone()
+            let looks: str = ""
+            while own.starts_with("{") {
+                let .Ok(end) = try own.find("}") else { break }
+                let tag = own[1..end].clone()
+                if tag.starts_with("y:") { looks.push(lower(tag[2..tag.len()].clone())) }
+                if tag.starts_with("Y:") { whole.push(lower(tag[2..tag.len()].clone())) }
+                own = own[end + 1..own.len()].clone()
+            }
+            if own.starts_with("/") { looks.push("i"); own = own[1..own.len()].clone() }
+            for t in ["b", "i", "u", "s"] { k.look(t, looks.contains(t) || whole.contains(t)) }
+            k.text.push_str(own)
+            k.flush()
+        }
+        let runs = k.done()
+        if runs.len() == 0 { continue }
+        let from = (p.0.to_f64() * 1000.0 / speed + 0.5).to_u64()
+        let to = match p.1 { .Some(e) => (e.to_f64() * 1000.0 / speed + 0.5).to_u64(), .None => from + 3000 }
+        if to >= from { out.push(Cue { from, to, runs: move runs }) }
+    }
+    out
+}
+
+priv fn read_mpl2(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    for one in text.lines() {
+        let line = one.trim()
+        let .Some(p) = square_pair(line) else { continue }
+        let k = CueInk.new()
+        let row: u64 = 0
+        for part in line[p.2..line.len()].clone().split("|") {
+            if row > 0 { k.brk() }
+            row += 1
+            let slant = part.starts_with("/")
+            k.look("i", slant)
+            k.text.push_str(if slant { part[1..part.len()].clone() } else { part.clone() })
+        }
+        let runs = k.done()
+        let to = p.1 ?? p.0 + 30
+        if runs.len() > 0 && to >= p.0 { out.push(Cue { from: p.0 * 100, to: to * 100, runs: move runs }) }
+    }
+    out
+}
+
+/// Every cue says how long to wait after the one before it, and how long it stays.
+priv fn read_mpsub(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let unit: f64 = 1000.0
+    let now: f64 = 0.0
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.starts_with("FORMAT=") {
+            // The other choice counts pictures, so many a second.
+            if (try std.num.parse_f64(line[7..line.len()].trim())) is .Ok(speed) { if speed >= 1.0 && speed <= 1000.0 { unit = 1000.0 / speed } }
+            continue
+        }
+        let two_ = line.split(" ")
+        if two_.len() != 2 { continue }
+        let .Ok(wait) = try std.num.parse_f64(two_[0].trim()) else { continue }
+        let .Ok(long) = try std.num.parse_f64(two_[1].trim()) else { continue }
+        if !(wait > -100000.0 && wait < 10000000.0 && long >= 0.0 && long < 10000000.0) { continue }
+        let from = std.num.max<f64>(now + wait * unit, 0.0)
+        now = from + long * unit
+        let own: Vec<str> = []
+        while i < lines.len() && lines[i].trim().len() > 0 { own.push(lines[i].clone()); i += 1 }
+        let (runs, _) = cue_marked(own, false)
+        if runs.len() > 0 { out.push(Cue { from: (from + 0.5).to_u64(), to: (now + 0.5).to_u64(), runs: move runs }) }
+    }
+    out
+}
+
+// --- Words of songs ---
+
+priv fn read_lrc(text: str) -> Vec<Cue> {
+    let sung: Vec<(u64, str)> = []
+    let shift: i64 = 0
+    for one in text.lines() {
+        let line = one.trim()
+        let times: Vec<u64> = []
+        while line.starts_with("[") {
+            let .Ok(end) = try line.find("]") else { break }
+            let tag = line[1..end].clone()
+            if clock(tag) is .Some(at) { times.push(at) }
+            else if lower(tag).starts_with("offset:") { shift = std.num.parse_i64(tag[7..tag.len()].trim().replace("+", "")) ?? 0; if shift > 86400000 || shift < -86400000 { shift = 0 } }
+            else if times.len() > 0 { break }
+            line = line[end + 1..line.len()].clone()
+        }
+        // Some files time every word as well.
+        let plain: str = ""
+        let rest = line.clone()
+        while (try rest.find("<")) is .Ok(open) {
+            let .Ok(end) = try rest.find_from(">", open) else { break }
+            plain.push(rest[0..open])
+            if clock(rest[open + 1..end]) is .None { plain.push(rest[open..end + 1]) }
+            rest = rest[end + 1..rest.len()].clone()
+        }
+        plain.push(rest)
+        for at in times { sung.push((at, plain.trim())) }
+    }
+    sung.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) })
+    let out: Vec<Cue> = []
+    let i: u64 = 0
+    while i < sung.len() {
+        let at = sung[i].0
+        // Lines with the same time stand below each other.
+        let runs: Vec<Run> = []
+        while i < sung.len() && sung[i].0 == at {
+            if sung[i].1.len() > 0 { if runs.len() > 0 { runs.push(Run { text: "", brk: true }) }; runs.push(Run { text: sung[i].1.clone() }) }
+            i += 1
+        }
+        let to = if i < sung.len() { sung[i].0 } else { at + 5000 }
+        if runs.len() > 0 { out.push(Cue { from: sooner(at, shift), to: sooner(to, shift), runs: move runs }) }
+    }
+    out
+}
+
+/// A positive shift makes the words come sooner.
+priv fn sooner(t: u64, shift: i64) -> u64 { std.num.max<i64>(t.to_i64() - shift, 0).to_u64() }
+
+// --- SubStation Alpha ---
+
+/// What stands between braces: `\b1\i0`.
+priv fn ass_looks(mut k: CueInk, tags: [u8]) -> bool {
+    let drawing = false
+    for tag in std.text.from_utf8_lossy(tags).split("\\") {
+        if tag.len() == 0 || tag.byte(0) >= 128 { continue }
+        let rest = tag[1..tag.len()].trim()
+        if tag.byte(0) == 'r' && !tag.starts_with("rnd") { for t in ["b", "i", "u", "s"] { k.look(t, false) } }
+        if tag.byte(0) == 'p' && all_digits(rest) { drawing = rest != "0" }
+        if rest.len() > 0 && !all_digits(rest) { continue }
+        for t in ["b", "i", "u", "s"] { if tag.starts_with(t) { k.look(t, rest.len() > 0 && rest != "0") } }
+    }
+    drawing
+}
+
+priv fn read_ass(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    // The place of each field, as it usually is until the file says otherwise.
+    let (from, to, name, last): (u64, u64, u64, u64) = (1, 2, 4, 9)
+    let events = false
+    for one in text.lines() {
+        let line = one.trim()
+        if line.starts_with("[") { events = lower(line).starts_with("[events"); continue }
+        if !events { continue }
+        if line.starts_with("Format:") {
+            let fields = line[7..line.len()].clone().split(",")
+            for i in 0..fields.len() {
+                let f = lower(fields[i].trim())
+                if f == "start" { from = i } else if f == "end" { to = i } else if f == "name" || f == "actor" { name = i }
+            }
+            last = std.num.max<u64>(fields.len(), 1) - 1
+            continue
+        }
+        if !line.starts_with("Dialogue:") { continue }
+        let rest = line[9..line.len()].clone()
+        let fields: Vec<str> = []
+        while fields.len() < last {
+            let .Ok(at) = try rest.find(",") else { break }
+            fields.push(rest[0..at].trim())
+            rest = rest[at + 1..rest.len()].clone()
+        }
+        if fields.len() < last || from >= last || to >= last { continue }
+        let .Some(a) = clock(fields[from]) else { continue }
+        let .Some(b) = clock(fields[to]) else { continue }
+        let k = CueInk.new()
+        let d = std.bytes.of_str(rest)
+        let drawing = false
+        let i: u64 = 0
+        while i < d.len() {
+            if d[i] == '{' {
+                let end = i
+                while end < d.len() && d[end] != '}' { end += 1 }
+                if end < d.len() { if std.bytes.find_byte(d, i, end, '\\') < end { drawing = ass_looks(mut k, d[i + 1..end]) || (drawing && std.bytes.find(d, i, end, b"\\p") == end) }; i = end + 1; continue }
+            }
+            if d[i] == '\\' && i + 1 < d.len() {
+                let c = d[i + 1]
+                if c == 'N' || c == 'n' { k.brk(); i += 2; continue }
+                if c == 'h' { k.text.push_str("\u{a0}"); i += 2; continue }
+                if c == '{' || c == '}' { k.text.push_byte(c); i += 2; continue }
+            }
+            // Shapes are drawn with letters and numbers that nobody should read.
+            if !drawing { k.text.push_byte(d[i]) }
+            i += 1
+        }
+        let runs = k.done()
+        if runs.len() > 0 && b >= a { out.push(Cue { from: a, to: b, runs: move runs, voice: if name < fields.len() { fields[name].clone() } else { "" } }) }
+    }
+    out
+}
+
+priv fn put_ass(mut b: std.bytes.Bytes, cues: [Cue], new: bool) {
+    b.push_str("[Script Info]\nScriptType: ${if new { "v4.00+" } else { "v4.00" }}\nPlayResX: 1280\nPlayResY: 720\n\n")
+    b.push_str(if new {
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    } else {
+        "[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,48,16777215,255,0,0,0,0,1,2,1,2,40,40,40,0,1\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    })
+    for c in cues {
+        let first: str = if new { "0" } else { "Marked=0" }
+        b.push_str("Dialogue: ${first},${clock_text(c.from, 1, ".", 2)},${clock_text(c.to, 1, ".", 2)},Default,${c.voice.replace(",", " ")},0,0,0,,")
+        let (bold, slant, under, struck) = (false, false, false, false)
+        for r in c.runs {
+            if r.brk { b.push_str("\\N"); continue }
+            let tags: str = ""
+            for t in [(r.bold, bold, "b"), (r.slant, slant, "i"), (r.under, under, "u"), (r.struck, struck, "s")] { if t.0 != t.1 { tags.push("\\${t.2}${if t.0 { "1" } else { "0" }}") } }
+            bold = r.bold; slant = r.slant; under = r.under; struck = r.struck
+            if tags.len() > 0 { b.push_str("{${tags}}") }
+            b.push_str(r.text.replace("{", "\\{").replace("}", "\\}"))
+        }
+        b.push_byte('\n')
+    }
+}
+
+// --- SAMI ---
+
+/// Pages of Windows Media: text appears at every `<SYNC>` and stays until the next.
+priv fn read_smi(text: str) -> Vec<Cue> {
+    let d = std.bytes.of_str(text)
+    let shown_: Vec<(u64, Vec<Run>)> = []
+    let k = CueInk.new()
+    let at: Option<u64> = .None
+    // Of a file with more languages, the first that says something.
+    let (tongue, now): (str, str) = ("", "")
+    let gap = false
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '<' {
+            let end = i
+            while end < d.len() && d[end] != '>' { end += 1 }
+            let inside = std.text.from_utf8_lossy(d[i + 1..std.num.max<u64>(end, i + 1)])
+            let low = lower(inside)
+            i = end + 1
+            if low.starts_with("!--") { let close = std.bytes.find(d, std.num.min<u64>(i, d.len()), d.len(), b"-->"); if !low.ends_with("--") && close < d.len() { i = close + 3 }; continue }
+            if low.starts_with("sync") {
+                if at is .Some(t) { shown_.push((t, k.done())) }
+                for t in ["b", "i", "u", "s"] { k.look(t, false) }
+                let digits_: str = ""
+                if (try low.find("start")) is .Ok(p) { for c in low[p + 5..low.len()].chars() { if c >= 48u32 && c <= 57u32 { digits_.push_scalar(c) } else if digits_.len() > 0 { break } } }
+                at = if digits_.len() < 12 { .Some(std.num.parse_u64(digits_) ?? 0) } else { .None }
+                now = ""
+                gap = false
+            }
+            else if low == "p" || low.starts_with("p ") { now = if (try low.find("class=")) is .Ok(p) { low[p + 6..low.len()].clone().replace("\"", "").replace("'", "").trim() } else { "" } }
+            else if low == "br" || low.starts_with("br ") || low.starts_with("br/") { if tongue == now || tongue.len() == 0 { k.brk(); gap = false } }
+            else if low.starts_with("/body") { break }
+            else {
+                // A space in front of the tag belongs to what came before.
+                if gap && !k.fresh() { k.text.push_byte(' '); gap = false }
+                k.look(if low.starts_with("/") { low[1..low.len()].clone() } else { low }, !low.starts_with("/"))
+            }
+            continue
+        }
+        let end = i
+        while end < d.len() && d[end] != '<' { end += 1 }
+        if at is .Some(_) && (tongue == now || tongue.len() == 0) {
+            let said_ = entities(std.text.from_utf8_lossy(d[i..end]))
+            if said_.replace("\u{a0}", " ").trim().len() > 0 {
+                tongue = now.clone()
+                for c in std.bytes.of_str(said_) {
+                    if c == ' ' || c == '\n' || c == '\r' || c == '\t' { gap = true; continue }
+                    if gap && !k.fresh() { k.text.push_byte(' ') }
+                    gap = false
+                    k.text.push_byte(c)
+                }
+            }
+        }
+        i = end
+    }
+    if at is .Some(t) { shown_.push((t, k.done())) }
+    let out: Vec<Cue> = []
+    for i in 0..shown_.len() {
+        if shown_[i].1.len() == 0 { continue }
+        let to = if i + 1 < shown_.len() { shown_[i + 1].0 } else { shown_[i].0 + 5000 }
+        if to >= shown_[i].0 { out.push(Cue { from: shown_[i].0, to, runs: shown_[i].1.clone() }) }
+    }
+    out
+}
+
+priv fn put_smi(mut b: std.bytes.Bytes, cues: [Cue]) {
+    b.push_str("<SAMI>\n<HEAD>\n<STYLE TYPE=\"text/css\">\n<!--\nP { font-family: Arial; text-align: center; }\n.SUBS { Name: Subtitles; lang: en-US; SAMIType: CC; }\n-->\n</STYLE>\n</HEAD>\n<BODY>\n")
+    for i in 0..cues.len() {
+        let c = cues[i]
+        b.push_str("<SYNC Start=${c.from}><P Class=SUBS>${cue_tags(c.runs, true).replace("\n", "<br>")}</P></SYNC>\n")
+        if i + 1 == cues.len() || cues[i + 1].from > c.to { b.push_str("<SYNC Start=${c.to}><P Class=SUBS>&nbsp;</P></SYNC>\n") }
+    }
+    b.push_str("</BODY>\n</SAMI>\n")
+}
+
+// --- TTML ---
+
+@derive(Copy)
+priv struct TtLook { bold: Option<bool> = .None, slant: Option<bool> = .None, under: Option<bool> = .None }
+
+priv fn tt_look(t: xml.Token, s: xml.Scanner, styles: [(str, TtLook)]) -> TtLook {
+    let l = TtLook {}
+    for id in xml_attr(t, s, "style").split(" ") {
+        for x in styles { if x.0 == id && id.len() > 0 {
+            if x.1.bold is .Some(v) { l.bold = .Some(v) }
+            if x.1.slant is .Some(v) { l.slant = .Some(v) }
+            if x.1.under is .Some(v) { l.under = .Some(v) }
+        } }
+    }
+    let (weight, way, line) = (xml_attr(t, s, "fontWeight"), xml_attr(t, s, "fontStyle"), xml_attr(t, s, "textDecoration"))
+    if weight.len() > 0 { l.bold = .Some(weight == "bold") }
+    if way.len() > 0 { l.slant = .Some(way == "italic" || way == "oblique") }
+    if line.len() > 0 { l.under = .Some(line.contains("underline") && !line.contains("noUnderline")) }
+    l
+}
+
+/// `00:00:01.5`, `00:00:01:12` in pictures, or a number with a unit.
+priv fn tt_time(text: str, speed: f64, ticks: f64) -> Option<f64> {
+    if text.len() == 0 { return .None }
+    let parts = text.split(":")
+    if parts.len() == 4 {
+        let .Some(whole) = clock("${parts[0]}:${parts[1]}:${parts[2]}") else { return .None }
+        let .Ok(f) = try std.num.parse_f64(parts[3]) else { return .None }
+        return .Some(whole.to_f64() + f * 1000.0 / speed)
+    }
+    if parts.len() > 1 { let .Some(t) = clock(text) else { return .None }; return .Some(t.to_f64()) }
+    let units: [(str, f64); 6] = [("ms", 1.0), ("h", 3600000.0), ("m", 60000.0), ("s", 1000.0), ("f", 1000.0 / speed), ("t", 1000.0 / ticks)]
+    for u in units {
+        if !text.ends_with(u.0) { continue }
+        let .Ok(n) = try std.num.parse_f64(text[0..text.len() - u.0.len()]) else { return .None }
+        return if n >= 0.0 && n < 100000000000.0 { .Some(n * u.1) } else { .None }
+    }
+    .None
+}
+
+priv fn read_ttml(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let d = std.bytes.of_str(text)
+    let styles: Vec<(str, TtLook)> = []
+    let (speed, ticks): (f64, f64) = (30.0, 1.0)
+    let k = CueInk.new()
+    // Around a paragraph others can stand, and their times count from each other.
+    let around: Vec<(f64, TtLook)> = [(0.0, TtLook {})]
+    let (from, to): (f64, f64) = (0.0, 0.0)
+    let inside = false
+    let gap = false
+    let s = xml_scan(d)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if t.named(b, "tt") {
+                    if (try std.num.parse_f64(xml_attr(t, s, "frameRate"))) is .Ok(v) { if v >= 1.0 && v <= 1000.0 { speed = v; ticks = v } }
+                    // `1000 1001` makes 30 into 29.97.
+                    let by = xml_attr(t, s, "frameRateMultiplier").replace(":", " ").split(" ")
+                    if by.len() == 2 { if (try std.num.parse_f64(by[0])) is .Ok(x) { if (try std.num.parse_f64(by[1])) is .Ok(y) { if x > 0.0 && y > 0.0 && x / y > 0.01 && x / y < 100.0 { speed = speed * x / y } } } }
+                    if (try std.num.parse_f64(xml_attr(t, s, "tickRate"))) is .Ok(v) { if v >= 1.0 { ticks = v } }
+                    continue
+                }
+                if t.named(b, "style") { styles.push((xml_attr(t, s, "id"), tt_look(t, s, styles))); continue }
+                if t.named(b, "br") { if inside { k.brk(); gap = false }; continue }
+                if !(t.named(b, "body") || t.named(b, "div") || t.named(b, "p") || t.named(b, "span")) || !(t.kind is .StartTag) { continue }
+                let above = around[around.len() - 1]
+                let own = tt_look(t, s, styles)
+                let look = TtLook { bold: if own.bold is .None { above.1.bold } else { own.bold }, slant: if own.slant is .None { above.1.slant } else { own.slant }, under: if own.under is .None { above.1.under } else { own.under } }
+                let start = above.0 + (tt_time(xml_attr(t, s, "begin"), speed, ticks) ?? 0.0)
+                around.push((if t.named(b, "span") { above.0 } else { start }, look))
+                if t.named(b, "p") {
+                    from = start
+                    to = match tt_time(xml_attr(t, s, "end"), speed, ticks) { .Some(e) => above.0 + e, .None => start + (tt_time(xml_attr(t, s, "dur"), speed, ticks) ?? 0.0) }
+                    inside = true
+                    gap = false
+                }
+                if t.named(b, "span") && gap && !k.fresh() { k.text.push_byte(' '); gap = false }
+                k.look("b", look.bold ?? false); k.look("i", look.slant ?? false); k.look("u", look.under ?? false)
+            }
+            .Text | .Cdata => if inside {
+                for c in std.bytes.of_str(if t.kind is .Text { xml.decode(t.content(b)) } else { std.text.from_utf8_lossy(t.content(b)) }) {
+                    if c == ' ' || c == '\n' || c == '\r' || c == '\t' { gap = true; continue }
+                    if gap && !k.fresh() { k.text.push_byte(' ') }
+                    gap = false
+                    k.text.push_byte(c)
+                }
+            }
+            .EndTag => {
+                if !(t.named(b, "body") || t.named(b, "div") || t.named(b, "p") || t.named(b, "span")) || around.len() < 2 { continue }
+                // A space at the end of a span belongs to the span.
+                if gap && t.named(b, "span") && inside && k.text.len() > 0 { k.text.push_byte(' '); gap = false }
+                around.truncate(around.len() - 1)
+                if t.named(b, "p") {
+                    let runs = k.done()
+                    inside = false
+                    if runs.len() > 0 && to > from { out.push(Cue { from: (from + 0.5).to_u64(), to: (to + 0.5).to_u64(), runs: move runs }) }
+                }
+                let look = around[around.len() - 1].1
+                k.look("b", look.bold ?? false); k.look("i", look.slant ?? false); k.look("u", look.under ?? false)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn put_ttml(mut b: std.bytes.Bytes, cues: [Cue]) {
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"\">\n<head><styling><style xml:id=\"s\" tts:fontFamily=\"sansSerif\" tts:textAlign=\"center\"/></styling><layout><region xml:id=\"r\" tts:origin=\"10% 10%\" tts:extent=\"80% 80%\" tts:displayAlign=\"after\"/></layout></head>\n<body style=\"s\" region=\"r\"><div>\n")
+    for c in cues {
+        b.push_str("<p begin=\"${clock_text(c.from, 2, ".", 3)}\" end=\"${clock_text(c.to, 2, ".", 3)}\">")
+        for r in c.runs {
+            if r.brk { b.push_str("<br/>"); continue }
+            let looks: str = ""
+            if r.bold { looks.push(" tts:fontWeight=\"bold\"") }
+            if r.slant { looks.push(" tts:fontStyle=\"italic\"") }
+            if r.under { looks.push(" tts:textDecoration=\"underline\"") }
+            if looks.len() > 0 { b.push_str("<span${looks}>") }
+            xml.escape_text(mut b, r.text)
+            if looks.len() > 0 { b.push_str("</span>") }
+        }
+        b.push_str("</p>\n")
+    }
+    b.push_str("</div></body>\n</tt>\n")
+}

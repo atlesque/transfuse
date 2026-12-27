@@ -63,6 +63,14 @@ priv fn specimen(f: Format) -> Vec<u8> {
             ("O/one .html", "<html><body><p>last <a href=\"two.html\">page</a></p></body></html>")
             ("O/two.html", "<html><body><a id=\"x\"/><h1>First</h1></body></html>")
         ])
+        .Json5 => std.bytes.of_str("// x\n{a: 1,}")
+        .Sqlite => std.compress.deflate.inflate_zlib(std.enc.base64_decode_vec(std.bytes.of_str(LITE_SAMPLE), .Standard) ?? [], std.compress.deflate.Options { max_out: 100000 }) ?? []
+        .Osm => unhex(OSM_SAMPLE)
+        .GeoJson => std.bytes.of_str("{\"type\": \"Feature\", \"properties\": {\"name\": \"Gent\"}, \"geometry\": {\"type\": \"Point\", \"coordinates\": [3.7, 51.0]}}")
+        .Har => std.bytes.of_str("{\"log\": {\"entries\": [{\"startedDateTime\": \"x\", \"request\": {\"method\": \"GET\", \"url\": \"u\"}, \"response\": {\"status\": 200}}]}}")
+        .Dbf => unhex(FOX_SAMPLE)
+        .Dif => std.bytes.of_str("TABLE\n0,1\n\"\"\nDATA\n0,0\n\"\"\n-1,0\nBOT\n1,0\n\"W\"\n1,0\n\"N\"\n-1,0\nBOT\n1,0\n\"a \"\"b\"\"\"\n0,2.5\nV\n-1,0\nEOD\n")
+        .Wk1 => unhex(LOTUS_SAMPLE)
         .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
         _ => []
     }
@@ -97,9 +105,10 @@ test "every row of the table does what it says" {
                     .Image => image.png_encode(image.Image { w: 40u32, h: 20u32, pixels: Vec.filled(3200, 200u8) })?
                     .Data => std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"b\": \" é\"}]")
                     .Document => std.bytes.of_str("# Title\n\nSome *text*.\n")
+                    .Subtitle => std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHello <i>you</i>\n")
                     .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(8000, 9u8) }, .Wav, .Good)?
                 }
-                let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Audio => .Wav }
+                let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav }
                 data = if known == k.format { move start } else { convert(start, known, k.format)? }
             }
         }

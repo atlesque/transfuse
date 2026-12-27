@@ -1,0 +1,145 @@
+namespace transfuse
+
+/// A database with a long text and a table without row numbers, packed so that it fits here.
+const LITE_SAMPLE: str = "eNrtlktolFcUgM+Z1/9PksnMzTSTR01yYxIzaSb1f81LAt5ERw2Oph1HfCDqSFOTToMigYlCIJaCguJKpFRdFIrQIijoQsGFgmLpohS7sAsXIroQxIWoLdhF78y5v49VF24syYG5fNyPe/6fOfecmU2f56dmJviX+w5Ml2a4DR5ABME5APjkR4M34VV7biD8d/jg07PfhSR4cBLwolwWaKzxBFrCYZybKe35eqJc9q4q5EaKOV4cGc3neJnHZ3kxt7XIPyuMbRgpbOPrc9sS/CAf21gc4FvGiuvGNxd5YXzL2OqNqFXzHK6vJSqVPO8kKvH41BfVU7m1ucK7ySq1ByT4AS4P5BN8Dx/Nj48O+Gu1eVl9RQ1fSbCAQ0zX/MAQKilvJCBJa6wkhSo96n5yjudIsy8AJ9qktQ8txocV1d7TvLJSQahYEQ8V0Vx5//WFDPTKxa/VyTUO3wP+hU/xEd7DP/BXvIFX8AKew7N4Eo/hN3gQ9+Ne3ImbMY+rcAWaGMcujGEIffAKnsFjuA934Te4BdfgEvwMP8iE7x0Bb1Qv21ndG/WU7QwmCNKerQQp77cESd9FAsd/j8DWdAJLdwjM4G4Co+54Daxs/RWCTMNDgnRjhCAVHiZIRiYJHHaSwG66TmBFnxCYza0ERmx1Dcxsy36CTOsZgnTbLwSp9ucEySWcwOnIE9idswRW148EJv+dwOj+pwZGtidOkOktEqT75glSy84TJPv/JHAGfAT2JwaBNbiDwEwcJTCGLle/6cVuWXCx8m81zUO1H/lYtf9l98Pw4vxfCPMfNZQ7OlSMav07IA9y+j/EO3gbL+NPeEpO/Vmcxu04jsNy2ndiVP7ZewEP5JS/CVfhHJyGozAHX8EuefR1sF4/RKu3ISnMeXpOsEduyctiO4wtVdYWhmu7lbUijCtriuXqHYNdyhph1knWyooh13aQtTKNbImyaTHo2o+VTYVYu7JJMeDaNmWdBtaqrC36XduirFXPYsqaos+1zcoadewjsmZW9Lg2StbMBFmTsmnR7VqmbEpnEWWTotO1YWUdjTUqa4t214aUtQKsQVlTxFxbr6zhj9RRsbOiye3YIHVsxhfRyaVFw1v978ObgC/wAd6VsBj/u2Bx1TtZYbud1a96JxNly5RNC8u1fcqmmv4F/ntMmA=="
+/// A point, a line and a group.
+const OSM_SAMPLE: str = "0000000d0a094f534d486561646572183b102f1a37789c53e2f32fce0d4ece48cd4dd40d33d03353e27249cd2b4ef5cb4f492d6e6214c8c94cca2fcecd2ccdd537d23332d63304005f670e930000000b0a074f534d446174611845103a1a41789ce3e2e362004296bcc4dc542ea6c32b853484d4b81899b4f8b91819851819a41819941819b418999c58f77f7af38cd98ba5e1ec12e520662666060012170b1f0000000b0a074f534d44617461183410281a30789ce3e2e262e0624ce4624ce26210929292e06015626494626452e2e260146090605060d060766262620200384d028e0000000b0a074f534d44617461183210281a2e789ce3e2e6620042d6fcd292d422214925710e36252e0e460106090605060d462746262f46ae204646006454046e"
+const FOX_SAMPLE: str = "307e030f02000000c10015000000000000000000000000000000000000020000494400000000000000000049000000000400000000000000000000000000000057000000000000000000004300000000030000000000000000000000000000004e000000000000000000004e000000000401000000000000000000000000000044000000000000000000004400000000080000000000000000000000000000004c000000000000000000004c00000000010000000000000000000000000000000d200700000082622020312e353230323630333135542a000000007820202020202020202020202020203f1a"
+const LOTUS_SAMPLE: str = "0000020006040f000800ff000000002757000f000800ff010000005e44000d000700ff00000100fbff0e000d00f201000100000000000082e64001000000"
+
+priv fn json_of(data: [u8], f: Format) -> str fails { Error } { let b = std.bytes.Bytes.new(); put_json(mut b, read_data(data, f)?, 0, false); b.to_str() ?? "" }
+priv fn json_from(text: str, f: Format) -> str fails { Error } { json_of(std.bytes.of_str(text), f)? }
+
+test "XML gives names, attributes and lists" {
+    assert json_from("<?xml version='1.0'?><a x='1'><b>one</b><b>t&amp;wo<![CDATA[<]]></b><c/><d y='2'>text</d></a>", .Xml)? == "{\"a\": {\"@x\": 1, \"b\": [\"one\", \"t&wo<\"], \"c\": null, \"d\": {\"@y\": 2, \"#text\": \"text\"}}}"
+    let n = read_json("{\"a b\": {\"@x\": \"<\\\"\", \"#text\": \"t\", \"1\": [1, [2, 3], {}], \"\": null}}")?
+    assert utf8(write_xml(n))? == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<a_b x=\"&lt;&quot;\">t\n  <_1>1</_1>\n  <_1>\n    <item>2</item>\n    <item>3</item>\n  </_1>\n  <_1/>\n  <_/>\n</a_b>\n"
+    for bad in ["", "<a>", "<a></b>", "</a>", "<a/><b/>", "text"] { assert (try read_xml(std.bytes.of_str(bad))) is .Err(_) }
+    // Rows are found however deep they stand.
+    assert utf8(convert(b"<?xml version='1.0'?><r v='1'><list><p><n>1</n></p><p><n>2</n></p></list></r>", .Xml, .Csv)?)? == "n\n1\n2\n"
+}
+
+test "JSON with comments loses only its comments" {
+    assert json_from("/* a */ {b: [1, .5, 5., -0x1F, +3,], 'c': 'it\\'s', // d\n \"e\": Infinity,}", .Json5)? == "{\"b\": [1, 0.5, 5.0, -31, 3], \"c\": \"it's\", \"e\": \"Infinity\"}"
+    for bad in ["", "{", "[1 2]", "{a 1}", "\"x", "/* x", "1 2", "0x", "[,]", "-"] { assert (try read_json5(bad)) is .Err(_) }
+}
+
+test "TOON says how long everything is" {
+    let made = "rows[2]{id,at{x,y}}:\n  1,5,a\n  2,6,\"b,c\"\nlist[3]: 1,\"2\",null\nmixed[3]:\n  - a\n  - k: 1\n    l: {}\n  - [2]: 1,2\n".replace("    l: {}\n", "    l:\n")
+    let n = read_toon(made)?
+    assert utf8(write_toon(n))? == made
+    assert json_from("t[2|]{a|b}:\n  1|x,y\n  2|z\n", .Toon)? == "{\"t\": [{\"a\": 1, \"b\": \"x,y\"}, {\"a\": 2, \"b\": \"z\"}]}"
+    for bad in ["a[2]: 1", "a[1]{b,c}:\n  1", "a[2]{b}:\n  1", "a: 1\na: 2", "a[x]: 1", "\"a: 1", "a:\n   b: 1\n  c: 2"] { assert (try read_toon(bad)) is .Err(_) }
+}
+
+test "contacts have names that people know" {
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Li;Mo;;;\r\nitem1.TEL;TYPE=CELL,VOICE:+32 1\r\nADR;TYPE=home:;;Street 1\\, a;Gent;;9000;\r\nNOTE:long\r\n  line\r\nEND:VCARD\r\n"
+    assert json_from(card, .Vcf)? == "[{\"last name\": \"Li\", \"first name\": \"Mo\", \"phone (mobile)\": \"+32 1\", \"street (home)\": \"Street 1, a\", \"city (home)\": \"Gent\", \"postcode (home)\": \"9000\", \"note\": \"long line\"}]"
+    let made = utf8(convert(b"Name,Mobile,Zip,Shoe\nMo Li,12,9000,41\n", .Csv, .Vcf)?)?
+    assert made == "BEGIN:VCARD\r\nVERSION:3.0\r\nN:;;;;\r\nFN:Mo Li\r\nTEL;TYPE=CELL:12\r\nX-SHOE:41\r\nADR:;;;;;9000;\r\nEND:VCARD\r\n"
+    assert (try read_vcf(b"hello")) is .Err(_)
+}
+
+test "a calendar keeps days, times and zones apart" {
+    let made = utf8(convert(b"subject,start,end,time zone\nParty,2026-03-15 09:00,2026-03-15 10:00,Europe/Brussels\nFree,2026-04-01,,\nMilk,,,\n", .Csv, .Ics)?)?
+    assert made.contains("DTSTART;TZID=Europe/Brussels:20260315T090000\r\n") && made.contains("DTSTART;VALUE=DATE:20260401\r\n") && made.contains("BEGIN:VTODO\r\n")
+    let back = json_from(made, .Ics)?
+    assert back.contains("\"title\": \"Party\", \"start\": \"2026-03-15 09:00\", \"time zone\": \"Europe/Brussels\", \"end\": \"2026-03-15 10:00\"")
+    assert (try write_ics(read_json("[{\"start\": \"2026-13-01\"}]")?)) is .Err(_)
+}
+
+test "days count right in both directions" {
+    for p in [(0i64, "1970-01-01T00:00:00Z"), (-1i64, "1969-12-31T23:59:59.999Z"), (951782400000i64, "2000-02-29T00:00:00Z"), (-62167219200000i64, "0000-01-01T00:00:00Z")] {
+        assert moment(p.0) == .Some(p.1.clone())
+        let .Some(s) = stamp_of(p.1) else { std.r#test.fail_msg("no date"); continue }
+        assert s.millis() == p.0
+    }
+    let .Some(s) = stamp_of("2026-01-01T00:30:00+01:00") else { std.r#test.fail_msg("no date"); return }
+    assert moment(s.millis()) == .Some("2025-12-31T23:30:00Z")
+}
+
+test "BSON keeps what JSON has no word for" {
+    let rich = "{\"a\": {\"$$oid\": \"0123456789abcdef01234567\"}, \"b\": {\"$$date\": \"2026-03-15T09:00:00Z\"}, \"c\": {\"$$numberDecimal\": \"1.10\"}, \"d\": {\"$$binary\": {\"base64\": \"AP8=\", \"subType\": \"05\"}}, \"e\": 5000000000, \"f\": 2.0, \"g\": [true, null, {\"h\": {}}]}"
+    assert json_of(write_bson(read_json(rich)?)?, .Bson)? == rich
+}
+
+test "NBT and SNBT hold the same, sizes and all" {
+    let text = "{\n    a: 1b,\n    \"b c\": [I; 1, -2],\n    d: [1.5f, 2.0f],\n    e: 9L,\n    f: \"it's \\\"ok\\\" 😀\",\n    g: [\n        {\n            x: 1s\n        },\n        {}\n    ],\n    h: 0.25d\n}\n"
+    let packed = convert(std.bytes.of_str(text), .Snbt, .Nbt)?
+    assert utf8(convert(packed, .Nbt, .Snbt)?)? == text
+    assert json_from("{a: true, b: hello, c: '1', d: 3.0, e: [1,2,], f: 12abc}", .Snbt)? == "{\"a\": 1, \"b\": \"hello\", \"c\": \"1\", \"d\": 3.0, \"e\": [1, 2], \"f\": \"12abc\"}"
+}
+
+test "a database gives every table" {
+    let n = read_sqlite(specimen(.Sqlite))?
+    let .Map(tables) = n else { std.r#test.fail_msg("no tables"); return }
+    assert tables.len() == 2 && tables[0].key == "a" && tables[1].key == "k"
+    let b = std.bytes.Bytes.new()
+    if tables[1].value is .List(rows) { assert rows.len() == 40; put_json(mut b, rows[0], 0, false); put_json(mut b, rows[39], 0, false) }
+    if tables[0].value is .List(rows) { assert rows.len() == 40; put_json(mut b, rows[1], 0, false); assert cell_text(rows[3]).len() > 900 }
+    assert (b.to_str() ?? "") == "{\"x\": \"k00\", \"y\": 11700}{\"x\": \"k39\", \"y\": 0}{\"id\": 2, \"w\": \"w1\", \"r\": 0.5, \"b\": \"AQ==\"}"
+}
+
+test "maps, traffic and old tables become rows" {
+    assert json_of(specimen(.Osm), .Osm)? == "[{\"type\": \"node\", \"id\": 1, \"lat\": -51.05, \"lon\": 3.7, \"tags\": {\"name\": \"é\"}}, {\"type\": \"way\", \"id\": 5, \"nodes\": [1, 2], \"tags\": {\"a\": \"b\"}}, {\"type\": \"relation\", \"id\": 6, \"members\": [{\"type\": \"way\", \"ref\": 5, \"role\": \"outer\"}], \"tags\": {}}]"
+    assert utf8(convert(specimen(.GeoJson), .GeoJson, .Csv)?)? == "name,shape,longitude,latitude\nGent,Point,3.7,51.0\n"
+    assert utf8(convert(specimen(.Har), .Har, .Csv)?)? == "started,method,url,status,type,bytes,milliseconds\nx,GET,u,200,,,\n"
+    assert utf8(convert(specimen(.Dbf), .Dbf, .Csv)?)? == "ID,W,N,D,L\n7,éb,1.5,2026-03-15,true\n"
+    assert utf8(convert(specimen(.Dif), .Dif, .Csv)?)? == "W,N\n\"a \"\"b\"\"\",2.5\n"
+    assert utf8(convert(specimen(.Wk1), .Wk1, .Csv)?)? == "W,D\n-5,2026-03-15\n"
+}
+
+/// Changes a few bytes, and sometimes cuts the end off.
+priv fn hurt(mut t: std.Tape, mut d: Vec<u8>) {
+    if d.len() == 0 { return }
+    for _ in 0..t.pick(5) + 1 { let at = t.pick(d.len()); d[at] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { b"<>{}[]\\0:.,&/ \n\""[t.pick(16)] } }
+    if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }
+}
+
+test "damaged data never traps" {
+    let start = b"[{\"a\": 1, \"b\": \"x\\ny\", \"start\": \"2026-03-15\", \"c\": [1, {\"d\": null}], \"e\": 2.5}, {\"a\": -2, \"b\": \" \xc3\xa9\", \"start\": \"\", \"c\": true, \"e\": 7}]"
+    let whole: Vec<(Format, Vec<u8>)> = []
+    for f in opens(.Data) {
+        let own = specimen(f)
+        if f == .Nbt { own = convert(b"{a: 1b, b: [I; 1, 2], c: [{d: \"x\"}, {}], e: 2.5f}", .Snbt, .Nbt)?; own = std.compress.gzip.decompress(own, 10000)? }
+        else if own.len() == 0 { own = if f == .Json { start.to_vec() } else { convert(start, .Json, f)? } }
+        whole.push((f, move own))
+    }
+    verify.property(seed: 11, trials: 6000) { mut t =>
+        let n = t.pick(whole.len())
+        let f = whole[n].0
+        let d = whole[n].1.clone()
+        hurt(mut t, mut d)
+        if (try read_data(d, f)) is .Ok(got) {
+            for to in [Format.Xml, Format.Toon, Format.Bson, Format.Nbt, Format.Snbt] { let _ = try write_data(got, to) }
+            for to in [Format.Csv, Format.Vcf, Format.Ics, Format.Fods] { let _ = try write_data(rows_in(got, f), to) }
+        }
+        true
+    }
+}
+
+test "damaged documents never trap" {
+    let start = b"# A *title*\n\nSome **bold** [link](https://a.b/).\n\n1. one\n   - two\n\n| a | b |\n| --- | --- |\n| c | d |\n"
+    let whole: Vec<(Format, Vec<u8>)> = []
+    for f in opens(.Document) { if f != .Pdf { whole.push((f, if f == .Markdown { start.to_vec() } else { convert(start, .Markdown, f)? })) } }
+    for f in [Format.Xlsx, Format.Ods] { whole.push((f, convert(b"a,b\n1,x\n,true\n", .Csv, f)?)) }
+    verify.property(seed: 12, trials: 1500) { mut t =>
+        let n = t.pick(whole.len())
+        let (f, d) = (whole[n].0, whole[n].1.clone())
+        let done = false
+        // A zip notices damage by itself, so it goes inside and the zip is made again.
+        if t.pick(3) > 0 { if (try zip.Archive.from_bytes(d)) is .Ok(z) {
+            let names: Vec<str> = []
+            for e in z.entries() { names.push(e.path.clone()) }
+            let hit = t.pick(names.len())
+            let made = zip.Archive.new()
+            for i in 0..names.len() { let part = entry(z, names[i]); if i == hit { hurt(mut t, mut part) }; let _ = try made.put(names[i], part, .Stored) }
+            d = made.to_bytes()
+            done = true
+        } }
+        if !done { hurt(mut t, mut d) }
+        let _ = detect("x", d)
+        if f.family() == .Document { if (try read_prose(d, f)) is .Ok(text) { let _ = try write_prose(text, if t.pick(2) == 0 { .Odp } else { .Docx }) } } else { let _ = try read_data(d, f) }
+        true
+    }
+}
