@@ -1,0 +1,64 @@
+/// Documents and tables as PDF.
+namespace transfuse
+
+test "a PDF of ours gives its words back" {
+    let made = write_pdf("# Café “Noord”\n\nSome *words*, a [link](https://example.org) and `code`.\n\n1. one\n2. two\n\n| a | b |\n|---|--:|\n| x | 12 |\n")?
+    let words = utf8(pdf_text(made)?)?
+    for w in ["Café “Noord”", "Some words, a link and code.", "1.", "two", "12"] { if !words.contains(w) { std.r#test.fail_msg("no ${w} in ${words}") } }
+}
+
+test "letters that can't be drawn are refused, signs become a box" {
+    assert (try write_pdf("שלום")) is .Err(_)
+    assert (try write_pdf("สวัสดี")) is .Err(_)
+    assert (try write_pdf("Ελλάδα, Україна, Հայ, 日本, 한국, 🦀")) is .Ok(_)
+}
+
+test "a table keeps its rows over pages, and its columns when there are many" {
+    let rows: Vec<Vec<str>> = []
+    for r in 0..200u64 { let line: Vec<str> = []; for c in 0..30u64 { line.push("r${r}c${c}") }; rows.push(move line) }
+    let words = utf8(pdf_text(table_pdf(rows)?)?)?
+    for w in ["r0c0", "r199c0", "r0c29", "r199c29", "r100c17"] { assert words.contains(w) }
+    // A cell higher than a page goes on on the next.
+    let long: str = ""
+    for i in 0..4000u64 { long.push("w${i} ") }
+    let more = utf8(pdf_text(table_pdf([["a".clone(), "b".clone()], ["1".clone(), move long]])?)?)?
+    assert more.contains("w3999") && more.contains("w0 ")
+}
+
+test "any text at all becomes a PDF or a refusal" {
+    let bits: [str; 24] = ["# ", "\n", "\n\n", "- ", "1. ", "> ", "| a | b |\n|--|:-:|\n", "| ", "```\n", "    ", "**", "*", "`", "[x](y)", "long words in a row ", "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "日本語、", "é", "\t", "---\n", "<br>", "🦀", "\u{301}", "- [x] "]
+    verify.property(seed: 41, trials: 120) { mut t =>
+        let s: str = ""
+        for _ in 0..t.pick(120) { s.push(bits[t.pick(bits.len())]) }
+        if (try write_pdf(s)) is .Ok(made) { let _ = try pdf_text(made) }
+        true
+    }
+}
+
+test "older ways to pack a page open too" {
+    assert un85(b"87cURDZ~>") == b"Hello".to_vec()
+    assert un85(b"z!!~>") == [0u8, 0, 0, 0, 0]
+    assert unrun(b"\x02abc\xfed\x80zz") == b"abcddd".to_vec()
+    let r = Reel { d: b"(a\\(b\\051\\n) <4 1 4> /A#20b -.5 [".to_vec() }
+    let said: str = ""
+    loop { match r.next() { .Text(t) => said.push("${std.text.from_utf8_lossy(t)}|"), .Name(n) => said.push("/${n}|"), .Num(v) => said.push("${(v * 10.0).to_i64()}|"), .Open => said.push("["), .End => break, _ => said.push("?") } }
+    assert said == "a(b)\n|A@|/A b|-5|["
+}
+
+test "damaged PDFs never trap" {
+    let whole = write_pdf("# Één\n\nΕλλάδα [x](y) `z`\n\n| a | b |\n|---|---|\n| 日 | 2 |")?
+    // The same words without the packing, so that damage reaches them.
+    let bare = std.bytes.of_str("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources<</Font<</F 5 0 R/G 7 0 R>>/XObject<</X 4 0 R>>>>>>endobj\n4 0 obj<</Subtype/Form/Length 163>>stream\nBT /F 12 Tf 1 0 0 1 50 700 Tm [(Hel) -300 (lo)] TJ T* (a) ' 5 5 Td /G 9 Tf <00010002> Tj ET /X Do q BI /W 1 ID abc EI Q /P <</ActualText (x)>> BDC (y) Tj EMC      \nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/A/FirstChar 60/Widths[500 600 700]/Encoding<</Differences[65/eacute/uni20AC]>>>>endobj\n6 0 obj<</Length 91>>stream\n1 beginbfrange <0001><0002><0041> endbfrange 1 beginbfchar <0003> <D83DDE00> endbfchar     \nendstream endobj\n7 0 obj<</Type/Font/Subtype/Type0/Encoding/Identity-H/ToUnicode 6 0 R/DescendantFonts[<</DW 500/W[1[300 400] 5 9 200]>>]>>endobj\n")
+    let table = "xref\n0 8\n0000000000 65535 f \n"
+    for n in 1..8u64 { let at: u64 = 0; let key = std.bytes.of_str("${n} 0 obj"); while !starts(bare[at..bare.len()], key) { at += 1 }; table.push("${padded(at, 10)} 00000 n \n") }
+    let start = bare.len()
+    bare.push_bytes(std.bytes.of_str("${table}trailer<</Size 8/Root 1 0 R>>\nstartxref\n${start}\n%%EOF"))
+    let words = utf8(pdf_text(bare)?)?
+    if !words.contains("Hel lo") || !words.contains("AB") { std.r#test.fail_msg(words) }
+    verify.property(seed: 43, trials: 3000) { mut t =>
+        let d = if t.pick(3) == 0 { whole.clone() } else { bare.clone() }
+        hurt(mut t, mut d)
+        let _ = try pdf_text(d)
+        true
+    }
+}

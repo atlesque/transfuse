@@ -31,7 +31,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
             if from == .Nbt && to == .Snbt { return write_snbt(read_nbt(data)?.1) }
             if from == .Snbt && to == .Nbt { return write_nbt("", read_snbt(utf8(data)?)?)? }
             let n = read_data(data, from)?
-            let table = to == .Csv || to == .Tsv || to == .Xlsx || to == .Ods || to == .Fods || to == .Markdown || to == .Vcf || to == .Ics
+            let table = to == .Csv || to == .Tsv || to == .Xlsx || to == .Ods || to == .Fods || to == .Markdown || to == .Vcf || to == .Ics || to == .Pdf
             write_data(if table { rows_in(n, from) } else { move n }, to)?
         }
         .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)

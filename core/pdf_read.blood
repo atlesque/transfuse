@@ -1,0 +1,568 @@
+/// The text of a PDF. The file's own tables tell which letters its numbers stand for, and the places of the pieces
+/// tell where words and lines end.
+namespace transfuse
+
+/// What a page and a letter table are written in.
+enum Tok { Num(f64), Text(Vec<u8>), Name(str), Op(str), Open, Close, End }
+
+struct Reel { d: Vec<u8>, at: u64 = 0 }
+
+priv fn is_gap(c: u8) -> bool { c == 0u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8 || c == 32u8 }
+priv fn is_mark(c: u8) -> bool { c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == 123u8 || c == 125u8 || c == '/' || c == '%' }
+
+fn Reel.next(mut r: Reel) -> Tok {
+    let n = r.d.len()
+    loop {
+        while r.at < n && is_gap(r.d[r.at]) { r.at += 1 }
+        if r.at < n && r.d[r.at] == '%' { while r.at < n && r.d[r.at] != 10u8 && r.d[r.at] != 13u8 { r.at += 1 }; continue }
+        break
+    }
+    if r.at >= n { return .End }
+    let c = r.d[r.at]
+    r.at += 1
+    if c == '[' { return .Open }
+    if c == ']' { return .Close }
+    if c == '(' { return .Text(r.string()) }
+    if c == '<' {
+        if r.at < n && r.d[r.at] == '<' { r.at += 1; return .Op("<<") }
+        let (out, half_): (Vec<u8>, Option<u8>) = ([], .None)
+        while r.at < n && r.d[r.at] != '>' {
+            if hex_digit(r.d[r.at]) is .Some(v) { if half_ is .Some(h) { out.push(h * 16 + v); half_ = .None } else { half_ = .Some(v) } }
+            r.at += 1
+        }
+        r.at += 1
+        if half_ is .Some(h) { out.push(h * 16) }
+        return .Text(move out)
+    }
+    if c == '>' { if r.at < n && r.d[r.at] == '>' { r.at += 1 }; return .Op(">>") }
+    if c == '/' {
+        let out = std.bytes.Bytes.new()
+        while r.at < n && !is_gap(r.d[r.at]) && !is_mark(r.d[r.at]) {
+            if r.d[r.at] == '#' && r.at + 2 < n { if hex_digit(r.d[r.at + 1]) is .Some(a) { if hex_digit(r.d[r.at + 2]) is .Some(b) { out.push_byte(a * 16 + b); r.at += 3; continue } } }
+            out.push_byte(r.d[r.at])
+            r.at += 1
+        }
+        return .Name(std.text.from_utf8_lossy(out.view_of()))
+    }
+    if is_mark(c) { return .Op("?") }
+    let from = r.at - 1
+    while r.at < n && !is_gap(r.d[r.at]) && !is_mark(r.d[r.at]) { r.at += 1 }
+    let word = r.d[from..r.at]
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+        // Some programs write -.5 or even --5.
+        let (v, share, minus, dot): (f64, f64, bool, bool) = (0.0, 1.0, false, false)
+        for x in word {
+            if x == '-' { minus = true } else if x == '.' { dot = true } else if x >= '0' && x <= '9' {
+                if dot { share /= 10.0; v += (x - '0').to_f64() * share } else if v < 1.0e12 { v = v * 10.0 + (x - '0').to_f64() }
+            }
+        }
+        return .Num(if minus { 0.0 - v } else { v })
+    }
+    .Op(std.text.from_utf8_lossy(word))
+}
+
+/// The rest of a string between brackets.
+priv fn Reel.string(mut r: Reel) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let deep: u64 = 1
+    let n = r.d.len()
+    while r.at < n {
+        let c = r.d[r.at]
+        r.at += 1
+        if c == '(' { deep += 1 }
+        if c == ')' { deep -= 1; if deep == 0 { break } }
+        if c != '\\' || r.at >= n { out.push(c); continue }
+        let e = r.d[r.at]
+        r.at += 1
+        if e >= '0' && e <= '7' {
+            let v = (e - '0').to_u64()
+            for _ in 0..2u64 { if r.at < n && r.d[r.at] >= '0' && r.d[r.at] <= '7' { v = v * 8 + (r.d[r.at] - '0').to_u64(); r.at += 1 } }
+            out.push((v & 255).to_u8())
+        } else if e == 13u8 { if r.at < n && r.d[r.at] == 10u8 { r.at += 1 } }
+        else if e != 10u8 { out.push(if e == 'n' { 10u8 } else if e == 'r' { 13u8 } else if e == 't' { 9u8 } else if e == 'b' { 8u8 } else if e == 'f' { 12u8 } else { e }) }
+    }
+    out
+}
+
+/// How a font numbers its letters.
+priv struct Cipher {
+    /// Whether a letter takes two bytes.
+    two: bool = false
+    /// The numbers are those of Unicode, as UTF-16.
+    wide: bool = false
+    /// For one byte: what each stands for. 0 is unknown.
+    plain: Vec<u32> = []
+    /// What the file says itself, which goes before the rest.
+    told: Map<u64, Vec<u32>>
+    widths: Map<u64, f64>
+    other: f64 = 0.5
+}
+
+const NOBODY: u32 = 0xFFFDu32
+
+/// A piece of text and where it stands: along the line, across it, and which way the line runs.
+priv struct Bite { text: str, along: f64, end: f64, across: f64, size: f64, turn: i64 }
+
+priv struct Scan {
+    doc: pdf.Doc
+    pieces: Vec<Bite> = []
+    fonts: Vec<(pdf.ObjId, Cipher)> = []
+    names: Vec<Map<str, u32>> = []
+    /// What the file says a stretch reads as, whatever is drawn there. Empty once it is written down.
+    spoken: Option<str> = .None
+    /// What may still be read, so that a file can't keep us busy for ever.
+    left: u64 = 30000000
+}
+
+priv fn carried(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+}
+
+/// What stands under a name in a dictionary or in that of a stream.
+priv fn Scan.dig(mut s: Scan, d: [u8], id: pdf.ObjId, key: [u8]) -> Option<pdf.ObjId> {
+    let .Ok(now) = try pdf.resolve_obj(d, mut s.doc, id) else { return .None }
+    let dict = match pdf.arena_get(s.doc.arena, now) { .Dict { .. } => now, .Stream { dict, .. } => dict, _ => return .None }
+    let .Some(found) = pdf.dict_get(d, s.doc.arena, s.doc.objstm_pool.view_of(), dict, key) else { return .None }
+    let .Ok(there) = try pdf.resolve_obj(d, mut s.doc, found) else { return .None }
+    .Some(there)
+}
+
+priv fn Scan.bytes(s: Scan, d: [u8], v: pdf.ByteSpan) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pdf.push_span(mut out, d, s.doc.arena.pool(), s.doc.objstm_pool.view_of(), v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Scan.number(mut s: Scan, d: [u8], id: pdf.ObjId) -> Option<f64> {
+    let .Ok(now) = try pdf.resolve_obj(d, mut s.doc, id) else { return .None }
+    match pdf.arena_get(s.doc.arena, now) {
+        .Int(v) => .Some(v.to_f64())
+        .Real(v) => { let r = Reel { d: s.bytes(d, v) }; if r.next() is .Num(x) { .Some(x) } else { .None } }
+        _ => .None
+    }
+}
+
+priv fn Scan.name(s: Scan, d: [u8], id: pdf.ObjId) -> str {
+    if pdf.arena_get(s.doc.arena, id) is .Name(v) { std.text.from_utf8_lossy(s.bytes(d, v)) } else { "" }
+}
+
+priv fn Scan.list(s: Scan, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    if pdf.arena_get(s.doc.arena, id) is .Array { start, len } { s.doc.arena.items()[start.to_u64()..start.to_u64() + len.to_u64()].to_vec() } else { [] }
+}
+
+/// The contents of a stream. The library unpacks most, the older ways are done here.
+priv fn Scan.stream(mut s: Scan, d: [u8], id: pdf.ObjId) -> Vec<u8> {
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(s.doc.arena, id) else { return [] }
+    if data_src != .Main || data_start + data_len > d.len() { return [] }
+    let now = d[data_start..data_start + data_len].to_vec()
+    let ways: Vec<str> = []
+    if s.dig(d, dict, b"Filter") is .Some(f) {
+        let one = s.name(d, f)
+        if one.len() > 0 { ways.push(one) } else { for x in s.list(f) { if (try pdf.resolve_obj(d, mut s.doc, x)) is .Ok(y) { ways.push(s.name(d, y)) } } }
+    }
+    let ours = false
+    for w in ways { if w == "ASCII85Decode" || w == "A85" || w == "LZWDecode" || w == "LZW" || w == "RunLengthDecode" || w == "RL" { ours = true } }
+    if !ours {
+        if (try pdf.decode_stream_with_dict(d, s.doc.arena, s.doc.objstm_pool.view_of(), dict, now, MOST_PAGE)) is .Ok(made) { return made }
+        // What came out before the damage is better than nothing, but the library doesn't give it.
+        return []
+    }
+    for w in ways {
+        now = match w {
+            "ASCII85Decode" | "A85" => un85(now)
+            "ASCIIHexDecode" | "AHx" => { let r = Reel { d: b"<".to_vec() }; r.d.push_bytes(now);  if r.next() is .Text(t) { t } else { [] } }
+            "LZWDecode" | "LZW" => { let made: Vec<u8> = []; unlzw(now, MOST_PAGE, mut made); made }
+            "RunLengthDecode" | "RL" => unrun(now)
+            "FlateDecode" | "Fl" => std.compress.deflate.inflate_zlib(now, std.compress.deflate.Options { max_out: MOST_PAGE }) ?? []
+            _ => return []
+        }
+    }
+    now
+}
+
+const MOST_PAGE: u64 = 64000000
+
+/// Five letters for four bytes.
+fn un85(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (v, n): (u64, u64) = (0, 0)
+    for c in d {
+        if c == '~' { break }
+        if c == 'z' && n == 0 { for _ in 0..4u64 { out.push(0u8) }; continue }
+        if c < '!' || c > 'u' { continue }
+        v = v * 85 + (c - '!').to_u64()
+        n += 1
+        if n == 5 { for k in [24u64, 16, 8, 0] { out.push(((v >> k) & 255).to_u8()) }; v = 0; n = 0 }
+    }
+    if n > 1 {
+        for _ in n..5 { v = v * 85 + 84 }
+        for k in [24u64, 16, 8][0..n - 1] { out.push(((v >> k) & 255).to_u8()) }
+    }
+    out
+}
+
+/// Stretches of the same byte.
+fn unrun(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() && d[at] != 128u8 && out.len() < MOST_PAGE {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 { let end = std.num.min<u64>(at + n + 1, d.len()); out.push_bytes(d[at..end]); at = end }
+        else if at < d.len() { for _ in 0..257 - n { out.push(d[at]) }; at += 1 }
+    }
+    out
+}
+
+/// What a letter's name says it is, or 0.
+priv fn Scan.letter_named(mut s: Scan, name: str) -> u32 {
+    if s.names.len() == 0 {
+        let all = Map.new<str, u32>()
+        let key: str = ""
+        for w in LETTER_NAMES.split(" ") { if key.len() == 0 { key = w.clone() } else { all.insert(move key, hex_value(w)); key = "" } }
+        s.names.push(move all)
+    }
+    if name.len() == 1 { return name.byte(0).to_u32() }
+    if s.names[0].get_cloned_str(name) is .Some(v) { return v }
+    // Names such as a.alt and uni20AC.
+    if (try name.find(".")) is .Ok(p) { if p > 0 { return s.letter_named(name[0..p].clone()) } }
+    if name.len() == 7 && name.starts_with("uni") { return hex_value(name[3..7]) }
+    if name.len() >= 5 && name.len() <= 7 && name.starts_with("u") { return hex_value(name[1..name.len()]) }
+    0
+}
+
+/// 0 when it isn't a number.
+priv fn hex_value(s: str) -> u32 {
+    let v: u32 = 0
+    for c in std.bytes.of_str(s) { let .Some(x) = hex_digit(c) else { return 0 }; v = (v & 0xFFFFFu32) * 16 + x.to_u32() }
+    if v > 0x10FFFFu32 { 0 } else { v }
+}
+
+priv fn number_in(d: [u8]) -> u64 { let v: u64 = 0; for x in d { v = ((v << 8) | x.to_u64()) & 0xFFFFFFFF }; v }
+
+priv fn utf16_in(d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    if d.len() == 1 { return [d[0].to_u32()] }
+    while i + 1 < d.len() {
+        let v = HIGH.u16(d, i).to_u32()
+        i += 2
+        if v >= 0xD800u32 && v < 0xDC00u32 && i + 1 < d.len() { let low = HIGH.u16(d, i).to_u32(); if low >= 0xDC00u32 && low < 0xE000u32 { v = 0x10000u32 + ((v - 0xD800u32) << 10u32) + (low - 0xDC00u32); i += 2 } }
+        out.push(if v >= 0xD800u32 && v < 0xE000u32 { NOBODY } else { v })
+    }
+    out
+}
+
+/// Reads the table that says which text the numbers stand for.
+priv fn read_map(move d: Vec<u8>, mut told: Map<u64, Vec<u32>>) {
+    let r = Reel { d: move d }
+    let line: Vec<Vec<u8>> = []
+    // The answers of a range can be a list.
+    let (many, open): (Vec<Vec<u8>>, bool) = ([], false)
+    let way: u64 = 9
+    let left: u64 = 200000
+    loop {
+        match r.next() {
+            .End => break
+            .Open => { open = true; many = [] }
+            .Close => {
+                open = false
+                if way == 2 && line.len() == 2 {
+                    let from = number_in(line[0])
+                    for i in 0..many.len() { told.insert(from + i, utf16_in(many[i])) }
+                    line = []
+                }
+            }
+            .Text(t) => {
+                if open { if many.len() < 65536 { many.push(move t) }; continue }
+                line.push(move t)
+                if way == 1 && line.len() == 2 { told.insert(number_in(line[0]), utf16_in(line[1])); line = [] }
+                if way == 2 && line.len() == 3 {
+                    let (from, end, first) = (number_in(line[0]), number_in(line[1]), utf16_in(line[2]))
+                    let n = first.len()
+                    if n > 0 && end >= from { for i in 0..std.num.min<u64>(end - from + 1, std.num.min<u64>(65536, left)) {
+                        let x = first.clone()
+                        x[n - 1] = (x[n - 1] + i.to_u32()) & 0x1FFFFFu32
+                        told.insert(from + i, move x)
+                        left -= 1
+                    } }
+                    line = []
+                }
+            }
+            .Op(w) => match w {
+                "beginbfchar" => { way = 1; line = [] }
+                "beginbfrange" => { way = 2; line = [] }
+                "endbfchar" | "endbfrange" => { way = 9; line = [] }
+                _ => {}
+            }
+            _ => {}
+        }
+        if line.len() > 3 { line = [] }
+    }
+}
+
+priv fn Scan.font(mut s: Scan, d: [u8], id: pdf.ObjId) -> Cipher {
+    let h = Cipher { told: Map.new<u64, Vec<u32>>(), widths: Map.new<u64, f64>() }
+    let kind = if s.dig(d, id, b"Subtype") is .Some(x) { s.name(d, x) } else { "" }
+    if s.dig(d, id, b"ToUnicode") is .Some(x) { read_map(move s.stream(d, x), mut h.told) }
+    let encoding = s.dig(d, id, b"Encoding")
+    if kind == "Type0" {
+        h.two = true
+        h.other = 1.0
+        if encoding is .Some(e) { let n = s.name(d, e); h.wide = n.contains("UTF16") || n.contains("UCS2") }
+        let .Some(under) = s.dig(d, id, b"DescendantFonts") else { return h }
+        for one in s.list(under) {
+            if s.dig(d, one, b"DW") is .Some(w) { h.other = (s.number(d, w) ?? 1000.0) / 1000.0 }
+            let .Some(w) = s.dig(d, one, b"W") else { continue }
+            let list = s.list(w)
+            let i: u64 = 0
+            while i + 1 < list.len() && h.widths.len() < 70000 {
+                let from = std.f64.max(s.number(d, list[i]) ?? 0.0, 0.0).to_u64()
+                let .Ok(second) = try pdf.resolve_obj(d, mut s.doc, list[i + 1]) else { break }
+                let inner = s.list(second)
+                if inner.len() > 0 { for k in 0..inner.len() { h.widths.insert(from + k, (s.number(d, inner[k]) ?? 0.0) / 1000.0) }; i += 2; continue }
+                if i + 2 >= list.len() { break }
+                let end = std.f64.max(s.number(d, second) ?? 0.0, 0.0).to_u64()
+                let wide = (s.number(d, list[i + 2]) ?? 0.0) / 1000.0
+                if end >= from && end - from < 65536 { for k in from..end + 1 { h.widths.insert(k, wide) } }
+                i += 3
+            }
+        }
+        return h
+    }
+    // One byte for each letter: an old alphabet, with changes by name.
+    let base = ""
+    if encoding is .Some(e) { base = s.name(d, e); if base.len() == 0 { if s.dig(d, e, b"BaseEncoding") is .Some(b) { base = s.name(d, b) } } }
+    for i in 0..256u64 {
+        let v = i.to_u32()
+        h.plain.push(if i < 32 { 0 } else if i < 128 { v } else if base == "MacRomanEncoding" { PAGE_10000[i - 128].to_u32() } else { PAGE_1252[i - 128].to_u32() })
+    }
+    // The holes in the alphabet of Windows are bullets.
+    for i in 127..256u64 { if h.plain[i] < 160u32 { h.plain[i] = 0x2022u32 } }
+    if base.len() == 0 && encoding is .None { h.plain[39] = 0x2019u32; h.plain[96] = 0x2018u32 }
+    if encoding is .Some(e) { if s.dig(d, e, b"Differences") is .Some(l) {
+        let at: u64 = 0
+        for x in s.list(l) {
+            if s.number(d, x) is .Some(v) { at = std.f64.max(v, 0.0).to_u64(); continue }
+            let .Ok(y) = try pdf.resolve_obj(d, mut s.doc, x) else { continue }
+            if at < 256 { h.plain[at] = s.letter_named(s.name(d, y)) }
+            at += 1
+        }
+    } }
+    let share: f64 = 0.001
+    if kind == "Type3" { if s.dig(d, id, b"FontMatrix") is .Some(m) { let l = s.list(m); if l.len() > 0 { share = s.number(d, l[0]) ?? 0.001 } } }
+    let from = if s.dig(d, id, b"FirstChar") is .Some(x) { std.f64.max(s.number(d, x) ?? 0.0, 0.0).to_u64() } else { 0 }
+    if s.dig(d, id, b"Widths") is .Some(w) { let l = s.list(w); for k in 0..std.num.min<u64>(l.len(), 256) { h.widths.insert(from + k, (s.number(d, l[k]) ?? 0.0) * share) } }
+    let name = if s.dig(d, id, b"BaseFont") is .Some(x) { s.name(d, x) } else { "" }
+    if name.contains("Courier") { h.other = 0.6 }
+    h
+}
+
+/// Where the pen is and how it writes.
+@derive(Copy)
+priv struct Nib { place: [f64; 6], font: u64 = 0, size: f64 = 1.0, letter: f64 = 0.0, word: f64 = 0.0, stretch: f64 = 1.0, lead: f64 = 0.0, rise: f64 = 0.0 }
+
+const HOME: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+/// Writes a string and returns how far the pen went.
+priv fn Scan.show(mut s: Scan, t: [u8], p: Nib, line: [f64; 6]) -> f64 {
+    if p.font == 0 { return 0.0 }
+    let out = std.bytes.Bytes.new()
+    let far: f64 = 0.0
+    // Without the spaces at the end.
+    let seen: f64 = 0.0
+    let i: u64 = 0
+    let step: u64 = if s.fonts[p.font - 1].1.two { 2 } else { 1 }
+    let start: f64 = 0.0
+    while i + step <= t.len() {
+        let code = number_in(t[i..i + step])
+        i += step
+        let blank = false
+        let two = step == 2
+        if s.fonts[p.font - 1].1.told.get_view(code) is .Some(text) {
+            blank = text.len() == 1 && text[0] == 32u32
+            for k in 0..text.len() { let c = text[k]; if c >= 32u32 { push_rune(mut out, c) } }
+        } else {
+            let c = if two { if s.fonts[p.font - 1].1.wide { code.to_u32() } else { NOBODY } } else { s.fonts[p.font - 1].1.plain[code] }
+            if two && s.fonts[p.font - 1].1.wide && c >= 0xD800u32 && c < 0xDC00u32 && i + 2 <= t.len() { c = 0x10000u32 + ((c - 0xD800u32) << 10u32) + ((number_in(t[i..i + 2]).to_u32() - 0xDC00u32) & 1023u32); i += 2 }
+            if c == 0u32 { c = NOBODY }
+            blank = c == 32u32
+            push_rune(mut out, c)
+        }
+        let w = s.fonts[p.font - 1].1.widths.get_cloned(code) ?? s.fonts[p.font - 1].1.other
+        far += (w * p.size + p.letter + (if code == 32 && !two { p.word } else { 0.0 })) * p.stretch
+        if !blank { seen = far } else if seen == 0.0 { start = far }
+    }
+    let text = out.to_str() ?? ""
+    if s.spoken is .Some(said) { text = said.clone(); s.spoken = .Some(""); if text.len() == 0 { return far } }
+    if text.trim().len() > 0 {
+        let m = carried(line, p.place)
+        let long = std.f64.sqrt(m[0] * m[0] + m[1] * m[1])
+        let high = std.f64.sqrt(m[2] * m[2] + m[3] * m[3])
+        if long > 0.000001 {
+            // Along the line and across it, whichever way it runs over the paper.
+            let (ux, uy) = (m[0] / long, m[1] / long)
+            let turn = std.f64.round(std.f64.atan2(uy, ux) * 57.29578).to_i64()
+            let (x, y) = (m[4] + p.rise * m[2], m[5] + p.rise * m[3])
+            let along = x * ux + y * uy
+            s.pieces.push(Bite { text: move text, along, end: along + seen * long, across: y * ux - x * uy, size: std.f64.abs(p.size) * high, turn })
+        }
+    } else if text.len() > 0 && s.pieces.len() > 0 {
+        // A space by itself belongs to what stands before it.
+        let k = s.pieces.len() - 1
+        if !s.pieces[k].text.ends_with(" ") { s.pieces[k].text.push(" ") }
+    }
+    far
+}
+
+/// A string outside the drawing: UTF-16 when it starts that way.
+priv fn heard(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    if starts(t, b"\xfe\xff") { for c in utf16_in(t[2..t.len()]) { if c >= 32u32 { push_rune(mut out, c) } } } else { for c in t { push_rune(mut out, c.to_u32()) } }
+    out.to_str() ?? ""
+}
+
+priv fn six(n: [f64]) -> [f64; 6] { let k = n.len(); if k < 6 { HOME } else { [n[k - 6], n[k - 5], n[k - 4], n[k - 3], n[k - 2], n[k - 1]] } }
+
+/// Follows what a page draws, and only writes down the text.
+priv fn Scan.follow(mut s: Scan, d: [u8], move ink: Vec<u8>, means: Option<pdf.ObjId>, place: [f64; 6], depth: u64) {
+    let r = Reel { d: move ink }
+    let p = Nib { place }
+    let kept: Vec<Nib> = []
+    let (line, now): ([f64; 6], [f64; 6]) = (HOME, HOME)
+    let nums: Vec<f64> = []
+    let texts: Vec<Vec<u8>> = []
+    // For TJ: strings with moves between them. A move follows the string with that index.
+    let moves: Vec<(u64, f64)> = []
+    let name: str = ""
+    let listed = false
+    let (said, hears): (Option<str>, bool) = (.None, false)
+    let marks: Vec<bool> = []
+    loop {
+        if s.left == 0 { break }
+        s.left -= 1
+        match r.next() {
+            .End => break
+            .Num(v) => { if listed { moves.push((texts.len(), v)) } else if nums.len() < 40 { nums.push(v) } }
+            .Text(t) => if hears { said = .Some(heard(t)); hears = false } else { texts.push(move t) }
+            .Name(n) => { hears = n == "ActualText"; name = n }
+            .Open => { listed = true; texts = []; moves = [] }
+            .Close => listed = false
+            .Op(op) => {
+                let k = nums.len()
+                let last = if k > 0 { nums[k - 1] } else { 0.0 }
+                match op {
+                    "q" => if kept.len() < 1000 { kept.push(p) }
+                    "Q" => if kept.try_pop() is .Some(old) { p = old }
+                    "cm" => p.place = carried(six(nums), p.place)
+                    "BT" => { line = HOME; now = HOME }
+                    "Tf" => {
+                        p.size = last
+                        p.font = 0
+                        if means is .Some(m) { if s.dig(d, m, b"Font") is .Some(all) { if s.dig(d, all, std.bytes.of_str(name)) is .Some(f) { p.font = s.font_at(d, f) } } }
+                    }
+                    "Td" => { line = carried([1.0, 0.0, 0.0, 1.0, if k > 1 { nums[k - 2] } else { 0.0 }, last], line); now = line }
+                    "TD" => { p.lead = 0.0 - last; line = carried([1.0, 0.0, 0.0, 1.0, if k > 1 { nums[k - 2] } else { 0.0 }, last], line); now = line }
+                    "Tm" => { line = six(nums); now = line }
+                    "T*" => { line = carried([1.0, 0.0, 0.0, 1.0, 0.0, 0.0 - p.lead], line); now = line }
+                    "TL" => p.lead = last
+                    "Tc" => p.letter = last
+                    "Tw" => p.word = last
+                    "Tz" => p.stretch = last / 100.0
+                    "Ts" => p.rise = last
+                    "Tj" | "'" | "\"" | "TJ" => {
+                        if op == "\"" && k > 1 { p.word = nums[k - 2]; p.letter = last }
+                        if op == "'" || op == "\"" { line = carried([1.0, 0.0, 0.0, 1.0, 0.0, 0.0 - p.lead], line); now = line }
+                        let m: u64 = 0
+                        for i in 0..texts.len() + 1 {
+                            while m < moves.len() && moves[m].0 == i { now = carried([1.0, 0.0, 0.0, 1.0, 0.0 - moves[m].1 / 1000.0 * p.size * p.stretch, 0.0], now); m += 1 }
+                            if i < texts.len() { let far = s.show(texts[i], p, now); now = carried([1.0, 0.0, 0.0, 1.0, far, 0.0], now) }
+                        }
+                    }
+                    "Do" => if depth < 6 { if means is .Some(m) { if s.dig(d, m, b"XObject") is .Some(all) { if s.dig(d, all, std.bytes.of_str(name)) is .Some(form) {
+                        if s.dig(d, form, b"Subtype") is .Some(kind) { if s.name(d, kind) == "Form" {
+                            let at = p.place
+                            if s.dig(d, form, b"Matrix") is .Some(l) { let n: Vec<f64> = []; for x in s.list(l) { n.push(s.number(d, x) ?? 0.0) }; at = carried(six(n), at) }
+                            let body = s.stream(d, form)
+                            s.left -= std.num.min<u64>(s.left, body.len() / 8 + 100)
+                            let own = s.dig(d, form, b"Resources")
+                            s.follow(d, move body, if own is .Some(_) { own } else { means }, at, depth + 1)
+                        } }
+                    } } } }
+                    "BMC" | "BDC" => { marks.push(said is .Some(_)); if said is .Some(t) { s.spoken = .Some(t.clone()) }; said = .None }
+                    "EMC" => if (marks.try_pop() ?? false) { s.spoken = .None }
+                    // A picture between the text: its bytes mean nothing here.
+                    "ID" => {
+                        while r.at + 3 < r.d.len() && !(is_gap(r.d[r.at]) && r.d[r.at + 1] == 'E' && r.d[r.at + 2] == 'I' && is_gap(r.d[r.at + 3])) { r.at += 1 }
+                        r.at += 3
+                    }
+                    _ => {}
+                }
+                nums = []
+                texts = []
+                moves = []
+            }
+        }
+    }
+}
+
+/// The number of a font in the list, counted from 1.
+priv fn Scan.font_at(mut s: Scan, d: [u8], id: pdf.ObjId) -> u64 {
+    for i in 0..s.fonts.len() { if s.fonts[i].0 == id { return i + 1 } }
+    let made = s.font(d, id)
+    s.fonts.push((id, move made))
+    s.fonts.len()
+}
+
+/// Puts the pieces of a page in lines, in the order in which the file has them.
+priv fn lay_out(pieces: [Bite], mut out: std.bytes.Bytes) {
+    let ended = true
+    for i in 0..pieces.len() {
+        let b = pieces[i].text.clone()
+        if i > 0 {
+            let (p, q) = (pieces[i - 1].clone(), pieces[i].clone())
+            let size = std.num.max<f64>(std.num.max<f64>(p.size, q.size), 0.1)
+            let (gap, step) = (q.along - p.end, p.across - q.across)
+            if p.turn != q.turn { out.push_str("\n\n") }
+            else if std.f64.abs(step) > size * 0.6 || (std.f64.abs(step) > size * 0.3 && gap < 0.0 - size) || gap < 0.0 - size * 1.5 {
+                out.push_str(if step > size * 1.75 || step < 0.0 - size * 0.6 { "\n\n" } else { "\n" })
+            } else if gap > size * 0.17 && !ended && !b.starts_with(" ") { out.push_str(" ") }
+        }
+        ended = b.ends_with(" ")
+        out.push_str(b)
+    }
+}
+
+pub fn pdf_text(data: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let s = Scan { doc: pdf.parse_doc(data)? }
+        let pages = pdf.collect_pages(data, mut s.doc)?
+        for page in pages {
+            let id = pdf.get_obj(data, mut s.doc, page.obj_num)?
+            let ink: Vec<u8> = []
+            if s.dig(data, id, b"Contents") is .Some(c) {
+                let parts = s.list(c)
+                if parts.len() == 0 { parts.push(c) }
+                for x in parts { if (try pdf.resolve_obj(data, mut s.doc, x)) is .Ok(y) { if ink.len() < MOST_PAGE { ink.push_bytes(s.stream(data, y)); ink.push(10u8) } } }
+            }
+            let own = s.dig(data, id, b"Resources")
+            s.pieces = []
+            s.follow(data, move ink, if own is .Some(_) { own } else { page.inh_resources }, HOME, 0)
+            lay_out(s.pieces, mut out)
+            out.push_str("\n\n")
+            if s.left == 0 || out.len() > 200000000 { break }
+        }
+    } catch {
+        pdf.Error.Unsupported { .. } => fail Error { message: "This PDF is locked, or packed in a way that can't be read yet." }
+        _ => fail Error { message: "This PDF is damaged and can't be read." }
+    }
+    let text = tidy(std.bytes.Bytes.into_vec(move out))
+    if text.len() == 0 { fail Error { message: "This PDF has no text in it. It may be a scan." } }
+    // A few letters can be nameless, such as the sign in front of a list. When most are, the text is worth nothing.
+    let (all, lost): (u64, u64) = (0, 0)
+    let clean = std.bytes.Bytes.new()
+    for c in utf8(text)?.chars() { let v: u32 = c; if v > 32u32 { all += 1; if v == NOBODY { lost += 1; continue } }; push_rune(mut clean, v) }
+    if lost * 5 > all { fail Error { message: "This PDF doesn't say which letters its numbers stand for, so its text can't be taken out." } }
+    std.bytes.Bytes.into_vec(move clean)
+}

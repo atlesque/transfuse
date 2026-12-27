@@ -1,0 +1,773 @@
+/// Documents and tables as PDF: pages of A4 with their own letters inside, so they look the same everywhere.
+namespace transfuse
+
+/// How a letter is drawn: plain, bold, slanted, both, code or a sign that the first five lack.
+const FACES: [str; 6] = ["Plain", "Bold", "Slant", "Both", "Code", "Signs"]
+/// Letters that no built-in face has. They get the reader's own: Chinese, Japanese and Korean.
+const EASTERN: u64 = 6
+const INK: str = "0.106 0.043 0.055"
+const LINK_INK: str = "0.71 0.071 0.169"
+const PAPER: str = "0.957 0.937 0.902"
+const GREY: str = "0.45 0.41 0.4"
+const LINE: str = "0.81 0.77 0.71"
+const PAGE_EDGE: f64 = 56.0
+
+/// A built-in face, with the letters that were used of it in the order of their new numbers, from 1.
+priv struct Face { font: Font, glyf: Vec<u8>, loca: Vec<u8>, long: bool, map: Vec<u32>, known: Vec<u32>, used: Vec<u32> = [], simple: bool = false, wide: bool = false }
+
+/// One letter in a line.
+@derive(Copy)
+priv struct Bit { c: u32, face: u64, w: f64, size: f64 = 0.0, link: u64 = 0, bold: bool = false, slant: bool = false, struck: bool = false, under: bool = false }
+
+priv struct Leaf { ink: std.bytes.Bytes, links: Vec<(u64, f64, f64, f64, f64)> = [] }
+
+priv struct Book {
+    faces: Vec<Vec<Face>>
+    /// The letters that the reader draws, for each of its three collections.
+    east: Vec<Vec<u32>>
+    leaves: Vec<Leaf> = []
+    wide: f64
+    tall: f64
+    /// How far down the page the writing is.
+    y: f64 = 0.0
+    links: Vec<str> = []
+    /// Headings, for the list beside the pages: level, words, page and height.
+    heads: Vec<(u64, str, u64, f64)> = []
+    /// Which collection Chinese characters come from when nothing else tells.
+    han: u64 = 0
+}
+
+priv fn open_face(i: u64) -> Face fails { Error } {
+    let packed = match i { 0 => FACE_PLAIN, 1 => FACE_BOLD, 2 => FACE_SLANT, 3 => FACE_BOTH, 4 => FACE_CODE, _ => FACE_SIGNS }
+    let f = read_font(std.enc.base64_decode_vec(std.bytes.of_str(packed), .Standard) ?? [])?
+    let map: Vec<u32> = Vec.filled(0x20000, 0u32)
+    let d = f.table("cmap")
+    for k in 0..HIGH.u16(d, 2) {
+        let at = HIGH.u32(d, 8 + k * 8)
+        let way = HIGH.u16(d, at)
+        if way == 4 {
+            let n = HIGH.u16(d, at + 6) / 2
+            for s in 0..n {
+                let (end, start) = (HIGH.u16(d, at + 14 + s * 2), HIGH.u16(d, at + 16 + n * 2 + s * 2))
+                let (delta, slot) = (HIGH.u16(d, at + 16 + n * 4 + s * 2), at + 16 + n * 6 + s * 2)
+                let jump = HIGH.u16(d, slot)
+                for c in start..end + 1 {
+                    if c == 65535 { break }
+                    let g = if jump == 0 { (c + delta) & 65535 } else { let g = HIGH.u16(d, slot + jump + (c - start) * 2); if g == 0 { 0 } else { (g + delta) & 65535 } }
+                    map[c] = g.to_u32()
+                }
+            }
+        }
+        if way == 12 { for s in 0..HIGH.u32(d, at + 12) { let g = at + 16 + s * 12; for c in HIGH.u32(d, g)..HIGH.u32(d, g + 4) + 1 { if c < map.len() { map[c] = (HIGH.u32(d, g + 8) + c - HIGH.u32(d, g)).to_u32() } } } }
+    }
+    let (glyf, loca, long) = (f.table("glyf"), f.table("loca"), HIGH.u16(f.table("head"), 50) == 1)
+    Face { font: move f, glyf: move glyf, loca: move loca, long, map: move map, known: Vec.filled(0x20000, 0u32) }
+}
+
+/// How far letter `g` moves the pen, for a size of 1.
+priv fn Face.step(f: Face, g: u64) -> f64 {
+    for t in f.font.tables { if t.0 == "hmtx" { return HIGH.u16(t.1, g * 4).to_f64() / 2048.0 } }
+    0.0
+}
+
+/// The code in the old alphabet of Windows that every reader knows, or 0.
+priv fn plain_code(c: u64) -> u64 {
+    if (c >= 32 && c < 127) || (c > 160 && c < 256) { return c }
+    let at: u64 = 128
+    for x in [0x20ACu64, 0, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0, 0x17D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0, 0x17E, 0x178] {
+        if x == c { return at }
+        at += 1
+    }
+    0
+}
+
+/// Characters as wide as they are high.
+priv fn is_eastern(c: u64) -> bool { (c >= 0x2E80 && c < 0xA4D0) || (c >= 0xAC00 && c < 0xD7B0) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFE30 && c < 0xFE50) || (c >= 0xFF01 && c < 0xFFE7) || (c >= 0x20000 && c < 0x32000) }
+/// Japan, China or Korea.
+priv fn Book.side(b: Book, c: u64) -> u64 { if (c >= 0x3040 && c < 0x3100) || (c >= 0xFF61 && c < 0xFFA0) { 0 } else if (c >= 0xAC00 && c < 0xD7B0) || (c >= 0x3130 && c < 0x3190) { 2 } else { b.han } }
+/// Half as wide: the katakana of old terminals.
+priv fn is_half(c: u64) -> bool { c >= 0xFF61 && c < 0xFFA0 }
+
+/// Finds the face for a letter. None when it takes no room.
+priv fn Book.bit(mut b: Book, c0: u64, r: Run, code: bool, size: f64, link: u64) -> Option<Bit> fails { Error } {
+    let c = c0
+    if c == 9 || c == 0xA0 || c == 0x2007 || c == 0x202F { c = 32 }
+    if c < 32 || (c >= 0x7F && c < 0xA0) || (c >= 0x200B && c < 0x2010) || c == 0xAD || c == 0x2028 || c == 0x2029 || (c >= 0x202A && c < 0x202F) || (c >= 0x2060 && c < 0x2070) || (c >= 0xFE00 && c < 0xFE10) || c == 0xFEFF { return .None }
+    // These two only exist in colour. Their plain sisters say the same.
+    if c == 0x2705 { c = 0x2714 }
+    if c == 0x274C || c == 0x274E { c = 0x2718 }
+    let bit = Bit { c: c.to_u32(), face: 0, w: 0.0, size, link, struck: r.struck, under: r.under || link > 0 }
+    if is_eastern(c) {
+        bit.face = EASTERN + b.side(c)
+        bit.w = if is_half(c) { size / 2.0 } else { size }
+        bit.bold = r.bold; bit.slant = r.slant
+        return .Some(bit)
+    }
+    let first: u64 = if code || r.code { 4 } else { (if r.bold { 1 } else { 0 }) + (if r.slant { 2 } else { 0 }) }
+    for f in [first, 5u64] {
+        if b.faces[f].len() == 0 { b.faces[f].push(open_face(f)?) }
+        let g: u64 = if c < 0x20000 { b.faces[f][0].map[c].to_u64() } else { 0 }
+        if g == 0 && f != 5 { continue }
+        if g == 0 {
+            if (c >= 0x590 && c < 0x10A0) || (c >= 0x1100 && c < 0x1D00) || (c >= 0xA800 && c < 0xAC00) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFEFF) || (c >= 0x10000 && c < 0x1D000) {
+                fail Error { message: "This text has letters that can't go into a PDF yet. Latin, Greek, Cyrillic, Armenian, Georgian, Chinese, Japanese and Korean can." }
+            }
+            // Any other sign becomes an empty box.
+            bit.c = 0xFFFDu32
+            g = b.faces[f][0].map[0xFFFD].to_u64()
+        }
+        bit.face = f
+        bit.w = b.faces[f][0].step(g) * size
+        if f >= 4 { bit.bold = r.bold; bit.slant = r.slant }
+        break
+    }
+    .Some(bit)
+}
+
+/// The letters of a piece of text. A new line is a letter by itself.
+priv fn Book.bits(mut b: Book, runs: [Run], size: f64, code: bool, bold: bool) -> Vec<Bit> fails { Error } {
+    let out: Vec<Bit> = []
+    for r0 in runs {
+        let r = r0.clone()
+        if bold { r.bold = true }
+        if r.brk { out.push(Bit { c: 10u32, face: 0, w: 0.0 }); continue }
+        let link: u64 = 0
+        if r.link.len() > 0 {
+            if b.links.len() == 0 || b.links[b.links.len() - 1] != r.link { b.links.push(r.link.clone()) }
+            link = b.links.len()
+        }
+        for c in r.text.chars() {
+            let v: u32 = c
+            if v == 10u32 { out.push(Bit { c: 10u32, face: 0, w: 0.0 }); continue }
+            for _ in 0..(if v == 9u32 && code { 4u64 } else { 1 }) { if b.bit(v.to_u64(), r, code, if r.code && !code { size * 0.92 } else { size }, link)? is .Some(x) { out.push(x) } }
+        }
+    }
+    out
+}
+
+/// Punctuation that may not open a line.
+priv fn sticks(c: u64) -> bool { for x in [0x3001u64, 0x3002, 0xFF0C, 0xFF0E, 0xFF01, 0xFF1F, 0xFF09, 0x300D, 0x300F, 0x3011, 0xFF1A, 0xFF1B, 0x30FC] { if x == c { return true } }; false }
+
+/// Whether a line may end after `a` when `b` follows.
+priv fn parts_after(a: u64, b: u64) -> bool {
+    if a == 32 { return b != 32 }
+    if a == '-' || a == '/' || a == 0x2013 || a == 0x2014 { return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b >= 0xC0 }
+    (is_eastern(a) || is_eastern(b)) && !sticks(b) && b != 32 && a != 0x300C && a != 0xFF08 && a != 0x300E
+}
+
+/// Where the lines begin and end that fit in `room`.
+priv fn wrap(t: [Bit], room: f64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (from, last): (u64, u64) = (0, 0)
+    let x: f64 = 0.0
+    for i in 0..t.len() {
+        if t[i].c == 10u32 { out.push((from, i)); from = i + 1; last = from; x = 0.0; continue }
+        if i > from && parts_after(t[i - 1].c.to_u64(), t[i].c.to_u64()) { last = i }
+        if x + t[i].w > room + 0.01 && i > from && t[i].c != 32u32 {
+            if last <= from { last = i }
+            out.push((from, last))
+            from = last
+            x = 0.0
+            for k in from..i { x += t[k].w }
+        }
+        x += t[i].w
+    }
+    if from < t.len() || out.len() == 0 { out.push((from, t.len())) }
+    out
+}
+
+/// How long a line is without the spaces at its end.
+priv fn long_of(t: [Bit]) -> f64 {
+    let (x, seen): (f64, f64) = (0.0, 0.0)
+    for b in t { x += b.w; if b.c != 32u32 { seen = x } }
+    seen
+}
+
+/// A length with two decimals, as PDF wants its numbers.
+priv fn pt(v: f64) -> str {
+    let c = std.f64.round(std.f64.abs(v) * 100.0).to_u64()
+    let s = if v < 0.0 && c > 0 { "-${c / 100}" } else { "${c / 100}" }
+    if c % 100 > 0 { s.push(if c % 100 < 10 { ".0${c % 100}" } else if c % 10 == 0 { ".${c % 100 / 10}" } else { ".${c % 100}" }) }
+    s
+}
+
+priv fn Book.page(b: Book) -> u64 { b.leaves.len() - 1 }
+priv fn Book.turn(mut b: Book) { b.leaves.push(Leaf { ink: std.bytes.Bytes.new() }); b.y = PAGE_EDGE }
+/// What still fits on this page.
+priv fn Book.room(b: Book) -> f64 { b.tall - PAGE_EDGE - b.y }
+priv fn Book.say(mut b: Book, s: str) { let p = b.page(); b.leaves[p].ink.push_str(s) }
+/// A filled box. Heights are measured from the top here and from the bottom in the file.
+priv fn Book.fill(mut b: Book, x: f64, y: f64, w: f64, h: f64, colour: str) { let t = b.tall; b.say("${colour} rg ${pt(x)} ${pt(t - y - h)} ${pt(w)} ${pt(h)} re f\n") }
+
+/// The number of a letter in the file. A letter gets one when it is first used.
+priv fn Face.number_of(mut f: Face, c: u64) -> u64 {
+    if f.known[c] == 0u32 { f.used.push(c.to_u32()); f.known[c] = f.used.len().to_u32() }
+    f.known[c].to_u64()
+}
+
+/// Writes a line with its feet at `y`.
+priv fn Book.write(mut b: Book, t: [Bit], x0: f64, y: f64, size: f64, colour: str) {
+    let x = x0
+    let i: u64 = 0
+    let end = t.len()
+    while end > 0 && t[end - 1].c == 32u32 { end -= 1 }
+    let foot = b.tall - y
+    while i < end {
+        let a = t[i]
+        let simple = a.face < 6 && plain_code(a.c.to_u64()) > 0
+        let k = i
+        let wide: f64 = 0.0
+        let text = std.bytes.Bytes.new()
+        while k < end {
+            let n = t[k]
+            if n.face != a.face || n.size != a.size || n.link != a.link || n.bold != a.bold || n.slant != a.slant || n.struck != a.struck || n.under != a.under || (n.face < 6 && (plain_code(n.c.to_u64()) > 0) != simple) { break }
+            let c = n.c.to_u64()
+            if n.face >= EASTERN {
+                let list = n.face - EASTERN
+                if !b.east[list].contains(n.c) { b.east[list].push(n.c) }
+                if c >= 0x10000 { text.push_hex(0xD800 + ((c - 0x10000) >> 10), 4, .Upper); text.push_hex(0xDC00 + ((c - 0x10000) & 1023), 4, .Upper) } else { text.push_hex(c, 4, .Upper) }
+            } else {
+                let id = b.faces[n.face][0].number_of(c)
+                if simple { b.faces[n.face][0].simple = true; text.push_hex(plain_code(c), 2, .Upper) } else { b.faces[n.face][0].wide = true; text.push_hex(id, 4, .Upper) }
+            }
+            wide += n.w
+            k += 1
+        }
+        let paint = if a.link > 0 { LINK_INK } else { colour }
+        let name = if a.face >= EASTERN { "E${a.face - EASTERN}" } else if simple { "F${a.face}" } else { "G${a.face}" }
+        // Faces without a bold or slanted form of their own are drawn fatter or leaning.
+        let fat = if a.bold { "2 Tr ${paint} RG ${pt(size / 30.0)} w " } else { "" }
+        b.say("BT ${paint} rg ${fat}/${name} ${pt(a.size)} Tf 1 0 ${if a.slant { "0.2" } else { "0" }} 1 ${pt(x)} ${pt(foot)} Tm <${text.to_str() ?? ""}> Tj ET${if a.bold { " 0 Tr" } else { "" }}\n")
+        if a.under { b.fill(x, y + size * 0.12, wide, 0.5, paint) }
+        if a.struck { b.fill(x, y - size * 0.28, wide, 0.6, paint) }
+        if a.link > 0 { let p = b.page(); b.leaves[p].links.push((a.link - 1, x, foot - size * 0.25, x + wide, foot + size * 0.8)) }
+        x += wide
+        i = k
+    }
+}
+
+/// How a block of lines stands on the page.
+@derive(Copy)
+priv struct Block { size: f64, lead: f64, left: f64, quote: u64 = 0, code: bool = false }
+
+/// Writes lines, over as many pages as they need. `mark` stands in front of the first.
+priv fn Book.block(mut b: Book, t: [Bit], s: Block, mark: [Bit]) {
+    let pad: f64 = if s.code { 8.0 } else { 0.0 }
+    let lines = wrap(t, b.wide - PAGE_EDGE - s.left - pad * 2.0)
+    let at: u64 = 0
+    while at < lines.len() {
+        let fit = std.f64.floor((b.room() - pad * 2.0) / s.lead)
+        let n = if fit < 1.0 { 0 } else { std.num.min<u64>(fit.to_u64(), lines.len() - at) }
+        let rest = lines.len() - at - n
+        // No first or last line of a paragraph alone.
+        if rest > 0 && n == 1 && b.y > PAGE_EDGE { n = 0 }
+        if rest == 1 && n > 2 { n -= 1 }
+        if n == 0 { b.turn(); continue }
+        let h = n.to_f64() * s.lead + pad * 2.0
+        let top = b.y
+        if s.code { b.fill(s.left, top, b.wide - PAGE_EDGE - s.left, h, PAPER) }
+        for q in 0..s.quote { b.fill(PAGE_EDGE + q.to_f64() * 14.0 + 1.0, top, 2.0, h, LINK_INK) }
+        for i in 0..n {
+            let foot = top + pad + i.to_f64() * s.lead + (s.lead - s.size) / 2.0 + s.size * 0.82
+            let (from, end) = lines[at + i]
+            if at + i == 0 && mark.len() > 0 { b.write(mark, s.left - 6.0 - long_of(mark), foot, s.size, INK) }
+            b.write(t[from..end], s.left + pad, foot, s.size, INK)
+        }
+        b.y = top + h
+        at += n
+        if at < lines.len() { b.turn() }
+    }
+}
+
+/// What stands in front of an item of a list.
+priv fn sign_of(p: Part, mut counts: Vec<(u64, u64)>) -> str {
+    if !p.ordered { return ["•", "◦", "▪"][(p.depth - 1) % 3].clone() }
+    let at: u64 = 0
+    while at < counts.len() && counts[at].0 != p.list { at += 1 }
+    if at == counts.len() { counts.push((p.list, p.start)) }
+    counts[at].1 += 1
+    "${counts[at].1 - 1}."
+}
+
+priv fn Book.part(mut b: Book, p: Part, mut counts: Vec<(u64, u64)>) fails { Error } {
+    let left = PAGE_EDGE + p.depth.to_f64() * 20.0 + p.quote.to_f64() * 14.0
+    match p.shape {
+        .Heading => {
+            let level = std.num.clamp<u64>(p.level, 1, 6)
+            let sizes: [f64; 6] = [22.0, 17.0, 14.0, 12.0, 11.0, 10.5]
+            let size = sizes[level - 1]
+            let t = b.bits(p.runs, size, false, true)?
+            // A heading stays with what it is about.
+            if b.y > PAGE_EDGE { b.y += size * 0.7; if b.room() < size * 1.25 + 44.0 { b.turn() } }
+            let name = std.bytes.Bytes.new()
+            for r in p.runs { name.push_str(if r.brk { " " } else { r.text }) }
+            let (page, y) = (b.page(), b.tall - b.y + 4.0)
+            b.heads.push((level, name.to_str() ?? "", page, y))
+            b.block(t, Block { size, lead: size * 1.25, left, quote: p.quote }, [])
+            b.y += size * 0.35
+        }
+        .Rule => {
+            if b.room() < 20.0 { b.turn() }
+            b.fill(left, b.y + 6.0, b.wide - PAGE_EDGE - left, 0.8, LINE)
+            b.y += 16.0
+        }
+        .Table => { b.table(p.rows, p.aligns, left, true)?; b.y += 10.0 }
+        .Code => {
+            let t = b.bits(p.runs, 9.0, true, false)?
+            b.block(t, Block { size: 9.0, lead: 12.5, left, quote: p.quote, code: true }, [])
+            b.y += 8.0
+        }
+        .Para => {
+            let t = b.bits(p.runs, 10.5, false, false)?
+            let boxed = t.len() > 0 && (t[0].c == 0x2611u32 || t[0].c == 0x2610u32)
+            let sign: Vec<Run> = if p.marked && !boxed { [Run { text: sign_of(p, mut counts) }] } else { [] }
+            let mark = b.bits(sign, 10.5, false, false)?
+            b.block(t, Block { size: 10.5, lead: 15.0, left, quote: p.quote }, mark)
+            b.y += if p.depth > 0 { 3.0 } else { 7.0 }
+        }
+    }
+}
+
+/// How wide the columns want to be, and how narrow they can be without breaking words.
+priv fn Book.columns(mut b: Book, rows: [Vec<Vec<Run>>], size: f64) -> Vec<(f64, f64)> fails { Error } {
+    let out: Vec<(f64, f64)> = []
+    for r in 0..rows.len() { for c in 0..rows[r].len() {
+        if c == out.len() { out.push((8.0, 8.0)) }
+        let t = b.bits(rows[r][c], size, false, r == 0)?
+        let (x, word): (f64, f64) = (0.0, 0.0)
+        for i in 0..t.len() {
+            if t[i].c == 10u32 { x = 0.0; word = 0.0; continue }
+            if i > 0 && parts_after(t[i - 1].c.to_u64(), t[i].c.to_u64()) { word = 0.0 }
+            x += t[i].w
+            if t[i].c != 32u32 { word += t[i].w }
+            out[c].0 = std.num.max<f64>(out[c].0, x + 0.1)
+            out[c].1 = std.num.max<f64>(out[c].1, std.num.min<f64>(word + 0.1, size * 15.0))
+        }
+    } }
+    out
+}
+
+const CELL: f64 = 5.0
+
+priv fn Book.table(mut b: Book, rows: [Vec<Vec<Run>>], aligns: [md.Align], left: f64, shrink: bool) fails { Error } {
+    if rows.len() == 0 { return }
+    let size: f64 = 9.5
+    let all = b.wide - PAGE_EDGE - left
+    let wants = b.columns(rows, size)?
+    let (most, least): (f64, f64) = (0.0, 0.0)
+    for w in wants { most += w.0 + CELL * 2.0; least += w.1 + CELL * 2.0 }
+    // Smaller letters before a table is cut in parts.
+    if shrink && least > all { size = std.num.max<f64>(6.5, size * all / least) }
+    let k = size / 9.5
+    for i in 0..wants.len() { wants[i] = (wants[i].0 * k, wants[i].1 * k) }
+    let from: u64 = 0
+    while from < wants.len() {
+        // As many columns as fit beside each other. The rest follows below, or on the next pages.
+        let end = from
+        let (low, high): (f64, f64) = (0.0, 0.0)
+        while end < wants.len() && (end == from || low + wants[end].1 + CELL * 2.0 <= all + 0.5) { low += wants[end].1 + CELL * 2.0; high += wants[end].0 + CELL * 2.0; end += 1 }
+        let share = if high <= all || high - low < 0.1 { 1.0f64 } else { std.num.max<f64>(0.0, (all - low) / (high - low)) }
+        let wide: Vec<f64> = []
+        for c in from..end { wide.push(std.num.min<f64>(all, wants[c].1 + (wants[c].0 - wants[c].1) * share + CELL * 2.0)) }
+        if from > 0 { b.y += 14.0 }
+        b.band(rows, aligns, left, from, wide, size)?
+        from = end
+    }
+}
+
+/// The columns from `from` on, over as many pages as the rows need. The first row comes back on each.
+priv fn Book.band(mut b: Book, rows: [Vec<Vec<Run>>], aligns: [md.Align], left: f64, from: u64, wide: [f64], size: f64) fails { Error } {
+    let lead = size * 1.32
+    let total: f64 = 0.0
+    for w in wide { total += w }
+    let tops: Vec<Vec<Bit>> = []
+    let head: f64 = 0.0
+    for r in 0..rows.len() {
+        let cells: Vec<Vec<Bit>> = []
+        let lines: Vec<Vec<(u64, u64)>> = []
+        let most: u64 = 1
+        for c in 0..wide.len() {
+            let t: Vec<Bit> = if from + c < rows[r].len() { b.bits(rows[r][from + c], size, false, r == 0)? } else { [] }
+            let l = wrap(t, wide[c] - CELL * 2.0)
+            most = std.num.max<u64>(most, l.len())
+            cells.push(move t)
+            lines.push(move l)
+        }
+        let high = most.to_f64() * lead + CELL * 1.4
+        if r == 0 { head = high }
+        // The first row doesn't stand alone at the foot of a page.
+        if b.y > PAGE_EDGE && b.room() < (if r == 0 { high + lead * 2.0 } else { std.num.min<f64>(high, lead * 6.0) }) { b.turn(); if r > 0 && head < 200.0 { b.row(tops, wide, aligns, left, from, size, true) } }
+        let done: u64 = 0
+        while done < most {
+            let fit = std.f64.floor((b.room() - CELL * 1.4) / lead)
+            let n = if fit < 1.0 { 1 } else { std.num.min<u64>(fit.to_u64(), most - done) }
+            let h = n.to_f64() * lead + CELL * 1.4
+            let top = b.y
+            if r == 0 { b.fill(left, top, total, h, PAPER) }
+            let x = left
+            for c in 0..wide.len() {
+                for i in 0..n { if done + i < lines[c].len() {
+                    let (s, e) = lines[c][done + i]
+                    b.write(cells[c][s..e], x + CELL + shift(aligns, from + c, wide[c] - CELL * 2.0 - long_of(cells[c][s..e])), top + CELL * 0.7 + i.to_f64() * lead + size, size, INK)
+                } }
+                x += wide[c]
+            }
+            b.grid(left, top, wide, h, total, r == 0)
+            b.y = top + h
+            done += n
+            if done < most { b.turn() }
+        }
+        if r == 0 { tops = move cells }
+    }
+}
+
+/// Moves a cell to the side it belongs on.
+priv fn shift(aligns: [md.Align], c: u64, spare: f64) -> f64 { if c >= aligns.len() || spare < 0.0 { 0.0 } else if aligns[c] == .Right { spare } else if aligns[c] == .Center { spare / 2.0 } else { 0.0 } }
+
+priv fn Book.grid(mut b: Book, left: f64, top: f64, wide: [f64], h: f64, total: f64, first: bool) {
+    let x = left
+    for w in wide { b.fill(x - 0.25, top, 0.5, h, LINE); x += w }
+    b.fill(x - 0.25, top, 0.5, h, LINE)
+    if first { b.fill(left - 0.25, top - 0.25, total + 0.5, 0.5, LINE) }
+    b.fill(left - 0.25, top + h - 0.25, total + 0.5, 0.5, LINE)
+}
+
+/// The first row again, at the top of a next page.
+priv fn Book.row(mut b: Book, cells: [Vec<Bit>], wide: [f64], aligns: [md.Align], left: f64, from: u64, size: f64, first: bool) {
+    let lead = size * 1.32
+    let most: u64 = 1
+    let total: f64 = 0.0
+    for c in 0..wide.len() { total += wide[c]; most = std.num.max<u64>(most, wrap(cells[c], wide[c] - CELL * 2.0).len()) }
+    let (top, h) = (b.y, most.to_f64() * lead + CELL * 1.4)
+    b.fill(left, top, total, h, PAPER)
+    let x = left
+    for c in 0..wide.len() {
+        let i: u64 = 0
+        for l in wrap(cells[c], wide[c] - CELL * 2.0) {
+            b.write(cells[c][l.0..l.1], x + CELL + shift(aligns, from + c, wide[c] - CELL * 2.0 - long_of(cells[c][l.0..l.1])), top + CELL * 0.7 + i.to_f64() * lead + size, size, INK)
+            i += 1
+        }
+        x += wide[c]
+    }
+    b.grid(left, top, wide, h, total, first)
+    b.y = top + h
+}
+
+/// Text outside a page, such as a title: in plain letters where it can, and otherwise as UTF-16.
+priv fn pdf_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<FEFF")
+    for c in s.chars() {
+        let v: u32 = c
+        let n = v.to_u64()
+        if n >= 0x10000 { out.push_hex(0xD800 + ((n - 0x10000) >> 10), 4, .Upper); out.push_hex(0xDC00 + ((n - 0x10000) & 1023), 4, .Upper) } else { out.push_hex(n, 4, .Upper) }
+    }
+    out.push_str(">")
+    out.to_str() ?? "<>"
+}
+
+/// An address for a link: only what may stand in one, the rest as %20 and such.
+priv fn pdf_address(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in std.bytes.of_str(s) {
+        if x == '(' || x == ')' || x == '\\' { out.push_byte('\\'); out.push_byte(x) }
+        else if x > 32u8 && x < 127u8 { out.push_byte(x) }
+        else { out.push_byte('%'); out.push_hex(x.to_u64(), 2, .Upper) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The letters that were used, as a font of their own. Letters made of others bring those along.
+priv fn Face.small(f: Face) -> Vec<u8> {
+    let picks: Vec<u64> = [0]
+    for c in f.used { picks.push(f.map[c.to_u64()].to_u64()) }
+    let shown = picks.len()
+    let all: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < picks.len() {
+        let g = glyph_bytes(f.glyf, f.loca, f.long, picks[i])
+        if g.len() > 10 && i16_at(g, 0) < 0 {
+            let at: u64 = 10
+            while at + 4 <= g.len() {
+                let flags = HIGH.u16(g, at)
+                let which = HIGH.u16(g, at + 2)
+                let new = shown
+                while new < picks.len() && picks[new] != which { new += 1 }
+                if new == picks.len() { picks.push(which) }
+                set16(mut g, at + 2, new)
+                at += 4 + (if (flags & 1) != 0 { 4 } else { 2 }) + (if (flags & 8) != 0 { 2 } else if (flags & 64) != 0 { 4 } else if (flags & 128) != 0 { 8 } else { 0 })
+                if (flags & 32) == 0 { break }
+            }
+        }
+        all.push(move g)
+        i += 1
+    }
+    let hmtx: Vec<u8> = []
+    let old = f.font.table("hmtx")
+    for g in picks { put16(mut hmtx, HIGH.u16(old, g * 4)); put16(mut hmtx, HIGH.u16(old, g * 4 + 2)) }
+    let (glyf, loca, long) = join_glyphs(all)
+    let (head, hhea, maxp) = (f.font.table("head"), f.font.table("hhea"), f.font.table("maxp"))
+    set16(mut head, 50, long)
+    set16(mut hhea, 34, picks.len())
+    set16(mut maxp, 4, picks.len())
+    let out = Font { otto: false, tables: [] }
+    out.set("cmap", f.letters_table())
+    out.set("glyf", move glyf)
+    out.set("head", move head)
+    out.set("hhea", move hhea)
+    out.set("hmtx", move hmtx)
+    out.set("loca", move loca)
+    out.set("maxp", move maxp)
+    write_font(move out, .Ttf) ?? []
+}
+
+/// Which letter has which number, for readers that go by the letter.
+priv fn Face.letters_table(f: Face) -> Vec<u8> {
+    let list: Vec<u64> = []
+    for c in f.used { if c < 65535u32 { list.push(c.to_u64()) } }
+    list.sort()
+    let n = list.len() + 1
+    let half: u64 = 1
+    let steps: u64 = 0
+    while half * 2 <= n { half *= 2; steps += 1 }
+    let out: Vec<u8> = []
+    for v in [0u64, 1, 3, 1] { put16(mut out, v) }
+    put32(mut out, 12)
+    for v in [4u64, 16 + n * 8, 0, n * 2, half * 2, steps, (n - half) * 2] { put16(mut out, v) }
+    for c in list { put16(mut out, c) }
+    put16(mut out, 65535)
+    put16(mut out, 0)
+    for c in list { put16(mut out, c) }
+    put16(mut out, 65535)
+    for c in list { put16(mut out, (65536 + f.known[c].to_u64() - c) & 65535) }
+    put16(mut out, 1)
+    for _ in 0..n { put16(mut out, 0) }
+    out
+}
+
+/// The parts of a PDF, which point to each other by number.
+priv struct Pile { parts: Vec<Vec<u8>> = [] }
+priv fn Pile.add(mut p: Pile, s: str) -> u64 { p.parts.push(std.bytes.of_str(s)); p.parts.len() }
+priv fn Pile.set(mut p: Pile, n: u64, s: str) { p.parts[n - 1] = std.bytes.of_str(s) }
+priv fn Pile.stream(mut p: Pile, more: str, d: [u8]) -> u64 {
+    let small = std.compress.deflate.deflate_zlib_level(d, 6u8)
+    let out = std.bytes.Bytes.with_capacity(small.len() + 100)
+    out.push_str("<</Filter/FlateDecode/Length ${small.len()}${more}>>\nstream\n")
+    out.push_bytes(small)
+    out.push_str("\nendstream")
+    p.parts.push(std.bytes.Bytes.into_vec(move out))
+    p.parts.len()
+}
+
+/// Tells which text the numbers stand for, so that it can be copied and searched.
+priv fn letters_map(list: [(u64, u64)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit/ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def\n/CMapName/Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n")
+    let at: u64 = 0
+    while at < list.len() {
+        let n = std.num.min<u64>(100, list.len() - at)
+        out.push_str("${n} beginbfchar\n")
+        for x in list[at..at + n] {
+            out.push_str("<")
+            out.push_hex(x.0, 4, .Upper)
+            out.push_str("><")
+            if x.1 >= 0x10000 { out.push_hex(0xD800 + ((x.1 - 0x10000) >> 10), 4, .Upper); out.push_hex(0xDC00 + ((x.1 - 0x10000) & 1023), 4, .Upper) } else { out.push_hex(x.1, 4, .Upper) }
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        at += n
+    }
+    out.push_str("endcmap\nCMapName currentdict/CMap defineresource pop\nend\nend\n")
+    out.to_str() ?? ""
+}
+
+/// Adds the fonts and returns the list of their names for the pages.
+priv fn Book.fonts(b: Book, mut p: Pile) -> str {
+    let names: str = ""
+    for i in 0..6u64 {
+        if b.faces[i].len() == 0 || b.faces[i][0].used.len() == 0 { continue }
+        let faces = b.faces[i].view_of()
+        for f in faces[0..1] {
+            let name = "TRANSF+Transfuse${FACES[i]}"
+            let file = f.small()
+            let body = p.stream("/Length1 ${file.len()}", file)
+            let (head, hhea) = (f.font.table("head"), f.font.table("hhea"))
+                        let lean: i64 = if i == 2 || i == 3 { -12 } else { 0 }
+            let about = p.add("<</Type/FontDescriptor/FontName/${name}/Flags ${if i == 4 { 33u64 } else if lean != 0 { 96 } else { 32 }}/FontBBox[${i16_at(head, 36) * 1000 / 2048} ${i16_at(head, 38) * 1000 / 2048} ${i16_at(head, 40) * 1000 / 2048} ${i16_at(head, 42) * 1000 / 2048}]/ItalicAngle ${lean}/Ascent ${i16_at(hhea, 4) * 1000 / 2048}/Descent ${i16_at(hhea, 6) * 1000 / 2048}/CapHeight 716/StemV ${if i == 1 || i == 3 { 140u64 } else { 80 }}/FontFile2 ${body} 0 R>>")
+            if f.simple {
+                let wide: Vec<u64> = Vec.filled(256, 0u64)
+                for c in f.used { let k = plain_code(c.to_u64()); if k > 0 { wide[k] = std.f64.round(f.step(f.map[c.to_u64()].to_u64()) * 1000.0).to_u64() } }
+                let list: str = ""
+                for w in wide[32..256] { list.push(if list.len() == 0 { "${w}" } else { " ${w}" }) }
+                let n = p.add("<</Type/Font/Subtype/TrueType/BaseFont/${name}/Encoding/WinAnsiEncoding/FirstChar 32/LastChar 255/Widths[${list}]/FontDescriptor ${about} 0 R>>")
+                names.push("/F${i} ${n} 0 R")
+            }
+            if f.wide {
+                let (list, pairs): (str, Vec<(u64, u64)>) = ("", [])
+                for k in 0..f.used.len() {
+                    let c = f.used[k].to_u64()
+                    pairs.push((k + 1, c))
+                    list.push(" ${std.f64.round(f.step(f.map[c].to_u64()) * 1000.0).to_u64()}")
+                }
+                let map = p.stream("", std.bytes.of_str(letters_map(pairs)))
+                let under = p.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/${name}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/CIDToGIDMap/Identity/W[1[${list}]]/FontDescriptor ${about} 0 R>>")
+                let n = p.add("<</Type/Font/Subtype/Type0/BaseFont/${name}/Encoding/Identity-H/DescendantFonts[${under} 0 R]/ToUnicode ${map} 0 R>>")
+                names.push("/G${i} ${n} 0 R")
+            }
+        }
+    }
+    for i in 0..3u64 {
+        if b.east[i].len() == 0 { continue }
+        // Names that readers know, although most put a font of their own in their place.
+        let (name, order, way) = match i { 0 => ("HeiseiKakuGo-W5", "Japan1", "UniJIS-UTF16-H"), 1 => ("STSong-Light", "GB1", "UniGB-UTF16-H"), _ => ("HYSMyeongJo-Medium", "Korea1", "UniKS-UTF16-H") }
+        let pairs: Vec<(u64, u64)> = []
+        for c in b.east[i] { if c < 0x10000u32 { pairs.push((c.to_u64(), c.to_u64())) } }
+        let map = p.stream("", std.bytes.of_str(letters_map(pairs)))
+        let about = p.add("<</Type/FontDescriptor/FontName/${name}/Flags 4/FontBBox[-25 -254 1000 880]/ItalicAngle 0/Ascent 880/Descent -120/CapHeight 740/StemV 90>>")
+        let under = p.add("<</Type/Font/Subtype/CIDFontType0/BaseFont/${name}/CIDSystemInfo<</Registry(Adobe)/Ordering(${order})/Supplement 2>>/DW 1000${if i == 0 { "/W[231 632 500]" } else { "" }}/FontDescriptor ${about} 0 R>>")
+        let n = p.add("<</Type/Font/Subtype/Type0/BaseFont/${name}-${way}/Encoding/${way}/DescendantFonts[${under} 0 R]/ToUnicode ${map} 0 R>>")
+        names.push("/E${i} ${n} 0 R")
+    }
+    names
+}
+
+/// The headings as a tree beside the pages. Returns its root, or 0.
+priv fn Book.outline(b: Book, mut p: Pile, pages: u64) -> u64 {
+    let n = b.heads.len()
+    if n < 2 { return 0 }
+    let root = p.add("")
+    // For each heading the one it stands under. n stands for the root.
+    let (over, way): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..n {
+        while way.len() > 0 && b.heads[way[way.len() - 1]].0 >= b.heads[i].0 { let _ = way.try_pop() }
+        over.push(if way.len() > 0 { way[way.len() - 1] } else { n })
+        way.push(i)
+    }
+    let first: Vec<u64> = Vec.filled(n + 1, n)
+    let last: Vec<u64> = Vec.filled(n + 1, n)
+    let (before, after): (Vec<u64>, Vec<u64>) = (Vec.filled(n, n), Vec.filled(n, n))
+    let count: Vec<u64> = Vec.filled(n + 1, 0u64)
+    for i in 0..n {
+        let o = over[i]
+        if first[o] == n { first[o] = i } else { before[i] = last[o]; after[last[o]] = i }
+        last[o] = i
+        count[o] += 1
+    }
+    let id = root + 1
+    for i in 0..n {
+        let h = b.heads[i].clone()
+        let s = "<</Title${pdf_string(h.1)}/Parent ${if over[i] == n { root } else { (id + over[i]) }} 0 R/Dest[${pages + h.2} 0 R/XYZ 0 ${pt(h.3)} 0]"
+        if before[i] != n { s.push("/Prev ${(id + before[i])} 0 R") }
+        if after[i] != n { s.push("/Next ${(id + after[i])} 0 R") }
+        if first[i] != n { s.push("/First ${(id + first[i])} 0 R/Last ${(id + last[i])} 0 R/Count -${count[i]}") }
+        s.push(">>")
+        let _ = p.add(s)
+    }
+    p.set(root, "<</Type/Outlines/First ${(id + first[n])} 0 R/Last ${(id + last[n])} 0 R/Count ${count[n]}>>")
+    root
+}
+
+/// `wide` turns the pages on their side.
+priv fn Book.start(text: str, wide: bool) -> Book {
+    let b = Book { faces: [], east: [[], [], []], wide: if wide { 841.89 } else { 595.28 }, tall: if wide { 595.28 } else { 841.89 }, han: 1 }
+    for _ in 0..6u64 { b.faces.push([]) }
+    let (kana, hangul) = (false, false)
+    for c in text.chars() { let v: u32 = c; let n = v.to_u64(); if n >= 0x3040 && n < 0x3100 { kana = true }; if n >= 0xAC00 && n < 0xD7B0 { hangul = true } }
+    b.han = if kana { 0 } else if hangul { 2 } else { 1 }
+    b.turn()
+    b
+}
+
+priv fn Book.close(mut b: Book) -> Vec<u8> fails { Error } {
+    let n = b.leaves.len()
+    // Numbers at the foot, once there is something to turn.
+    if n > 1 {
+        let kept = move b.leaves
+        b.leaves = []
+        let i: u64 = 0
+        for leaf in kept {
+            i += 1
+            b.leaves.push(Leaf { ink: std.bytes.Bytes.new(), links: leaf.links.clone() })
+            let p = b.page()
+            b.leaves[p].ink.push_bytes(leaf.ink.view_of())
+            let t = b.bits([Run { text: "${i} / ${n}" }], 8.0, false, false)?
+            let (x, y) = ((b.wide - long_of(t)) / 2.0, b.tall - 28.0)
+            b.write(t, x, y, 8.0, GREY)
+        }
+    }
+    let p = Pile {}
+    let root = p.add("")
+    let tree = p.add("")
+    let used = p.add("")
+    // The pages have the numbers from here on, so that the headings can point to them.
+    let first = p.parts.len() + 1
+    for _ in 0..n { let _ = p.add("") }
+    let kids: str = ""
+    for i in 0..n {
+        kids.push("${if i > 0 { " " } else { "" }}${first + i} 0 R")
+        let ink = p.stream("", b.leaves[i].ink.view_of())
+        let notes: str = ""
+        for l in b.leaves[i].links { notes.push("<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[${pt(l.1)} ${pt(l.2)} ${pt(l.3)} ${pt(l.4)}]/A<</S/URI/URI(${pdf_address(b.links[l.0])})>>>>") }
+        p.set(first + i, "<</Type/Page/Parent ${tree} 0 R/MediaBox[0 0 ${pt(b.wide)} ${pt(b.tall)}]/Resources ${used} 0 R/Contents ${ink} 0 R${if notes.len() > 0 { "/Annots[${notes}]" } else { "" }}>>")
+    }
+    p.set(tree, "<</Type/Pages/Kids[${kids}]/Count ${n}>>")
+    let fonts = b.fonts(mut p)
+    p.set(used, "<</Font<<${fonts}>>>>")
+    let side = b.outline(mut p, first)
+    p.set(root, "<</Type/Catalog/Pages ${tree} 0 R${if side > 0 { "/Outlines ${side} 0 R" } else { "" }}${if b.heads.len() > 0 { "/ViewerPreferences<</DisplayDocTitle true>>" } else { "" }}>>")
+    let info = p.add("<<${if b.heads.len() > 0 { "/Title${pdf_string(b.heads[0].1)}" } else { "" }}/Producer(Transfuse)>>")
+    let size: u64 = 200
+    for x in p.parts { size += x.len() + 40 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    let at: Vec<u64> = []
+    for i in 0..p.parts.len() {
+        at.push(out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_bytes(p.parts[i])
+        out.push_str("\nendobj\n")
+    }
+    let table = out.len()
+    out.push_str("xref\n0 ${at.len() + 1}\n0000000000 65535 f \n")
+    for x in at { out.push_str("${padded(x, 10)} 00000 n \n") }
+    out.push_str("trailer\n<</Size ${at.len() + 1}/Root ${root} 0 R/Info ${info} 0 R>>\nstartxref\n${table}\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A document, from Markdown.
+pub fn write_pdf(text: str) -> Vec<u8> fails { Error } {
+    let b = Book.start(text, false)
+    let counts: Vec<(u64, u64)> = []
+    let deep = false
+    for p in parts_of(text) {
+        // Some air after a list.
+        if deep && p.depth == 0 && b.y > PAGE_EDGE { b.y += 4.0 }
+        deep = p.depth > 0
+        b.part(p, mut counts)?
+    }
+    b.close()?
+}
+
+/// Rows and columns, on pages that lie on their side when that helps. The first row holds the names.
+pub fn table_pdf(rows: [Vec<str>]) -> Vec<u8> fails { Error } {
+    let (all, cells, aligns): (std.bytes.Bytes, Vec<Vec<Vec<Run>>>, Vec<md.Align>) = (std.bytes.Bytes.new(), [], [])
+    for r in 0..rows.len() {
+        let line: Vec<Vec<Run>> = []
+        for c in 0..rows[r].len() {
+            let s = rows[r][c].clone()
+            all.push_str(s)
+            if c == aligns.len() { aligns.push(.Right) }
+            // Numbers stand to the right, under each other.
+            if r > 0 && s.len() > 0 && !is_number(s, true) { aligns[c] = .Left }
+            line.push([Run { text: move s }])
+        }
+        cells.push(move line)
+    }
+    let text = all.to_str() ?? ""
+    let b = Book.start(text, false)
+    let sum: f64 = 0.0
+    for w in b.columns(cells, 9.5)? { sum += w.0 + CELL * 2.0 }
+    if sum > b.wide - PAGE_EDGE * 2.0 { b = Book.start(text, true) }
+    b.table(cells, aligns, PAGE_EDGE, true)?
+    b.close()?
+}

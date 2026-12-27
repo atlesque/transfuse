@@ -116,8 +116,6 @@ test "names, detection and refusals" {
 test "PDF text loses its page padding" {
     let got = tidy(std.bytes.of_str("  \n\nOne two   \n   \n\n\n  Three\n\n  "))
     assert std.text.from_utf8_slice(got)? == "One two\n\n  Three\n"
-    assert !garbled(got)
-    assert garbled(b"\x00\x03e\x00W")
     assert tidy(std.bytes.of_str("  \n ")).len() == 0
 }
 

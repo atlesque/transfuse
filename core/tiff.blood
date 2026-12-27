@@ -226,7 +226,7 @@ priv fn unpack(part: [u8], packing: u64, size: u64, w: u64, rows: u64, flipped: 
     out
 }
 
-priv fn unlzw(part: [u8], size: u64, mut out: Vec<u8>) {
+fn unlzw(part: [u8], size: u64, mut out: Vec<u8>) {
     // Each code is an earlier piece of the output plus one byte: where it starts and how long it is.
     let at: Vec<u64> = Vec.filled(4096, 0u64)
     let len: Vec<u64> = Vec.filled(4096, 0u64)

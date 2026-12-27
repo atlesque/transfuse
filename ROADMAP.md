@@ -17,7 +17,7 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | Rare, to look at later | 621 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA and font collections can only be opened, PDF gives only its text and is only saved from pictures. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA and font collections can only be opened, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,14 +28,13 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. PDF from documents
-2. More pictures
-3. 3D models
-4. More sound
-5. Markup and references
-6. Word and PowerPoint from before 2007, e-books, e-mail
-7. AVIF, JPEG XL, JPEG 2000 and camera raw
-8. Video
+1. More pictures
+2. 3D models
+3. More sound
+4. Markup and references
+5. Word and PowerPoint from before 2007, e-books, e-mail
+6. AVIF, JPEG XL, JPEG 2000 and camera raw
+7. Video
 
 ## Stage 1: what people use every day
 
@@ -45,7 +44,7 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 |---|---|---|---|---|---|
 | ☑ | Word | docx | save | M | both |
 | ☑ | E-book | epub | save | S | both |
-| ☐ | PDF from documents and tables | pdf | save | L | both |
+| ☑ | PDF from documents and tables | pdf | save | L | both |
 | ☑ | OpenDocument text | odt | save | S | both |
 | ☑ | Rich text | rtf | save | S | both |
 | ☑ | PowerPoint | pptx | save | M | both |
