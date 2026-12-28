@@ -1,0 +1,8 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "transfuse",
+  "account_id": "df08931372f873bc0c8edb7679dc0cf4",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./dist" },
+  "routes": [{ "pattern": "transfuse.atlesque.dev", "custom_domain": true }]
+}
