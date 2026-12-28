@@ -1,0 +1,264 @@
+/// Reads the pictures of a film one after another, whatever they are packed with.
+namespace transfuse
+
+/// A picture on its way out, as brightness and colour or as dots.
+struct Shown { planes: Option<Planes> = .None, dots: Option<image.Image> = .None, show: i64 = 0 }
+
+/// Follows one strand of pictures and hands them out in the order in which they show.
+struct Watcher {
+    strand: u64
+    /// What the reader for this kind of packing keeps between pictures: one of these holds one.
+    sheets: Vec<Sheets> = [], avc: Vec<Avc> = [], hevc: Vec<HevcFilm> = [], vp8: Vec<Vp8> = [], vp9: Vec<Vp9> = [], av1: Vec<Av1Reel> = [], mpeg: Vec<Mpeg> = []
+    /// How many bytes tell the length of a piece, or 0 for start codes.
+    held: u64 = 0
+    next: u64 = 0
+    /// Finished pictures that nobody took yet.
+    ready: Vec<Shown> = []
+    ended: bool = false
+    /// Time that every picture takes when the file gives none, in ticks.
+    step: i64 = 1
+    last: i64 = 0
+    /// Damaged pictures in a row. A film that is broken for long isn't worth going on with.
+    lost: u64 = 0
+    got: u64 = 0
+    why: str = ""
+}
+
+/// The ways of packing that can be watched here.
+fn can_watch(p: Pack) -> bool { p == .Dots || p == .Mjpeg || p == .Gif || p == .Apng || p == .Avc || p == .Hevc || p == .Vp8 || p == .Vp9 || p == .Av1 || p == .Mpeg2 }
+
+fn Watcher.open(m: Movie, strand: u64) -> Watcher fails { Error } {
+    let s = m.strands[strand]
+    let w = Watcher { strand }
+    match s.pack {
+        .Dots | .Mjpeg => {}
+        .Gif | .Apng => w.sheets.push(sheets_of(s)?)
+        .Hevc => { w.hevc.push(hevc_open()); w.held = w.hevc[0].set_up(s.setup) }
+        .Vp8 => w.vp8.push(vp8_open())
+        .Vp9 => w.vp9.push(vp9_open())
+        .Av1 => w.av1.push(av1_open())
+        .Mpeg2 => { w.mpeg.push(mpeg_open()); if s.setup.len() > 0 { w.mpeg[0].feed(s.setup, NOWHEN, mut w.ready)? } }
+        .Avc => { w.avc.push(avc_open()); w.held = w.avc[0].set_up(s.setup) }
+        _ => fail Error { message: "The pictures in this ${m.called}, ${called_well(s)}, can't be read yet." }
+    }
+    let pace = pace_of(s)
+    let step = std.num.max<i64>((s.scale.to_f64() * pace.1.to_f64() / pace.0.to_f64() + 0.5).to_i64(), 1)
+    w.step = step
+    w.last = -step
+    w
+}
+
+priv fn called_well(s: Strand) -> str {
+    match s.pack {
+        .Avc => "H.264", .Hevc => "H.265", .Vp8 => "VP8", .Vp9 => "VP9", .Av1 => "AV1", .Mpeg2 => "MPEG-2", .Mpeg4 => "MPEG-4", .H263 => "H.263", .Spark => "Flash Video", .Theora => "Theora"
+        _ => if s.called.len() > 0 { "packed as ${s.called}" } else { "of an unknown kind" }
+    }
+}
+
+priv fn sheets_of(s: Strand) -> Sheets fails { Error } {
+    if s.w * s.h > 67108864 { fail Error { message: "This picture is too large (${s.w} × ${s.h} pixels)." } }
+    Sheets { w: s.w, h: s.h, px: Vec.filled(s.w * s.h * 4, 0u8) }
+}
+
+/// Pictures a second, as a fraction. Counted from the times that the file gives, and rounded to a pace that films really have.
+fn pace_of(s: Strand) -> (u64, u64) {
+    let times: Vec<i64> = []
+    for b in s.beats { if b.show != NOWHEN { times.push(b.show) } }
+    if times.len() < 2 { return if s.every > 0 { near_pace(s.scale, s.every.to_f64()) } else { (25, 1) } }
+    times.sort_by({ (a: i64, b: i64) -> Ordering => a.cmp(b) })
+    // MPEG gives times only now and then.
+    let count = s.beats.len()
+    let steps: Vec<i64> = []
+    for i in 1..times.len() { if times[i] > times[i - 1] { steps.push(times[i] - times[i - 1]) } }
+    if steps.len() == 0 { return (25, 1) }
+    steps.sort_by({ (a: i64, b: i64) -> Ordering => a.cmp(b) })
+    let middle = steps[steps.len() / 2].to_f64()
+    let mean = (times[times.len() - 1] - times[0]).to_f64() / (count - 1).to_f64()
+    if times.len() * 4 < count * 3 {
+        // Too few times for a usual step: the pictures between the first and the last of them count.
+        let (from, to) = (NOWHEN, NOWHEN)
+        for i in 0..s.beats.len() { if s.beats[i].show != NOWHEN { if from == NOWHEN { from = i.to_i64() }; to = i.to_i64() } }
+        mean = (times[times.len() - 1] - times[0]).to_f64() / (to - from).to_f64()
+        return near_pace(s.scale, if s.every > 0 && std.f64.abs(mean - s.every.to_f64()) < mean * 0.05 { s.every.to_f64() } else { mean })
+    }
+    // A film with pauses goes by its usual step.
+    let step = if times.len() == count && std.f64.abs(mean - middle) <= std.f64.max(1.0, middle * 0.02) { mean } else { middle }
+    near_pace(s.scale, step)
+}
+
+/// The usual pace that comes closest to a picture every so many ticks.
+fn near_pace(scale: u64, step: f64) -> (u64, u64) {
+    let rate = scale.to_f64() / step
+    for r in [(24000u64, 1001u64), (24, 1), (25, 1), (30000, 1001), (30, 1), (48, 1), (50, 1), (60000, 1001), (60, 1), (15, 1), (12, 1), (10, 1), (12000, 1001), (120, 1), (100, 1), (20, 1), (5, 1), (1, 1)] {
+        let v = r.0.to_f64() / r.1.to_f64()
+        if std.f64.abs(rate - v) < v * 0.0004 || std.f64.abs(step - scale.to_f64() / v) < 0.02 { return r }
+    }
+    let n = (std.f64.max(std.f64.min(rate, 1000.0), 0.01) * 1000.0 + 0.5).to_u64()
+    (std.num.max<u64>(n, 1), 1000)
+}
+
+/// The next picture, or none at the end of the film.
+fn Watcher.look(mut w: Watcher, m: Movie, file: [u8]) -> Option<Shown> fails { Error } {
+    let s = m.strands[w.strand]
+    while w.ready.len() == 0 && !w.ended {
+        if w.next >= s.beats.len() { w.ended = true; w.flush()?; break }
+        let i = w.next
+        w.next += 1
+        let piece = s.beat(m.bytes(file), i)
+        let show = s.beats[i].show
+        try { w.feed(s, piece, show)?; w.lost = 0 } catch { Error { message } => {
+            // One bad picture is skipped, a film without a good one is refused.
+            w.lost += 1
+            if w.why.len() == 0 { w.why = message }
+            if w.got == 0 && (w.lost > 60 || w.next >= s.beats.len()) { fail Error { message: w.why.clone() } }
+        } }
+    }
+    if w.ready.len() == 0 { return .None }
+    let .Ok(p) = try w.ready.remove(0) else { return .None }
+    if p.show == NOWHEN { p.show = if w.got == 0 { first_time(s, w.step) } else { w.last + w.step } }
+    w.last = p.show
+    w.got += 1
+    .Some(move p)
+}
+
+/// When a film starts whose first picture has no time: one step for each of those before the first time that is given.
+priv fn first_time(s: Strand, step: i64) -> i64 {
+    let (before, first) = (0i64, NOWHEN)
+    for i in 0..s.beats.len() {
+        let t = s.beats[i].show
+        if t == NOWHEN { if first != NOWHEN { break }; before += 1 } else { if first == NOWHEN || t < first { first = t }; if i >= 8 { break } }
+    }
+    if first == NOWHEN { 0 } else { first - before * step }
+}
+
+priv fn Watcher.flush(mut w: Watcher) fails { Error } {
+    if w.avc.len() > 0 { w.avc[0].flush(mut w.ready) }
+    if w.hevc.len() > 0 { w.hevc[0].flush(mut w.ready) }
+    if w.mpeg.len() > 0 { w.mpeg[0].flush(mut w.ready) }
+}
+
+priv fn Watcher.feed(mut w: Watcher, s: Strand, d: [u8], show: i64) fails { Error } {
+    match s.pack {
+        .Dots => w.ready.push(loose_dots(s, d, show)?)
+        .Mjpeg => {
+            let .Ok(p) = try decode_image(whole_jpeg(d), .Jpeg) else { fail film_bad("picture") }
+            w.ready.push(Shown { dots: .Some(woven(move p, s, d)), show })
+        }
+        .Hevc => w.hevc[0].feed(d, w.held, show, mut w.ready)?
+        .Vp8 => w.vp8[0].feed(d, show, mut w.ready)?
+        .Vp9 => w.vp9[0].feed(d, show, mut w.ready)?
+        .Av1 => w.av1[0].feed(d, show, mut w.ready)?
+        .Mpeg2 => w.mpeg[0].feed(d, show, mut w.ready)?
+        .Avc => w.avc[0].feed(d, w.held, show, mut w.ready)?
+        .Gif => { w.sheets[0].turn(s.setup, d)?; let q = w.sheets[0].shot(); w.ready.push(Shown { dots: .Some(move q), show }) }
+        .Apng => { w.sheets[0].lay(s.setup, d)?; let q = w.sheets[0].shot(); w.ready.push(Shown { dots: .Some(move q), show }) }
+        _ => {}
+    }
+}
+
+/// The tables that nearly every JPEG uses. Cameras leave them out of their films.
+const JPEG_TABLES: str = "ffc401a20000010501010101010100000000000000000102030405060708090a0b100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa0100030101010101010101010000000000000102030405060708090a0b1100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+
+priv fn whole_jpeg(d: [u8]) -> Vec<u8> {
+    let at: u64 = 2
+    while at + 4 <= d.len() && d[at] == 255 {
+        if d[at + 1] == 0xc4 { return d.to_vec() }
+        if d[at + 1] == 0xda { break }
+        at += 2 + BIG.u16(d, at + 2)
+    }
+    if at + 4 > d.len() || d[at] != 255 { return d.to_vec() }
+    let out = d[0..at].to_vec()
+    for i in 0..JPEG_TABLES.len() / 2 { out.push((hex_digit(JPEG_TABLES.byte(i * 2)) ?? 0) * 16 + (hex_digit(JPEG_TABLES.byte(i * 2 + 1)) ?? 0)) }
+    out.push_bytes(d[at..d.len()])
+    out
+}
+
+/// Old recorders store the odd rows and the even ones as two pictures.
+priv fn woven(move p: image.Image, s: Strand, d: [u8]) -> image.Image {
+    let h = p.h.to_u64()
+    if s.h < h * 2 - 8 || s.h > h * 2 { return p }
+    for i in 4..std.num.max<u64>(d.len(), 4) - 4 {
+        if d[i] != 255 || d[i + 1] != 0xd9 { continue }
+        let k = i + 2
+        while k + 4 < d.len() && d[k] != 255 { k += 1 }
+        if k + 4 >= d.len() || d[k + 1] != 0xd8 { continue }
+        let .Ok(q) = try decode_image(whole_jpeg(d[k..d.len()]), .Jpeg) else { return p }
+        if q.w != p.w || q.h != p.h { return p }
+        let row = p.w.to_u64() * 4
+        let px: Vec<u8> = Vec.with_capacity<u8>(row * h * 2)
+        for y in 0..h { px.push_bytes(p.pixels[y * row..(y + 1) * row]); px.push_bytes(q.pixels[y * row..(y + 1) * row]) }
+        return image.Image { w: p.w, h: p.h * 2, pixels: move px }
+    }
+    p
+}
+
+/// A plane in bytes, or in pairs of them for more than 8 bits.
+priv fn wide_dots(d: [u8], from: u64, n: u64, bits: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+    if bits <= 8 { for i in from..from + n { out.push(d[i].to_u16()) }; return out }
+    let cut = ((1u64 << bits.to_u32()) - 1).to_u16()
+    for i in 0..n { out.push((d[from + i * 2].to_u16() | (d[from + i * 2 + 1].to_u16() << 8)) & cut) }
+    out
+}
+
+/// Pictures that aren't packed: planes, or the rows of a Windows bitmap.
+priv fn loose_dots(s: Strand, d: [u8], show: i64) -> Shown fails { Error } {
+    let bad = film_bad("film")
+    let h = s.setup
+    if h.len() == 7 {
+        let (chroma, bits) = (h[1].to_u64(), h[2].to_u64())
+        let (w, t) = (BIG.u16(h, 3), BIG.u16(h, 5))
+        if d.len() < dots_size(w, t, chroma, bits) { fail bad }
+        let wide: u64 = if bits > 8 { 2 } else { 1 }
+        let (cw, ch) = if chroma == 0 { (0u64, 0u64) } else { (if chroma < 3 { (w + 1) / 2 } else { w }, if chroma == 1 { (t + 1) / 2 } else { t }) }
+        let (a, b) = (w * t, cw * ch)
+        let p = Planes { w, h: t, chroma, depth: bits, luma: wide_dots(d, 0, a, bits), cb: wide_dots(d, a * wide, b, bits), cr: wide_dots(d, (a + b) * wide, b, bits), full: false, matrix: 2, primaries: 2 }
+        return Shown { planes: .Some(move p), show }
+    }
+    // The head of a bitmap.
+    if h.len() < 40 { fail bad }
+    let (w, tall, bits) = (LITTLE.u32(h, 4), signed32(LITTLE.u32(h, 8)), LITTLE.u16(h, 14))
+    let t = std.i64.abs(tall).to_u64()
+    if w == 0 || t == 0 || w > 65535 || t > 65535 || w * t > 67108864 { fail bad }
+    if s.called == "I420" || s.called == "IYUV" {
+        if d.len() < dots_size(w, t, 1, 8) { fail bad }
+        let (a, b) = (w * t, (w + 1) / 2 * ((t + 1) / 2))
+        return Shown { planes: .Some(Planes { w, h: t, chroma: 1, depth: 8, luma: wide_dots(d, 0, a, 8), cb: wide_dots(d, a, b, 8), cr: wide_dots(d, a + b, b, 8), full: false, matrix: 2, primaries: 2 }), show }
+    }
+    if s.called == "YUY2" {
+        if d.len() < w * t * 2 || w % 2 == 1 { fail bad }
+        let p = Planes { w, h: t, chroma: 2, depth: 8, luma: Vec.with_capacity<u16>(w * t), cb: Vec.with_capacity<u16>(w * t / 2), cr: Vec.with_capacity<u16>(w * t / 2), full: false, matrix: 2, primaries: 2 }
+        for i in 0..w * t / 2 { p.luma.push(d[i * 4].to_u16()); p.cb.push(d[i * 4 + 1].to_u16()); p.luma.push(d[i * 4 + 2].to_u16()); p.cr.push(d[i * 4 + 3].to_u16()) }
+        return Shown { planes: .Some(move p), show }
+    }
+    let size = bits / 8
+    let px: Vec<u8> = Vec.with_capacity<u8>(w * t * 4)
+    if LITTLE.u32(h, 16) != 0 && s.called != "RGB " || bits != 8 && bits != 15 && bits != 16 && bits != 24 && bits != 32 { fail Error { message: "The pictures in this film, packed as ${s.called}, can't be read yet." } }
+    let row = (w * std.num.max<u64>(size, 1) + 3) / 4 * 4
+    if d.len() < row * t { fail bad }
+    for y in 0..t {
+        let from = (if tall > 0 { t - 1 - y } else { y }) * row
+        for x in 0..w {
+            if bits == 8 {
+                let c = d[from + x].to_u64() * 4 + 40
+                if h.len() >= c + 4 { px.push(h[c + 2]); px.push(h[c + 1]); px.push(h[c]) } else { let v = d[from + x]; px.push(v); px.push(v); px.push(v) }
+            } else if size <= 2 {
+                let v = LITTLE.u16(d, from + x * 2)
+                for k in [10u32, 5, 0] { let c = (v >> k) & 31; px.push(((c << 3) | (c >> 2)).to_u8()) }
+            } else { let o = from + x * size; px.push(d[o + 2]); px.push(d[o + 1]); px.push(d[o]) }
+            px.push(255)
+        }
+    }
+    Shown { dots: .Some(image.Image { w: w.to_u32(), h: t.to_u32(), pixels: move px }), show }
+}
+
+/// The picture as dots, upright and in the shape in which it is meant to be seen.
+fn Shown.as_dots(move p: Shown, s: Strand) -> image.Image fails { Error } {
+    let img = if p.dots is .Some(d) { d } else if p.planes is .Some(q) { if q.matrix == 2 && q.h >= 720 { q.matrix = 1 }; planes_dots(q)? } else { fail film_bad("film") }
+    if s.w > 0 && s.w != img.w.to_u64() && s.w < img.w.to_u64() * 8 && s.w * 8 > img.w.to_u64() && s.pack != .Gif && s.pack != .Apng {
+        // Dots that aren't square: only the width follows, so that no row is lost.
+        let shown = img.h.to_f64() * s.w.to_f64() / std.num.max<u64>(s.h, 1).to_f64()
+        if std.f64.abs(shown - img.w.to_f64()) > img.w.to_f64() * 0.02 && shown >= 1.0 && shown < 65535.0 { if (try smaller(img, (shown + 0.5).to_u32(), img.h, .Bilinear)) is .Ok(q) { img = q } }
+    }
+    upright(move img, [1u64, 6, 3, 8][s.turn & 3])
+}

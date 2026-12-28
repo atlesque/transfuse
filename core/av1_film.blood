@@ -1,0 +1,371 @@
+/// AV1 films: the pictures in stock, what a header takes from them, and how motion carries on from one picture to the next.
+namespace transfuse
+
+/// A finished picture that later ones can borrow from.
+struct Av1Kept {
+    y: Vec<u16> = [], u: Vec<u16> = [], v: Vec<u16> = [], up: u64 = 0, h: u64 = 0, sx: u64 = 1, sy: u64 = 1, depth: u64 = 8, mono: bool = false,
+    /// Per 8 by 8 dots: how it moved, and from which picture. 0 is none.
+    moves: Vec<[i32; 3]> = [], segs: Vec<u8> = [], odds: Vec<u16> = []
+}
+
+/// One of the seven pictures to borrow from: where it is in stock, and its size against that of the picture at hand.
+@derive(Copy)
+struct Av1Link { at: u64 = AVC_NONE, x: i64 = 16384, y: i64 = 16384, scaled: bool = false, fits: bool = false }
+
+/// What films need on top of the state for one picture.
+struct Av1Film {
+    pool: Vec<Av1Kept> = [], links: [Av1Link; 8] = [Av1Link {}; 8],
+    /// Per 8 by 8 dots: motion that an earlier picture suggests, and over how many pictures. 0 is none.
+    drift: Vec<[i32; 3]> = [], segs: Vec<u8> = [],
+    first: Vec<i32> = [], second: Vec<i32> = [], mid: Vec<i32> = [], pad: Vec<u16> = [], mask: Vec<u8> = [],
+    sweeps: Vec<i32> = [], bends: Vec<i32> = [], wedges: Vec<Vec<u8>> = [],
+    samples: [[i64; 4]; 8] = [[0i64; 4]; 8], sample_count: u64 = 0, local: [i64; 6] = [0i64; 6], local_fits: bool = false
+}
+
+/// Reads a film, picture by picture.
+struct Av1Reel {
+    rules: Vec<Av1Rules> = [], slots: Vec<Av1Slot> = [], state: Vec<Av1> = [], next: u64 = 0, film: Av1Film = Av1Film {},
+    /// The last picture of a time with several layers.
+    held: Vec<Planes> = []
+}
+
+fn av1_open() -> Av1Reel {
+    let a = Av1Reel {}
+    for _ in 0..8u64 { a.slots.push(Av1Slot {}) }
+    a.film.first = Vec.filled(128 * 128, 0i32)
+    a.film.second = Vec.filled(128 * 128, 0i32)
+    a.film.mid = Vec.filled(128 * 272, 0i32)
+    a.film.pad = Vec.filled(320, 0u16)
+    a.film.mask = Vec.filled(128 * 128, 0u8)
+    for b in av1_numbers(AV_SWEEPS) { a.film.sweeps.push((if b > 127 { b.to_i32() - 256 } else { b.to_i32() }) * 2) }
+    for b in av1_numbers(AV_BENDS) { a.film.bends.push(if b > 127 { b.to_i32() - 256 } else { b.to_i32() }) }
+    // 128 is too much for a byte with a sign: only the plain places have it.
+    for i in 0..a.film.bends.len() { if a.film.bends[i] == -128 { a.film.bends[i] = 128 } }
+    a.film.wedges = av1_wedges()
+    a
+}
+
+/// Reads what belongs to one moment.
+fn Av1Reel.feed(mut a: Av1Reel, d: [u8], show: i64, mut out: Vec<Shown>) fails { Error } {
+    try { a.read(d, show, mut out)? } catch { Error { message } => { a.give_up(); fail Error { message: message.replace("This AVIF", "This film") } } }
+}
+
+priv fn Av1Reel.read(mut a: Av1Reel, d: [u8], show: i64, mut out: Vec<Shown>) fails { Error } {
+    let time = show
+    let layers: u64 = 0
+    for p in av1_parts(d)? {
+        let part = d[p.from..p.to]
+        if p.kind == 1 {
+            let r = av1_rules(part)?
+            if a.next > 0 { fail av1_damaged() }
+            a.rules = [move r]
+            continue
+        }
+        if p.kind != 3 && p.kind != 6 && p.kind != 4 && p.kind != 7 { continue }
+        if a.rules.len() == 0 { if a.slots[0].at == AVC_NONE { continue }; fail av1_damaged() }
+        let point = if a.rules[0].points.len() > 0 { a.rules[0].points[0].0 } else { 0 }
+        layers = av1_high((point >> 8) | 1)
+        if p.layered && point != 0 && !(((point >> (p.layer & 7)) & 1) == 1 && ((point >> ((p.layer >> 3) + 8)) & 1) == 1) { continue }
+        let from: u64 = 0
+        if p.kind != 4 {
+            // A repeated header says nothing new.
+            if p.kind == 7 || a.state.len() > 0 { continue }
+            let b = Plain { d: part.to_vec() }
+            let f = av1_frame(mut b, a.rules[0], p.layer, a.slots)?
+            from = (b.at + 7) / 8
+            if b.at > part.len() * 8 { fail av1_damaged() }
+            if f.again >= 0 {
+                let i = f.again.to_u64()
+                let s = a.slots[i]
+                if s.at == AVC_NONE { fail av1_damaged() }
+                let k = a.film.pool[s.at]
+                let r = a.rules[0]
+                if k.sx != r.sx || k.sy != r.sy || k.depth != r.depth || k.mono != r.mono { fail av1_damaged() }
+                let v = av1_view(if k.mono { [k.y.clone()] } else { [k.y.clone(), k.u.clone(), k.v.clone()] }, a.rules[0], k.up, k.h, s.grain)
+                if layers > 0 { a.held = [move v] } else { out.push(Shown { planes: .Some(move v), show: time }); time = NOWHEN }
+                if s.kind == 0 { let whole = a.slots[i].copy_of(); for k in 0..8u64 { a.slots[k] = whole.copy_of() } }
+                continue
+            }
+            a.begin(move f)?
+        }
+        if p.kind == 3 { continue }
+        if a.state.len() == 0 { if a.slots[0].at == AVC_NONE { continue }; fail av1_damaged() }
+        a.next = a.state[0].tiles(part[from..part.len()], a.next)?
+        if a.next == a.state[0].f.count() {
+            a.next = 0
+            for v in a.end() { if layers > 0 { a.held = [v.clone()] } else { out.push(Shown { planes: .Some(v.clone()), show: time }); time = NOWHEN } }
+        }
+    }
+    if a.held.len() > 0 { let v = a.held.pop() ?? Planes { w: 0, h: 0, chroma: 0, depth: 8, luma: [], cb: [], cr: [], full: false, matrix: 2, primaries: 2 }; out.push(Shown { planes: .Some(move v), show: time }) }
+}
+
+fn Av1Slot.copy_of(s: Av1Slot) -> Av1Slot {
+    Av1Slot { at: s.at, kind: s.kind, order: s.order, up: s.up, h: s.h, cols: s.cols, rows: s.rows, showable: s.showable, orders: s.orders, global: s.global.clone(), lf_refs: s.lf_refs, lf_modes: s.lf_modes, on: s.on.clone(), data: s.data.clone(), grain: s.grain.clone() }
+}
+
+/// Leaves a damaged picture, so that the next one can begin.
+priv fn Av1Reel.give_up(mut a: Av1Reel) {
+    if a.state.len() > 0 { a.film = std.mem.replace(mut a.state[0].film, Av1Film {}) }
+    a.state = []
+    a.next = 0
+}
+
+/// Gets ready for a picture: where it borrows from, and what carries on.
+priv fn Av1Reel.begin(mut a: Av1Reel, move f: Av1Frame) fails { Error } {
+    let r = a.rules[0].clone()
+    for i in 0..f.hints.len() { if a.slots[i].order != f.hints[i] || a.slots[i].at == AVC_NONE { a.slots[i] = Av1Slot { order: f.hints[i] } } }
+    a.film.drift = []
+    a.film.segs = []
+    a.film.links = [Av1Link {}; 8]
+    if f.borrows() {
+        for i in 0..7u64 {
+            let s = a.slots[f.refs[i]]
+            if s.at == AVC_NONE { fail av1_damaged() }
+            let k = a.film.pool[s.at]
+            if k.sx != r.sx || k.sy != r.sy || k.depth != r.depth || k.mono != r.mono { fail av1_damaged() }
+            let x = ((k.up << 14) + f.w / 2) / f.w
+            let y = ((k.h << 14) + f.h / 2) / f.h
+            a.film.links[i + 1] = Av1Link { at: s.at, x: x.to_i64(), y: y.to_i64(), scaled: x != 16384 || y != 16384, fits: 2 * f.w >= k.up && 2 * f.h >= k.h && f.w <= 16 * k.up && f.h <= 16 * k.h }
+        }
+        if f.drift { a.film.drift = a.carry_on(f, r.order_bits) }
+    }
+    let odds: Vec<u16> = []
+    if f.primary != 7 {
+        let s = a.slots[f.refs[f.primary]]
+        let k = a.film.pool[s.at]
+        odds = k.odds.clone()
+        if f.segments && s.cols == f.cols && s.rows == f.rows { a.film.segs = k.segs.clone() }
+    } else {
+        odds = av1_chances(f.q)
+        let more = av1_numbers(AV_FILM_CHANCES)
+        for i in 0..more.len() / 2 { odds.push(more[i * 2].to_u16() | (more[i * 2 + 1].to_u16() << 8)) }
+    }
+    let state = Av1.open(move r, move f)
+    state.odds = move odds
+    state.film = std.mem.replace(mut a.film, Av1Film {})
+    a.state = [move state]
+}
+
+/// The motion of earlier pictures, stretched to this moment (section 7.9).
+priv fn Av1Reel.carry_on(a: Av1Reel, f: Av1Frame, bits: u64) -> Vec<[i32; 3]> {
+    let out: Vec<[i32; 3]> = Vec.filled((f.cols / 2) * (f.rows / 2), [0i32, 0, 0])
+    let last = a.slots[f.refs[0]]
+    if last.orders[7] != f.orders[4] { let _ = a.carry(f, bits, 1, -1, mut out) }
+    let left: i64 = 1
+    if av1_apart(bits, f.orders[5], f.order) > 0 && a.carry(f, bits, 5, 1, mut out) { left -= 1 }
+    if av1_apart(bits, f.orders[6], f.order) > 0 && a.carry(f, bits, 6, 1, mut out) { left -= 1 }
+    if av1_apart(bits, f.orders[7], f.order) > 0 && left >= 0 && a.carry(f, bits, 7, 1, mut out) { left -= 1 }
+    if left >= 0 { let _ = a.carry(f, bits, 2, -1, mut out) }
+    out
+}
+
+const AV_SHARES: [i64; 32] = [0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528]
+
+/// Motion over `to` pictures, from motion over `from`.
+fn av1_stretch(v: i32, to: i64, from: i64) -> i32 {
+    let n = v.to_i64() * std.num.min<i64>(std.num.max<i64>(to, -31), 31) * AV_SHARES[std.num.min<i64>(from, 31).to_u64()]
+    std.num.min<i64>(std.num.max<i64>(av1_nearest(n, 14), -16383), 16383).to_i32()
+}
+/// Divides by a power of two, to the nearest, the same way for both signs.
+@overflow(wrap)
+fn av1_nearest(v: i64, n: i64) -> i64 { if n == 0 { v } else if v >= 0 { (v + (1i64 << (n - 1))) >> n } else { -((-v + (1i64 << (n - 1))) >> n) } }
+
+priv fn Av1Reel.carry(a: Av1Reel, f: Av1Frame, bits: u64, who: u64, way: i64, mut out: Vec<[i32; 3]>) -> bool {
+    let s = a.slots[f.refs[who - 1]]
+    if s.rows != f.rows || s.cols != f.cols || s.kind == 0 || s.kind == 2 { return false }
+    let k = a.film.pool[s.at]
+    let (w, h) = (f.cols / 2, f.rows / 2)
+    if k.moves.len() != w * h { return false }
+    let near = av1_apart(bits, f.orders[who], f.order)
+    if near > 31 || near < -31 { return true }
+    for y in 0..h { for x in 0..w {
+        let m = k.moves[y * w + x]
+        if m[2] <= 0 { continue }
+        let far = av1_apart(bits, f.orders[who], s.orders[m[2].to_u64()])
+        if far <= 0 || far > 31 { continue }
+        let to_y = av1_land(y, av1_stretch(m[0], near * way, far), way, h, 0)
+        let to_x = av1_land(x, av1_stretch(m[1], near * way, far), way, w, 8)
+        if to_y < 0 || to_x < 0 { continue }
+        out[to_y.to_u64() * w + to_x.to_u64()] = [m[0], m[1], far.to_i32()]
+    } }
+    true
+}
+
+/// Where a square of 8 dots ends up, or -1 if that is too far away.
+priv fn av1_land(at: u64, by: i32, way: i64, size: u64, most: i64) -> i64 {
+    let base = ((at >> 3) << 3).to_i64()
+    let n = if by >= 0 { by.to_i64() >> 6 } else { -((-by.to_i64()) >> 6) }
+    let to = at.to_i64() + way * n
+    if to < 0 || to >= size.to_i64() || to < base - most || to >= base + 8 + most { -1 } else { to }
+}
+
+/// Finishes a picture, puts it in stock and returns it if it is shown.
+priv fn Av1Reel.end(mut a: Av1Reel) -> Vec<Planes> {
+    let s = a.state.pop() ?? Av1 { r: Av1Rules {}, f: Av1Frame {} }
+    let done = s.finish()
+    let shown: Vec<Planes> = []
+    if s.f.shown { shown.push(av1_view(done.clone(), s.r, s.f.up, s.f.h, s.f.grain)) }
+    a.film = std.mem.replace(mut s.film, Av1Film {})
+    if s.f.renew == 0 { return shown }
+    let k = Av1Kept { up: s.f.up, h: s.f.h, sx: s.r.sx, sy: s.r.sy, depth: s.r.depth, mono: s.r.mono }
+    if done.len() == 3 { k.v = done.pop() ?? []; k.u = done.pop() ?? [] }
+    k.y = done.pop() ?? []
+    // The chances start to learn quickly again.
+    k.odds = if s.odds_end.len() > 0 { std.mem.replace(mut s.odds_end, []) } else { std.mem.replace(mut s.odds, []) }
+    let start = av1_chances(0)
+    let more = av1_numbers(AV_FILM_CHANCES)
+    for i in 0..k.odds.len() {
+        let zero = if i < start.len() { start[i] == 0 } else { let j = (i - start.len()) * 2; more[j] == 0 && more[j + 1] == 0 }
+        if zero { k.odds[i] = 0 }
+    }
+    let n = s.f.cols * s.f.rows
+    if s.f.segments && !s.f.seg_new { k.segs = if a.film.segs.len() == n { a.film.segs.clone() } else { Vec.filled(n, 0u8) } }
+    else { for c in s.cells { k.segs.push(c.seg) } }
+    if s.f.borrows() {
+        let (w, h) = (s.f.cols / 2, s.f.rows / 2)
+        for y in 0..h { for x in 0..w {
+            let at = (y * 2 + 1) * s.f.cols + x * 2 + 1
+            let (c, m) = (s.cells[at], s.mvs[at])
+            let v: [i32; 3] = [0i32, 0, 0]
+            if c.a > 0 && s.behind(c.a) && av1_modest(m[0], m[1]) { v = [m[0], m[1], c.a.to_i32()] }
+            if c.b > 0 && s.behind(c.b) && av1_modest(m[2], m[3]) { v = [m[2], m[3], c.b.to_i32()] }
+            k.moves.push(v)
+        } }
+    }
+    let at = a.film.pool.len()
+    for i in 0..a.film.pool.len() {
+        let used = false
+        for j in 0..8u64 { if ((s.f.renew >> j) & 1) == 0 && a.slots[j].at == i { used = true } }
+        if !used { at = i; break }
+    }
+    if at == a.film.pool.len() { a.film.pool.push(move k) } else { a.film.pool[at] = move k }
+    let slot = Av1Slot { at, kind: s.f.kind, order: s.f.order, up: s.f.up, h: s.f.h, cols: s.f.cols, rows: s.f.rows, showable: s.f.showable, orders: s.f.orders, global: s.f.global.clone(), lf_refs: s.f.lf_refs, lf_modes: s.f.lf_modes, on: s.f.on.clone(), data: s.f.data.clone(), grain: s.f.grain.clone() }
+    for j in 0..8u64 { if ((s.f.renew >> j) & 1) == 1 { a.slots[j] = slot.copy_of() } }
+    shown
+}
+priv fn Av1.behind(a: Av1, who: i8) -> bool { av1_apart(a.r.order_bits, a.f.orders[who.to_u64()], a.f.order) < 0 }
+priv fn av1_modest(y: i32, x: i32) -> bool { y >= -4095 && y <= 4095 && x >= -4095 && x <= 4095 }
+
+// --- What a header takes from earlier pictures ---
+
+/// How much later `a` is than `b`. The numbers start again at 0 after a while.
+fn av1_apart(bits: u64, a: u64, b: u64) -> i64 {
+    if bits == 0 { return 0 }
+    let d = a.to_i64() - b.to_i64()
+    let m = 1i64 << (bits - 1).to_i64()
+    (d & (m - 1)) - (d & m)
+}
+
+/// The part of a header about the pictures to borrow from.
+fn av1_borrow(mut b: Plain, r: Av1Rules, mut f: Av1Frame, other: bool, past: [Av1Slot]) fails { Error } {
+    if past.len() < 8 { fail av1_damaged() }
+    let orders: [u64; 8] = [0u64; 8]
+    for i in 0..8u64 { orders[i] = if f.hints.len() == 8 { f.hints[i] } else { past[i].order } }
+    let short = r.order_bits > 0 && b.flag()
+    if short { let last = b.u(3); f.refs = av1_pick_refs(r.order_bits, orders, f.order, last, b.u(3)) }
+    for i in 0..7u64 {
+        if !short { f.refs[i] = b.u(3) }
+        if r.ids { let _ = b.u(r.id_step) }
+    }
+    av1_size(mut b, r, mut f, other, past, true)?
+    f.fine = !f.whole && b.flag()
+    f.sweep = if b.flag() { 4 } else { b.u(2) }
+    f.lively = b.flag()
+    f.drift = !f.steady && r.drift && b.flag()
+    for i in 0..7u64 {
+        f.orders[i + 1] = orders[f.refs[i]]
+        f.ahead[i + 1] = av1_apart(r.order_bits, f.orders[i + 1], f.order) > 0
+    }
+    if f.primary != 7 && past[f.refs[f.primary]].at == AVC_NONE { fail av1_damaged() }
+}
+
+/// Which pictures to borrow from when only two of them are named (section 7.8).
+priv fn av1_pick_refs(bits: u64, orders: [u64; 8], now: u64, last: u64, golden: u64) -> [u64; 7] {
+    let out: [i64; 7] = [-1i64; 7]
+    let used: [bool; 8] = [false; 8]
+    out[0] = last.to_i64()
+    out[3] = golden.to_i64()
+    used[last] = true
+    used[golden] = true
+    let time: [i64; 8] = [0i64; 8]
+    for i in 0..8u64 { time[i] = av1_apart(bits, orders[i], now) }
+    // 0: the latest one ahead, 1: the nearest one ahead, 2: the nearest one behind.
+    for step in [(6u64, 0u64), (4, 1), (5, 1), (1, 2), (2, 2), (4, 2), (5, 2), (6, 2)] {
+        if out[step.0] >= 0 { continue }
+        let best: i64 = -1
+        for i in 0..8u64 {
+            if used[i] || (time[i] >= 0) != (step.1 < 2) { continue }
+            if best < 0 || (if step.1 == 1 { time[i] < time[best.to_u64()] } else { time[i] >= time[best.to_u64()] }) { best = i.to_i64() }
+        }
+        if best >= 0 { out[step.0] = best; used[best.to_u64()] = true }
+    }
+    let first: u64 = 0
+    for i in 1..8u64 { if time[i] < time[first] { first = i } }
+    let refs: [u64; 7] = [0u64; 7]
+    for i in 0..7u64 { refs[i] = if out[i] < 0 { first } else { out[i].to_u64() } }
+    refs
+}
+
+/// Whether blocks may take the two nearest pictures without saying more, and which these are.
+fn av1_easy(mut b: Plain, r: Av1Rules, mut f: Av1Frame, past: [Av1Slot]) {
+    let (before, after, second): (i64, i64, i64) = (-1, -1, -1)
+    let times: [i64; 7] = [0i64; 7]
+    for i in 0..7u64 {
+        times[i] = av1_apart(r.order_bits, f.orders[i + 1], f.order)
+        if times[i] < 0 { if before < 0 || times[i] > times[before.to_u64()] { before = i.to_i64() } }
+        else if times[i] > 0 { if after < 0 || times[i] < times[after.to_u64()] { after = i.to_i64() } }
+    }
+    if before < 0 { return }
+    if after < 0 {
+        for i in 0..7u64 { if times[i] < times[before.to_u64()] && (second < 0 || times[i] > times[second.to_u64()]) { second = i.to_i64() } }
+        if second < 0 { return }
+        after = second
+    }
+    f.easy_pair = [(1 + std.num.min<i64>(before, after)).to_i8(), (1 + std.num.max<i64>(before, after)).to_i8()]
+    f.easy = b.flag()
+}
+
+/// No motion of the picture as a whole.
+fn av1_global_plain() -> Vec<[i64; 6]> { Vec.filled(8, [0i64, 0, 65536, 0, 0, 65536]) }
+
+/// How the picture as a whole moved from each of the others.
+fn av1_global(mut b: Plain, mut f: Av1Frame, past: [Av1Slot]) {
+    let before = av1_global_plain()
+    if f.primary != 7 && past[f.refs[f.primary]].global.len() == 8 { before = past[f.refs[f.primary]].global.clone() }
+    for who in 1..8u64 {
+        let kind: u64 = 0
+        if b.flag() { kind = if b.flag() { 2 } else if b.flag() { 1 } else { 3 } }
+        f.global_kind[who] = kind
+        let g = f.global[who]
+        if kind >= 2 {
+            g[2] = av1_param(mut b, f, kind, before[who], 2)
+            g[3] = av1_param(mut b, f, kind, before[who], 3)
+            if kind == 3 { g[4] = av1_param(mut b, f, kind, before[who], 4); g[5] = av1_param(mut b, f, kind, before[who], 5) } else { g[4] = -g[3]; g[5] = g[2] }
+        }
+        if kind >= 1 { g[0] = av1_param(mut b, f, kind, before[who], 0); g[1] = av1_param(mut b, f, kind, before[who], 1) }
+        f.global[who] = g
+    }
+}
+
+priv fn av1_param(mut b: Plain, f: Av1Frame, kind: u64, before: [i64; 6], i: u64) -> i64 {
+    let less: i64 = if f.fine { 0 } else { 1 }
+    let (bits, sharp): (i64, i64) = if i >= 2 { (12, 15) } else if kind == 1 { (9 - less, 3 - less) } else { (12, 6) }
+    let shift = 16 - sharp
+    let one = i % 3 == 2
+    let most = 1i64 << bits
+    let want = (before[i] >> shift) - (if one { 1i64 << sharp } else { 0 })
+    // Short for numbers near the one before.
+    let n = (2 * most + 1).to_u64()
+    let r = std.num.min<i64>(std.num.max<i64>(want + most, 0), 2 * most).to_u64()
+    let (k, from, v): (u64, u64, u64) = (0, 0, 0)
+    while true {
+        let size = if k > 0 { 2 + k } else { 3 }
+        let a = 1u64 << size
+        if n <= from + 3 * a { v = b.below(n - from) + from; break }
+        if !b.flag() { v = b.u(size) + from; break }
+        k += 1
+        from += a
+    }
+    let got = if r * 2 <= n { av1_around(r, v) } else { n - 1 - av1_around(n - 1 - r, v) }
+    ((got.to_i64() - most) << shift) + (if one { 65536 } else { 0 })
+}

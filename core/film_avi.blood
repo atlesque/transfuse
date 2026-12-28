@@ -1,0 +1,275 @@
+/// AVI, FLV and IVF: beats in a row, each behind a small head.
+namespace transfuse
+
+const FOURCCS: [(str, Pack); 49] = [
+    ("MJPG", .Mjpeg), ("AVRN", .Mjpeg), ("LJPG", .Mjpeg), ("JPGL", .Mjpeg), ("DMB1", .Mjpeg), ("IJPG", .Mjpeg)
+    ("H264", .Avc), ("X264", .Avc), ("AVC1", .Avc), ("DAVC", .Avc), ("VSSH", .Avc), ("HEVC", .Hevc), ("H265", .Hevc), ("X265", .Hevc), ("HVC1", .Hevc), ("HEV1", .Hevc)
+    ("VP80", .Vp8), ("VP90", .Vp9), ("VP09", .Vp9), ("AV01", .Av1), ("MPG1", .Mpeg2), ("MPG2", .Mpeg2), ("MPEG", .Mpeg2), ("MPEG", .Mpeg2)
+    ("XVID", .Mpeg4), ("DIVX", .Mpeg4), ("DX50", .Mpeg4), ("FMP4", .Mpeg4), ("MP4V", .Mpeg4), ("MP4S", .Mpeg4), ("M4S2", .Mpeg4), ("DIV1", .Other), ("3IV2", .Mpeg4), ("3IVX", .Mpeg4), ("RMP4", .Mpeg4), ("BLZ0", .Mpeg4), ("DXGM", .Mpeg4), ("SEDG", .Mpeg4), ("WV1F", .Mpeg4)
+    ("H263", .H263), ("U263", .H263), ("S263", .H263), ("X263", .H263), ("FLV1", .Spark)
+    ("DIB ", .Dots), ("RGB ", .Dots), ("I420", .Dots), ("IYUV", .Dots), ("YUY2", .Dots)
+]
+
+priv fn upper_code(d: [u8], at: u64) -> str {
+    let out: str = ""
+    for k in 0..4u64 { let c = byte_at(d, at + k); out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else if c < 32 || c > 126 { '.' } else { c }) }
+    out
+}
+
+fn is_avi(d: [u8]) -> bool { d.len() > 12 && starts(d, b"RIFF") && (starts(d[8..d.len()], b"AVI ") || starts(d[8..d.len()], b"AVIX") || starts(d[8..d.len()], b"AVI\x19")) }
+
+fn read_avi(d: [u8]) -> Movie fails { Error } {
+    let r = Movie {}
+    // How far each strand has come, in beats, and for plain sound in bytes.
+    let clocks: Vec<i64> = []
+    let blocks: Vec<u64> = []
+    let firsts: Vec<i64> = []
+    let at: u64 = 12
+    let (kind, pace, unit): (Vec<u8>, u64, u64) = ([], 0, 1)
+    let (first, piece): (u64, u64) = (0, 0)
+    while at + 8 <= d.len() {
+        let size = LITTLE.u32(d, at + 4)
+        let name = d[at..at + 4]
+        if starts(name, b"LIST") || starts(name, b"RIFF") {
+            // Everything inside comes next, except lists that hold no strands.
+            if starts(d[std.num.min<u64>(at + 8, d.len())..], b"INFO") || starts(d[std.num.min<u64>(at + 8, d.len())..], b"odml") { at += 8 + size + (size & 1); continue }
+            at += 12
+            continue
+        }
+        let body = at + 8
+        let end = std.num.min<u64>(body + size, d.len())
+        if starts(name, b"strh") {
+            kind = d[body..std.num.min<u64>(body + 4, end)].to_vec()
+            unit = std.num.max<u64>(LITTLE.u32(d, body + 20), 1); pace = LITTLE.u32(d, body + 24)
+            first = LITTLE.u32(d, body + 28); piece = LITTLE.u32(d, body + 44)
+        } else if starts(name, b"strf") && r.strands.len() < 64 {
+            let s = Strand { kind: if starts(kind, b"vids") { .Sight } else if starts(kind, b"auds") { .Sound } else { .Words } }
+            s.scale = std.num.max<u64>(pace, 1)
+            let step: u64 = 0
+            if s.kind == .Sight {
+                s.w = LITTLE.u32(d, body + 4); s.h = LITTLE.u32(d, body + 8)
+                // A height below zero only says that the rows start at the top.
+                if s.h > 0x7fffffff { s.h = 0x100000000 - s.h }
+                let code = upper_code(d, body + 16)
+                if LITTLE.u32(d, body + 16) == 0 { code = "DIB " }
+                s.called = code.clone()
+                for k in FOURCCS { if k.0 == code { s.pack = k.1 } }
+                if s.pack == .Dots { s.setup = d[body..end].to_vec() } else if end > body + 40 { s.setup = d[body + 40..end].to_vec() }
+                if s.pack == .Avc && s.setup.len() > 0 && s.setup[0] != 1 { s.setup.clear() }
+            } else if s.kind == .Sound {
+                s.wave = d[body..end].to_vec()
+                let h = wav_head(s.wave)
+                s.rate = h.rate; s.ways = h.ways
+                s.called = "of kind ${h.tag}"
+                s.pack = match h.tag { 85 => .Mp3, 80 => .Mp2, 8192 => .Ac3, 255 | 5632 => .Aac, 1 | 3 | 2 | 17 | 6 | 7 | 49 => .Pcm, 0x674f | 0x6750 | 0x6751 | 0x566f => .Vorbis, 0x704f => .Opus, 0xf1ac => .Flac, _ => .Other }
+                if s.pack == .Aac && s.wave.len() > 20 { s.setup = s.wave[18..].to_vec() }
+                if s.pack == .Aac && s.setup.len() < 2 { s.pack = .Adts }
+                if s.pack == .Pcm { step = piece }
+            }
+            r.strands.push(move s)
+            clocks.push(0); blocks.push(step)
+            firsts.push(first.to_i64() * unit.to_i64())
+            // Units a tick: kept in the clock.
+            clocks[clocks.len() - 1] = 0
+            units_of(mut r, unit)
+        } else if name[0] >= '0' && name[0] <= '9' && name[1] >= '0' && name[1] <= '9' {
+            let i = (name[0] - 48).to_u64() * 10 + (name[1] - 48).to_u64()
+            let what = (name[2], name[3])
+            if i < r.strands.len() && (what == ('d', 'c') || what == ('d', 'b') || what == ('w', 'b')) {
+                if end > body { r.strands[i].beats.push(Beat { at: body, size: end - body, show: clocks[i], key: true }) }
+                clocks[i] += if blocks[i] > 0 { (size / blocks[i]).to_i64() } else { 1 }
+            }
+        }
+        at = body + size + (size & 1)
+    }
+    if r.strands.len() == 0 { fail film_bad("film") }
+    for i in 0..r.strands.len() {
+        let step = r.strands[i].long
+        r.strands[i].long = 0
+        for k in 0..r.strands[i].beats.len() { r.strands[i].beats[k].show = r.strands[i].beats[k].show * step + firsts[i] }
+        if r.strands[i].kind == .Sight { mark_keys(mut r.strands[i], d) }
+    }
+    r
+}
+
+/// Keeps the length of one beat in `long` while the file is read.
+priv fn units_of(mut r: Movie, unit: u64) { let i = r.strands.len() - 1; r.strands[i].long = unit.to_i64() }
+
+/// Which pictures stand on their own, for files that don't say.
+fn mark_keys(mut s: Strand, d: [u8]) {
+    for i in 0..s.beats.len() {
+        let b = s.beats[i]
+        s.beats[i].key = stands_alone(s.pack, d[b.at..std.num.min<u64>(b.at + b.size, d.len())], if s.pack == .Avc || s.pack == .Hevc { s.setup.len() > 0 } else { false })
+    }
+}
+
+/// Whether a picture needs none before it. `boxed` pieces carry their lengths, others stand behind 0 0 1.
+fn stands_alone(p: Pack, d: [u8], held: bool) -> bool {
+    match p {
+        .Avc | .Hevc => {
+            for n in nal_places(d, if held { 4 } else { 0 }) {
+                if n.1 == n.0 { continue }
+                let b = d[n.0]
+                if p == .Avc { let k = b & 31; if k == 5 { return true }; if k == 1 { return false } } else { let k = (b >> 1) & 63; if k >= 16 && k <= 23 { return true }; if k < 16 { return false } }
+            }
+            false
+        }
+        .Vp8 => d.len() > 0 && (d[0] & 1) == 0
+        .Vp9 => {
+            if d.len() == 0 || (d[0] >> 6) != 2 { return false }
+            let low = ((d[0] >> 5) & 1) | (((d[0] >> 4) & 1) << 1)
+            let rest = if low == 3 { d[0] << 5 } else { d[0] << 4 }
+            // Neither a repeated picture nor one built from others.
+            (rest & 0xc0) == 0
+        }
+        .Av1 => { for o in obu_places(d) { if o.0 == 1 { return true } }; false }
+        .Mpeg2 => { let i: u64 = 0; while i + 6 <= d.len() { if starts(d[i..i + 4], b"\0\0\x01\0") { return ((d[i + 5] >> 3) & 7) == 1 }; i += 1 }; false }
+        .Mpeg4 => { let i: u64 = 0; while i + 5 <= d.len() { if starts(d[i..i + 4], b"\0\0\x01\xb6") { return (d[i + 4] >> 6) == 0 }; i += 1 }; false }
+        .Theora => d.len() > 0 && (d[0] & 0x40) == 0
+        .H263 => d.len() > 5 && ((d[4] >> 1) & 1) == 0
+        _ => true
+    }
+}
+
+/// Where the parts of a picture are: `held` bytes of length in front of each, or with 0 behind 0 0 1.
+fn nal_places(d: [u8], held: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if held > 0 {
+        let at: u64 = 0
+        while at + held <= d.len() {
+            let n: u64 = 0
+            for k in 0..held { n = (n << 8) | d[at + k].to_u64() }
+            at += held
+            let to = std.num.min<u64>(at + n, d.len())
+            out.push((at, to))
+            at = to
+        }
+        return out
+    }
+    let (at, from): (u64, u64) = (0, 0)
+    let open = false
+    while at + 3 <= d.len() {
+        if d[at + 2] > 1 { at += 3; continue }
+        if d[at] != 0 || d[at + 1] != 0 || d[at + 2] != 1 { at += 1; continue }
+        if open { out.push((from, bare_end(d, from, at))) }
+        open = true
+        from = at + 3
+        at = from
+    }
+    if open { out.push((from, bare_end(d, from, d.len()))) }
+    out
+}
+/// Without the zeros that only lead to the next one.
+priv fn bare_end(d: [u8], from: u64, to: u64) -> u64 { let e = to; while e > from && d[e - 1] == 0 { e -= 1 }; e }
+
+/// The parts of an AV1 beat: kind and place, heads left out.
+fn obu_places(d: [u8]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let h = d[at].to_u64()
+        let kind = (h >> 3) & 15
+        at += if (h & 4) != 0 { 2 } else { 1 }
+        if at > d.len() { break }
+        let n = d.len() - at
+        if (h & 2) != 0 {
+            let v: u64 = 0
+            for k in 0..8u32 { if at >= d.len() { return out }; let b = d[at].to_u64(); at += 1; v = v | ((b & 127) << (k * 7)); if b < 128 { break } }
+            if v > d.len() - at { return out }
+            n = v
+        }
+        out.push((kind, at, at + n))
+        at += n
+    }
+    out
+}
+
+// --- FLV ---
+
+fn read_flv(d: [u8]) -> Movie fails { Error } {
+    if d.len() < 13 { fail film_bad("film") }
+    let sight = Strand { kind: .Sight }
+    let sound = Strand { kind: .Sound }
+    let at = std.num.max<u64>(BIG.u32(d, 5), 9) + 4
+    while at + 11 <= d.len() {
+        let kind = d[at] & 31
+        let size = BIG.u32(d, at) & 0xffffff
+        let time = ((BIG.u32(d, at + 4) >> 8) | (d[at + 7].to_u64() << 24)).to_i64()
+        let (from, to) = (at + 11, std.num.min<u64>(at + 11 + size, d.len()))
+        at = from + size + 4
+        if to <= from { continue }
+        let b = d[from]
+        if kind == 9 {
+            let (code, key) = (b & 15, (b >> 4 & 7) == 1)
+            if (b & 128) != 0 {
+                // The later form names the packing in four letters.
+                if to < from + 5 { continue }
+                let what = upper_code(d, from + 1)
+                if sight.pack == .Other { sight.called = what.clone(); for k in FOURCCS { if k.0 == what { sight.pack = k.1 } } }
+                let way = code
+                let p = from + 5
+                if way == 0 { if sight.setup.len() == 0 { sight.setup = d[p..to].to_vec() }; continue }
+                let late: i64 = 0
+                if way == 1 && (sight.pack == .Avc || sight.pack == .Hevc) { late = signed24(BIG.u32(d, p) >> 8); p += 3 }
+                if (way == 1 || way == 3) && p < to { sight.beats.push(Beat { at: p, size: to - p, show: time + late, key }) }
+                continue
+            }
+            if (b >> 4) == 5 { continue }
+            if code == 7 || code == 12 {
+                sight.pack = if code == 7 { .Avc } else { .Hevc }
+                if to < from + 5 { continue }
+                if d[from + 1] == 0 { if sight.setup.len() == 0 { sight.setup = d[from + 5..to].to_vec() }; continue }
+                if d[from + 1] == 1 && to > from + 5 { sight.beats.push(Beat { at: from + 5, size: to - from - 5, show: time + signed24(BIG.u32(d, from + 1) & 0xffffff), key }) }
+                continue
+            }
+            if code == 2 { sight.pack = .Spark } else { sight.called = if code == 3 || code == 6 { "Screen Video" } else if code == 4 || code == 5 { "VP6" } else { "of kind ${code}" } }
+            if to > from + 1 { sight.beats.push(Beat { at: from + 1, size: to - from - 1, show: time, key }) }
+        } else if kind == 8 {
+            let code = b >> 4
+            let ways: u64 = (b & 1).to_u64() + 1
+            let rate = 5512u64 << ((b >> 2) & 3).to_u32()
+            if ((b >> 2) & 3) > 0 { rate = 11025u64 << (((b >> 2) & 3) - 1).to_u32() }
+            let bits: u64 = if (b & 2) != 0 { 16 } else { 8 }
+            let p = from + 1
+            if code == 10 {
+                if to < p + 1 { continue }
+                sound.pack = .Aac; sound.called = "AAC"
+                if d[p] == 0 { if sound.setup.len() == 0 { sound.setup = d[p + 1..to].to_vec() }; continue }
+                p += 1
+            } else if code == 2 || code == 14 { sound.pack = .Mp3 } else if code == 0 || code == 3 {
+                sound.pack = .Pcm
+                if sound.wave.len() == 0 { sound.wave = wave_head(1, ways, rate, bits / 8 * ways, bits) }
+            } else if code == 7 || code == 8 { sound.pack = .Pcm; if sound.wave.len() == 0 { sound.wave = wave_head(if code == 7 { 6 } else { 7 }, ways, 8000, ways, 8) } }
+            else { sound.called = if code == 1 { "Flash ADPCM" } else if code >= 4 && code <= 6 { "Nellymoser" } else if code == 11 { "Speex" } else { "of kind ${code}" } }
+            if sound.rate == 0 { sound.rate = rate; sound.ways = ways }
+            if to > p { sound.beats.push(Beat { at: p, size: to - p, show: time, key: true }) }
+        }
+    }
+    let r = Movie {}
+    if sight.beats.len() > 0 { r.strands.push(move sight) }
+    if sound.beats.len() > 0 { r.strands.push(move sound) }
+    if r.strands.len() == 0 { fail film_bad("film") }
+    r
+}
+priv fn signed24(v: u64) -> i64 { if v > 0x7fffff { v.to_i64() - 0x1000000 } else { v.to_i64() } }
+
+// --- IVF, a bare strand of VP8, VP9 or AV1 ---
+
+fn read_ivf(d: [u8]) -> Movie fails { Error } {
+    if d.len() < 44 || !starts(d, b"DKIF") { fail film_bad("film") }
+    let s = Strand { kind: .Sight, called: upper_code(d, 8), w: LITTLE.u16(d, 12), h: LITTLE.u16(d, 14) }
+    for k in FOURCCS { if k.0 == s.called { s.pack = k.1 } }
+    let (rate, unit) = (LITTLE.u32(d, 16), std.num.clamp<u64>(LITTLE.u32(d, 20), 1, 1000000))
+    s.scale = std.num.max<u64>(rate, 1)
+    let at = std.num.max<u64>(LITTLE.u16(d, 6), 32)
+    while at + 12 <= d.len() {
+        let size = LITTLE.u32(d, at)
+        let to = std.num.min<u64>(at + 12 + size, d.len())
+        if to > at + 12 { s.beats.push(Beat { at: at + 12, size: to - at - 12, show: LITTLE.u32(d, at + 4).to_i64() * unit.to_i64() }) }
+        at += 12 + size
+    }
+    mark_keys(mut s, d)
+    let r = Movie {}
+    r.strands.push(move s)
+    r
+}

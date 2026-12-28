@@ -1,0 +1,423 @@
+/// GIF and PNG that move.
+namespace transfuse
+
+// --- GIF ---
+
+/// Every picture of a GIF as a beat: its settings and its place on the sheet included.
+fn read_turns(d: [u8]) -> Movie fails { Error } {
+    if d.len() < 14 || !starts(d, b"GIF8") { fail film_bad("GIF") }
+    let s = Strand { kind: .Sight, pack: .Gif, scale: 100, w: LITTLE.u16(d, 6), h: LITTLE.u16(d, 8) }
+    let table = if d[10] >= 128 { 3 * (2u64 << (d[10] & 7).to_u32()) } else { 0 }
+    let at = 13 + table
+    s.setup = d[0..std.num.min<u64>(at, d.len())].to_vec()
+    let (from, clock, wait): (u64, i64, i64) = (at, 0, 10)
+    while at < d.len() {
+        let c = d[at]
+        if c == 0x21 {
+            if byte_at(d, at + 1) == 0xf9 {
+                from = at
+                wait = LITTLE.u16(d, at + 4).to_i64()
+                // Nobody shows one for less than two hundredths of a second.
+                if wait < 2 { wait = 10 }
+            }
+            at = gif_blocks(d, at + 2)
+        } else if c == 0x2c {
+            let own = byte_at(d, at + 9)
+            at = gif_blocks(d, at + 11 + (if own >= 128 { 3 * (2u64 << (own & 7).to_u32()) } else { 0 }))
+            s.beats.push(Beat { at: from, size: std.num.min<u64>(at, d.len()) - from, show: clock, key: s.beats.len() == 0 })
+            clock += wait
+            wait = 10
+            from = at
+        } else { break }
+    }
+    s.long = clock
+    if s.beats.len() == 0 || s.w == 0 || s.h == 0 { fail film_bad("GIF") }
+    let r = Movie {}
+    r.strands.push(move s)
+    r
+}
+
+/// Behind a row of blocks, each with its length in front.
+priv fn gif_blocks(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() { let n = d[at].to_u64(); at += n + 1; if n == 0 { break } }
+    std.num.min<u64>(at, d.len())
+}
+
+/// A sheet that pictures are laid on one after another, and what to do with the last one before the next.
+struct Sheets { w: u64, h: u64, px: Vec<u8>, kept: Vec<u8> = [], undo: u64 = 0, spot: [u64; 4] = [0, 0, 0, 0] }
+
+fn Sheets.shot(e: Sheets) -> image.Image { image.Image { w: e.w.to_u32(), h: e.h.to_u32(), pixels: e.px.clone() } }
+
+/// Clears or puts back what the picture before asked for.
+priv fn Sheets.ready(mut e: Sheets) {
+    if e.undo == 3 && e.kept.len() == e.px.len() { e.px = e.kept.clone() }
+    if e.undo == 2 { for y in e.spot[1]..e.spot[1] + e.spot[3] { for x in e.spot[0]..e.spot[0] + e.spot[2] { for c in 0..4u64 { e.px[(y * e.w + x) * 4 + c] = 0 } } } }
+}
+
+/// Lays the next picture of a GIF on the sheet.
+fn Sheets.turn(mut e: Sheets, head: [u8], d: [u8]) fails { Error } {
+    let bad = film_bad("GIF")
+    e.ready()
+    let (at, clear, undo): (u64, u64, u64) = (0, 256, 0)
+    while at < d.len() && d[at] == 0x21 {
+        if byte_at(d, at + 1) == 0xf9 { let f = byte_at(d, at + 3); undo = (f >> 2 & 7).to_u64(); clear = if (f & 1) == 1 { byte_at(d, at + 6).to_u64() } else { 256 } }
+        at = gif_blocks(d, at + 2)
+    }
+    if at + 11 > d.len() { fail bad }
+    let (x, y, w, h, f) = (LITTLE.u16(d, at + 1), LITTLE.u16(d, at + 3), LITTLE.u16(d, at + 5), LITTLE.u16(d, at + 7), d[at + 9])
+    at += 10
+    let table: [u8] = head[std.num.min<u64>(13, head.len())..]
+    if f >= 128 { let n = 3 * (2u64 << (f & 7).to_u32()); if at + n > d.len() { fail bad }; table = d[at..at + n]; at += n }
+    let dots: Vec<u8> = []
+    gif_unpack(d, at, w * h, mut dots)
+    if undo == 3 { e.kept = e.px.clone() }
+    e.undo = undo
+    e.spot = [std.num.min<u64>(x, e.w), std.num.min<u64>(y, e.h), std.num.min<u64>(w, e.w - std.num.min<u64>(x, e.w)), std.num.min<u64>(h, e.h - std.num.min<u64>(y, e.h))]
+    // Rows can come in four rounds.
+    let (row, round): (u64, u64) = (0, 0)
+    let starts_at: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    for j in 0..h {
+        for i in 0..w {
+            let p = j * w + i
+            if p >= dots.len() { return }
+            let c = dots[p].to_u64()
+            if c == clear || x + i >= e.w || y + row >= e.h || c * 3 + 2 >= table.len() { continue }
+            let o = ((y + row) * e.w + x + i) * 4
+            e.px[o] = table[c * 3]; e.px[o + 1] = table[c * 3 + 1]; e.px[o + 2] = table[c * 3 + 2]; e.px[o + 3] = 255
+        }
+        if (f & 64) != 0 { row += steps[round]; while row >= h && round < 3 { round += 1; row = starts_at[round] } } else { row += 1 }
+    }
+}
+
+/// GIF's packing: codes for runs seen before.
+@overflow(wrap)
+priv fn gif_unpack(d: [u8], from: u64, most: u64, mut out: Vec<u8>) {
+    if from >= d.len() { return }
+    let low = d[from].to_u64()
+    if low < 1 || low > 11 { return }
+    let packed: Vec<u8> = []
+    let at = from + 1
+    while at < d.len() { let n = d[at].to_u64(); if n == 0 { break }; packed.push_bytes(d[at + 1..std.num.min<u64>(at + 1 + n, d.len())]); at += n + 1 }
+    let (stop, fresh) = ((1u64 << low.to_u32()) + 1, 1u64 << low.to_u32())
+    // For each code: where its run is in what came out, and how long it is.
+    let runs: Vec<(u64, u64)> = Vec.filled(4096, (0u64, 0u64))
+    let (next, wide, held, n, p): (u64, u64, u64, u64, u64) = (stop + 1, low + 1, 0, 0, 0)
+    let was: Option<(u64, u64)> = .None
+    while out.len() < most {
+        while n < wide && p < packed.len() { held = held | (packed[p].to_u64() << n.to_u32()); n += 8; p += 1 }
+        if n < wide { return }
+        let code = held & ((1u64 << wide.to_u32()) - 1)
+        held = held >> wide.to_u32()
+        n -= wide
+        if code == stop { return }
+        if code == fresh { next = stop + 1; wide = low + 1; was = .None; continue }
+        let start = out.len()
+        if code < fresh { out.push(code.to_u8()) } else {
+            let run = (0u64, 0u64)
+            if code < next { run = runs[code] } else if code == next { let .Some(w) = was else { return }; run = (w.0, w.1 + 1) } else { return }
+            for k in 0..run.1 { let v = out[run.0 + k]; out.push(v) }
+        }
+        if was is .Some(w) { if next < 4096 { runs[next] = (w.0, w.1 + 1); next += 1; if next == (1u64 << wide.to_u32()) && wide < 12 { wide += 1 } } }
+        was = .Some((start, out.len() - start))
+    }
+}
+
+/// Pictures on their way into a GIF. Only what changed is stored.
+struct GifMaker { w: u64, h: u64, out: Vec<u8> = [], shown: Vec<u8> = [], held: Vec<u8> = [], spot: [u64; 4] = [0, 0, 0, 0], since: i64 = 0, pending: bool = false }
+
+fn GifMaker.open(w: u64, h: u64) -> GifMaker {
+    let g = GifMaker { w, h }
+    g.out.push_bytes(b"GIF89a")
+    push_low(mut g.out, w, 2); push_low(mut g.out, h, 2)
+    g.out.push_bytes(b"\x70\x00\x00\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+    g
+}
+
+/// Adds a picture that shows from `time` on, in hundredths of a second.
+fn GifMaker.add(mut g: GifMaker, px: [u8], time: i64) {
+    let clear = false
+    let i: u64 = 3
+    while i < px.len() { if px[i] < 128 { clear = true; break }; i += 4 }
+    let (x0, y0, x1, y1): (u64, u64, u64, u64) = (0, 0, g.w, g.h)
+    let part: Vec<u8> = []
+    if g.shown.len() > 0 && !clear {
+        x0 = g.w; y0 = g.h; x1 = 0; y1 = 0
+        for y in 0..g.h { for x in 0..g.w { if !close_to(g.shown, px, (y * g.w + x) * 4) { x0 = std.num.min<u64>(x0, x); x1 = std.num.max<u64>(x1, x + 1); y0 = std.num.min<u64>(y0, y); y1 = y + 1 } } }
+        // Nothing moved: the one before stays longer.
+        if x1 == 0 { return }
+    }
+    g.seal(time, false)
+    if clear { g.shown.clear() }
+    for y in y0..y1 { for x in x0..x1 {
+        let o = (y * g.w + x) * 4
+        if g.shown.len() > 0 && close_to(g.shown, px, o) { for _ in 0..4u64 { part.push(0) } } else { for c in 0..4u64 { part.push(px[o + c]) } }
+    } }
+    let few = quantize(image.Image { w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), pixels: move part })
+    // What is on the screen now, in the colours that the GIF really has.
+    if !clear {
+        if g.shown.len() == 0 { g.shown = px.to_vec() }
+        for y in y0..y1 { for x in x0..x1 { let (o, q) = ((y * g.w + x) * 4, ((y - y0) * (x1 - x0) + x - x0) * 4); if few.pixels[q + 3] > 0 { for c in 0..4u64 { g.shown[o + c] = few.pixels[q + c] } } } }
+    }
+    g.held = few.pixels.clone()
+    g.spot = [x0, y0, x1 - x0, y1 - y0]
+    g.since = time
+    g.pending = true
+    if clear { g.spot[0] = 0 }
+    g.wipe(clear)
+}
+/// Remembers in the size whether the sheet has to be cleared after this one.
+priv fn GifMaker.wipe(mut g: GifMaker, clear: bool) { if clear { g.held.push(1) } }
+
+priv fn close_to(a: [u8], b: [u8], o: u64) -> bool {
+    let sum: u64 = 0
+    for c in 0..3u64 { sum += if a[o + c] > b[o + c] { (a[o + c] - b[o + c]).to_u64() } else { (b[o + c] - a[o + c]).to_u64() } }
+    sum <= 18 && a[o + 3] == 255
+}
+
+/// Writes the picture that waits, now that it is known how long it shows.
+priv fn GifMaker.seal(mut g: GifMaker, until: i64, last: bool) {
+    if !g.pending { return }
+    g.pending = false
+    let wipe = g.held.len() % 4 == 1
+    let (w, h) = (g.spot[2], g.spot[3])
+    let seats = Map.new<u32, u8>()
+    let table: Vec<u8> = [0, 0, 0]
+    let dots: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    let (was, seat): (u32, u8) = (0u32, 0)
+    for i in 0..w * h {
+        let o = i * 4
+        if g.held[o + 3] == 0 { dots.push(0); continue }
+        let c = 0x1000000u32 | (g.held[o].to_u32() << 16) | (g.held[o + 1].to_u32() << 8) | g.held[o + 2].to_u32()
+        if c != was {
+            was = c
+            if seats.get_cloned(c) is .Some(k) { seat = k } else {
+                seat = (table.len() / 3).to_u8()
+                seats.insert(c, seat)
+                for k in 0..3u64 { table.push(g.held[o + k]) }
+            }
+        }
+        dots.push(seat)
+    }
+    let bits: u64 = 1
+    while (3u64 << bits.to_u32()) < table.len() { bits += 1 }
+    while table.len() < (3u64 << bits.to_u32()) { table.push(0) }
+    g.out.push_bytes(b"\x21\xf9\x04")
+    g.out.push(if wipe { 9 } else { 5 })
+    push_low(mut g.out, std.num.clamp<i64>(until - g.since, 2, 65535).to_u64(), 2)
+    g.out.push(0); g.out.push(0); g.out.push(0x2c)
+    for v in g.spot { push_low(mut g.out, v, 2) }
+    g.out.push((127 + bits).to_u8())
+    g.out.push_bytes(table)
+    gif_pack(dots, std.num.max<u64>(bits, 2), mut g.out)
+}
+
+fn GifMaker.finish(mut g: GifMaker, until: i64) -> Vec<u8> {
+    g.seal(until, true)
+    g.out.push(0x3b)
+    std.mem.replace(mut g.out, [])
+}
+
+@overflow(wrap)
+priv fn gif_pack(dots: [u8], low: u64, mut out: Vec<u8>) {
+    out.push(low.to_u8())
+    let fresh = 1u64 << low.to_u32()
+    let (next, wide, held, n): (u64, u64, u64, u64) = (fresh + 2, low + 1, fresh, low + 1)
+    let block: Vec<u8> = []
+    // The code of a run and the dot after it lead to the code of the longer run.
+    let keys: Vec<u32> = Vec.filled(16384, 0xffffffffu32)
+    let codes: Vec<u16> = Vec.filled(16384, 0u16)
+    let run: u64 = dots[0].to_u64()
+    for i in 1..dots.len() + 1 {
+        let done = i == dots.len()
+        if !done {
+            let key = ((run << 8) | dots[i].to_u64()).to_u32()
+            let at = ((key * 0x9e3779b1u32) >> 18).to_u64()
+            while keys[at] != 0xffffffffu32 && keys[at] != key { at = (at + 1) & 16383 }
+            if keys[at] == key { run = codes[at].to_u64(); continue }
+            if next < 4096 { keys[at] = key; codes[at] = next.to_u16() }
+        }
+        held = held | (run << n.to_u32())
+        n += wide
+        if !done {
+            if next < 4096 { if next == (1u64 << wide.to_u32()) && wide < 12 { wide += 1 }; next += 1 } else {
+                // The list is full: start over.
+                while n >= 8 { block.push((held & 255).to_u8()); held = held >> 8; n -= 8 }
+                held = held | (fresh << n.to_u32())
+                n += wide
+                next = fresh + 2; wide = low + 1
+                for k in 0..16384u64 { keys[k] = 0xffffffffu32 }
+            }
+            run = dots[i].to_u64()
+        } else {
+            if next == (1u64 << wide.to_u32()) && wide < 12 { wide += 1 }
+            held = held | ((fresh + 1) << n.to_u32())
+            n += wide
+            while n > 0 { block.push((held & 255).to_u8()); held = held >> 8; n = if n > 8 { n - 8 } else { 0 } }
+        }
+        while n >= 8 { block.push((held & 255).to_u8()); held = held >> 8; n -= 8 }
+        while block.len() >= 255 || done && block.len() > 0 {
+            let k = std.num.min<u64>(block.len(), 255)
+            out.push(k.to_u8())
+            out.push_bytes(block[0..k])
+            block = block[k..block.len()].to_vec()
+        }
+    }
+    out.push(0)
+}
+
+// --- PNG ---
+
+fn is_apng(d: [u8]) -> bool {
+    if !starts(d, b"\x89PNG\r\n\x1a\n") { return false }
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        if starts(d[at + 4..d.len()], b"acTL") { return true }
+        if starts(d[at + 4..d.len()], b"IDAT") { return false }
+        at += BIG.u32(d, at) + 12
+    }
+    false
+}
+
+fn read_apng(d: [u8]) -> Movie fails { Error } {
+    if d.len() < 45 || !is_apng(d) { fail film_bad("APNG") }
+    let s = Strand { kind: .Sight, pack: .Apng, scale: 1000, w: BIG.u32(d, 16), h: BIG.u32(d, 20) }
+    if s.w == 0 || s.h == 0 || s.w > 65535 || s.h > 65535 || s.w * s.h > 67108864 { fail film_bad("APNG") }
+    let (at, from): (u64, u64) = (8, 0)
+    let clock: f64 = 0.0
+    let wait: f64 = 0.0
+    while at + 12 <= d.len() {
+        let size = BIG.u32(d, at)
+        let name = d[at + 4..at + 8]
+        if starts(name, b"fcTL") || starts(name, b"IEND") {
+            if from > 0 { s.beats.push(Beat { at: from, size: at - from, show: clock.to_i64(), key: s.beats.len() == 0 }); clock += wait }
+            if starts(name, b"IEND") { from = 0; break }
+            from = at
+            let (n, per) = (BIG.u16(d, at + 28), BIG.u16(d, at + 30))
+            wait = n.to_f64() * 1000.0 / (if per == 0 { 100.0 } else { per.to_f64() })
+            if wait < 10.0 { wait = if n == 0 { 100.0 } else { 10.0 } }
+        } else if from == 0 && !starts(name, b"IDAT") && !starts(name, b"acTL") && at + 12 + size <= d.len() { s.setup.push_bytes(d[at..at + 12 + size]) }
+        at += 12 + size
+    }
+    if from > 0 { s.beats.push(Beat { at: from, size: d.len() - from, show: clock.to_i64() }); clock += wait }
+    s.long = clock.to_i64()
+    if s.beats.len() == 0 { fail film_bad("APNG") }
+    let r = Movie {}
+    r.strands.push(move s)
+    r
+}
+
+/// Lays the next picture of an APNG on the sheet: a PNG of its own once its parts have their usual names again.
+fn Sheets.lay(mut e: Sheets, head: [u8], d: [u8]) fails { Error } {
+    let bad = film_bad("APNG")
+    e.ready()
+    if d.len() < 38 || head.len() < 25 { fail bad }
+    let (w, h, x, y) = (BIG.u32(d, 12), BIG.u32(d, 16), BIG.u32(d, 20), BIG.u32(d, 24))
+    let (undo, over) = (d[32], d[33] == 1)
+    if w == 0 || h == 0 || x + w > e.w || y + h > e.h { fail bad }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let first: Vec<u8> = []
+    push_high(mut first, w, 4); push_high(mut first, h, 4); first.push_bytes(head[16..21])
+    png_part(mut b, "IHDR", first)
+    b.push_bytes(head[25..head.len()])
+    let at: u64 = 38
+    while at + 12 <= d.len() {
+        let size = BIG.u32(d, at)
+        if at + 12 + size > d.len() { break }
+        if starts(d[at + 4..d.len()], b"IDAT") { png_part(mut b, "IDAT", d[at + 8..at + 8 + size]) }
+        if starts(d[at + 4..d.len()], b"fdAT") && size > 4 { png_part(mut b, "IDAT", d[at + 12..at + 8 + size]) }
+        at += 12 + size
+    }
+    png_part(mut b, "IEND", [])
+    let .Ok(p) = try image.decode(std.bytes.Bytes.into_vec(move b), image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) else { fail bad }
+    if p.w.to_u64() != w || p.h.to_u64() != h { fail bad }
+    e.undo = if undo == 1 { 2 } else if undo == 2 { 3 } else { 0 }
+    if undo == 2 { e.kept = e.px.clone() }
+    e.spot = [x, y, w, h]
+    for j in 0..h { for i in 0..w {
+        let (o, q) = (((y + j) * e.w + x + i) * 4, (j * w + i) * 4)
+        let a = p.pixels[q + 3].to_u64()
+        if !over || a == 255 { for c in 0..4u64 { e.px[o + c] = p.pixels[q + c] } } else if a > 0 {
+            let under = e.px[o + 3].to_u64() * (255 - a)
+            let all = a * 255 + under
+            for c in 0..3u64 { e.px[o + c] = ((p.pixels[q + c].to_u64() * a * 255 + e.px[o + c].to_u64() * under + all / 2) / all).to_u8() }
+            e.px[o + 3] = ((all + 127) / 255).to_u8()
+        }
+    } }
+}
+
+struct ApngMaker { w: u64, h: u64, out: std.bytes.Bytes, shown: Vec<u8> = [], count: u64 = 0, turn: u64 = 0, since: i64 = 0, at: u64 = 0 }
+
+fn ApngMaker.open(w: u64, h: u64) -> ApngMaker {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    ApngMaker { w, h, out: move b }
+}
+
+/// Adds a picture that shows from `time` on, in thousandths of a second.
+fn ApngMaker.add(mut g: ApngMaker, px: [u8], time: i64) fails { Error } {
+    let (x0, y0, x1, y1): (u64, u64, u64, u64) = (0, 0, g.w, g.h)
+    if g.shown.len() > 0 {
+        x0 = g.w; y0 = g.h; x1 = 0; y1 = 0
+        for y in 0..g.h { for x in 0..g.w { let o = (y * g.w + x) * 4; if px[o] != g.shown[o] || px[o + 1] != g.shown[o + 1] || px[o + 2] != g.shown[o + 2] || px[o + 3] != g.shown[o + 3] { x0 = std.num.min<u64>(x0, x); x1 = std.num.max<u64>(x1, x + 1); y0 = std.num.min<u64>(y0, y); y1 = y + 1 } } }
+        if x1 == 0 { return }
+    }
+    let part: Vec<u8> = Vec.with_capacity<u8>((x1 - x0) * (y1 - y0) * 4)
+    for y in y0..y1 { part.push_bytes(px[(y * g.w + x0) * 4..(y * g.w + x1) * 4]) }
+    let .Ok(own) = try image.png_encode(image.Image { w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), pixels: move part }) else { fail film_bad("film") }
+    g.time_last(time)
+    if g.count == 0 {
+        g.out.push_bytes(own[8..33])
+        // The count comes last, when it is known.
+        png_part(mut g.out, "acTL", [0u8; 8])
+    }
+    let f: Vec<u8> = []
+    push_high(mut f, g.turn, 4)
+    for v in [x1 - x0, y1 - y0, x0, y0] { push_high(mut f, v, 4) }
+    f.push_bytes([0u8, 100, 3, 232, 0, 0])
+    g.at = g.out.len()
+    g.turn += 1
+    png_part(mut g.out, "fcTL", f)
+    let at: u64 = 8
+    while at + 12 <= own.len() {
+        let size = BIG.u32(own, at)
+        if starts(own[at + 4..own.len()], b"IDAT") {
+            if g.count == 0 { png_part(mut g.out, "IDAT", own[at + 8..at + 8 + size]) } else {
+                let n: Vec<u8> = []
+                push_high(mut n, g.turn, 4)
+                n.push_bytes(own[at + 8..at + 8 + size])
+                g.turn += 1
+                png_part(mut g.out, "fdAT", n)
+            }
+        }
+        at += 12 + size
+    }
+    g.count += 1
+    g.since = time
+    g.shown = px.to_vec()
+}
+
+/// Fills in how long the last picture shows.
+priv fn ApngMaker.time_last(mut g: ApngMaker, until: i64) {
+    if g.count == 0 { return }
+    let n = std.num.clamp<i64>(until - g.since, 1, 65535).to_u64()
+    let all = std.bytes.Bytes.into_vec(std.mem.replace(mut g.out, std.bytes.Bytes.new()))
+    all[g.at + 28] = (n >> 8).to_u8(); all[g.at + 29] = (n & 255).to_u8()
+    let sum = std.hash.crc32(all[g.at + 4..g.at + 34])
+    for k in 0..4u64 { all[g.at + 34 + k] = ((sum >> (24 - k * 8).to_u32()) & 255).to_u8() }
+    g.out = std.bytes.Bytes.from_vec(move all)
+}
+
+fn ApngMaker.finish(mut g: ApngMaker, until: i64) -> Vec<u8> {
+    g.time_last(until)
+    png_part(mut g.out, "IEND", [])
+    let all = std.bytes.Bytes.into_vec(std.mem.replace(mut g.out, std.bytes.Bytes.new()))
+    if all.len() > 53 && starts(all[37..all.len()], b"acTL") {
+        for k in 0..4u64 { all[41 + k] = ((g.count >> (24 - k * 8).to_u32()) & 255).to_u8() }
+        let sum = std.hash.crc32(all[37..49])
+        for k in 0..4u64 { all[49 + k] = ((sum >> (24 - k * 8).to_u32()) & 255).to_u8() }
+    }
+    all
+}

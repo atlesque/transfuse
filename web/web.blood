@@ -190,12 +190,20 @@ pub fn file_load(handle: u64, name: [u8], data: [u8]) -> bool {
     s.model.problem.len() == 0
 }
 
-/// Works out one more size for the list of formats. False when they are all there.
+/// Whether a film is being made, so that the page keeps at it.
+@export("file_busy")
+pub fn file_busy(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.busy()
+}
+
+/// Goes on with a film, or works out one more size for the list of formats. False when nothing is left to do.
 @export("file_weigh")
 pub fn file_weigh(handle: u64) -> bool {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
     defer { std.hot.box_put<State>(handle, move s) }
-    if !s.model.weigh() { return false }
+    if !s.model.work() { return false }
     s.surface.win.invalidate()
     true
 }

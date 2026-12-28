@@ -1,0 +1,712 @@
+/// Films in VP8 (RFC 6386).
+namespace transfuse
+
+/// Reads yes or no by the odds, for VP8 and VP9.
+struct Toss { d: Vec<u8> = [], at: u64 = 0, value: u64 = 0, have: u64 = 0, range: u64 = 255 }
+
+fn toss(d: [u8]) -> Toss { Toss { d: d.to_vec() } }
+
+@inline
+fn Toss.bit(mut t: Toss, odds: u64) -> bool {
+    if t.have < 16 { t.fill() }
+    let split = 1 + (((t.range - 1) * odds) >> 8)
+    let top = split << 56
+    let yes = t.value >= top
+    if yes { t.value -= top; t.range -= split } else { t.range = split }
+    let up = t.range.leading_zeros() - 56
+    t.range <<= up; t.value <<= up; t.have -= up
+    yes
+}
+fn Toss.fill(mut t: Toss) {
+    while t.have <= 56 {
+        // Behind the end there are only zeros.
+        if t.at < t.d.len() { t.value |= t.d[t.at].to_u64() << (56 - t.have) }
+        t.at += 1
+        t.have += 8
+    }
+}
+fn Toss.one(mut t: Toss) -> u64 { if t.bit(128) { 1 } else { 0 } }
+fn Toss.flag(mut t: Toss) -> bool { t.bit(128) }
+fn Toss.u(mut t: Toss, n: u64) -> u64 { let v: u64 = 0; for _ in 0..n { v = v * 2 + t.one() }; v }
+/// A size with the sign behind it.
+fn Toss.signed(mut t: Toss, n: u64) -> i64 { let v = t.u(n).to_i64(); if t.flag() { -v } else { v } }
+/// Whether far more was read than there is.
+fn Toss.dry(t: Toss) -> bool { t.at > t.d.len() + 16 }
+
+struct Vp8Pic { luma: Vec<u16> = [], cb: Vec<u16> = [], cr: Vec<u16> = [] }
+
+struct Vp8 {
+    w: u64 = 0, h: u64 = 0
+    /// Size in blocks of 16.
+    wide: u64 = 0, high: u64 = 0
+    /// Pictures in stock: the last, the golden and the other one, as places in `pool`.
+    pool: Vec<Vp8Pic> = [], last: [u64; 3] = [0, 0, 0], now: Vp8Pic = Vp8Pic {}
+    flips: [bool; 4] = [false, false, false, false]
+    /// Odds that later pictures go on with, and those to return to.
+    odds: Vec<u8> = [], steps: Vec<u8> = [], ways: [u8; 7] = [112, 86, 140, 37, 162, 101, 204]
+    parts: bool = false, whole: bool = false, part_q: [i64; 4] = [0, 0, 0, 0], part_level: [i64; 4] = [0, 0, 0, 0], part_odds: [u64; 3] = [255, 255, 255]
+    lean: bool = false, by_ref: [i64; 4] = [0, 0, 0, 0], by_way: [i64; 4] = [0, 0, 0, 0]
+    version: u64 = 0
+    /// Per block of 16: which part, which picture (0 is none), the way (4 is in small blocks, 9 with split motion), and whether anything is stored.
+    part: Vec<u8> = [], ref_: Vec<u8> = [], way: Vec<u8> = [], full: Vec<bool> = [], mv: Vec<i16> = []
+    small_above: Vec<u8> = [], small_left: [u8; 4] = [0, 0, 0, 0]
+    some_above: Vec<u8> = [], some_left: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    c: Vec<i32> = [], mid: Vec<i32> = [], pad: Vec<u16> = [], block: Vec<u16> = []
+    ready: bool = false
+}
+
+fn vp8_open() -> Vp8 { Vp8 { c: Vec.filled(400, 0i32), mid: Vec.filled(16 * 24, 0i32), pad: Vec.filled(32 * 32, 0u16), block: Vec.filled(256, 0u16) } }
+
+const VP8_KEPT: [u8; 38] = [162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254, 164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254]
+const VP8_KEPT_RENEW: [u8; 38] = [237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254, 231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254]
+const VP8_CENSUS: [u8; 24] = [7, 1, 1, 143, 14, 18, 14, 107, 135, 64, 57, 68, 60, 56, 128, 65, 159, 134, 128, 34, 234, 188, 128, 28]
+
+/// Reads one picture. The settings that hold on are changed only once its head was fine.
+fn Vp8.feed(mut v: Vp8, d: [u8], show: i64, mut out: Vec<Shown>) fails { Error } {
+    let bad = film_bad("film")
+    // An empty piece repeats the last picture.
+    if d.len() < 3 { if v.ready { out.push(Shown { planes: .Some(v.view(v.pool[v.last[0]])), show }) }; return }
+    let tag = vp8_size(d, 0)
+    let key = tag & 1 == 0
+    let visible = (tag >> 4) & 1 == 1
+    let first = tag >> 5
+    v.version = (tag >> 1) & 7
+    let at: u64 = 3
+    if key {
+        if d.len() < 10 || d[3] != 0x9d || d[4] != 1 || d[5] != 0x2a { fail bad }
+        let (w, h) = (LITTLE.u16(d, 6) & 0x3fff, LITTLE.u16(d, 8) & 0x3fff)
+        if w == 0 || h == 0 { fail bad }
+        at = 10
+        if w != v.w || h != v.h || !v.ready { v.size(w, h) }
+        v.odds = Vec.with_capacity(1056)
+        for o in VP8_ODDS { v.odds.push(o) }
+        v.steps = []
+        for o in VP8_KEPT { v.steps.push(o) }
+        v.ways = [112, 86, 140, 37, 162, 101, 204]
+        v.parts = false; v.whole = false; v.part_q = [0, 0, 0, 0]; v.part_level = [0, 0, 0, 0]
+        v.lean = false; v.by_ref = [0, 0, 0, 0]; v.by_way = [0, 0, 0, 0]
+        v.flips = [false, false, false, false]
+    } else if !v.ready { fail bad }
+    if at + first > d.len() { fail bad }
+    let t = toss(d[at..at + first])
+    if key { t.u(2) }
+    v.parts = t.flag()
+    let fresh_map = false
+    if v.parts {
+        fresh_map = t.flag()
+        if t.flag() {
+            v.whole = t.flag()
+            for i in 0..4u64 { v.part_q[i] = if t.flag() { t.signed(7) } else { 0 } }
+            for i in 0..4u64 { v.part_level[i] = if t.flag() { t.signed(6) } else { 0 } }
+        }
+        if fresh_map { for i in 0..3u64 { v.part_odds[i] = if t.flag() { t.u(8) } else { 255 } } }
+    }
+    let simple = t.flag()
+    let (level, sharp) = (t.u(6).to_i64(), t.u(3).to_i64())
+    v.lean = t.flag()
+    if v.lean && t.flag() {
+        for i in 0..4u64 { if t.flag() { v.by_ref[i] = t.signed(6) } }
+        for i in 0..4u64 { if t.flag() { v.by_way[i] = t.signed(6) } }
+    }
+    let pieces = 1u64 << t.u(2)
+    let q = t.u(7).to_i64()
+    let off: [i64; 5] = [0, 0, 0, 0, 0]
+    for i in 0..5u64 { if t.flag() { off[i] = t.signed(4) } }
+    let (new_golden, new_other, new_last) = (key, key, true)
+    let (golden, other): (u64, u64) = (0, 0)
+    let keeps = false
+    if key { keeps = t.flag() } else {
+        new_golden = t.flag(); new_other = t.flag()
+        if !new_golden { golden = t.u(2) }
+        if !new_other { other = t.u(2) }
+        v.flips[2] = t.flag(); v.flips[3] = t.flag()
+        keeps = t.flag()
+        new_last = t.flag()
+    }
+    let old_odds: Vec<u8> = if keeps { [] } else { v.odds.clone() }
+    let old_steps: Vec<u8> = if keeps { [] } else { v.steps.clone() }
+    let old_ways = v.ways
+    for i in 0..1056u64 { if t.bit(VP8_RENEW[i].to_u64()) { v.odds[i] = t.u(8).to_u8() } }
+    let may_skip = t.flag()
+    let skip_odds = if may_skip { t.u(8) } else { 0 }
+    let (own_odds, last_odds, golden_odds): (u64, u64, u64) = (0, 0, 0)
+    if !key {
+        own_odds = t.u(8); last_odds = t.u(8); golden_odds = t.u(8)
+        if t.flag() { for i in 0..4u64 { v.ways[i] = t.u(8).to_u8() } }
+        if t.flag() { for i in 4..7u64 { v.ways[i] = t.u(8).to_u8() } }
+        for i in 0..38u64 { if t.bit(VP8_KEPT_RENEW[i].to_u64()) { let n = t.u(7); v.steps[i] = if n > 0 { (n * 2).to_u8() } else { 1 } } }
+    }
+    // The coefficients lie in up to eight pieces that take turns by row.
+    let from = at + first + 3 * (pieces - 1)
+    if from > d.len() { fail bad }
+    let rows: Vec<Toss> = []
+    for i in 0..pieces {
+        let size = if i + 1 == pieces { d.len() - from } else { vp8_size(d, at + first + 3 * i) }
+        let to = std.num.min<u64>(from + size, d.len())
+        rows.push(toss(d[from..to]))
+        from = to
+    }
+    let steps = v.scales(q, off)
+    for i in 0..v.some_above.len() { v.some_above[i] = 0 }
+    for i in 0..v.small_above.len() { v.small_above[i] = 0 }
+    for y in 0..v.high {
+        v.some_left = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        v.small_left = [0, 0, 0, 0]
+        for x in 0..v.wide {
+            let k = y * v.wide + x
+            if fresh_map { v.part[k] = if t.bit(v.part_odds[0]) { if t.bit(v.part_odds[2]) { 3 } else { 2 } } else if t.bit(v.part_odds[1]) { 1 } else { 0 } }
+            let empty = may_skip && t.bit(skip_odds)
+            let ways: [u8; 16] = [0; 16]
+            let colour: u64 = 0
+            if !key && t.bit(own_odds) {
+                v.ref_[k] = if t.bit(last_odds) { if t.bit(golden_odds) { 3 } else { 2 } } else { 1 }
+                v.follow(mut t, x, y)
+            } else {
+                v.ref_[k] = 0
+                for i in 0..32u64 { v.mv[k * 32 + i] = 0 }
+                if key { v.way[k] = if !t.bit(145) { 4 } else if t.bit(156) { if t.bit(128) { 3 } else { 2 } } else if t.bit(163) { 1 } else { 0 } }
+                else { v.way[k] = if !t.bit(v.ways[0].to_u64()) { 0 } else if t.bit(v.ways[1].to_u64()) { if t.bit(v.ways[3].to_u64()) { 4 } else { 3 } } else if t.bit(v.ways[2].to_u64()) { 2 } else { 1 } }
+                if v.way[k] == 4 {
+                    for i in 0..16u64 {
+                        let o: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151]
+                        if key { let at = (v.small_above[x * 4 + i % 4].to_u64() * 10 + v.small_left[i / 4].to_u64()) * 9; for j in 0..9u64 { o[j] = VP8_WAYS[at + j] } }
+                        let w = vp8_way(mut t, o)
+                        ways[i] = w
+                        v.small_above[x * 4 + i % 4] = w; v.small_left[i / 4] = w
+                    }
+                } else if key {
+                    let w: u8 = match v.way[k] { 0 => 0, 1 => 2, 2 => 3, _ => 1 }
+                    for i in 0..4u64 { v.small_above[x * 4 + i] = w; v.small_left[i] = w }
+                }
+                let c: [u64; 3] = if key { [142, 114, 183] } else { [v.ways[4].to_u64(), v.ways[5].to_u64(), v.ways[6].to_u64()] }
+                colour = if !t.bit(c[0]) { 0 } else if !t.bit(c[1]) { 1 } else if t.bit(c[2]) { 3 } else { 2 }
+            }
+            let some = false
+            if empty { v.nothing(x, v.way[k]) } else {
+                let part = if v.parts { v.part[k].to_u64() } else { 0 }
+                some = v.coefficients(mut rows[y % pieces], x, v.way[k], steps, part * 6)
+            }
+            v.full[k] = some || v.way[k] == 4 || v.way[k] == 9
+            if v.ref_[k] == 0 { v.go_on(x, y, v.way[k], ways, colour, some) } else { v.fetch(x, y); if some { v.add_all(x, y) } }
+        }
+        if t.dry() { fail bad }
+    }
+    if level > 0 { v.smooth(simple, level, sharp, key) }
+    if !keeps { v.odds = old_odds; v.steps = old_steps; v.ways = old_ways }
+    // Which pictures stay in stock.
+    let was = v.last
+    if other == 1 { v.last[2] = was[0] } else if other == 2 { v.last[2] = was[1] }
+    if golden == 1 { v.last[1] = was[0] } else if golden == 2 { v.last[1] = v.last[2] }
+    let place: u64 = 0
+    while (v.last[0] == place && !new_last) || (v.last[1] == place && !new_golden) || (v.last[2] == place && !new_other) { place += 1 }
+    if visible { out.push(Shown { planes: .Some(v.view(v.now)), show }) }
+    if new_last || new_golden || new_other {
+        if new_last { v.last[0] = place }
+        if new_golden { v.last[1] = place }
+        if new_other { v.last[2] = place }
+        let old = std.mem.replace(mut v.pool[place], std.mem.replace(mut v.now, Vp8Pic {}))
+        v.now = old
+    }
+    v.ready = true
+}
+
+fn vp8_size(d: [u8], at: u64) -> u64 { LITTLE.u16(d, at) | (d[at + 2].to_u64() << 16) }
+
+fn Vp8.size(mut v: Vp8, w: u64, h: u64) {
+    v.w = w; v.h = h
+    v.wide = (w + 15) / 16; v.high = (h + 15) / 16
+    let n = v.wide * v.high
+    v.pool = []
+    for _ in 0..4u64 { v.pool.push(vp8_blank(n)) }
+    v.now = vp8_blank(n)
+    v.last = [0, 0, 0]
+    v.part = Vec.filled(n, 0u8); v.ref_ = Vec.filled(n, 0u8); v.way = Vec.filled(n, 0u8); v.full = Vec.filled(n, false); v.mv = Vec.filled(n * 32, 0i16)
+    v.small_above = Vec.filled(v.wide * 4, 0u8); v.some_above = Vec.filled(v.wide * 9, 0u8)
+}
+fn vp8_blank(n: u64) -> Vp8Pic { Vp8Pic { luma: Vec.filled(n * 256, 0u16), cb: Vec.filled(n * 64, 128u16), cr: Vec.filled(n * 64, 128u16) } }
+
+fn Vp8.view(v: Vp8, p: Vp8Pic) -> Planes {
+    let (cw, ch) = ((v.w + 1) / 2, (v.h + 1) / 2)
+    Planes { w: v.w, h: v.h, chroma: 1, depth: 8, luma: hevc_crop(p.luma, v.wide * 16, 0, 0, v.w, v.h), cb: hevc_crop(p.cb, v.wide * 8, 0, 0, cw, ch), cr: hevc_crop(p.cr, v.wide * 8, 0, 0, cw, ch), full: false, matrix: 2, primaries: 2 }
+}
+
+/// Six factors for each of the four parts: light, averages of light, colour, each for the average and the rest.
+fn Vp8.scales(v: Vp8, q: i64, off: [i64; 5]) -> [i32; 24] {
+    let out: [i32; 24] = [0; 24]
+    for i in 0..4u64 {
+        let b = if !v.parts { q } else if v.whole { v.part_q[i] } else { q + v.part_q[i] }
+        b = std.num.clamp<i64>(b, 0, 127)
+        out[i * 6] = VP8_FLAT[vp8_scale(b, off[0])]; out[i * 6 + 1] = VP8_STEPS[vp8_scale(b, 0)]
+        out[i * 6 + 2] = VP8_FLAT[vp8_scale(b, off[1])] * 2; out[i * 6 + 3] = std.num.max<i32>(VP8_STEPS[vp8_scale(b, off[2])] * 155 / 100, 8)
+        out[i * 6 + 4] = std.num.min<i32>(VP8_FLAT[vp8_scale(b, off[3])], 132); out[i * 6 + 5] = VP8_STEPS[vp8_scale(b, off[4])]
+    }
+    out
+}
+
+fn vp8_scale(b: i64, o: i64) -> u64 { std.num.clamp<i64>(b + o, 0, 127).to_u64() }
+
+/// The way a small block goes on: 0 average, 1 slopes, 2 down, 3 across, 4 down left, 5 down right, 6 to 9 the ones between.
+fn vp8_way(mut t: Toss, o: [u8; 9]) -> u8 {
+    if !t.bit(o[0].to_u64()) { return 0 }
+    if !t.bit(o[1].to_u64()) { return 1 }
+    if !t.bit(o[2].to_u64()) { return 2 }
+    if !t.bit(o[3].to_u64()) { return if !t.bit(o[4].to_u64()) { 3 } else if t.bit(o[5].to_u64()) { 6 } else { 5 } }
+    if !t.bit(o[6].to_u64()) { return 4 }
+    if !t.bit(o[7].to_u64()) { return 7 }
+    if t.bit(o[8].to_u64()) { 9 } else { 8 }
+}
+
+// --- Motion (sections 16 and 17) ---
+
+fn Vp8.step(v: Vp8, mut t: Toss, at: u64) -> i32 {
+    let a: i32 = 0
+    if t.bit(v.steps[at].to_u64()) {
+        for i in 0..3u64 { if t.bit(v.steps[at + 9 + i].to_u64()) { a += 1i32 << i.to_i32() } }
+        for k in 0..6u64 { let i = 9 - k; if t.bit(v.steps[at + 9 + i].to_u64()) { a += 1i32 << i.to_i32() } }
+        if a < 16i32 || t.bit(v.steps[at + 12].to_u64()) { a += 8 }
+    } else {
+        let s = at + 2
+        a = if t.bit(v.steps[s].to_u64()) { if t.bit(v.steps[s + 4].to_u64()) { 6i32 + (if t.bit(v.steps[s + 6].to_u64()) { 1i32 } else { 0i32 }) } else { 4i32 + (if t.bit(v.steps[s + 5].to_u64()) { 1i32 } else { 0i32 }) } }
+            else if t.bit(v.steps[s + 1].to_u64()) { 2i32 + (if t.bit(v.steps[s + 3].to_u64()) { 1i32 } else { 0i32 }) } else if t.bit(v.steps[s + 2].to_u64()) { 1 } else { 0 }
+    }
+    if a > 0i32 && t.bit(v.steps[at + 1].to_u64()) { -a } else { a }
+}
+
+/// Reads how a block follows another picture. Steps are in quarters of a dot, across first.
+fn Vp8.follow(mut v: Vp8, mut t: Toss, x: u64, y: u64) {
+    let k = y * v.wide + x
+    let near: [(i32, i32); 4] = [(0, 0), (0, 0), (0, 0), (0, 0)]
+    let count: [u64; 4] = [0, 0, 0, 0]
+    let n: u64 = 0
+    let split: u64 = 0
+    for i in 0..3u64 {
+        if i != 1 && y == 0 || i != 0 && x == 0 { continue }
+        let o = match i { 0 => k - v.wide, 1 => k - 1, _ => k - v.wide - 1 }
+        let weight: u64 = if i == 2 { 1 } else { 2 }
+        if v.way[o] == 9 && v.ref_[o] != 0 { split += weight }
+        if v.ref_[o] == 0 { continue }
+        let m = (v.mv[o * 32 + 30].to_i32(), v.mv[o * 32 + 31].to_i32())
+        if m.0 == 0i32 && m.1 == 0i32 { count[0] += weight; continue }
+        if v.flips[v.ref_[o].to_u64()] != v.flips[v.ref_[k].to_u64()] { m = (-m.0, -m.1) }
+        if n == 0 || near[n].0 != m.0 || near[n].1 != m.1 { n += 1; near[n] = m }
+        count[n] += weight
+    }
+    if count[3] > 0 && near[3].0 == near[1].0 && near[3].1 == near[1].1 { count[1] += 1 }
+    count[3] = split
+    if count[2] > count[1] { let c = count[1]; count[1] = count[2]; count[2] = c; let m = near[1]; near[1] = near[2]; near[2] = m }
+    if count[1] >= count[0] { near[0] = near[1] }
+    let (left, top) = (-(x.to_i32() * 64i32) - 64i32, -(y.to_i32() * 64i32) - 64i32)
+    let (right, low) = ((v.wide - 1 - x).to_i32() * 64i32 + 64i32, (v.high - 1 - y).to_i32() * 64i32 + 64i32)
+    for i in 0..3u64 { near[i] = (std.num.clamp<i32>(near[i].0, left, right), std.num.clamp<i32>(near[i].1, top, low)) }
+    v.way[k] = 5
+    let m: (i32, i32) = (0, 0)
+    if t.bit(VP8_CENSUS[count[0] * 4].to_u64()) {
+        v.way[k] = 6
+        if !t.bit(VP8_CENSUS[count[1] * 4 + 1].to_u64()) { m = near[1] }
+        else if !t.bit(VP8_CENSUS[count[2] * 4 + 2].to_u64()) { m = near[2] }
+        else if !t.bit(VP8_CENSUS[count[3] * 4 + 3].to_u64()) { let b = v.step(mut t, 0); let a = v.step(mut t, 19); m = (near[0].0 + a, near[0].1 + b) }
+        else { v.split(mut t, x, y, near[0]); return }
+    }
+    let (a, b) = (avc_wrap(m.0), avc_wrap(m.1))
+    for i in 0..16u64 { v.mv[k * 32 + i * 2] = a; v.mv[k * 32 + i * 2 + 1] = b }
+}
+
+fn Vp8.split(mut v: Vp8, mut t: Toss, x: u64, y: u64, best: (i32, i32)) {
+    let k = y * v.wide + x
+    v.way[k] = 9
+    // Halves above each other, halves side by side, quarters, or sixteen pieces.
+    let shape: u64 = if !t.bit(110) { 3 } else if !t.bit(111) { 2 } else if t.bit(150) { 1 } else { 0 }
+    let (w, h): (u64, u64) = match shape { 0 => (4, 2), 1 => (2, 4), 2 => (2, 2), _ => (1, 1) }
+    let row: u64 = 0
+    while row < 4 {
+        let col: u64 = 0
+        while col < 4 {
+            let at = k * 32 + (row * 4 + col) * 2
+            let l = if col > 0 { (v.mv[at - 2], v.mv[at - 1]) } else if x > 0 { (v.mv[at - 32 + 6], v.mv[at - 32 + 7]) } else { (0i16, 0i16) }
+            let up = v.wide * 32
+            let a = if row > 0 { (v.mv[at - 8], v.mv[at - 7]) } else if y > 0 { (v.mv[at - up + 24], v.mv[at - up + 25]) } else { (0i16, 0i16) }
+            let same = l.0 == a.0 && l.1 == a.1
+            let (lz, az) = (l.0 == 0i16 && l.1 == 0i16, a.0 == 0i16 && a.1 == 0i16)
+            let o: [u64; 3] = if same && lz { [208, 1, 1] } else if same { [223, 1, 34] } else if az { [179, 121, 1] } else if lz { [106, 145, 1] } else { [147, 136, 18] }
+            let m: (i16, i16) = (0, 0)
+            if !t.bit(o[0]) { m = l } else if !t.bit(o[1]) { m = a } else if t.bit(o[2]) { let b = v.step(mut t, 0); let c = v.step(mut t, 19); m = (avc_wrap(best.0 + c), avc_wrap(best.1 + b)) }
+            for j in 0..h { for i in 0..w { v.mv[at + (j * 4 + i) * 2] = m.0; v.mv[at + (j * 4 + i) * 2 + 1] = m.1 } }
+            col += w
+        }
+        row += h
+    }
+}
+
+// --- What is stored (section 13) ---
+
+const VP8_BAND: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7]
+const VP8_WALK: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+fn Vp8.nothing(mut v: Vp8, x: u64, way: u8) {
+    for i in 0..8u64 { v.some_above[x * 9 + i] = 0; v.some_left[i] = 0 }
+    if way != 4 && way != 9 { v.some_above[x * 9 + 8] = 0; v.some_left[8] = 0 }
+}
+
+/// Reads all blocks. Returns whether there was anything.
+fn Vp8.coefficients(mut v: Vp8, mut t: Toss, x: u64, way: u8, q: [i32; 24], at: u64) -> bool {
+    let any = false
+    let from: u64 = 0
+    if way != 4 && way != 9 {
+        let n = vp8_block(mut t, v.odds[264..528], v.some_above[x * 9 + 8] + v.some_left[8], 0, mut v.c[384..400], q[at + 2], q[at + 3])
+        let some: u8 = if n > 0 { 1 } else { 0 }
+        v.some_above[x * 9 + 8] = some; v.some_left[8] = some
+        if n > 0 { any = true; vp8_averages(mut v.c) }
+        from = 1
+    }
+    for i in 0..16u64 {
+        let (a, l) = (x * 9 + i % 4, i / 4)
+        let n = vp8_block(mut t, if from == 1 { v.odds[0..264] } else { v.odds[792..1056] }, v.some_above[a] + v.some_left[l], from, mut v.c[i * 16..i * 16 + 16], q[at], q[at + 1])
+        let some: u8 = if n > from { 1 } else { 0 }
+        v.some_above[a] = some; v.some_left[l] = some
+        if some == 1 { any = true }
+    }
+    for i in 16..24u64 {
+        let (a, l) = (x * 9 + 4 + (i - 16) / 4 * 2 + i % 2, 4 + (i - 16) / 2)
+        let n = vp8_block(mut t, v.odds[528..792], v.some_above[a] + v.some_left[l], 0, mut v.c[i * 16..i * 16 + 16], q[at + 4], q[at + 5])
+        let some: u8 = if n > 0 { 1 } else { 0 }
+        v.some_above[a] = some; v.some_left[l] = some
+        if some == 1 { any = true }
+    }
+    any
+}
+
+/// Reads the numbers of a small block and returns where they end.
+fn vp8_block(mut t: Toss, odds: [u8], near: u8, from: u64, mut c: [i32], flat: i32, step: i32) -> u64 {
+    let ctx = near.to_u64()
+    let i = from
+    let p = VP8_BAND[i].to_u64() * 33 + ctx * 11
+    if !t.bit(odds[p].to_u64()) { return i }
+    while true {
+        while !t.bit(odds[p + 1].to_u64()) {
+            i += 1
+            if i == 16 { return 16 }
+            p = VP8_BAND[i].to_u64() * 33
+        }
+        let n: i32 = 1
+        ctx = 1
+        if t.bit(odds[p + 2].to_u64()) { n = vp8_large(mut t, odds[p..p + 11]); ctx = 2 }
+        if t.flag() { n = -n }
+        c[VP8_WALK[i].to_u64()] = n * (if i == 0 { flat } else { step })
+        i += 1
+        if i == 16 { return 16 }
+        p = VP8_BAND[i].to_u64() * 33 + ctx * 11
+        if !t.bit(odds[p].to_u64()) { return i }
+    }
+    i
+}
+fn vp8_large(mut t: Toss, o: [u8]) -> i32 {
+    if !t.bit(o[3].to_u64()) {
+        if !t.bit(o[4].to_u64()) { return 2 }
+        return if t.bit(o[5].to_u64()) { 4 } else { 3 }
+    }
+    if !t.bit(o[6].to_u64()) {
+        if !t.bit(o[7].to_u64()) { return if t.bit(159) { 6 } else { 5 } }
+        return vp8_more(mut t, 7, b"\xa5\x91")
+    }
+    if t.bit(o[8].to_u64()) {
+        if t.bit(o[10].to_u64()) { return vp8_more(mut t, 67, b"\xfe\xfe\xf3\xe6\xc4\xb1\x99\x8c\x85\x82\x81") }
+        return vp8_more(mut t, 35, b"\xb4\x9d\x8d\x86\x82")
+    }
+    if t.bit(o[9].to_u64()) { vp8_more(mut t, 19, b"\xb0\x9b\x8c\x87") } else { vp8_more(mut t, 11, b"\xad\x94\x8c") }
+}
+fn vp8_more(mut t: Toss, base: i32, odds: [u8]) -> i32 { let v: i32 = 0; for o in odds { v = v * 2i32 + (if t.bit(o.to_u64()) { 1i32 } else { 0i32 }) }; base + v }
+
+/// The averages of the sixteen blocks of light, which are stored together (section 14.3).
+@overflow(wrap)
+fn vp8_averages(mut c: Vec<i32>) {
+    let o: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let (p, q, r, s) = (c[384 + i], c[388 + i], c[392 + i], c[396 + i])
+        let (a, b, d, e) = (p + s, q + r, q - r, p - s)
+        o[i] = a + b; o[4 + i] = d + e; o[8 + i] = a - b; o[12 + i] = e - d
+    }
+    for i in 0..4u64 {
+        let (p, q, r, s) = (o[i * 4], o[i * 4 + 1], o[i * 4 + 2], o[i * 4 + 3])
+        let (a, b, d, e) = (p + s, q + r, q - r, p - s)
+        c[i * 64] = (a + b + 3i32) >> 3; c[i * 64 + 16] = (d + e + 3i32) >> 3; c[i * 64 + 32] = (a - b + 3i32) >> 3; c[i * 64 + 48] = (e - d + 3i32) >> 3
+    }
+    for i in 384..400u64 { c[i] = 0 }
+}
+
+/// Adds a small block to the dots, and clears it (section 14.4).
+@overflow(wrap)
+fn vp8_add(mut c: [i32], mut plane: Vec<u16>, at: u64, step: u64) {
+    if c.len() != 16 { return }
+    let some = false
+    for i in 1..16u64 { if c[i] != 0i32 { some = true; break } }
+    if !some {
+        if c[0] == 0i32 { return }
+        let v = (c[0] + 4i32) >> 3
+        for y in 0..4u64 { for x in 0..4u64 { let k = at + y * step + x; plane[k] = avc_dot(plane[k].to_i32() + v, 255) } }
+        c[0] = 0
+        return
+    }
+    let o: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let (p, q, r, s) = (c[i], c[4 + i], c[8 + i], c[12 + i])
+        let (a, b) = (p + r, p - r)
+        let d = ((q * 35468i32) >> 16) - (s + ((s * 20091i32) >> 16))
+        let e = q + ((q * 20091i32) >> 16) + ((s * 35468i32) >> 16)
+        o[i] = a + e; o[12 + i] = a - e; o[4 + i] = b + d; o[8 + i] = b - d
+    }
+    for y in 0..4u64 {
+        let (p, q, r, s) = (o[y * 4], o[y * 4 + 1], o[y * 4 + 2], o[y * 4 + 3])
+        let (a, b) = (p + r, p - r)
+        let d = ((q * 35468i32) >> 16) - (s + ((s * 20091i32) >> 16))
+        let e = q + ((q * 20091i32) >> 16) + ((s * 35468i32) >> 16)
+        let k = at + y * step
+        plane[k] = avc_dot(plane[k].to_i32() + ((a + e + 4i32) >> 3), 255)
+        plane[k + 3] = avc_dot(plane[k + 3].to_i32() + ((a - e + 4i32) >> 3), 255)
+        plane[k + 1] = avc_dot(plane[k + 1].to_i32() + ((b + d + 4i32) >> 3), 255)
+        plane[k + 2] = avc_dot(plane[k + 2].to_i32() + ((b - d + 4i32) >> 3), 255)
+    }
+    for i in 0..16u64 { c[i] = 0 }
+}
+fn Vp8.add_all(mut v: Vp8, x: u64, y: u64) {
+    let (at, step) = (y * v.wide * 256 + x * 16, v.wide * 16)
+    for i in 0..16u64 { vp8_add(mut v.c[i * 16..i * 16 + 16], mut v.now.luma, at + i / 4 * 4 * step + i % 4 * 4, step) }
+    v.add_colour(x, y)
+}
+fn Vp8.add_colour(mut v: Vp8, x: u64, y: u64) {
+    let (at, step) = (y * v.wide * 64 + x * 8, v.wide * 8)
+    for i in 0..4u64 { vp8_add(mut v.c[256 + i * 16..272 + i * 16], mut v.now.cb, at + i / 2 * 4 * step + i % 2 * 4, step) }
+    for i in 0..4u64 { vp8_add(mut v.c[320 + i * 16..336 + i * 16], mut v.now.cr, at + i / 2 * 4 * step + i % 2 * 4, step) }
+}
+
+// --- Going on from the dots around a block (section 12) ---
+
+fn Vp8.go_on(mut v: Vp8, x: u64, y: u64, way: u8, ways: [u8; 16], colour: u64, some: bool) {
+    let step = v.wide * 16
+    let at = y * step * 16 + x * 16
+    if way == 4 {
+        // What lies above on the right is taken from above the whole block, also further down.
+        let far: [i32; 4] = [127, 127, 127, 127]
+        if y > 0 { for i in 0..4u64 { far[i] = v.now.luma[at - step + (if x + 1 < v.wide { 16 + i } else { 15 })].to_i32() } }
+        for i in 0..16u64 {
+            vp8_small(mut v.now.luma, at + i / 4 * 4 * step + i % 4 * 4, step, x == 0 && i % 4 == 0, y == 0 && i < 4, i % 4 == 3, far, ways[i])
+            vp8_add(mut v.c[i * 16..i * 16 + 16], mut v.now.luma, at + i / 4 * 4 * step + i % 4 * 4, step)
+        }
+    } else { vp8_large_block(mut v.now.luma, at, step, 16, x == 0, y == 0, way.to_u64()) }
+    let small = y * v.wide * 64 + x * 8
+    vp8_large_block(mut v.now.cb, small, v.wide * 8, 8, x == 0, y == 0, colour)
+    vp8_large_block(mut v.now.cr, small, v.wide * 8, 8, x == 0, y == 0, colour)
+    if some { if way == 4 { v.add_colour(x, y) } else { v.add_all(x, y) } }
+}
+
+@overflow(wrap)
+fn vp8_large_block(mut p: Vec<u16>, at: u64, step: u64, n: u64, first: bool, top: bool, way: u64) {
+    let (a, l): ([i32; 16], [i32; 16]) = ([127; 16], [129; 16])
+    if !top { for i in 0..n { a[i] = p[at - step + i].to_i32() } }
+    if !first { for i in 0..n { l[i] = p[at + i * step - 1].to_i32() } }
+    if way == 0 {
+        let sum: i32 = 0
+        let (count, shift): (i32, i32) = (0, if n == 16 { 3 } else { 2 })
+        if !top { for i in 0..n { sum += a[i] }; shift += 1; count += 1 }
+        if !first { for i in 0..n { sum += l[i] }; shift += 1; count += 1 }
+        let v = if count == 0i32 { 128i32 } else { (sum + (1i32 << (shift - 1i32))) >> shift }
+        for y in 0..n { for x in 0..n { p[at + y * step + x] = v.to_u16() } }
+        return
+    }
+    let corner = if top { 127i32 } else if first { 129i32 } else { p[at - step - 1].to_i32() }
+    for y in 0..n { let k = at + y * step; vp8_row(mut p[k..k + n], a, l[y], corner, way) }
+}
+@overflow(wrap)
+fn vp8_row(mut o: [u16], a: [i32; 16], l: i32, corner: i32, way: u64) {
+    for x in 0..std.num.min<u64>(o.len(), 16) { o[x] = match way { 1 => a[x].to_u16(), 2 => l.to_u16(), _ => avc_dot(l + a[x] - corner, 255) } }
+}
+
+/// A block of 4 by 4. `e` runs from the lower left over the corner to the upper right.
+@overflow(wrap)
+fn vp8_small(mut p: Vec<u16>, at: u64, step: u64, first: bool, top: bool, last: bool, far: [i32; 4], way: u8) {
+    let e: [i32; 13] = [127; 13]
+    for i in 0..4u64 { e[3 - i] = if first { 129 } else { p[at + i * step - 1].to_i32() } }
+    e[4] = if top { 127 } else if first { 129 } else { p[at - step - 1].to_i32() }
+    for i in 0..4u64 { if !top { e[5 + i] = p[at - step + i].to_i32() } }
+    for i in 0..4u64 { e[9 + i] = if last { far[i] } else if top { 127 } else { p[at - step + 4 + i].to_i32() } }
+    let b: [i32; 16] = [0; 16]
+    match way {
+        0 => { let s: i32 = 4; for i in 0..4u64 { s += e[i] + e[5 + i] }; for i in 0..16u64 { b[i] = s >> 3 } }
+        1 => for i in 0..16u64 { b[i] = std.num.clamp<i32>(e[3 - i / 4] + e[5 + i % 4] - e[4], 0, 255) }
+        2 => for i in 0..16u64 { b[i] = vp8_three(e, 5 + i % 4) }
+        3 => { for i in 0..12u64 { b[i] = vp8_three(e, 3 - i / 4) }; for i in 12..16u64 { b[i] = (e[1] + 3i32 * e[0] + 2i32) >> 2 } }
+        4 => for i in 0..16u64 { let k = i / 4 + i % 4; b[i] = if k == 6 { (e[11] + 3i32 * e[12] + 2i32) >> 2 } else { vp8_three(e, 6 + k) } }
+        5 => for i in 0..16u64 { b[i] = vp8_three(e, 4 + i % 4 - i / 4) }
+        6 => {
+            b[12] = vp8_three(e, 2); b[8] = vp8_three(e, 3)
+            for i in 0..4u64 { b[i] = vp8_two(e, 4 + i); b[4 + i] = vp8_three(e, 4 + i) }
+            for i in 0..3u64 { b[9 + i] = b[i]; b[13 + i] = b[4 + i] }
+        }
+        7 => {
+            for i in 0..4u64 { b[i] = vp8_two(e, 5 + i); b[4 + i] = vp8_three(e, 6 + i) }
+            for i in 0..3u64 { b[8 + i] = b[1 + i]; b[12 + i] = b[5 + i] }
+            b[11] = vp8_three(e, 10); b[15] = vp8_three(e, 11)
+        }
+        8 => {
+            for i in 0..4u64 { b[12 - i * 4] = vp8_two(e, i); b[13 - i * 4] = vp8_three(e, 1 + i) }
+            for i in 0..3u64 { b[14 - i * 4] = b[8 - i * 4]; b[15 - i * 4] = b[9 - i * 4] }
+            b[2] = vp8_three(e, 5); b[3] = vp8_three(e, 6)
+        }
+        _ => {
+            for i in 0..16u64 { b[i] = e[0] }
+            b[0] = vp8_two(e, 2); b[1] = vp8_three(e, 2); b[2] = vp8_two(e, 1); b[4] = b[2]; b[3] = vp8_three(e, 1); b[5] = b[3]; b[6] = vp8_two(e, 0); b[8] = b[6]
+            b[7] = (e[1] + 3i32 * e[0] + 2i32) >> 2; b[9] = b[7]
+        }
+    }
+    for i in 0..16u64 { p[at + i / 4 * step + i % 4] = b[i].to_u16() }
+}
+@inline
+fn vp8_three(e: [i32; 13], i: u64) -> i32 { (e[i - 1] + 2i32 * e[i] + e[i + 1] + 2i32) >> 2 }
+@inline
+fn vp8_two(e: [i32; 13], i: u64) -> i32 { (e[i] + e[i + 1] + 1i32) >> 1 }
+
+// --- Following another picture (section 18) ---
+
+const VP8_TAPS: [i32; 48] = [0, 0, 128, 0, 0, 0, 0, -6, 123, 12, -1, 0, 2, -11, 108, 36, -8, 1, 0, -9, 93, 50, -6, 0, 3, -16, 77, 77, -16, 3, 0, -6, 50, 93, -9, 0, 1, -8, 36, 108, -11, 2, 0, -1, 12, 123, -6, 0]
+
+fn Vp8.fetch(mut v: Vp8, x: u64, y: u64) {
+    let k = y * v.wide + x
+    let from = v.last[v.ref_[k].to_u64() - 1]
+    let (w, h) = (v.wide * 16, v.high * 16)
+    let bend = v.version != 0
+    if v.way[k] != 9 {
+        let (mx, my) = (v.mv[k * 32].to_i32() * 2i32, v.mv[k * 32 + 1].to_i32() * 2i32)
+        vp8_part(v.pool[from].luma, w, h, mut v.now.luma, x * 16, y * 16, 16, mx, my, bend, mut v.mid, mut v.pad)
+        let (cx, cy) = (v.colour_step(v.mv[k * 32].to_i32() * 4i32), v.colour_step(v.mv[k * 32 + 1].to_i32() * 4i32))
+        vp8_part(v.pool[from].cb, w / 2, h / 2, mut v.now.cb, x * 8, y * 8, 8, cx, cy, bend, mut v.mid, mut v.pad)
+        vp8_part(v.pool[from].cr, w / 2, h / 2, mut v.now.cr, x * 8, y * 8, 8, cx, cy, bend, mut v.mid, mut v.pad)
+        return
+    }
+    for i in 0..16u64 {
+        let m = k * 32 + i * 2
+        vp8_part(v.pool[from].luma, w, h, mut v.now.luma, x * 16 + i % 4 * 4, y * 16 + i / 4 * 4, 4, v.mv[m].to_i32() * 2i32, v.mv[m + 1].to_i32() * 2i32, bend, mut v.mid, mut v.pad)
+    }
+    for i in 0..4u64 {
+        let (sx, sy): (i32, i32) = (0, 0)
+        for j in 0..4u64 { let m = k * 32 + ((i / 2 * 2 + j / 2) * 4 + i % 2 * 2 + j % 2) * 2; sx += v.mv[m].to_i32(); sy += v.mv[m + 1].to_i32() }
+        let (cx, cy) = (v.colour_step(sx), v.colour_step(sy))
+        vp8_part(v.pool[from].cb, w / 2, h / 2, mut v.now.cb, x * 8 + i % 2 * 4, y * 8 + i / 2 * 4, 4, cx, cy, bend, mut v.mid, mut v.pad)
+        vp8_part(v.pool[from].cr, w / 2, h / 2, mut v.now.cr, x * 8 + i % 2 * 4, y * 8 + i / 2 * 4, 4, cx, cy, bend, mut v.mid, mut v.pad)
+    }
+}
+/// The step for colour in eighths of a dot, from the sum of four steps for light.
+fn Vp8.colour_step(v: Vp8, sum: i32) -> i32 {
+    let s = if sum >= 0i32 { (sum * 2i32 + 4i32) >> 3 } else { -((4i32 - sum * 2i32) >> 3) }
+    if v.version == 3 { s >> 3 << 3 } else { s }
+}
+
+/// Fetches a square with steps in eighths of a dot.
+fn vp8_part(s: Vec<u16>, w: u64, h: u64, mut to: Vec<u16>, x: u64, y: u64, n: u64, mx: i32, my: i32, bend: bool, mut mid: Vec<i32>, mut pad: Vec<u16>) {
+    let (sx, sy) = (x.to_i64() + (mx >> 3).to_i64(), y.to_i64() + (my >> 3).to_i64())
+    let (fx, fy) = ((mx & 7i32).to_u64(), (my & 7i32).to_u64())
+    let size = n.to_i64()
+    if sx >= 2 && sy >= 2 && sx + size + 3 <= w.to_i64() && sy + size + 3 <= h.to_i64() { vp8_between(s, sy.to_u64() * w + sx.to_u64(), w, mut to, y * w + x, w, n, fx, fy, bend, mut mid); return }
+    for r in 0..n + 5 {
+        let row = std.num.clamp<i64>(sy - 2 + r.to_i64(), 0, h.to_i64() - 1).to_u64() * w
+        for k in 0..n + 5 { pad[r * 32 + k] = s[row + std.num.clamp<i64>(sx - 2 + k.to_i64(), 0, w.to_i64() - 1).to_u64()] }
+    }
+    vp8_between(pad, 66, 32, mut to, y * w + x, w, n, fx, fy, bend, mut mid)
+}
+fn vp8_between(s: [u16], at: u64, step: u64, mut to: Vec<u16>, out: u64, wide: u64, n: u64, fx: u64, fy: u64, bend: bool, mut mid: Vec<i32>) {
+    if fx == 0 && fy == 0 { for y in 0..n { avc_same_row(s[at + y * step..at + y * step + n], mut to[out + y * wide..out + y * wide + n]) }; return }
+    let (cx, cy): ([i32; 6], [i32; 6]) = ([0; 6], [0; 6])
+    if bend { cx[2] = 128i32 - fx.to_i32() * 16i32; cx[3] = fx.to_i32() * 16i32; cy[2] = 128i32 - fy.to_i32() * 16i32; cy[3] = fy.to_i32() * 16i32 }
+    else { for i in 0..6u64 { cx[i] = VP8_TAPS[fx * 6 + i]; cy[i] = VP8_TAPS[fy * 6 + i] } }
+    if fy == 0 { for y in 0..n { let k = at + y * step; vp8_six(s[k - 2..k + n + 3], 1, cx, mut to[out + y * wide..out + y * wide + n]) }; return }
+    if fx == 0 { for y in 0..n { let k = at + y * step; vp8_six(s[k - 2 * step..k + 3 * step + n], step, cy, mut to[out + y * wide..out + y * wide + n]) }; return }
+    for y in 0..n + 5 { let k = at + y * step - 2 * step; vp8_six_first(s[k - 2..k + n + 3], cx, mut mid[y * 16..y * 16 + n]) }
+    for y in 0..n { vp8_six_then(mid[y * 16..y * 16 + 80 + n], cy, mut to[out + y * wide..out + y * wide + n]) }
+}
+@overflow(wrap)
+fn vp8_six(s: [u16], step: u64, c: [i32; 6], mut o: [u16]) {
+    let n = o.len()
+    let (a, b, d, e, f, g) = (s[0..n], s[step..step + n], s[2 * step..2 * step + n], s[3 * step..3 * step + n], s[4 * step..4 * step + n], s[5 * step..5 * step + n])
+    for x in 0..n { o[x] = avc_dot((c[0] * a[x].to_i32() + c[1] * b[x].to_i32() + c[2] * d[x].to_i32() + c[3] * e[x].to_i32() + c[4] * f[x].to_i32() + c[5] * g[x].to_i32() + 64i32) >> 7, 255) }
+}
+@overflow(wrap)
+fn vp8_six_first(s: [u16], c: [i32; 6], mut o: [i32]) {
+    let n = o.len()
+    let (a, b, d, e, f, g) = (s[0..n], s[1..1 + n], s[2..2 + n], s[3..3 + n], s[4..4 + n], s[5..5 + n])
+    for x in 0..n { o[x] = avc_dot((c[0] * a[x].to_i32() + c[1] * b[x].to_i32() + c[2] * d[x].to_i32() + c[3] * e[x].to_i32() + c[4] * f[x].to_i32() + c[5] * g[x].to_i32() + 64i32) >> 7, 255).to_i32() }
+}
+@overflow(wrap)
+fn vp8_six_then(s: [i32], c: [i32; 6], mut o: [u16]) {
+    let n = o.len()
+    let (a, b, d, e, f, g) = (s[0..n], s[16..16 + n], s[32..32 + n], s[48..48 + n], s[64..64 + n], s[80..80 + n])
+    for x in 0..n { o[x] = avc_dot((c[0] * a[x] + c[1] * b[x] + c[2] * d[x] + c[3] * e[x] + c[4] * f[x] + c[5] * g[x] + 64i32) >> 7, 255) }
+}
+
+// --- Smoothing the seams (section 15) ---
+
+fn Vp8.smooth(mut v: Vp8, simple: bool, base: i64, sharp: i64, key: bool) {
+    let (step, half) = (v.wide * 16, v.wide * 8)
+    for y in 0..v.high { for x in 0..v.wide {
+        let k = y * v.wide + x
+        let level = base
+        if v.parts { let n = v.part_level[v.part[k].to_u64()]; level = std.num.clamp<i64>(if v.whole { n } else { base + n }, 0, 63) }
+        if v.lean {
+            level += v.by_ref[v.ref_[k].to_u64()]
+            let w = v.way[k]
+            if v.ref_[k] == 0 { if w == 4 { level += v.by_way[0] } } else { level += v.by_way[if w == 5 { 1u64 } else if w == 9 { 3u64 } else { 2u64 }] }
+            level = std.num.clamp<i64>(level, 0, 63)
+        }
+        if level == 0 { continue }
+        let inner = level
+        if sharp > 0 { inner = std.num.min<i64>(inner >> (if sharp > 4 { 2 } else { 1 }), 9 - sharp) }
+        if inner < 1 { inner = 1 }
+        let sudden: i32 = if key { if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 } } else if level >= 40 { 3 } else if level >= 20 { 2 } else if level >= 15 { 1 } else { 0 }
+        let big = Vp8Seam { simple, large: true, edge: ((level + 2) * 2 + inner).to_i32(), inner: inner.to_i32(), sudden }
+        let little = Vp8Seam { simple, large: false, edge: (level * 2 + inner).to_i32(), inner: inner.to_i32(), sudden }
+        let (at, small) = (y * 16 * step + x * 16, y * 8 * half + x * 8)
+        if x > 0 { vp8_seam(mut v.now.luma, at, 1, step, 16, big); if !simple { vp8_seam(mut v.now.cb, small, 1, half, 8, big); vp8_seam(mut v.now.cr, small, 1, half, 8, big) } }
+        if v.full[k] {
+            for i in 1..4u64 { vp8_seam(mut v.now.luma, at + i * 4, 1, step, 16, little) }
+            if !simple { vp8_seam(mut v.now.cb, small + 4, 1, half, 8, little); vp8_seam(mut v.now.cr, small + 4, 1, half, 8, little) }
+        }
+        if y > 0 { vp8_seam(mut v.now.luma, at, step, 1, 16, big); if !simple { vp8_seam(mut v.now.cb, small, half, 1, 8, big); vp8_seam(mut v.now.cr, small, half, 1, 8, big) } }
+        if v.full[k] {
+            for i in 1..4u64 { vp8_seam(mut v.now.luma, at + i * 4 * step, step, 1, 16, little) }
+            if !simple { vp8_seam(mut v.now.cb, small + 4 * half, half, 1, 8, little); vp8_seam(mut v.now.cr, small + 4 * half, half, 1, 8, little) }
+        }
+    } }
+}
+
+@derive(Copy)
+struct Vp8Seam { simple: bool, large: bool, edge: i32, inner: i32, sudden: i32 }
+
+@inline
+fn vp8_near(v: i32) -> i32 { if v < -128i32 { -128 } else if v > 127i32 { 127 } else { v } }
+
+@overflow(wrap)
+fn vp8_seam(mut p: Vec<u16>, at: u64, across: u64, along: u64, n: u64, s: Vp8Seam) {
+    for i in 0..n {
+        let k = at + i * along
+        let (p1, p0, q0, q1) = (p[k - 2 * across].to_i32(), p[k - across].to_i32(), p[k].to_i32(), p[k + across].to_i32())
+        if avc_gap(p0, q0) * 2i32 + (avc_gap(p1, q1) >> 1) > s.edge { continue }
+        let rough = true
+        if !s.simple {
+            let (p3, p2, q2, q3) = (p[k - 4 * across].to_i32(), p[k - 3 * across].to_i32(), p[k + 2 * across].to_i32(), p[k + 3 * across].to_i32())
+            if avc_gap(p3, p2) > s.inner || avc_gap(p2, p1) > s.inner || avc_gap(p1, p0) > s.inner || avc_gap(q3, q2) > s.inner || avc_gap(q2, q1) > s.inner || avc_gap(q1, q0) > s.inner { continue }
+            rough = avc_gap(p1, p0) > s.sudden || avc_gap(q1, q0) > s.sudden
+            if !rough && s.large {
+                let w = vp8_near(vp8_near(p1 - q1) + 3i32 * (q0 - p0))
+                let a = (27i32 * w + 63i32) >> 7
+                p[k] = avc_dot(q0 - a, 255); p[k - across] = avc_dot(p0 + a, 255)
+                a = (18i32 * w + 63i32) >> 7
+                p[k + across] = avc_dot(q1 - a, 255); p[k - 2 * across] = avc_dot(p1 + a, 255)
+                a = (9i32 * w + 63i32) >> 7
+                p[k + 2 * across] = avc_dot(q2 - a, 255); p[k - 3 * across] = avc_dot(p2 + a, 255)
+                continue
+            }
+        }
+        let a = vp8_near((if rough { vp8_near(p1 - q1) } else { 0i32 }) + 3i32 * (q0 - p0))
+        let b = std.num.min<i32>(a + 3i32, 127) >> 3
+        a = std.num.min<i32>(a + 4i32, 127) >> 3
+        p[k] = avc_dot(q0 - a, 255); p[k - across] = avc_dot(p0 + b, 255)
+        if !rough { a = (a + 1i32) >> 1; p[k + across] = avc_dot(q1 - a, 255); p[k - 2 * across] = avc_dot(p1 + a, 255) }
+    }
+}

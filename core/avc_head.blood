@@ -1,0 +1,325 @@
+/// The settings of H.264: what holds for a film, for a picture and for a slice of one (ITU-T H.264, clause 7).
+namespace transfuse
+
+const AVC_ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+const AVC_ZIGZAG_8: [u8; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+/// The weights that are used when a film asks for weights without giving any: for blocks on their own, and for the others.
+const AVC_WEIGHTS_4: [u8; 32] = [6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42, 10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34]
+const AVC_WEIGHTS_8: [u8; 128] = [
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, 23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31, 31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27, 27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35]
+/// Profiles that say how colours are kept.
+const AVC_HIGH: [u64; 13] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]
+const AVC_STEPS_4: [i32; 18] = [10, 16, 13, 11, 18, 14, 13, 20, 16, 14, 23, 18, 16, 25, 20, 18, 29, 23]
+const AVC_STEPS_8: [i32; 36] = [20, 18, 32, 19, 25, 24, 22, 19, 35, 21, 28, 26, 26, 23, 42, 24, 33, 31, 28, 25, 45, 26, 35, 33, 32, 28, 51, 30, 40, 38, 36, 32, 58, 34, 46, 43]
+
+/// What holds for the film as a whole. Sizes are in blocks of 16 by 16.
+struct AvcFilm {
+    ready: bool = false, profile: u64 = 0, chroma: u64 = 1, depth: u64 = 8, colour_depth: u64 = 8, exact: bool = false
+    /// Weights: six times 16 and then six times 64, in the order of the zigzag.
+    weights: Vec<u8> = [], own: bool = false
+    num_bits: u64 = 4, order: u64 = 0, order_bits: u64 = 4, order_plain: bool = false, off: i64 = 0, off_lower: i64 = 0, cycle: Vec<i64> = []
+    refs: u64 = 0, gaps: bool = false, cols: u64 = 0, rows: u64 = 0, whole: bool = true, mixed: bool = false, eight: bool = true
+    crop: [u64; 4] = [0, 0, 0, 0]
+    full: bool = false, matrix: u64 = 2, primaries: u64 = 2, transfer: u64 = 2, middle: bool = false
+    /// Pictures that may wait for others before they are shown.
+    wait: u64 = 0
+    /// Ticks a second, and how many a picture takes. 0 when it doesn't say.
+    ticks: u64 = 0, every: u64 = 0
+}
+
+/// What holds for some pictures.
+struct AvcRules {
+    ready: bool = false, film: u64 = 0, cabac: bool = false, more_order: bool = false, sure: bool = false, refs: [u64; 2] = [1, 1]
+    weighted: bool = false, both: u64 = 0, qp: i64 = 26, colour: [i64; 2] = [0, 0], seams: bool = false, careful: bool = false, spare: bool = false, eight: bool = false
+    /// Groups of blocks that are stored apart.
+    groups: u64 = 1, shape: u64 = 0, runs: Vec<u64> = [], corners: Vec<u64> = [], turned: bool = false, rate: u64 = 0, ids: Vec<u8> = []
+    /// The size of a step for every list, quality and place: six times 88 times 16, and six times 88 times 64.
+    small: Vec<i32> = [], large: Vec<i32> = []
+}
+
+/// The start of a slice.
+struct AvcSlice {
+    ref_idc: u64 = 0, idr: bool = false, first: u64 = 0, kind: u64 = 2, rules: u64 = 0, num: u64 = 0, field: bool = false, bottom: bool = false, idr_id: u64 = 0
+    lsb: u64 = 0, delta_lower: i64 = 0, delta: [i64; 2] = [0, 0], spare: u64 = 0, spatial: bool = false, count: [u64; 2] = [0, 0]
+    moves: Vec<(u64, u64, u64)> = []
+    denom: [u32; 2] = [0, 0], weights: Vec<i32> = [], start: u64 = 0, qp: i64 = 0, seams: u64 = 0, alpha: i64 = 0, beta: i64 = 0
+    adapts: bool = false, marks: Vec<(u64, u64, u64)> = [], keep_long: bool = false, cycle: u64 = 0
+    /// Where the blocks start, in bits.
+    body: u64 = 0
+}
+
+fn avc_unusual(what: str) -> Error { Error { message: "This film uses H.264 with ${what}, which can't be read yet." } }
+fn avc_damaged() -> Error { film_bad("picture") }
+
+fn avc_payload(nal: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(nal.len() + 16)
+    let zeros: u64 = 0
+    for i in 1..nal.len() {
+        let v = nal[i]
+        if zeros >= 2 && v == 3 { zeros = 0; continue }
+        zeros = if v == 0 { zeros + 1 } else { 0 }
+        out.push(v)
+    }
+    out
+}
+
+/// Reads weights over the ones in `w`. `base` is what the first list of a kind falls back on.
+fn avc_weights(mut b: Plain, mut w: Vec<u8>, base: [u8], lists: u64) {
+    for i in 0..lists {
+        let (at, n, size) = if i < 6 { (i * 16, 16u64, 16u64) } else { (96 + (i - 6) * 64, 64u64, 64u64) }
+        let own = if i < 6 { i / 3 * 16 } else { 32 + (i - 6) % 2 * 64 }
+        if !b.flag() {
+            // As the list before it, or as the film says.
+            let back: u64 = if i < 6 { 16 } else { 128 }
+            let head = if i < 6 { i % 3 == 0 } else { i < 8 }
+            for k in 0..n { let v = if head { base[at + k] } else { w[at + k - back] }; w[at + k] = v }
+            continue
+        }
+        let (last, next) = (8i64, 8i64)
+        for k in 0..size {
+            if next != 0 {
+                next = (last + b.se() + 512) & 255
+                if k == 0 && next == 0 {
+                    for j in 0..n { w[at + j] = if own < 32 { AVC_WEIGHTS_4[own + j] } else { AVC_WEIGHTS_8[own - 32 + j] } }
+                    break
+                }
+            }
+            if next != 0 { last = next }
+            w[at + k] = last.to_u8()
+        }
+    }
+}
+
+fn avc_usual_weights() -> Vec<u8> {
+    let w: Vec<u8> = Vec.with_capacity<u8>(480)
+    for i in 0..6u64 { for k in 0..16u64 { w.push(AVC_WEIGHTS_4[i / 3 * 16 + k]) } }
+    for i in 0..6u64 { for k in 0..64u64 { w.push(AVC_WEIGHTS_8[i % 2 * 64 + k]) } }
+    w
+}
+
+fn avc_film(move d: Vec<u8>) -> AvcFilm fails { Error } {
+    let b = Plain { d }
+    let f = AvcFilm { profile: b.u(8) }
+    let limits = b.u(8)
+    let level = b.u(8)
+    b.ue()
+    f.weights = Vec.filled(480, 16u8)
+    let high = false
+    for p in AVC_HIGH { if p == f.profile { high = true } }
+    if high {
+        f.chroma = b.ue()
+        if f.chroma > 3 { fail avc_damaged() }
+        if f.chroma == 3 && b.flag() { fail avc_unusual("colours packed as three pictures") }
+        f.depth = b.ue() + 8
+        f.colour_depth = b.ue() + 8
+        if f.depth > 14 || f.colour_depth > 14 { fail avc_damaged() }
+        f.exact = b.flag()
+        if b.flag() { f.own = true; avc_weights(mut b, mut f.weights, avc_usual_weights(), if f.chroma == 3 { 12 } else { 8 }); if f.chroma != 3 { avc_same(mut f.weights) } }
+    }
+    f.num_bits = b.ue() + 4
+    f.order = b.ue()
+    if f.order == 0 { f.order_bits = b.ue() + 4 }
+    if f.order == 1 {
+        f.order_plain = b.flag()
+        f.off = b.se(); f.off_lower = b.se()
+        let n = b.ue()
+        if n > 255 { fail avc_damaged() }
+        for _ in 0..n { f.cycle.push(b.se()) }
+    }
+    f.refs = b.ue(); f.gaps = b.flag()
+    f.cols = b.ue() + 1
+    f.rows = b.ue() + 1
+    f.whole = b.flag()
+    if !f.whole { f.mixed = b.flag(); f.rows = f.rows * 2 }
+    f.eight = b.flag()
+    if f.num_bits > 16 || f.order > 2 || f.order_bits > 16 || f.refs > 16 || f.cols > 1024 || f.rows > 1024 || f.cols * f.rows > 262144 { fail avc_damaged() }
+    if b.flag() { for i in 0..4u64 { f.crop[i] = b.ue() } }
+    // How many pictures the level leaves room for.
+    let room: u64 = match level { 10 => 396, 11 => if limits & 16 != 0 && f.profile < 100 { 396 } else { 900 }, 12 | 13 | 20 => 2376, 21 => 4752, 22 | 30 => 8100, 31 => 18000, 32 => 20480, 40 | 41 => 32768, 42 => 34816, 50 => 110400, 51 | 52 => 184320, 9 => 396, _ => 696320 }
+    f.wait = std.num.max<u64>(std.num.min<u64>(room / (f.cols * f.rows), 16), std.num.max<u64>(f.refs, 1))
+    if limits & 16 != 0 && f.profile != 88 && f.profile >= 44 && f.profile != 66 && f.profile != 77 { f.wait = 0 }
+    if b.flag() {
+        if b.flag() { if b.u(8) == 255 { b.u(32) } }
+        if b.flag() { b.u(1) }
+        if b.flag() {
+            b.u(3)
+            f.full = b.flag()
+            if b.flag() { f.primaries = b.u(8); f.transfer = b.u(8); f.matrix = b.u(8) }
+        }
+        if b.flag() { f.middle = b.ue() == 1; b.ue() }
+        if b.flag() { f.every = b.u(32) * 2; f.ticks = b.u(32); b.u(1) }
+        let some = false
+        for _ in 0..2u64 {
+            if !b.flag() { continue }
+            some = true
+            let n = b.ue()
+            b.u(8)
+            if n > 31 { break }
+            for _ in 0..n + 1 { b.ue(); b.ue(); b.u(1) }
+            b.u(20)
+        }
+        if some { b.u(1) }
+        b.u(1)
+        if b.flag() {
+            b.u(1); b.ue(); b.ue(); b.ue(); b.ue()
+            let n = b.ue()
+            if n <= 16 && b.at <= b.d.len() * 8 { f.wait = n }
+        }
+    }
+    f.ready = true
+    f
+}
+
+/// Without full-size colour there are two lists for large blocks, and all six are filled from them.
+fn avc_same(mut w: Vec<u8>) { for i in 2..6u64 { for k in 0..64u64 { w[96 + i * 64 + k] = w[96 + i % 2 * 64 + k] } } }
+
+fn avc_rules(move d: Vec<u8>, films: Vec<AvcFilm>) -> AvcRules fails { Error } {
+    // The last 1 bit ends the data.
+    let end = d.len() * 8
+    let k = d.len()
+    while k > 0 && d[k - 1] == 0 { k -= 1 }
+    if k > 0 { end = k * 8 - 1 - d[k - 1].trailing_zeros().to_u64() }
+    let b = Plain { d }
+    b.ue()
+    let r = AvcRules { film: b.ue() }
+    if r.film > 31 || !films[r.film].ready { fail avc_damaged() }
+    r.cabac = b.flag()
+    r.more_order = b.flag()
+    r.groups = b.ue() + 1
+    if r.groups > 8 { fail avc_damaged() }
+    if r.groups > 1 {
+        r.shape = b.ue()
+        match r.shape {
+            0 => for _ in 0..r.groups { r.runs.push(b.ue() + 1) }
+            2 => for _ in 0..r.groups * 2 - 2 { r.corners.push(b.ue()) }
+            3 | 4 | 5 => { r.turned = b.flag(); r.rate = b.ue() + 1 }
+            6 => {
+                let n = b.ue() + 1
+                if n > 262144 { fail avc_damaged() }
+                let bits: u64 = if r.groups > 4 { 3 } else if r.groups > 2 { 2 } else { 1 }
+                for _ in 0..n { r.ids.push(std.num.min<u64>(b.u(bits), r.groups - 1).to_u8()) }
+            }
+            1 => {}
+            _ => fail avc_damaged()
+        }
+    }
+    r.refs[0] = b.ue() + 1; r.refs[1] = b.ue() + 1
+    r.weighted = b.flag()
+    r.both = b.u(2)
+    r.qp = b.se() + 26
+    b.se()
+    let c = std.num.clamp<i64>(b.se(), -12, 12)
+    r.colour = [c, c]
+    r.seams = b.flag(); r.careful = b.flag(); r.spare = b.flag()
+    if r.refs[0] > 32 || r.refs[1] > 32 || r.both > 2 { fail avc_damaged() }
+    let f = films[r.film]
+    let w = f.weights.clone()
+    if b.at < end {
+        r.eight = b.flag()
+        if b.flag() {
+            let base = if f.own { f.weights.clone() } else { avc_usual_weights() }
+            avc_weights(mut b, mut w, base, 6 + (if !r.eight { 0u64 } else if f.chroma == 3 { 6 } else { 2 }))
+            if f.chroma != 3 { avc_same(mut w) }
+        }
+        r.colour[1] = std.num.clamp<i64>(b.se(), -12, 12)
+    }
+    r.small = Vec.filled(8448, 0i32)
+    r.large = Vec.filled(33792, 0i32)
+    for list in 0..6u64 { for q in 0..88u64 {
+        let (s, up) = (q % 6, (q / 6).to_i32())
+        for i in 0..16u64 {
+            let at = AVC_ZIGZAG[i].to_u64()
+            let (x, y) = (at & 1, (at >> 2) & 1)
+            let v = AVC_STEPS_4[s * 3 + (if x == 0 && y == 0 { 0u64 } else if x == 1 && y == 1 { 1 } else { 2 })]
+            r.small[(list * 88 + q) * 16 + at] = (v * w[list * 16 + i].to_i32()) << up
+        }
+        for i in 0..64u64 {
+            let at = AVC_ZIGZAG_8[i].to_u64()
+            let (x, y) = (at & 7, at >> 3)
+            let k: u64 = if x % 4 == 0 && y % 4 == 0 { 0 } else if x % 2 == 1 && y % 2 == 1 { 1 } else if x % 4 == 2 && y % 4 == 2 { 2 } else if x % 4 == 0 && y % 2 == 1 || x % 2 == 1 && y % 4 == 0 { 3 } else if x % 4 == 0 && y % 4 == 2 || x % 4 == 2 && y % 4 == 0 { 4 } else { 5 }
+            r.large[(list * 88 + q) * 64 + at] = (AVC_STEPS_8[s * 6 + k] * w[96 + list * 64 + i].to_i32()) << up
+        }
+    } }
+    r.ready = true
+    r
+}
+
+/// `head` is the byte in front of the slice, `d` what follows it.
+fn avc_slice(head: u8, mut b: Plain, f: AvcFilm, r: AvcRules) -> AvcSlice fails { Error } {
+    let s = AvcSlice { ref_idc: ((head >> 5) & 3).to_u64(), idr: (head & 31) == 5 }
+    s.first = b.ue()
+    let kind = b.ue()
+    if kind > 9 { fail avc_damaged() }
+    s.kind = kind % 5
+    if s.kind > 2 { fail avc_unusual("slices for switching streams") }
+    s.rules = b.ue()
+    s.num = b.u(f.num_bits)
+    if !f.whole { s.field = b.flag(); if s.field { s.bottom = b.flag() } }
+    if s.idr { s.idr_id = b.ue() }
+    if f.order == 0 { s.lsb = b.u(f.order_bits); if r.more_order && !s.field { s.delta_lower = b.se() } }
+    if f.order == 1 && !f.order_plain { s.delta[0] = b.se(); if r.more_order && !s.field { s.delta[1] = b.se() } }
+    if r.spare { s.spare = b.ue() }
+    if s.kind == 1 { s.spatial = b.flag() }
+    if s.kind < 2 {
+        s.count = r.refs
+        if b.flag() { s.count[0] = b.ue() + 1; if s.kind == 1 { s.count[1] = b.ue() + 1 } }
+        if s.kind == 0 { s.count[1] = 0 }
+        let most: u64 = if s.field { 32 } else { 16 }
+        if s.count[0] > most || s.count[1] > most { fail avc_damaged() }
+        for list in 0..s.kind + 1 {
+            if !b.flag() { continue }
+            for _ in 0..67u64 {
+                let what = b.ue()
+                if what == 3 { break }
+                if what > 3 { fail avc_damaged() }
+                s.moves.push((list, what, b.ue()))
+            }
+        }
+        if s.kind == 0 && r.weighted || s.kind == 1 && r.both == 1 {
+            // Per list and picture: weight and offset for the light and both colours.
+            s.denom[0] = b.ue().to_u32()
+            if f.chroma > 0 { s.denom[1] = b.ue().to_u32() }
+            if s.denom[0] > 7 || s.denom[1] > 7 { fail avc_damaged() }
+            s.weights = Vec.filled(384, 0i32)
+            for list in 0..s.kind + 1 { for i in 0..s.count[list] {
+                let at = (list * 32 + i) * 6
+                for c in 0..3u64 { s.weights[at + c * 2] = 1i32 << s.denom[if c == 0 { 0u64 } else { 1u64 }].to_i32() }
+                if b.flag() { for k in 0..2u64 { s.weights[at + k] = std.num.clamp<i64>(b.se(), -128, 127).to_i32() } }
+                if f.chroma > 0 && b.flag() { for k in 2..6u64 { s.weights[at + k] = std.num.clamp<i64>(b.se(), -128, 127).to_i32() } }
+            } }
+        }
+    }
+    if s.ref_idc > 0 {
+        if s.idr { b.u(1); s.keep_long = b.flag() } else {
+            s.adapts = b.flag()
+            if s.adapts {
+                for _ in 0..67u64 {
+                    let what = b.ue()
+                    if what == 0 { break }
+                    if what > 6 { fail avc_damaged() }
+                    let one = if what != 5 { b.ue() } else { 0 }
+                    let two = if what == 3 { b.ue() } else { 0 }
+                    s.marks.push((what, one, two))
+                }
+            }
+        }
+    }
+    if r.cabac && s.kind != 2 { s.start = b.ue() + 1; if s.start > 3 { fail avc_damaged() } }
+    s.qp = r.qp + b.se()
+    if s.qp > 51 || s.qp < -((f.depth - 8).to_i64() * 6) { fail avc_damaged() }
+    if r.seams {
+        s.seams = b.ue()
+        if s.seams > 2 { fail avc_damaged() }
+        if s.seams != 1 { s.alpha = b.se() * 2; s.beta = b.se() * 2; if std.i64.abs(s.alpha) > 12 || std.i64.abs(s.beta) > 12 { fail avc_damaged() } }
+    }
+    if r.groups > 1 && r.shape >= 3 && r.shape <= 5 {
+        let units = f.cols * f.rows / (if f.whole { 1 } else { 2 })
+        let most = (units + r.rate - 1) / r.rate + 1
+        let bits: u64 = 0
+        while (1u64 << bits.to_u32()) < most { bits += 1 }
+        s.cycle = b.u(bits)
+    }
+    s.body = b.at
+    s
+}

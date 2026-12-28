@@ -1,0 +1,719 @@
+/// The blocks of an H.264 slice: what kind each is, and the numbers it holds (ITU-T H.264, clauses 7.3.5 and 9).
+namespace transfuse
+
+/// Predicted from the picture itself.
+const AVC_IN: u16 = 1
+/// The same, in blocks of 4 or 8.
+const AVC_PARTS: u16 = 2
+const AVC_EIGHT: u16 = 4
+const AVC_SIXTEEN: u16 = 8
+const AVC_RAW: u16 = 16
+const AVC_SKIPPED: u16 = 32
+const AVC_STRAIGHT: u16 = 64
+const AVC_FIELD: u16 = 128
+/// One motion for the whole block.
+const AVC_WHOLE: u16 = 256
+
+/// Which parts of light and colour are stored, by the number of the code: for blocks on their own, and for the others.
+const AVC_FILLED_IN: [u8; 48] = [47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41]
+const AVC_FILLED: [u8; 48] = [0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41]
+const AVC_FILLED_GREY_IN: [u8; 16] = [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9]
+const AVC_FILLED_GREY: [u8; 16] = [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9]
+const AVC_FIELDS: [u8; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+const AVC_FIELDS_8: [u8; 64] = [0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3, 18, 41, 49, 57, 26, 11, 4, 19, 34, 42, 50, 58, 27, 12, 5, 20, 35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37, 45, 53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63]
+/// Which lists the two parts of a B block use: 1 for the first, 2 for the second, 3 for both.
+const AVC_PAIRS: [u8; 18] = [1, 1, 2, 2, 1, 2, 2, 1, 1, 3, 2, 3, 3, 1, 3, 2, 3, 3]
+/// The lists and the shape of a quarter of a B block.
+const AVC_QUARTERS: [u8; 26] = [0, 0, 1, 0, 2, 0, 3, 0, 1, 1, 1, 2, 2, 1, 2, 2, 3, 1, 3, 2, 1, 3, 2, 3, 3, 3]
+/// Where the odds for each class of numbers start. The classes are: averages, the rest and all of a block of 16, colour averages, the rest of colour,
+/// blocks of 8, and the same for both colours at full size.
+const AVC_AT_SOME: [u16; 14] = [85, 89, 93, 97, 101, 1012, 460, 464, 468, 1016, 472, 476, 480, 1020]
+const AVC_AT_PLACE: [u16; 14] = [105, 120, 134, 149, 152, 402, 484, 499, 513, 660, 528, 543, 557, 718]
+const AVC_AT_PLACE_F: [u16; 14] = [277, 292, 306, 321, 324, 436, 776, 791, 805, 675, 820, 835, 849, 733]
+const AVC_AT_LAST: [u16; 14] = [166, 181, 195, 210, 213, 417, 572, 587, 601, 690, 616, 631, 645, 748]
+const AVC_AT_LAST_F: [u16; 14] = [338, 353, 367, 382, 385, 451, 864, 879, 893, 699, 908, 923, 937, 757]
+const AVC_AT_SIZE: [u16; 14] = [227, 237, 247, 257, 266, 426, 952, 962, 972, 708, 982, 992, 1002, 766]
+
+// --- Plain codes ---
+
+/// Bits, read from bytes that have some empty ones behind them.
+struct AvcBits { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0 }
+
+@inline
+fn AvcBits.look(b: AvcBits, n: u32) -> u64 {
+    let p = b.at >> 3
+    if p + 5 > b.d.len() { return 0 }
+    let v = (b.d[p].to_u64() << 32) | (b.d[p + 1].to_u64() << 24) | (b.d[p + 2].to_u64() << 16) | (b.d[p + 3].to_u64() << 8) | b.d[p + 4].to_u64()
+    (v >> (40u32 - n - (b.at & 7).to_u32())) & ((1u64 << n) - 1)
+}
+@inline
+fn AvcBits.take(mut b: AvcBits, n: u32) -> u64 { let v = b.look(n); b.at += n.to_u64(); v }
+fn AvcBits.ue(mut b: AvcBits) -> u64 {
+    let v = b.look(32)
+    if v == 0 { b.at += 32; return 0xffffffff }
+    let zeros = v.leading_zeros() - 32
+    if zeros <= 15 { b.at += zeros * 2 + 1; return (v >> (31 - zeros * 2).to_u32()) - 1 }
+    b.at += zeros
+    b.take((zeros + 1).to_u32()) - 1
+}
+fn AvcBits.se(mut b: AvcBits) -> i64 {
+    let v = b.ue().to_i64()
+    if v % 2 == 1 { (v + 1) / 2 } else { -(v / 2) }
+}
+/// Whether something comes before the 1 bit that ends the data.
+fn AvcBits.more(b: AvcBits) -> bool { b.at < b.end }
+
+/// A code table: 256 cells by the first 8 bits, each with a value and how many bits it takes, or where the next 256 are.
+fn avc_codes(list: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(256, 0u16)
+    let v: u64 = 0
+    for code in list.split(" ") {
+        let bits: u64 = 0
+        let n = code.len()
+        for i in 0..n { bits = bits * 2 + (code.byte(i) - '0').to_u64() }
+        // "-" stands for something that can't happen.
+        if n > 0 && code.byte(0) != '-' {
+            if n <= 8 { let first = bits << (8 - n).to_u32(); for k in first..first + (1u64 << (8 - n).to_u32()) { out[k] = (v * 32 + n).to_u16() } } else {
+                let head = bits >> (n - 8).to_u32()
+                if out[head] == 0 { out[head] = (0x8000 + out.len() / 256).to_u16(); for _ in 0..256u64 { out.push(0) } }
+                let base = (out[head] & 0x7fff).to_u64() * 256
+                let rest = (bits & ((1u64 << (n - 8).to_u32()) - 1)) << (16 - n).to_u32()
+                for k in rest..rest + (1u64 << (16 - n).to_u32()) { out[base + k] = (v * 32 + n).to_u16() }
+            }
+        }
+        v += 1
+    }
+    out
+}
+
+/// The value of the next code, or 999.
+@inline
+fn AvcBits.code(mut b: AvcBits, t: Vec<u16>) -> u64 {
+    let v = b.look(16)
+    let c = t[v >> 8]
+    if c >= 0x8000 { c = t[(c & 0x7fff).to_u64() * 256 + (v & 255)] }
+    if c == 0 { return 999 }
+    b.at += (c & 31).to_u64()
+    (c >> 5).to_u64()
+}
+
+/// What to read numbers into: where in the stock, from which place in the order on, how far apart, and what each is multiplied by.
+@derive(Copy)
+struct AvcGrain { kind: u64 = 0, put: u64 = 0, from: u64 = 0, most: u64 = 16, leap: u64 = 1, scale: u64 = 0, plain: bool = false, eight: bool = false, field: bool = false, raw: bool = false }
+
+@inline @overflow(wrap)
+fn Avc.put_grain(mut h: Avc, g: AvcGrain, k: u64, v: i32) {
+    let i = g.from + k * g.leap
+    if g.eight {
+        let p = (if g.field { AVC_FIELDS_8[i & 63] } else { AVC_ZIGZAG_8[i & 63] }).to_u64()
+        h.c[g.put + p] = if g.plain { v } else { (v * h.r.large[g.scale + p] + 32i32) >> 6 }
+    } else {
+        if g.kind == 3 { h.c[g.put + i] = v; return }
+        let p = (if g.field { AVC_FIELDS[i & 15] } else { AVC_ZIGZAG[i & 15] }).to_u64()
+        h.c[g.put + p] = if g.plain || g.raw { v } else { (v * h.r.small[g.scale + p] + 8i32) >> 4 }
+    }
+}
+
+/// Reads one set of numbers in plain codes, and returns how many there are. `near` is how many the neighbours have.
+fn Avc.plain_grain(mut h: Avc, g: AvcGrain, near: i64) -> u64 fails { Error } {
+    let t: u64 = if near == -1 { 4 } else if near == -2 { 5 } else if near < 2 { 0 } else if near < 4 { 1 } else if near < 8 { 2 } else { 3 }
+    let code = h.b.code(h.tokens[t])
+    if code == 999 { fail avc_damaged() }
+    // Fewer than three numbers have fewer choices.
+    let (total, ones): (u64, u64) = if code > 5 { (3 + (code - 6) / 4, (code - 6) % 4) } else if code > 2 { (2, code - 3) } else if code > 0 { (1, code - 1) } else { (0, 0) }
+    if total == 0 { return 0 }
+    if total > g.most { fail avc_damaged() }
+    let level: [i32; 16] = [0; 16]
+    let size: u32 = if total > 10 && ones < 3 { 1 } else { 0 }
+    for i in 0..total {
+        if i < ones { level[i] = 1i32 - (h.b.take(1) * 2).to_i32(); continue }
+        let v = h.b.look(32)
+        if v < 64 { fail avc_damaged() }
+        let zeros = (v.leading_zeros() - 32).to_u32()
+        h.b.at += zeros.to_u64() + 1
+        let n = std.num.min<u32>(zeros, 15).to_u64() << size
+        let extra: u32 = if zeros == 14 && size == 0 { 4 } else if zeros >= 15 { zeros - 3 } else { size }
+        if extra > 0 { n += h.b.take(extra) }
+        if zeros >= 15 && size == 0 { n += 15 }
+        if zeros >= 16 { n += (1u64 << (zeros - 3)) - 4096 }
+        if i == ones && ones < 3 { n += 2 }
+        let half = ((n + 2) >> 1).to_i32()
+        level[i] = if n & 1 == 0 { half } else { -((n + 1) >> 1).to_i32() }
+        if size == 0 { size = 1 }
+        if (if level[i] < 0i32 { -level[i] } else { level[i] }) > (3i32 << (size - 1).to_i32()) && size < 6 { size += 1 }
+    }
+    let gaps: u64 = 0
+    if total < g.most {
+        gaps = if g.most == 4 { h.b.code(h.zeros[15 + total - 1]) } else if g.most == 8 { h.b.code(h.zeros[18 + total - 1]) } else { h.b.code(h.zeros[total - 1]) }
+        if gaps + total > g.most { fail avc_damaged() }
+    }
+    let k = gaps + total - 1
+    for i in 0..total {
+        h.put_grain(g, k, level[i])
+        if i + 1 == total { break }
+        let run: u64 = 0
+        if gaps > 0 {
+            run = h.b.code(h.runs[std.num.min<u64>(gaps, 7) - 1])
+            if run > gaps { fail avc_damaged() }
+            gaps -= run
+        }
+        if k < run + 1 { fail avc_damaged() }
+        k -= run + 1
+    }
+    total
+}
+
+/// The same with odds that are learnt. `some` is where the odds are for there being any numbers, or 0 when there are.
+@overflow(wrap)
+fn Avc.packed_grain(mut h: Avc, g: AvcGrain, some: u64) -> u64 {
+    if some > 0 && h.n.bit(some) == 0 { return 0 }
+    let cat = g.kind
+    let (at, end) = if h.s.field || h.field { (AVC_AT_PLACE_F[cat].to_u64(), AVC_AT_LAST_F[cat].to_u64()) } else { (AVC_AT_PLACE[cat].to_u64(), AVC_AT_LAST[cat].to_u64()) }
+    let size = AVC_AT_SIZE[cat].to_u64()
+    let field: u64 = if h.s.field || h.field { 64 } else { 0 }
+    let n: u64 = 0
+    let last = g.most - 1
+    let i: u64 = 0
+    while i < last {
+        let (a, b) = if g.eight { (h.places[field + i].to_u64(), h.places[128 + i].to_u64()) } else if cat == 3 { let k = std.num.min<u64>(i / (g.most / 4), 2); (k, k) } else { (i, i) }
+        if h.n.bit(at + a) == 1 {
+            h.found[n] = i.to_u8()
+            n += 1
+            if h.n.bit(end + b) == 1 { break }
+        }
+        i += 1
+    }
+    if i == last { h.found[n] = last.to_u8(); n += 1 }
+    let (one, more): (u64, u64) = (1, 0)
+    let most: u64 = if cat == 3 { 3 } else { 4 }
+    let k = n
+    while k > 0 {
+        k -= 1
+        let v: u64 = 1
+        if h.n.bit(size + (if more > 0 { 0 } else { std.num.min<u64>(one, 4) })) == 1 {
+            v = 2
+            let o = size + 5 + std.num.min<u64>(more, most)
+            while v < 15 && h.n.bit(o) == 1 { v += 1 }
+            if v == 15 {
+                let up: u64 = 0
+                while up < 24 && h.n.even(1) == 1 { v += 1u64 << up.to_u32(); up += 1 }
+                v += h.n.even(up)
+            }
+            more += 1
+        } else { one += 1 }
+        let w = v.to_i32()
+        h.put_grain(g, h.found[k].to_u64(), if h.n.even(1) == 1 { -w } else { w })
+    }
+    n
+}
+
+/// How many numbers the blocks to the left and above have, of plane `c`, at column `x` and row `y` of small blocks. -1 when there is no such block.
+fn Avc.next_to(h: Avc, c: u64, x: u64, y: u64) -> (i32, i32) {
+    let base = h.spot * 48 + c * 16
+    let (small, two) = (c > 0 && h.f.chroma < 3, c > 0 && h.f.chroma == 1)
+    let a: i32 = -1
+    if x > 0 { a = h.nums[base + y * 4 + x - 1].to_i32() } else if h.na != AVC_NONE {
+        let (s, r) = h.left_at(if two { y * 8 } else { y * 4 })
+        a = h.nums[s * 48 + c * 16 + (if two { r >> 3 } else { r >> 2 }) * 4 + (if small { 1 } else { 3 })].to_i32()
+    }
+    let b: i32 = -1
+    if y > 0 { b = h.nums[base + y * 4 + x - 4].to_i32() } else if h.nb != AVC_NONE { b = h.nums[h.nb * 48 + c * 16 + (if two { 4 } else { 12 }) + x].to_i32() }
+    (a, b)
+}
+
+fn avc_about(p: (i32, i32)) -> i64 {
+    if p.0 >= 0i32 && p.1 >= 0i32 { ((p.0 + p.1 + 1i32) >> 1).to_i64() } else if p.0 >= 0i32 { p.0.to_i64() } else if p.1 >= 0i32 { p.1.to_i64() } else { 0 }
+}
+
+/// Whether this block and its neighbours store the average of plane `c`.
+fn Avc.some_average(h: Avc, c: u64, inside: bool) -> u64 {
+    let bit: u16 = 256u16 << c.to_u16()
+    let none: u64 = if inside { 1 } else { 0 }
+    let a = if h.na == AVC_NONE { none } else if h.filled[h.na] & bit != 0 { 1 } else { 0 }
+    let b = if h.nb == AVC_NONE { none } else if h.filled[h.nb] & bit != 0 { 1 } else { 0 }
+    a + 2 * b
+}
+
+/// Reads all numbers of one plane with full size.
+fn Avc.grains(mut h: Avc, c: u64, inside: bool, qp: u64, plain: bool) fails { Error } {
+    let kind = h.now.kind[h.spot]
+    let filled = h.filled[h.spot].to_u64() & 15
+    let base = h.spot * 48 + c * 16
+    let cat: u64 = if c == 0 { 0 } else { 5 + c * 4 - 3 }
+    let field = h.s.field || h.field
+    let list = if inside { c } else { 3 + c }
+    let g = AvcGrain { put: c * 256, scale: (list * 88 + qp) * 16, plain, field }
+    let none: i32 = if inside { 1 } else { 0 }
+    if kind & AVC_SIXTEEN != 0 {
+        let a = AvcGrain { kind: cat, put: 768 + c * 16, field, raw: true }
+        let n = if h.r.cabac { h.packed_grain(a, AVC_AT_SOME[cat].to_u64() + h.some_average(c, true)) } else { h.plain_grain(a, avc_about(h.next_to(c, 0, 0)))? }
+        if n > 0 { h.filled[h.spot] |= 256u16 << c.to_u16(); h.average |= 1u32 << c.to_u32() }
+        if filled == 0 { return }
+        g.from = 1; g.most = 15
+    }
+    if h.r.cabac {
+        let way = if kind & AVC_SIXTEEN != 0 { cat + 1 } else { cat + 2 }
+        for q in 0..4u64 {
+            if (filled >> q.to_u32()) & 1 == 0 { continue }
+            let (qx, qy) = (q % 2 * 2, q / 2 * 2)
+            if kind & AVC_EIGHT != 0 {
+                g.eight = true; g.most = 64; g.kind = if c == 0 { 5 } else { cat + 3 }
+                g.put = c * 256 + q * 64; g.scale = ((c * 2 + (if inside { 0 } else { 1 })) * 88 + qp) * 64
+                let some: u64 = 0
+                if h.f.chroma == 3 {
+                    let (a, b) = h.next_to(c, qx, qy)
+                    // Only blocks of the same size count.
+                    if qx == 0 && h.na != AVC_NONE { let (s, _) = h.left_at(qy * 4); if h.now.kind[s] & (AVC_EIGHT | AVC_RAW) == 0 { a = 0 } }
+                    if qy == 0 && h.nb != AVC_NONE && h.now.kind[h.nb] & (AVC_EIGHT | AVC_RAW) == 0 { b = 0 }
+                    some = AVC_AT_SOME[g.kind].to_u64() + (if (if a < 0i32 { none } else { a }) > 0i32 { 1 } else { 0 }) + (if (if b < 0i32 { none } else { b }) > 0i32 { 2 } else { 0 })
+                }
+                if h.packed_grain(g, some) > 0 {
+                    for k in [0u64, 1, 4, 5] { h.nums[base + qy * 4 + qx + k] = 1 }
+                    h.some[c] |= 1u32 << (q * 4).to_u32()
+                    h.lit[h.spot] |= if c == 0 { 0x33u16 << (qy * 4 + qx).to_u16() } else { 0 }
+                }
+                continue
+            }
+            for k in 0..4u64 {
+                let (x, y) = (qx + k % 2, qy + k / 2)
+                let (a, b) = h.next_to(c, x, y)
+                g.kind = way; g.put = c * 256 + (q * 4 + k) * 16
+                let some = AVC_AT_SOME[way].to_u64() + (if (if a < 0i32 { none } else { a }) > 0i32 { 1 } else { 0 }) + (if (if b < 0i32 { none } else { b }) > 0i32 { 2 } else { 0 })
+                if h.packed_grain(g, some) > 0 {
+                    h.nums[base + y * 4 + x] = 1
+                    h.some[c] |= 1u32 << (q * 4 + k).to_u32()
+                    if c == 0 { h.lit[h.spot] |= 1u16 << (y * 4 + x).to_u16() }
+                }
+            }
+        }
+        return
+    }
+    g.kind = 1
+    for q in 0..4u64 {
+        if (filled >> q.to_u32()) & 1 == 0 { continue }
+        let (qx, qy) = (q % 2 * 2, q / 2 * 2)
+        let eight = kind & AVC_EIGHT != 0
+        for k in 0..4u64 {
+            let (x, y) = (qx + k % 2, qy + k / 2)
+            if eight { g.eight = true; g.from = k; g.leap = 4; g.put = c * 256 + q * 64; g.scale = ((c * 2 + (if inside { 0 } else { 1 })) * 88 + qp) * 64 } else { g.put = c * 256 + (q * 4 + k) * 16 }
+            let n = h.plain_grain(g, avc_about(h.next_to(c, x, y)))?
+            h.nums[base + y * 4 + x] = n.to_u8()
+            if n == 0 { continue }
+            h.some[c] |= 1u32 << (if eight { q * 4 } else { q * 4 + k }).to_u32()
+            if c == 0 { h.lit[h.spot] |= if eight { 0x33u16 << (qy * 4 + qx).to_u16() } else { 1u16 << (y * 4 + x).to_u16() } }
+        }
+    }
+}
+
+/// And of both small planes of colour.
+fn Avc.colour_grains(mut h: Avc, inside: bool, plain: bool) fails { Error } {
+    let filled = h.filled[h.spot].to_u64() >> 4 & 3
+    if filled == 0 { return }
+    let count: u64 = if h.f.chroma == 1 { 4 } else { 8 }
+    for c in 1..3u64 {
+        let g = AvcGrain { kind: 3, put: 768 + c * 16, most: count }
+        let n = if h.r.cabac { h.packed_grain(g, 97 + h.some_average(c, inside)) } else { h.plain_grain(g, if count == 4 { -1 } else { -2 })? }
+        if n > 0 { h.filled[h.spot] |= 256u16 << c.to_u16(); h.average |= 1u32 << c.to_u32() }
+    }
+    if filled < 2 { return }
+    let none: i32 = if inside { 1 } else { 0 }
+    for c in 1..3u64 {
+        let g = AvcGrain { kind: if h.r.cabac { 4 } else { 1 }, from: 1, most: 15, scale: ((if inside { c } else { 3 + c }) * 88 + h.colour_step(c, h.qp)) * 16, plain, field: h.s.field || h.field }
+        for k in 0..count {
+            let (x, y) = (k % 2, k / 2)
+            let near = h.next_to(c, x, y)
+            g.put = c * 256 + k * 16
+            let n = if h.r.cabac {
+                h.packed_grain(g, 101 + (if (if near.0 < 0i32 { none } else { near.0 }) > 0i32 { 1 } else { 0 }) + (if (if near.1 < 0i32 { none } else { near.1 }) > 0i32 { 2 } else { 0 }))
+            } else { h.plain_grain(g, avc_about(near))? }
+            h.nums[h.spot * 48 + c * 16 + y * 4 + x] = n.to_u8()
+            if n > 0 { h.some[c] |= 1u32 << k.to_u32() }
+        }
+    }
+}
+
+const AVC_COLOUR_STEPS: [u8; 22] = [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
+
+/// The quality of colour that goes with one of light, counted from the lowest.
+fn Avc.colour_step(h: Avc, c: u64, qp: i64) -> u64 {
+    let low = (h.f.colour_depth - 8).to_i64() * 6
+    (avc_colour(std.num.clamp<i64>(qp + h.r.colour[c - 1], -low, 51)) + low).to_u64()
+}
+@inline
+fn avc_colour(q: i64) -> i64 { if q < 30 { q } else { AVC_COLOUR_STEPS[(q - 30).to_u64()].to_i64() } }
+
+// --- Choices with odds ---
+
+/// A kind of block that stands on its own. `at` is where its odds are.
+fn Avc.pick_inside(mut h: Avc, at: u64, alone: bool) -> u64 {
+    let k: u64 = 0
+    let s = at
+    if alone {
+        let up: u64 = 0
+        if h.na != AVC_NONE && h.now.kind[h.na] & AVC_PARTS == 0 { up += 1 }
+        if h.nb != AVC_NONE && h.now.kind[h.nb] & AVC_PARTS == 0 { up += 1 }
+        if h.n.bit(s + up) == 0 { return 0 }
+        s += 2; k = 1
+    } else if h.n.bit(s) == 0 { return 0 }
+    if h.n.over() { return 25 }
+    let t = 1 + 12 * h.n.bit(s + 1)
+    if h.n.bit(s + 2) == 1 { t += 4 + 4 * h.n.bit(s + 2 + k) }
+    t += 2 * h.n.bit(s + 3 + k)
+    t + h.n.bit(s + 3 + 2 * k)
+}
+
+/// The number of the kind of block, counted as the slice does.
+fn Avc.pick(mut h: Avc) -> u64 {
+    if h.s.kind == 2 { return h.pick_inside(3, true) }
+    if h.s.kind == 0 {
+        if h.n.bit(14) == 1 { return 5 + h.pick_inside(17, false) }
+        if h.n.bit(15) == 0 { return 3 * h.n.bit(16) }
+        return 2 - h.n.bit(17)
+    }
+    let up: u64 = 0
+    if h.na != AVC_NONE && h.now.kind[h.na] & AVC_STRAIGHT == 0 { up += 1 }
+    if h.nb != AVC_NONE && h.now.kind[h.nb] & AVC_STRAIGHT == 0 { up += 1 }
+    if h.n.bit(27 + up) == 0 { return 0 }
+    if h.n.bit(30) == 0 { return 1 + h.n.bit(32) }
+    let v = h.n.bit(31) << 3
+    v |= h.n.bit(32) << 2; v |= h.n.bit(32) << 1; v |= h.n.bit(32)
+    if v < 8 { return v + 3 }
+    if v == 13 { return 23 + h.pick_inside(32, false) }
+    if v == 14 { return 11 }
+    if v == 15 { return 22 }
+    v * 2 + h.n.bit(32) - 4
+}
+
+fn Avc.pick_quarter(mut h: Avc) -> u64 {
+    if h.s.kind == 0 {
+        if h.n.bit(21) == 1 { return 0 }
+        if h.n.bit(22) == 0 { return 1 }
+        return if h.n.bit(23) == 1 { 2 } else { 3 }
+    }
+    if h.n.bit(36) == 0 { return 0 }
+    if h.n.bit(37) == 0 { return 1 + h.n.bit(39) }
+    let t: u64 = 3
+    if h.n.bit(38) == 1 { if h.n.bit(39) == 1 { return 11 + h.n.bit(39) }; t += 4 }
+    t += 2 * h.n.bit(39)
+    t + h.n.bit(39)
+}
+
+/// Whether the block at the current place is skipped.
+fn Avc.pick_skip(mut h: Avc) -> bool {
+    let up: u64 = if h.s.kind == 0 { 11 } else { 24 }
+    if h.na != AVC_NONE && h.now.kind[h.na] & AVC_SKIPPED == 0 { up += 1 }
+    if h.nb != AVC_NONE && h.now.kind[h.nb] & AVC_SKIPPED == 0 { up += 1 }
+    h.n.bit(up) == 1
+}
+
+fn Avc.pick_filled(mut h: Avc) -> u64 {
+    let v: u64 = 0
+    for q in 0..4u64 {
+        let up: u64 = 0
+        if q % 2 == 1 { if (v >> (q - 1).to_u32()) & 1 == 0 { up += 1 } } else if h.na != AVC_NONE {
+            let (s, r) = h.left_at(q * 4)
+            if (h.filled[s] >> ((r >> 3) * 2 + 1).to_u16()) & 1 == 0 { up += 1 }
+        }
+        if q > 1 { if (v >> (q - 2).to_u32()) & 1 == 0 { up += 2 } } else if h.nb != AVC_NONE && (h.filled[h.nb] >> (2 + q).to_u16()) & 1 == 0 { up += 2 }
+        v |= h.n.bit(73 + up) << q.to_u32()
+    }
+    if h.f.chroma == 0 || h.f.chroma == 3 { return v }
+    let a = if h.na == AVC_NONE { 0u16 } else { (h.filled[h.na] >> 4) & 3 }
+    let b = if h.nb == AVC_NONE { 0u16 } else { (h.filled[h.nb] >> 4) & 3 }
+    if h.n.bit(77 + (if a != 0 { 1 } else { 0 }) + (if b != 0 { 2 } else { 0 })) == 0 { return v }
+    v + 16 * (1 + h.n.bit(81 + (if a == 2 { 1 } else { 0 }) + (if b == 2 { 2 } else { 0 })))
+}
+
+fn Avc.pick_from(mut h: Avc, list: u64, q: u64) -> i32 {
+    let up: u64 = 0
+    // Fields count twice as many pictures.
+    let old = if q % 2 == 1 { (h.spot, q - 1) } else if h.na == AVC_NONE { (AVC_NONE, 0u64) } else { let (s, r) = h.left_at(q * 4); (s, (r >> 3) * 2 + 1) }
+    if h.beyond(list, old) { up += 1 }
+    let high = if q > 1 { (h.spot, q - 2) } else { (h.nb, q + 2) }
+    if h.beyond(list, high) { up += 2 }
+    let r: i32 = 0
+    while r < 32i32 && h.n.bit(54 + up) == 1 { r += 1i32; up = (up >> 2) + 4 }
+    r
+}
+fn Avc.beyond(h: Avc, list: u64, p: (u64, u64)) -> bool {
+    if p.0 == AVC_NONE || (h.derived[p.0] >> p.1.to_u8()) & 1 == 1 { return false }
+    let r = h.now.refs[p.0 * 8 + list * 4 + p.1]
+    if h.mixed && !h.field && p.0 != h.spot && h.is_field(p.0) { r > 1i8 } else { r > 0i8 }
+}
+
+/// How far the motion is from what was expected, one way.
+fn Avc.pick_step(mut h: Avc, at: u64, near: u64) -> i32 {
+    let up: u64 = if near > 32 { 2 } else if near > 2 { 1 } else { 0 }
+    if h.n.bit(at + up) == 0 { return 0 }
+    let (v, o): (u64, u64) = (1, 3)
+    while v < 9 && h.n.bit(at + o) == 1 { if v < 4 { o += 1 }; v += 1 }
+    if v == 9 {
+        let k: u64 = 3
+        while k < 20 && h.n.even(1) == 1 { v += 1u64 << k.to_u32(); k += 1 }
+        v += h.n.even(k)
+    }
+    if h.n.even(1) == 1 { -v.to_i32() } else { v.to_i32() }
+}
+
+/// Reads and settles the motion of a part.
+fn Avc.step(mut h: Avc, list: u64, r: i32, bx: u64, by: u64, bw: u64, bh: u64, shape: u64) {
+    let (ex, ey) = h.expect(list, r, bx * 4, by * 4, bw * 4, shape)
+    let (dx, dy): (i32, i32) = (0, 0)
+    if h.r.cabac {
+        let base = h.spot * 64 + list * 32
+        let (sx, sy): (u64, u64) = (0, 0)
+        let a = if bx > 0 { base + (by * 4 + bx - 1) * 2 } else if h.na == AVC_NONE { AVC_NONE } else { let (s, w) = h.left_at(by * 4); s * 64 + list * 32 + ((w >> 2) * 4 + 3) * 2 }
+        let b = if by > 0 { base + (by * 4 + bx - 4) * 2 } else if h.nb == AVC_NONE { AVC_NONE } else { h.nb * 64 + list * 32 + (12 + bx) * 2 }
+        for at in [a, b] {
+            if at == AVC_NONE { continue }
+            sx += h.steps[at].to_u64()
+            let v = h.steps[at + 1].to_u64()
+            if h.mixed && at / 64 != h.spot { let other = h.is_field(at / 64); if h.field && !other { v = v >> 1 }; if !h.field && other { v = v * 2 } }
+            sy += v
+        }
+        dx = h.pick_step(40, sx)
+        dy = h.pick_step(47, sy)
+        let (mx, my) = (std.num.min<i32>(std.i32.abs(dx), 255).to_u8(), std.num.min<i32>(std.i32.abs(dy), 255).to_u8())
+        for y in by..by + bh { for x in bx..bx + bw { let at = base + (y * 4 + x) * 2; h.steps[at] = mx; h.steps[at + 1] = my } }
+    } else { dx = avc_wrap(h.b.se().to_i32()).to_i32(); dy = avc_wrap(h.b.se().to_i32()).to_i32() }
+    h.settle(list, bx, by, bw, bh, ex + dx, ey + dy)
+}
+
+fn Avc.read_from(mut h: Avc, list: u64, q: u64) -> i32 fails { Error } {
+    let n = h.count_of(list)
+    if n < 2 { return 0 }
+    let r = if h.r.cabac { h.pick_from(list, q) } else if n == 2 { 1i32 - h.b.take(1).to_i32() } else { std.num.min<u64>(h.b.ue(), 99).to_i32() }
+    if r >= n.to_i32() { fail avc_damaged() }
+    r
+}
+
+/// Reads the motion of a block with number `t`, and tells whether it may have a transform of 8.
+fn Avc.motion(mut h: Avc, t: u64) -> bool fails { Error } {
+    let two = h.s.kind == 1
+    let lists: u64 = if two { 2 } else { 1 }
+    h.still()
+    h.still_steps()
+    if t == (if two { 22 } else { 3 }) || !two && t == 4 {
+        let (use_, shape): ([u64; 4], [u64; 4]) = ([0, 0, 0, 0], [0, 0, 0, 0])
+        let large = true
+        let straight: u64 = 0
+        for q in 0..4u64 {
+            let k = if h.r.cabac { h.pick_quarter() } else { h.b.ue() }
+            if k > (if two { 12 } else { 3 }) { fail avc_damaged() }
+            if two { use_[q] = AVC_QUARTERS[k * 2].to_u64(); shape[q] = AVC_QUARTERS[k * 2 + 1].to_u64() } else { use_[q] = 1; shape[q] = k }
+            if use_[q] == 0 { straight |= 1u64 << q.to_u32(); if !h.f.eight { large = false } }
+            if shape[q] != 0 { large = false }
+        }
+        if straight != 0 { h.derive(straight); h.derived[h.spot] = straight.to_u8() }
+        let refs: [i32; 8] = [0; 8]
+        for list in 0..lists {
+            for q in 0..4u64 { if (use_[q] >> list.to_u32()) & 1 == 1 {
+                let r = if !two && t == 4 { 0i32 } else { h.read_from(list, q)? }
+                refs[list * 4 + q] = r
+                h.name(list, q, r)
+            } }
+        }
+        for list in 0..lists { for q in 0..4u64 {
+            if (use_[q] >> list.to_u32()) & 1 == 0 { continue }
+            let (x, y, r) = (q % 2 * 2, q / 2 * 2, refs[list * 4 + q])
+            match shape[q] {
+                0 => h.step(list, r, x, y, 2, 2, 0)
+                1 => { h.step(list, r, x, y, 2, 1, 0); h.step(list, r, x, y + 1, 2, 1, 0) }
+                2 => { h.step(list, r, x, y, 1, 2, 0); h.step(list, r, x + 1, y, 1, 2, 0) }
+                _ => for k in 0..4u64 { h.step(list, r, x + k % 2, y + k / 2, 1, 1, 0) }
+            }
+        } }
+        return large
+    }
+    let (a, b, shape): (u64, u64, u64) = if !two { (1, 1, t) } else if t < 4 { (t, 0, 0) } else { (AVC_PAIRS[(t - 4) / 2 * 2].to_u64(), AVC_PAIRS[(t - 4) / 2 * 2 + 1].to_u64(), 1 + t % 2) }
+    let uses: [u64; 2] = [a, b]
+    let refs: [i32; 4] = [0, 0, 0, 0]
+    let parts: u64 = if shape == 0 { 1 } else { 2 }
+    if shape == 0 { h.now.kind[h.spot] |= AVC_WHOLE }
+    for list in 0..lists { for p in 0..parts {
+        if (uses[p] >> list.to_u32()) & 1 == 0 { continue }
+        let r = h.read_from(list, if shape == 1 { p * 2 } else { p })?
+        refs[list * 2 + p] = r
+        for q in 0..4u64 { if shape == 0 || (if shape == 1 { q / 2 } else { q % 2 }) == p { h.name(list, q, r) } }
+    } }
+    for list in 0..lists { for p in 0..parts {
+        if (uses[p] >> list.to_u32()) & 1 == 0 { continue }
+        let r = refs[list * 2 + p]
+        match shape { 0 => h.step(list, r, 0, 0, 4, 4, 0), 1 => h.step(list, r, 0, p * 2, 4, 2, 1), _ => h.step(list, r, p * 2, 0, 2, 4, 2) }
+    } }
+    true
+}
+
+/// Reads the ways in which small blocks continue their surroundings.
+fn Avc.read_ways(mut h: Avc) {
+    let eight = h.now.kind[h.spot] & AVC_EIGHT != 0
+    let base = h.spot * 16
+    let n: u64 = if eight { 4 } else { 16 }
+    for i in 0..n {
+        let (x, y) = if eight { (i % 2 * 2, i / 2 * 2) } else { ((i & 1) + (i >> 2 & 1) * 2, (i >> 1 & 1) + (i >> 3) * 2) }
+        let a = if x > 0 { h.ways[base + y * 4 + x - 1].to_i32() } else if h.na == AVC_NONE { -1i32 } else { let (s, r) = h.left_at(y * 4); h.way_at(s, (r >> 2) * 4 + 3) }
+        let b = if y > 0 { h.ways[base + y * 4 + x - 4].to_i32() } else if h.nb == AVC_NONE { -1i32 } else { h.way_at(h.nb, 12 + x) }
+        let guess = if a < 0i32 || b < 0i32 { 2i32 } else if a < b { a } else { b }
+        let way = guess
+        if h.r.cabac {
+            if h.n.bit(68) == 0 {
+                let v = h.n.bit(69); v |= h.n.bit(69) << 1; v |= h.n.bit(69) << 2
+                way = v.to_i32() + (if v.to_i32() >= guess { 1i32 } else { 0i32 })
+            }
+        } else if h.b.take(1) == 0 { let v = h.b.take(3).to_i32(); way = v + (if v >= guess { 1i32 } else { 0i32 }) }
+        let w = way.to_i8()
+        h.ways[base + y * 4 + x] = w
+        if eight { h.ways[base + y * 4 + x + 1] = w; h.ways[base + y * 4 + x + 4] = w; h.ways[base + y * 4 + x + 5] = w }
+    }
+}
+/// A way of another block: 2 when it has none, -1 when it may not be used.
+fn Avc.way_at(h: Avc, s: u64, blk: u64) -> i32 {
+    let k = h.now.kind[s]
+    if k & AVC_PARTS != 0 { return h.ways[s * 16 + blk].to_i32() }
+    if k & AVC_IN == 0 && h.r.careful { -1i32 } else { 2i32 }
+}
+
+/// Reads and builds one block.
+fn Avc.block(mut h: Avc) fails { Error } {
+    let spot = h.spot
+    let t = if h.r.cabac { h.pick() } else { h.b.ue() }
+    let own: u64 = if h.s.kind == 2 { 0 } else if h.s.kind == 0 { 5 } else { 23 }
+    let field = if h.field || h.s.field { AVC_FIELD } else { 0u16 }
+    h.derived[spot] = 0
+    h.lit[spot] = 0
+    h.some = [0, 0, 0]
+    h.average = 0
+    h.tints[spot] = 0
+    h.filled[spot] = 0
+    for i in spot * 48..spot * 48 + 48 { h.nums[i] = 0 }
+    if t >= own {
+        let k = t - own
+        if k > 25 { fail avc_damaged() }
+        h.still()
+        h.still_steps()
+        if k == 25 { h.now.kind[spot] = AVC_IN | AVC_RAW | field; h.raw_block()?; return }
+        let filled: u64 = 0
+        if k == 0 {
+            h.now.kind[spot] = AVC_IN | AVC_PARTS | field
+            if h.r.eight && h.read_eight() { h.now.kind[spot] |= AVC_EIGHT }
+            h.read_ways()
+        } else {
+            h.now.kind[spot] = AVC_IN | AVC_SIXTEEN | field
+            h.way16 = (k - 1) % 4
+            filled = (k - 1) / 4 % 3 * 16 + (if k > 12 { 15 } else { 0 })
+        }
+        if h.f.chroma == 1 || h.f.chroma == 2 {
+            let w: u64 = 0
+            if h.r.cabac {
+                let up: u64 = 64
+                if h.na != AVC_NONE && h.tints[h.na] != 0 { up += 1 }
+                if h.nb != AVC_NONE && h.tints[h.nb] != 0 { up += 1 }
+                if h.n.bit(up) == 1 { w = if h.n.bit(67) == 0 { 1 } else if h.n.bit(67) == 0 { 2 } else { 3 } }
+            } else { w = h.b.ue() }
+            if w > 3 { fail avc_damaged() }
+            h.tints[spot] = w.to_u8()
+        }
+        if k == 0 { filled = h.read_filled(true)? }
+        h.filled[spot] = filled.to_u16()
+        h.read_grains(true, k > 0)?
+        h.build_inside()?
+        return
+    }
+    let straight = h.s.kind == 1 && t == 0
+    h.now.kind[spot] = field | (if straight { AVC_STRAIGHT } else { 0u16 })
+    let large = true
+    if straight { h.still(); h.still_steps(); h.derive(15); h.derived[spot] = 15; large = h.f.eight } else { large = h.motion(t)? }
+    let filled = h.read_filled(false)?
+    h.filled[spot] = filled.to_u16()
+    if filled & 15 != 0 && large && h.r.eight && h.read_eight() { h.now.kind[spot] |= AVC_EIGHT }
+    h.read_grains(false, false)?
+    h.carry_all(h.now.kind[spot] & AVC_WHOLE != 0)?
+    h.add_grains()
+}
+
+fn Avc.read_eight(mut h: Avc) -> bool {
+    if !h.r.cabac { return h.b.take(1) == 1 }
+    let up: u64 = 399
+    if h.na != AVC_NONE && h.now.kind[h.na] & AVC_EIGHT != 0 { up += 1 }
+    if h.nb != AVC_NONE && h.now.kind[h.nb] & AVC_EIGHT != 0 { up += 1 }
+    h.n.bit(up) == 1
+}
+
+fn Avc.read_filled(mut h: Avc, inside: bool) -> u64 fails { Error } {
+    if h.r.cabac { return h.pick_filled() }
+    let v = h.b.ue()
+    let grey = h.f.chroma == 0 || h.f.chroma == 3
+    if v > (if grey { 15 } else { 47 }) { fail avc_damaged() }
+    (if grey { if inside { AVC_FILLED_GREY_IN[v] } else { AVC_FILLED_GREY[v] } } else if inside { AVC_FILLED_IN[v] } else { AVC_FILLED[v] }).to_u64()
+}
+
+fn Avc.read_grains(mut h: Avc, inside: bool, always: bool) fails { Error } {
+    if h.filled[h.spot] == 0 && !always { h.stepped = false; h.qps[h.spot] = h.qp.to_i8(); return }
+    let low = (h.f.depth - 8).to_i64() * 6
+    let d: i64 = 0
+    if h.r.cabac {
+        let up: u64 = if h.stepped { 61 } else { 60 }
+        let v: i64 = 0
+        while v < 200 && h.n.bit(up) == 1 { up = if v == 0 { 62 } else { 63 }; v += 1 }
+        d = if v % 2 == 1 { (v + 1) / 2 } else { -(v / 2) }
+    } else { d = h.b.se() }
+    if d < -(26 + low / 2) || d > 25 + low / 2 { fail avc_damaged() }
+    h.stepped = d != 0
+    h.qp = (h.qp + d + 52 + low * 2) % (52 + low) - low
+    h.qps[h.spot] = h.qp.to_i8()
+    let q = (h.qp + low).to_u64()
+    let plain = h.f.exact && q == 0
+    h.plain = plain
+    h.grains(0, inside, q, plain)?
+    if h.f.chroma == 3 { h.grains(1, inside, h.colour_step(1, h.qp), plain)?; h.grains(2, inside, h.colour_step(2, h.qp), plain)? }
+    else if h.f.chroma > 0 { h.colour_grains(inside, plain)? }
+}
+
+/// A block whose dots are stored as they are.
+fn Avc.raw_block(mut h: Avc) fails { Error } {
+    if h.r.cabac { h.b.at = h.n.next_byte() * 8 } else { h.b.at = (h.b.at + 7) / 8 * 8 }
+    for c in 0..(if h.f.chroma == 0 { 1u64 } else { 3 }) {
+        let (at, step, w, t) = h.place_of(c)
+        let bits = (if c == 0 { h.f.depth } else { h.f.colour_depth }).to_u32()
+        if h.b.at + w * t * bits.to_u64() > h.b.d.len() * 8 { fail avc_damaged() }
+        for y in 0..t { for x in 0..w { h.now.dots[c][at + y * step + x] = h.b.take(bits).to_u16() } }
+    }
+    if h.r.cabac { h.n.start(h.b.at / 8) }
+    for i in h.spot * 48..h.spot * 48 + 48 { h.nums[i] = 16 }
+    h.filled[h.spot] = 0x72f
+    h.lit[h.spot] = 0xffff
+    h.stepped = false
+    // Counts as the best quality when edges are smoothed.
+    h.qps[h.spot] = 0
+}
+
+/// Where the block starts in plane `c`, how far apart its rows are, and its size there.
+fn Avc.place_of(h: Avc, c: u64) -> (u64, u64, u64, u64) {
+    let (sx, sy): (u32, u32) = if c == 0 || h.f.chroma == 3 { (0, 0) } else { (1, if h.f.chroma == 1 { 1 } else { 0 }) }
+    let wide = (h.cols * 16) >> sx
+    let tall = 16u64 >> sy
+    let x = (h.x * 16) >> sx
+    if h.s.field || h.field { (((h.y >> 1) * 2 * tall + (h.y & 1)) * wide + x, wide * 2, 16u64 >> sx, tall) } else { (h.y * tall * wide + x, wide, 16u64 >> sx, tall) }
+}
+
+/// A block that takes nothing from the slice.
+fn Avc.skip(mut h: Avc) fails { Error } {
+    let spot = h.spot
+    let field = if h.field || h.s.field { AVC_FIELD } else { 0u16 }
+    h.lit[spot] = 0; h.filled[spot] = 0; h.tints[spot] = 0
+    for i in spot * 48..spot * 48 + 48 { h.nums[i] = 0 }
+    h.still_steps()
+    h.stepped = false
+    h.qps[spot] = h.qp.to_i8()
+    if h.s.kind == 0 {
+        h.now.kind[spot] = AVC_SKIPPED | AVC_WHOLE | field
+        h.derived[spot] = 0
+        h.follow()
+    } else {
+        h.now.kind[spot] = AVC_SKIPPED | AVC_STRAIGHT | field
+        h.still()
+        h.derive(15)
+        h.derived[spot] = 15
+    }
+    h.carry_all(h.s.kind == 0)?
+}

@@ -1,0 +1,361 @@
+/// Lays out strands of one film for another: pictures and sound that the new file may hold go over as they are.
+namespace transfuse
+
+/// A strand ready to be written. Its beats point into `own`, or into the bytes of the film they came from when that is empty.
+struct Laid { s: Strand, own: Vec<u8> = [] }
+
+/// The pictures as they are, if the new file may hold them and all that it needs to know can be found.
+fn lay_sight(m: Movie, i: u64, file: [u8], to: Format) -> Option<Laid> {
+    let s = m.strands[i]
+    let d = m.bytes(file)
+    match s.pack {
+        .Avc | .Hevc => lay_units(s, d)
+        .Vp8 | .Vp9 | .Mpeg2 | .Mjpeg => if to == .Mkv && s.all_timed() { .Some(Laid { s: s.twin() }) } else { .None }
+        .Av1 => if to != .Mkv || !s.all_timed() { .None } else if s.setup.len() > 4 { .Some(Laid { s: s.twin() }) } else { lay_av1(s, d) }
+        .Mpeg4 => if to == .Mkv && s.all_timed() && s.setup.len() > 0 { .Some(Laid { s: s.twin() }) } else { .None }
+        _ => .None
+    }
+}
+
+fn Strand.all_timed(s: Strand) -> bool { for b in s.beats { if b.show == NOWHEN { return false } }; s.beats.len() > 0 }
+
+fn Strand.twin(s: Strand) -> Strand {
+    Strand {
+        kind: s.kind, pack: s.pack, called: s.called.clone(), setup: s.setup.clone(), scale: s.scale, beats: s.beats.clone(), every: s.every, front: s.front.clone(), w: s.w, h: s.h, turn: s.turn
+        rate: s.rate, ways: s.ways, wave: s.wave.clone(), big: s.big, skip: s.skip, tongue: s.tongue.clone()
+    }
+}
+
+/// H.264 and H.265. Streams put a start code in front of every part and repeat the settings now and then;
+/// other files put a length there and keep the settings apart.
+priv fn lay_units(s: Strand, d: [u8]) -> Option<Laid> {
+    if s.setup.len() > 7 && s.setup[0] == 1 && s.all_timed() { return .Some(Laid { s: s.twin() }) }
+    let old = s.pack == .Avc
+    let out = Laid { s: s.twin() }
+    out.s.beats.clear(); out.s.front.clear()
+    let held: u64 = if s.setup.len() > 7 && s.setup[0] == 1 { (s.setup[if old { 4 } else { 21u64 }] & 3).to_u64() + 1 } else { 0 }
+    // The settings: those that lead the way, and then every first one with a new content.
+    let sets: Vec<Vec<u8>> = []
+    if held == 0 { for n in nal_places(s.setup, 0) { keep_setting(s.setup[n.0..n.1], old, mut sets) } }
+    out.own = Vec.with_capacity<u8>(s.front.len() + s.beats.len() * 8)
+    for i in 0..s.beats.len() {
+        let b = s.beat(d, i)
+        let from = out.own.len()
+        let key = false
+        for n in nal_places(b, held) {
+            if n.1 <= n.0 { continue }
+            let nal = b[n.0..n.1]
+            let kind = if old { (nal[0] & 31).to_u64() } else { ((nal[0] >> 1) & 63).to_u64() }
+            if held == 0 && keep_setting(nal, old, mut sets) { continue }
+            // Marks between pictures and padding have no place there.
+            if if old { kind == 9 || kind == 10 || kind == 11 || kind == 12 } else { kind >= 35 && kind <= 38 } { continue }
+            if if old { kind == 5 } else { kind >= 16 && kind <= 21 } { key = true }
+            push_high(mut out.own, nal.len(), 4)
+            out.own.push_bytes(nal)
+        }
+        if out.own.len() == from { continue }
+        out.s.beats.push(Beat { at: from, size: out.own.len() - from, show: s.beats[i].show, key })
+    }
+    if out.s.beats.len() == 0 || !out.s.beats[0].key && old && held == 0 && !has_key(out.s) { return .None }
+    if held == 0 { out.s.setup = if old { avc_box(sets)? } else { hevc_box(sets)? } } else { out.s.setup[if old { 4 } else { 21u64 }] |= 3 }
+    let places = if old { avc_places(out)? } else { hevc_places(out)? }
+    // Times in the order of showing go to the pictures in that order.
+    let order: Vec<u64> = []
+    for i in 0..places.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> Ordering => if places[a].0 != places[b].0 { places[a].0.cmp(places[b].0) } else if places[a].1 != places[b].1 { places[a].1.cmp(places[b].1) } else { a.cmp(b) } })
+    if out.s.all_timed() {
+        let times: Vec<i64> = []
+        for b in out.s.beats { times.push(b.show) }
+        times.sort_by({ (a: i64, b: i64) -> Ordering => a.cmp(b) })
+        for k in 0..order.len() { out.s.beats[order[k]].show = times[k] }
+    } else {
+        let pace = pace_of(s)
+        let zero: i64 = 0
+        for b in s.beats { if b.show != NOWHEN { zero = (b.show.to_f64() * pace.0.to_f64() / s.scale.to_f64()).to_i64(); break } }
+        out.s.scale = pace.0
+        for k in 0..order.len() { out.s.beats[order[k]].show = zero + (k * pace.1).to_i64() }
+    }
+    if places.len() > 0 && old && out.s.w == 0 { if avc_film_of(sets) is .Some(f) { let q = avc_shown_size(f); out.s.w = q.0; out.s.h = q.1 } }
+    if !old && out.s.w == 0 { for x in sets { if (x[0] >> 1) & 63 == 33 { if (try hevc_frame(x)) is .Ok(f) { let sx: u64 = if f.chroma == 1 || f.chroma == 2 { 2 } else { 1 }; let sy: u64 = if f.chroma == 1 { 2 } else { 1 }; out.s.w = f.w - (f.crop[0] + f.crop[1]) * sx; out.s.h = f.h - (f.crop[2] + f.crop[3]) * sy } } } }
+    if out.s.w == 0 || out.s.h == 0 { return .None }
+    .Some(move out)
+}
+priv fn has_key(s: Strand) -> bool { for b in s.beats { if b.key { return true } }; false }
+
+/// Takes a setting apart from the pictures. False if the part is something else, or names a setting anew: that one stays where it is.
+priv fn keep_setting(nal: [u8], old: bool, mut sets: Vec<Vec<u8>>) -> bool {
+    if nal.len() < 4 { return false }
+    let kind = setting_kind(nal, old)
+    if kind == 0 { return false }
+    let id = setting_id(nal, old)
+    for s in sets {
+        if s.len() == nal.len() { let same = true; for i in 0..nal.len() { if s[i] != nal[i] { same = false; break } }; if same { return true } }
+        if setting_kind(s, old) == kind && setting_id(s, old) == id { return false }
+    }
+    sets.push(nal.to_vec())
+    true
+}
+/// 1 for the whole film (H.265 only), 2 for its pictures, 3 for some pictures, 0 for anything else.
+priv fn setting_kind(nal: [u8], old: bool) -> u64 {
+    if old { return match nal[0] & 31 { 7 => 2, 8 => 3, _ => 0 } }
+    match (nal[0] >> 1) & 63 { 32 => 1, 33 => 2, 34 => 3, _ => 0 }
+}
+priv fn setting_id(nal: [u8], old: bool) -> u64 {
+    if !old { return if setting_kind(nal, old) == 1 { (nal[2] >> 4).to_u64() } else if setting_kind(nal, old) == 2 { hevc_frame_id(nal) } else { hevc_rules_id(nal).0 } }
+    let p = Plain { d: avc_payload(nal), at: if setting_kind(nal, old) == 2 { 24 } else { 0 } }
+    p.ue()
+}
+
+priv fn avc_film_of(sets: Vec<Vec<u8>>) -> Option<AvcFilm> { for s in sets { if s[0] & 31 == 7 { if (try avc_film(avc_payload(s))) is .Ok(f) { return .Some(move f) } } }; .None }
+priv fn avc_shown_size(f: AvcFilm) -> (u64, u64) {
+    let (ux, uy): (u64, u64) = (if f.chroma == 1 || f.chroma == 2 { 2 } else { 1 }, (if f.chroma == 1 { 2u64 } else { 1u64 }) * (if f.whole { 1 } else { 2 }))
+    let (w, h) = (f.cols * 16, f.rows * 16)
+    let (x, y) = ((f.crop[0] + f.crop[1]) * ux, (f.crop[2] + f.crop[3]) * uy)
+    if x >= w || y >= h { (w, h) } else { (w - x, h - y) }
+}
+
+priv fn avc_box(sets: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let film = avc_film_of(sets)?
+    let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+    let (n, k): (u64, u64) = (0, 0)
+    let first: [u8; 3] = [0, 0, 0]
+    for s in sets { if s[0] & 31 == 7 { if n == 0 { first = [s[1], s[2], s[3]] }; push_high(mut a, s.len(), 2); a.push_bytes(s); n += 1 } else { push_high(mut b, s.len(), 2); b.push_bytes(s); k += 1 } }
+    if n == 0 || k == 0 || n > 31 || k > 255 { return .None }
+    let o: Vec<u8> = [1u8, first[0], first[1], first[2], 255, 224 | n.to_u8()]
+    o.push_bytes(a); o.push(k.to_u8()); o.push_bytes(b)
+    if first[0] == 100 || first[0] == 110 || first[0] == 122 || first[0] == 244 { o.push(252 | film.chroma.to_u8()); o.push(248 | (film.depth - 8).to_u8()); o.push(248 | (film.colour_depth - 8).to_u8()); o.push(0) }
+    .Some(move o)
+}
+
+priv fn hevc_box(sets: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let o: Vec<u8> = [1u8]
+    let have: [u64; 4] = [0, 0, 0, 0]
+    for s in sets { have[setting_kind(s, false)] += 1 }
+    if have[1] == 0 || have[2] == 0 || have[3] == 0 { return .None }
+    for s in sets {
+        if setting_kind(s, false) != 2 { continue }
+        let .Ok(f) = try hevc_frame(s) else { return .None }
+        let d = hevc_payload(s)
+        if d.len() < 13 { return .None }
+        o.push_bytes(d[1..13])
+        o.push_bytes([0xf0u8, 0, 0xfc, 0xfc | f.chroma.to_u8(), 0xf8 | (f.luma_depth - 8).to_u8(), 0xf8 | (f.chroma_depth - 8).to_u8(), 0, 0])
+        // How many layers of time there are, whether they nest, and four bytes for each length.
+        o.push(((((d[0] >> 1) & 7) + 1) << 3) | ((d[0] & 1) << 2) | 3)
+        break
+    }
+    o.push(3)
+    for k in 1..4u64 {
+        o.push(0x80 | (31 + k).to_u8())
+        push_high(mut o, have[k], 2)
+        for s in sets { if setting_kind(s, false) == k { push_high(mut o, s.len(), 2); o.push_bytes(s) } }
+    }
+    .Some(move o)
+}
+
+/// Where each picture comes in the order of showing: a group that grows with every new start, and a place in it.
+priv fn avc_places(l: Laid) -> Option<Vec<(u64, i64)>> {
+    let h = avc_open()
+    h.set_up(l.s.setup)
+    let out: Vec<(u64, i64)> = []
+    let group: u64 = 0
+    let before: Option<AvcSlice> = .None
+    for x in l.s.beats {
+        let found = false
+        for n in nal_places(l.own[x.at..x.at + x.size], 4) {
+            if n.1 <= n.0 { continue }
+            let nal = l.own[x.at + n.0..x.at + n.1]
+            let kind = nal[0] & 31
+            if kind == 7 || kind == 8 { h.setting(nal); continue }
+            if kind != 1 && kind != 5 && kind != 2 || found { continue }
+            let b = Plain { d: avc_payload(nal[0..std.num.min<u64>(nal.len(), 400)]) }
+            b.ue(); b.ue()
+            let id = b.ue()
+            if id > 255 || h.raw_rules[id].len() == 0 { return .None }
+            if !h.rules[id].ready { let .Ok(r) = try avc_rules(h.raw_rules[id].clone(), h.films) else { return .None }; h.rules[id] = r }
+            let film = h.rules[id].film
+            if !h.films[film].ready { return .None }
+            b.at = 0
+            let .Ok(s) = try avc_slice(nal[0], mut b, h.films[film], h.rules[id]) else { return .None }
+            // Two fields of one picture in two beats can't be told apart from two pictures.
+            if s.field { if before is .Some(q) { if q.field && q.bottom != s.bottom && q.num == s.num && !(s.idr && q.idr) { return .None } } }
+            if h.film_id != film { h.film_id = film; h.f = h.films[film].clone() }
+            h.s = s
+            if h.s.idr { group += 1 }
+            h.order_of(1i64 << h.f.num_bits.to_i64(), false)
+            out.push((group, h.orders[0]))
+            // Such a mark makes everything count anew.
+            for k in h.s.marks { if k.0 == 5 { group += 1; h.last_high = 0; h.last_low = 0; h.last_num = 0; h.base = 0; out[out.len() - 1] = (group, 0) } }
+            before = .Some(h.s.clone())
+            found = true
+        }
+        if !found { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn hevc_places(l: Laid) -> Option<Vec<(u64, i64)>> {
+    let films: Vec<(u64, Frame)> = []
+    let rules: Vec<(u64, u64, Rules)> = []
+    let out: Vec<(u64, i64)> = []
+    let (group, high, low): (u64, i64, i64) = (0, 0, 0)
+    let at: u64 = 23
+    let c = l.s.setup
+    for _ in 0..(if c.len() > 22 { c[22] } else { 0 }) {
+        if at + 3 > c.len() { break }
+        let n = BIG.u16(c, at + 1)
+        at += 3
+        for _ in 0..n {
+            if at + 2 > c.len() { break }
+            let size = BIG.u16(c, at)
+            at += 2
+            if at + size > c.len() { break }
+            hevc_learn(c[at..at + size], mut films, mut rules)
+            at += size
+        }
+    }
+    for x in l.s.beats {
+        let found = false
+        for n in nal_places(l.own[x.at..x.at + x.size], 4) {
+            if n.1 < n.0 + 3 { continue }
+            let nal = l.own[x.at + n.0..x.at + n.1]
+            let kind = ((nal[0] >> 1) & 63).to_u64()
+            if kind == 33 || kind == 34 { hevc_learn(nal, mut films, mut rules); continue }
+            // Extra layers aren't shown.
+            if kind > 31 || found || ((nal[0] & 1) << 5 | nal[1] >> 3) != 0 { continue }
+            let p = Plain { d: hevc_payload(nal[0..std.num.min<u64>(nal.len(), 100)]) }
+            if !p.flag() { return .None }
+            if kind >= 16 && kind <= 23 { p.u(1) }
+            let id = p.ue()
+            let place: i64 = 0
+            let known = false
+            for r in rules { if r.0 == id { for f in films { if f.0 == r.1 {
+                known = true
+                p.u(r.2.extra); p.ue()
+                if r.2.shown { p.u(1) }
+                if kind == 19 || kind == 20 { continue }
+                let v = p.u(f.1.poc_bits).to_i64()
+                let wrap = 1i64 << f.1.poc_bits.to_i64()
+                let top = high
+                if v < low && low - v >= wrap / 2 { top += wrap } else if v > low && v - low > wrap / 2 { top -= wrap }
+                if kind >= 16 && kind <= 18 || kind == 21 && out.len() == 0 { top = 0 }
+                place = top + v
+                if nal[1] & 7 == 1 && !(kind >= 6 && kind <= 9) && !(kind < 16 && kind % 2 == 0) { high = top; low = v }
+            } } } }
+            if !known { return .None }
+            if kind >= 16 && kind <= 20 { group += 1; if kind >= 19 { high = 0; low = 0 } }
+            out.push((group, place))
+            found = true
+        }
+        if !found { return .None }
+    }
+    .Some(move out)
+}
+priv fn hevc_learn(nal: [u8], mut films: Vec<(u64, Frame)>, mut rules: Vec<(u64, u64, Rules)>) {
+    let kind = (nal[0] >> 1) & 63
+    if kind == 33 {
+        let id = hevc_frame_id(nal)
+        let .Ok(f) = try hevc_frame(nal) else { return }
+        // The latest with a number holds.
+        let k: u64 = 0
+        while k < films.len() { if films[k].0 == id { let _ = try films.remove(k) } else { k += 1 } }
+        films.push((id, move f))
+    }
+    if kind == 34 {
+        let id = hevc_rules_id(nal)
+        let .Ok(r) = try hevc_rules(nal) else { return }
+        let k: u64 = 0
+        while k < rules.len() { if rules[k].0 == id.0 { let _ = try rules.remove(k) } else { k += 1 } }
+        rules.push((id.0, id.1, move r))
+    }
+}
+
+/// AV1 without the marks between moments, and with its settings apart.
+priv fn lay_av1(s: Strand, d: [u8]) -> Option<Laid> {
+    let out = Laid { s: s.twin() }
+    out.s.beats.clear()
+    let setup: Vec<u8> = []
+    for i in 0..s.beats.len() {
+        let b = s.beat(d, i)
+        let (from, at, key) = (out.own.len(), 0u64, false)
+        for o in obu_places(b) {
+            if o.0 != 2 && o.0 != 15 { out.own.push_bytes(b[at..o.2]) }
+            if o.0 == 1 {
+                key = true
+                if setup.len() == 0 {
+                    let .Ok(r) = try av1_rules(b[o.1..o.2]) else { return .None }
+                    let (level, high) = av1_grade(b[o.1..o.2])
+                    setup = [0x81u8, (r.profile << 5 | level).to_u8(), (high << 7 | (if r.depth > 8 { 64 } else { 0 }) | (if r.depth == 12 { 32 } else { 0 }) | (if r.mono { 16 } else { 0 }) | r.sx << 3 | r.sy << 2).to_u8(), 0]
+                    setup.push_bytes(b[at..o.2])
+                    if out.s.w == 0 { out.s.w = r.w; out.s.h = r.h }
+                }
+            }
+            at = o.2
+        }
+        if out.own.len() > from { out.s.beats.push(Beat { at: from, size: out.own.len() - from, show: s.beats[i].show, key }) }
+    }
+    if setup.len() == 0 || out.s.beats.len() == 0 { return .None }
+    out.s.setup = setup
+    .Some(move out)
+}
+/// The level that a player needs, and whether it's of the higher tier. 31 says that there is no limit.
+priv fn av1_grade(d: [u8]) -> (u64, u64) {
+    let b = Plain { d: d.to_vec() }
+    b.u(4)
+    if b.flag() { return (b.u(5), 0) }
+    if b.flag() { return (31, 0) }
+    b.u(18)
+    let level = b.u(5)
+    (level, if level > 7 { b.u(1) } else { 0 })
+}
+
+/// Sound as it is, if the new file may hold it.
+fn lay_sound(s: Strand, d: [u8], to: Format) -> Option<Laid> {
+    if s.beats.len() == 0 { return .None }
+    let fits = match s.pack {
+        .Aac | .Adts | .Mp3 | .Ac3 | .Alac => true
+        .Opus | .Flac | .Vorbis | .Pcm => to == .Mkv
+        _ => false
+    }
+    if !fits { return .None }
+    if s.pack == .Vorbis { return if s.all_timed() && s.setup.len() > 0 { .Some(Laid { s: s.twin() }) } else { .None } }
+    if s.pack == .Pcm { return lay_samples(s, d) }
+    let .Ok(q) = try sound_frames(s, d) else { return .None }
+    .Some(Laid { s: q })
+}
+
+/// Plain samples in pieces of a tenth of a second.
+priv fn lay_samples(s: Strand, d: [u8]) -> Option<Laid> {
+    let h = wav_head(s.wave)
+    if h.tag != 1 && h.tag != 3 || h.block == 0 || h.rate == 0 { return .None }
+    let out = Laid { s: s.twin() }
+    out.s.beats.clear()
+    out.s.scale = h.rate; out.s.rate = h.rate; out.s.ways = h.ways
+    let zero = if s.beats[0].show == NOWHEN { 0i64 } else { (s.beats[0].show.to_f64() * h.rate.to_f64() / s.scale.to_f64() + 0.5).to_i64() }
+    for b in s.beats { if b.at + b.size <= d.len() { out.own.push_bytes(d[b.at..b.at + b.size]) } }
+    let step = std.num.max<u64>(h.rate / 10, 1) * h.block
+    let at: u64 = 0
+    while at + h.block <= out.own.len() {
+        let n = std.num.min<u64>(step, (out.own.len() - at) / h.block * h.block)
+        out.s.beats.push(Beat { at, size: n, show: zero + (at / h.block).to_i64(), key: true })
+        at += n
+    }
+    if out.s.beats.len() == 0 { return .None }
+    .Some(move out)
+}
+
+/// Any other sound packed anew as AAC, starting when it did.
+fn packed_sound(m: Movie, file: [u8], q: Quality) -> Option<Laid> {
+    let i = m.first(.Sound)?
+    let s = m.strands[i]
+    let .Ok(a) = try reel_sound(m, file) else { return .None }
+    let .Ok(d) = try write_m4a(a, q) else { return .None }
+    let .Ok(r) = try read_mov(d) else { return .None }
+    let k = r.first(.Sound)?
+    let .Ok(o) = try sound_frames(r.strands[k], d) else { return .None }
+    // The first packet of Vorbis only prepares for the second.
+    let from = s.beats[if s.pack == .Vorbis && s.beats.len() > 1 { 1 } else { 0u64 }].show
+    let start = if from == NOWHEN || from < 0 { 0i64 } else { (from.to_f64() * o.scale.to_f64() / s.scale.to_f64() + 0.5).to_i64() }
+    for j in 0..o.beats.len() { o.beats[j].show += start }
+    o.tongue = s.tongue.clone()
+    .Some(Laid { s: o, own: d })
+}

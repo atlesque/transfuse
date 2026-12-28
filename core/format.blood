@@ -79,6 +79,8 @@ pub fn saves(family: Family) -> Vec<Format> {
         // The table has PDF among the pictures. Elsewhere it comes second, after what can still be edited.
         if out.len() == 1 && out[0] == .Pdf { out = [k.format, .Pdf] } else { out.push(k.format) }
     }
+    // Of a film too, and films come first.
+    if family == .Video { let own: Vec<Format> = []; for f in out { if f.family() == family { own.push(f) } }; own.push(.Gif); for f in out { if f.family() == .Audio { own.push(f) } }; for f in out { if f.family() == .Image && f != .Gif { own.push(f) } }; return own }
     // Of a model, a picture is only what it looks like from one side.
     if family == .Model { let own: Vec<Format> = []; for f in out { if f.family() == family { own.push(f) } }; for f in out { if f.family() != family { own.push(f) } }; return own }
     out
@@ -86,9 +88,6 @@ pub fn saves(family: Family) -> Vec<Format> {
 
 /// The name of a well-known kind of file that can't be read yet, so the refusal can say which.
 pub fn stranger(name: str, data: [u8]) -> str {
-    if data.len() >= 12 && starts(data[4..data.len()], b"ftyp") {
-        return "MP4 videos"
-    }
     let ext = lower(extension_of(name) ?? "")
     if ext.len() > 0 && ext.len() < 8 { "${ext.clone()} files" } else { "" }
 }
@@ -125,7 +124,15 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if is_avif(data) { return .Some(.Avif) }
     if is_heic(data) { return .Some(.Heic) }
     if is_m4a(data) { return .Some(.M4a) }
-    if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else if data.len() > 36 && starts(data[28..36], b"Speex   ") { .Spx } else { .Ogg }) }
+    if is_mov(data) { return .Some(mov_name(data)) }
+    if is_mkv(data) { return .Some(if is_webm(data) { .Webm } else { .Mkv }) }
+    if is_avi(data) { return .Some(.Avi) }
+    if is_apng(data) { return .Some(.Apng) }
+    if is_mpg(data) { return .Some(.Mpg) }
+    if bare_film(data) is .Some(f) { return .Some(f) }
+    if is_ts(data) { return .Some(.Ts) }
+    if starts(data, ASF_HEAD) && has_sights(data) { return .Some(.Wmv) }
+    if starts(data, b"OggS") { return .Some(if is_ogv(data) { .Ogv } else if is_opus(data) { .Opus } else if data.len() > 36 && starts(data[28..36], b"Speex   ") { .Spx } else { .Ogg }) }
     if is_dolby(data) { return .Some(.Dolby) }
     if mod_ways(data) > 0 || named == .Some(.Mod) && is_mod(data) { return .Some(.Mod) }
     if starts(data, b"RF64") || starts(data, b"BW64") { return .Some(.Rf64) }

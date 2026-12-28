@@ -1,0 +1,438 @@
+/// Draws blocks of AV1 films from earlier pictures: moved, bent, lapped over each other or blended (section 7.11.3).
+namespace transfuse
+
+/// How numbers are rounded on the way: after going across, after going down, and at the end.
+@derive(Copy)
+struct Av1Round { across: i32, down: i32, end: i32 }
+priv fn av1_rounds(depth: u64, pair: bool) -> Av1Round {
+    if depth == 12 { if pair { Av1Round { across: 5, down: 7, end: 2 } } else { Av1Round { across: 5, down: 9, end: 0 } } }
+    else if pair { Av1Round { across: 3, down: 7, end: 4 } } else { Av1Round { across: 3, down: 11, end: 0 } }
+}
+
+/// A piece to fetch: from where in units of 1/1024 of a dot, with which steps, how large, and which filters.
+@derive(Copy)
+struct Av1Fetch { x: i64, y: i64, dx: i64, dy: i64, w: u64, h: u64, across: u64, down: u64, wide: u64, last_x: i64, last_y: i64, r: Av1Round }
+
+/// A piece to draw.
+@derive(Copy)
+struct Av1Spot { plane: u64, x: u64, y: u64, w: u64, h: u64, sx: u64, sy: u64 }
+
+fn Av1.move_block(mut a: Av1, wl: u64, hl: u64) fails { Error } {
+    let p = a.p
+    for i in 0..(if p.b > 0 { 2 } else { 1u64 }) { if !a.film.links[(if i == 0 { p.a } else { p.b }).to_u64()].fits { fail av1_damaged() } }
+    if p.motion == 2 { a.find_bend() }
+    for c in 0..(if p.uv { 3 } else { 1u64 }) {
+        let (sx, sy): (u64, u64) = if c > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
+        let (w, h) = (std.num.max<u64>((p.bw * 4) >> sx, 4), std.num.max<u64>((p.bh * 4) >> sy, 4))
+        let s = Av1Spot { plane: c, x: (p.col >> sx) * 4, y: (p.row >> sy) * 4, w, h, sx, sy }
+        if p.mix {
+            let t = Plot { x: s.x, y: s.y, w, h, wide: a.wide[c], most_x: ((a.f.cols * 4) >> sx) - 1, most_y: ((a.f.rows * 4) >> sy) - 1, depth: a.r.depth, mode: [0u64, 1, 2, 9][p.mix_mode], up: if c == 0 { p.up } else { p.up_uv }, left: if c == 0 { p.left } else { p.left_uv } }
+            if c == 0 { av1_guess(mut a.y, mut a.line_up, mut a.line_side, mut a.spare, t) }
+            else if c == 1 { av1_guess(mut a.u, mut a.line_up, mut a.line_side, mut a.spare, t) }
+            else { av1_guess(mut a.v, mut a.line_up, mut a.line_side, mut a.spare, t) }
+        }
+        // Colour of blocks 4 dots wide or high takes in the blocks before, each with its own motion.
+        let (more_x, more_y) = ((p.bw * 4) >> sx < 4, (p.bh * 4) >> sy < 4)
+        let at = p.row * a.f.cols + p.col
+        if more_x || more_y {
+            let (back_x, back_y): (u64, u64) = (if more_x { 1 } else { 0 }, if more_y { 1 } else { 0 })
+            let all = true
+            for j in 0..back_y + 1 { for i in 0..back_x + 1 { if a.cells[at - i - j * a.f.cols].a <= 0 { all = false } } }
+            if all {
+                for j in 0..back_y + 1 { for i in 0..back_x + 1 {
+                    let part = s
+                    part.w = w >> back_x
+                    part.h = h >> back_y
+                    part.x += i * part.w
+                    part.y += j * part.h
+                    let from = at - (back_x - i) - (back_y - j) * a.f.cols
+                    let q = a.cells[from]
+                    if q.b > 0 { fail av1_damaged() }
+                    a.move_piece(part, q, a.mvs[from])
+                } }
+                continue
+            }
+        }
+        a.move_piece(s, a.cells[at], p.mv)
+        if p.motion == 1 { a.lap(s, wl, hl) }
+    }
+}
+
+/// Where a piece comes from in another picture (section 7.11.3.3).
+priv fn Av1.fetch_from(a: Av1, s: Av1Spot, who: i8, y: i32, x: i32, down: u8, across: u8, r: Av1Round) -> Av1Fetch {
+    let l = a.film.links[who.to_u64()]
+    let k = a.film.pool[l.at]
+    let at_x = (s.x.to_i64() << 4) + ((2 * x.to_i64()) >> s.sx.to_i64()) + 8
+    let at_y = (s.y.to_i64() << 4) + ((2 * y.to_i64()) >> s.sy.to_i64()) + 8
+    let f = Av1Fetch {
+        x: av1_nearest(at_x * l.x - 131072, 8) + 32, y: av1_nearest(at_y * l.y - 131072, 8) + 32, dx: av1_nearest(l.x, 4), dy: av1_nearest(l.y, 4), w: s.w, h: s.h,
+        across: av1_sweep_for(across, s.w), down: av1_sweep_for(down, s.h), wide: (k.up + s.sx) >> s.sx, last_x: 0, last_y: ((k.h + s.sy) >> s.sy).to_i64() - 1, r
+    }
+    f.last_x = f.wide.to_i64() - 1
+    f
+}
+/// Short pieces have shorter filters.
+priv fn av1_sweep_for(v: u8, size: u64) -> u64 { if size <= 4 && v < 3 { if v == 1 { 5 } else { 4 } } else { v.to_u64() } }
+
+/// Draws one piece from one picture or two.
+priv fn Av1.move_piece(mut a: Av1, s: Av1Spot, q: Crumb, m: [i32; 4]) {
+    let pair = q.b > 0
+    let r = av1_rounds(a.r.depth, pair)
+    let all = a.p.mode == 16 || a.p.mode == 24
+    for i in 0..(if pair { 2 } else { 1u64 }) {
+        let who = if i == 0 { q.a } else { q.b }
+        let l = a.film.links[who.to_u64()]
+        let bend: u64 = 0
+        let g = a.f.global[who.to_u64()]
+        if s.w >= 8 && s.h >= 8 && !a.f.whole {
+            if a.p.motion == 2 && a.film.local_fits { bend = 1; g = a.film.local }
+            else if all && a.f.global_kind[who.to_u64()] > 1 && !l.scaled && av1_shear(g)[4] == 1 { bend = 2 }
+        }
+        let f = a.fetch_from(s, who, m[i * 2], m[i * 2 + 1], q.down, q.across, r)
+        if i == 0 {
+            if s.plane == 0 { av1_fetch(a.film.pool[l.at].y, f, s, bend > 0, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.first) }
+            else if s.plane == 1 { av1_fetch(a.film.pool[l.at].u, f, s, bend > 0, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.first) }
+            else { av1_fetch(a.film.pool[l.at].v, f, s, bend > 0, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.first) }
+        } else {
+            if s.plane == 0 { av1_fetch(a.film.pool[l.at].y, f, s, bend > 0, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.second) }
+            else if s.plane == 1 { av1_fetch(a.film.pool[l.at].u, f, s, bend > 0, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.second) }
+            else { av1_fetch(a.film.pool[l.at].v, f, s, bend > 0, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.second) }
+        }
+    }
+    let most = (1i32 << a.r.depth.to_i32()) - 1
+    let wide = a.wide[s.plane]
+    let way: u64 = if a.p.mix { 3 } else if !pair { 0 } else if a.p.join == 2 { 1 } else if a.p.join == 4 { 2 } else { 3 }
+    let (fw, bw): (i32, i32) = if way == 2 { a.shares(q) } else { (0, 0) }
+    if way == 3 { a.make_mask(s, r) }
+    let halved = !(a.p.mix && a.p.join == 3)
+    for y in 0..s.h {
+        let to = (s.y + y) * wide + s.x
+        let from = y * s.w
+        let (e, f) = (a.film.first[from..from + s.w], a.film.second[from..from + s.w])
+        if way == 0 { if s.plane == 0 { av1_lay(e, mut a.y[to..to + s.w], most) } else if s.plane == 1 { av1_lay(e, mut a.u[to..to + s.w], most) } else { av1_lay(e, mut a.v[to..to + s.w], most) } }
+        else if way == 1 { if s.plane == 0 { av1_even(e, f, mut a.y[to..to + s.w], r.end + 1, most) } else if s.plane == 1 { av1_even(e, f, mut a.u[to..to + s.w], r.end + 1, most) } else { av1_even(e, f, mut a.v[to..to + s.w], r.end + 1, most) } }
+        else if way == 2 { if s.plane == 0 { av1_weigh(e, f, mut a.y[to..to + s.w], fw, bw, r.end + 4, most) } else if s.plane == 1 { av1_weigh(e, f, mut a.u[to..to + s.w], fw, bw, r.end + 4, most) } else { av1_weigh(e, f, mut a.v[to..to + s.w], fw, bw, r.end + 4, most) } }
+        else {
+            let (sx, sy) = if halved { (s.sx, s.sy) } else { (0u64, 0u64) }
+            for x in 0..s.w {
+                let at = (y << sy) * 128 + (x << sx)
+                let n: i32 = if sx == 0 { a.film.mask[at].to_i32() } else if sy == 0 { (a.film.mask[at].to_i32() + a.film.mask[at + 1].to_i32() + 1) >> 1 }
+                    else { (a.film.mask[at].to_i32() + a.film.mask[at + 1].to_i32() + a.film.mask[at + 128].to_i32() + a.film.mask[at + 129].to_i32() + 2) >> 2 }
+                let o = to + x
+                let v: u16 = 0
+                if a.p.mix {
+                    let mine = (if s.plane == 0 { a.y[o] } else if s.plane == 1 { a.u[o] } else { a.v[o] }).to_i32()
+                    v = ((n * mine + (64 - n) * avc_dot(e[x], most).to_i32() + 32) >> 6).to_u16()
+                } else { v = avc_dot((n * e[x] + (64 - n) * f[x] + (32i32 << r.end)) >> (6 + r.end), most) }
+                if s.plane == 0 { a.y[o] = v } else if s.plane == 1 { a.u[o] = v } else { a.v[o] = v }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn av1_lay(a: [i32], mut o: [u16], most: i32) { let n = o.len(); if a.len() != n { return }; for x in 0..n { o[x] = avc_dot(a[x], most) } }
+@overflow(wrap)
+priv fn av1_even(a: [i32], b: [i32], mut o: [u16], shift: i32, most: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n { return }
+    let half = 1i32 << (shift - 1)
+    for x in 0..n { o[x] = avc_dot((a[x] + b[x] + half) >> shift, most) }
+}
+@overflow(wrap)
+priv fn av1_weigh(a: [i32], b: [i32], mut o: [u16], p: i32, q: i32, shift: i32, most: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n { return }
+    let half = 1i32 << (shift - 1)
+    for x in 0..n { o[x] = avc_dot((a[x] * p + b[x] * q + half) >> shift, most) }
+}
+
+/// How much the nearer of two pictures counts for (section 7.11.3.15).
+priv fn Av1.shares(a: Av1, q: Crumb) -> (i32, i32) {
+    let bits = a.r.order_bits
+    let y = std.num.min<i64>(std.i64.abs(av1_apart(bits, a.f.orders[q.a.to_u64()], a.f.order)), 31)
+    let x = std.num.min<i64>(std.i64.abs(av1_apart(bits, a.f.orders[q.b.to_u64()], a.f.order)), 31)
+    let first = x <= y
+    let i: u64 = 0
+    if x == 0 || y == 0 { i = 3 } else {
+        while i < 3 {
+            let (lo, hi): (i64, i64) = ([2i64, 2, 2][i], [3i64, 5, 7][i])
+            if first { if x * hi > y * lo { break } } else if x * lo < y * hi { break }
+            i += 1
+        }
+    }
+    let (big, small): (i32, i32) = ([9i32, 11, 12, 13][i], [7i32, 5, 4, 3][i])
+    if first { (small, big) } else { (big, small) }
+}
+
+// --- Fetching ---
+
+priv fn av1_fetch(src: [u16], f: Av1Fetch, s: Av1Spot, bend: bool, g: [i64; 6], sweeps: [i32], bends: [i32], mut mid: Vec<i32>, mut pad: Vec<u16>, mut out: Vec<i32>) {
+    if bend { let slant = av1_shear(g); for j in 0..(f.h + 7) / 8 { for i in 0..(f.w + 7) / 8 { av1_bend(src, f, s, i * 8, j * 8, g, slant, bends, mut out) } } }
+    else if f.dx == 1024 && f.dy == 1024 { av1_shift(src, f, sweeps, mut mid, mut pad, mut out) }
+    else { av1_zoom(src, f, sweeps, mut mid, mut out) }
+}
+
+/// Fetches a piece of the same size.
+@overflow(wrap)
+priv fn av1_shift(src: [u16], f: Av1Fetch, sweeps: [i32], mut mid: Vec<i32>, mut pad: Vec<u16>, mut out: Vec<i32>) {
+    let (x, y, w) = ((f.x >> 10) - 3, f.y >> 10, f.w)
+    let (kx, ky) = (((f.x >> 6) & 15).to_u64(), ((f.y >> 6) & 15).to_u64())
+    let (first, rows) = if ky == 0 { (0i64, f.h) } else { (-3i64, f.h + 7) }
+    let inside = x >= 0 && x + w.to_i64() + 6 <= f.last_x
+    let k = av1_eight(sweeps, (f.across * 16 + kx) * 8)
+    for j in 0..rows {
+        let row = std.num.min<i64>(std.num.max<i64>(y + first + j.to_i64(), 0), f.last_y).to_u64() * f.wide
+        let to = j * w
+        if inside {
+            let from = row + x.to_u64()
+            if kx == 0 { av1_raise(src[from + 3..from + 3 + w], mut mid[to..to + w], 7 - f.r.across) } else { av1_across(src[from..from + w + 7], k, mut mid[to..to + w], f.r.across) }
+        } else {
+            for i in 0..w + 7 { pad[i] = src[row + std.num.min<i64>(std.num.max<i64>(x + i.to_i64(), 0), f.last_x).to_u64()] }
+            if kx == 0 { av1_raise(pad[3..3 + w], mut mid[to..to + w], 7 - f.r.across) } else { av1_across(pad[0..w + 7], k, mut mid[to..to + w], f.r.across) }
+        }
+    }
+    if ky == 0 { for j in 0..f.h { av1_drop(mid[j * w..j * w + w], mut out[j * w..j * w + w], f.r.down - 7) }; return }
+    let k = av1_eight(sweeps, (f.down * 16 + ky) * 8)
+    for j in 0..f.h {
+        let a = j * w
+        av1_down(mid[a..a + w], mid[a + w..a + 2 * w], mid[a + 2 * w..a + 3 * w], mid[a + 3 * w..a + 4 * w], mid[a + 4 * w..a + 5 * w], mid[a + 5 * w..a + 6 * w], mid[a + 6 * w..a + 7 * w], mid[a + 7 * w..a + 8 * w], k, mut out[a..a + w], f.r.down)
+    }
+}
+
+@inline
+priv fn av1_eight(t: [i32], at: u64) -> [i32; 8] { let k: [i32; 8] = [0i32; 8]; for i in 0..8u64 { k[i] = t[at + i] }; k }
+@overflow(wrap)
+priv fn av1_raise(s: [u16], mut o: [i32], shift: i32) { let n = o.len(); if s.len() != n { return }; for x in 0..n { o[x] = s[x].to_i32() << shift } }
+@overflow(wrap)
+priv fn av1_drop(s: [i32], mut o: [i32], shift: i32) {
+    let n = o.len()
+    if s.len() != n { return }
+    if shift == 0 { for x in 0..n { o[x] = s[x] }; return }
+    let half = 1i32 << (shift - 1)
+    for x in 0..n { o[x] = (s[x] + half) >> shift }
+}
+priv fn av1_across(s: [u16], k: [i32; 8], mut o: [i32], shift: i32) {
+    let n = o.len()
+    av1_across_row(s[0..n], s[1..n + 1], s[2..n + 2], s[3..n + 3], s[4..n + 4], s[5..n + 5], s[6..n + 6], s[7..n + 7], k, mut o, shift)
+}
+@overflow(wrap)
+priv fn av1_across_row(a: [u16], b: [u16], c: [u16], d: [u16], e: [u16], f: [u16], g: [u16], h: [u16], k: [i32; 8], mut o: [i32], shift: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n || g.len() != n || h.len() != n { return }
+    let (k0, k1, k2, k3, k4, k5, k6, k7) = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7])
+    let half = 1i32 << (shift - 1)
+    if k0 == 0 && k7 == 0 {
+        for x in 0..n { o[x] = (b[x].to_i32() * k1 + c[x].to_i32() * k2 + d[x].to_i32() * k3 + e[x].to_i32() * k4 + f[x].to_i32() * k5 + g[x].to_i32() * k6 + half) >> shift }
+        return
+    }
+    for x in 0..n { o[x] = (a[x].to_i32() * k0 + b[x].to_i32() * k1 + c[x].to_i32() * k2 + d[x].to_i32() * k3 + e[x].to_i32() * k4 + f[x].to_i32() * k5 + g[x].to_i32() * k6 + h[x].to_i32() * k7 + half) >> shift }
+}
+@overflow(wrap)
+priv fn av1_down(a: [i32], b: [i32], c: [i32], d: [i32], e: [i32], f: [i32], g: [i32], h: [i32], k: [i32; 8], mut o: [i32], shift: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n || g.len() != n || h.len() != n { return }
+    let (k0, k1, k2, k3, k4, k5, k6, k7) = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7])
+    let half = 1i32 << (shift - 1)
+    if k0 == 0 && k7 == 0 {
+        for x in 0..n { o[x] = (b[x] * k1 + c[x] * k2 + d[x] * k3 + e[x] * k4 + f[x] * k5 + g[x] * k6 + half) >> shift }
+        return
+    }
+    for x in 0..n { o[x] = (a[x] * k0 + b[x] * k1 + c[x] * k2 + d[x] * k3 + e[x] * k4 + f[x] * k5 + g[x] * k6 + h[x] * k7 + half) >> shift }
+}
+
+/// Fetches a piece from a picture of another size: every dot has its own place between the dots.
+@overflow(wrap)
+priv fn av1_zoom(src: [u16], f: Av1Fetch, sweeps: [i32], mut mid: Vec<i32>, mut out: Vec<i32>) {
+    let rows = ((((f.h - 1).to_i64() * f.dy + 1023) >> 10) + 8).to_u64()
+    let half = 1i32 << (f.r.across - 1)
+    for j in 0..rows {
+        let row = std.num.min<i64>(std.num.max<i64>((f.y >> 10) + j.to_i64() - 3, 0), f.last_y).to_u64() * f.wide
+        for i in 0..f.w {
+            let p = f.x + f.dx * i.to_i64()
+            let k = (f.across * 16 + ((p >> 6) & 15).to_u64()) * 8
+            let sum = half
+            for t in 0..8u64 { sum += sweeps[k + t] * src[row + std.num.min<i64>(std.num.max<i64>((p >> 10) + t.to_i64() - 3, 0), f.last_x).to_u64()].to_i32() }
+            mid[j * f.w + i] = sum >> f.r.across
+        }
+    }
+    let half = 1i32 << (f.r.down - 1)
+    for j in 0..f.h {
+        let p = ((f.y & 1023) + f.dy * j.to_i64()).to_u64()
+        let k = (f.down * 16 + ((p >> 6) & 15)) * 8
+        for i in 0..f.w {
+            let sum = half
+            for t in 0..8u64 { sum += sweeps[k + t] * mid[((p >> 10) + t) * f.w + i] }
+            out[j * f.w + i] = sum >> f.r.down
+        }
+    }
+}
+
+/// Fetches a square of 8 dots that is bent (section 7.11.3.5).
+@overflow(wrap)
+priv fn av1_bend(src: [u16], f: Av1Fetch, s: Av1Spot, ox: u64, oy: u64, g: [i64; 6], slant: [i64; 5], bends: [i32], mut out: Vec<i32>) {
+    let (cx, cy) = (((s.x + ox + 4) << s.sx).to_i64(), ((s.y + oy + 4) << s.sy).to_i64())
+    let x = (g[2] * cx + g[3] * cy + g[0]) >> s.sx.to_i64()
+    let y = (g[4] * cx + g[5] * cy + g[1]) >> s.sy.to_i64()
+    let (ix, iy, fx, fy) = (x >> 16, y >> 16, x & 65535, y & 65535)
+    let mid: [i32; 120] = [0i32; 120]
+    let half = 1i32 << (f.r.across - 1)
+    let inside = ix >= 7 && ix + 8 <= f.last_x
+    for j in 0..15u64 {
+        let down = j.to_i64() - 7
+        let row = std.num.min<i64>(std.num.max<i64>(iy + down, 0), f.last_y).to_u64() * f.wide
+        for i in 0..8u64 {
+            let right = i.to_i64() - 4
+            let k = (((fx + slant[0] * right + slant[1] * down + 512) >> 10) + 64).to_u64() * 8
+            let sum = half
+            if inside { let from = row + (ix + right - 3).to_u64(); for t in 0..8u64 { sum += bends[k + t] * src[from + t].to_i32() } }
+            else { for t in 0..8u64 { sum += bends[k + t] * src[row + std.num.min<i64>(std.num.max<i64>(ix + right - 3 + t.to_i64(), 0), f.last_x).to_u64()].to_i32() } }
+            mid[j * 8 + i] = sum >> f.r.across
+        }
+    }
+    let half = 1i32 << (f.r.down - 1)
+    for j in 0..std.num.min<u64>(8, f.h - oy) { for i in 0..std.num.min<u64>(8, f.w - ox) {
+        let k = (((fy + slant[2] * (i.to_i64() - 4) + slant[3] * (j.to_i64() - 4) + 512) >> 10) + 64).to_u64() * 8
+        let sum = half
+        for t in 0..8u64 { sum += bends[k + t] * mid[(j + t) * 8 + i] }
+        out[(oy + j) * f.w + ox + i] = sum >> f.r.down
+    } }
+}
+
+// --- Laps ---
+
+/// How much a block counts for near its edge, for laps of 2, 4, 8, 16 and 32 dots.
+const AV_LAPS: [u8; 62] = [45, 64, 39, 50, 59, 64, 36, 42, 48, 53, 57, 61, 64, 64, 34, 37, 40, 43, 46, 49, 52, 54, 56, 58, 60, 61, 64, 64, 64, 64, 33, 35, 36, 38, 40, 41, 43, 44, 45, 47, 48, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 60, 61, 62, 64, 64, 64, 64, 64, 64, 64, 64]
+
+/// Lets the motion of the blocks above and to the left run on into this one.
+priv fn Av1.lap(mut a: Av1, s: Av1Spot, wl: u64, hl: u64) {
+    let (row, col, cols) = (a.p.row, a.p.col, a.f.cols)
+    for way in 0..2u64 {
+        if way == 0 && (!a.p.up || s.w * s.h < 64) || way == 1 && !a.p.left { continue }
+        let (count, most) = (0u64, std.num.min<u64>(4, if way == 0 { wl } else { hl }))
+        let (at, end) = if way == 0 { (col, std.num.min<u64>(cols, col + a.p.bw)) } else { (row, std.num.min<u64>(a.f.rows, row + a.p.bh)) }
+        while count < most && at < end {
+            let from = if way == 0 { (row - 1) * cols + (at | 1) } else { (at | 1) * cols + col - 1 }
+            let q = a.cells[from]
+            let step = std.num.min<u64>(std.num.max<u64>(if q.size > 21 { 2 } else if way == 0 { 1u64 << AV_W[q.size] } else { 1u64 << AV_H[q.size] }, 2), 16)
+            if q.a > 0 {
+                count += 1
+                let t = s
+                if way == 0 { t.x = (at * 4) >> s.sx; t.w = std.num.min<u64>(s.w, (step * 4) >> s.sx); t.h = std.num.min<u64>(s.h >> 1, 32 >> s.sy) }
+                else { t.y = (at * 4) >> s.sy; t.h = std.num.min<u64>(s.h, (step * 4) >> s.sy); t.w = std.num.min<u64>(s.w >> 1, 32 >> s.sx) }
+                a.lap_one(t, q, a.mvs[from], way)
+            }
+            at += step
+        }
+    }
+}
+
+priv fn Av1.lap_one(mut a: Av1, t: Av1Spot, q: Crumb, m: [i32; 4], way: u64) {
+    let l = a.film.links[q.a.to_u64()]
+    if !l.fits { return }
+    let f = a.fetch_from(t, q.a, m[0], m[1], q.down, q.across, av1_rounds(a.r.depth, false))
+    let g: [i64; 6] = [0i64; 6]
+    if t.plane == 0 { av1_fetch(a.film.pool[l.at].y, f, t, false, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.second) }
+    else if t.plane == 1 { av1_fetch(a.film.pool[l.at].u, f, t, false, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.second) }
+    else { av1_fetch(a.film.pool[l.at].v, f, t, false, g, a.film.sweeps, a.film.bends, mut a.film.mid, mut a.film.pad, mut a.film.second) }
+    let most = (1i32 << a.r.depth.to_i32()) - 1
+    let (wide, from) = (a.wide[t.plane], (if way == 0 { t.h } else { t.w }) - 2)
+    for y in 0..t.h {
+        let to = (t.y + y) * wide + t.x
+        let at = y * t.w
+        if t.plane == 0 { av1_lap_row(a.film.second[at..at + t.w], mut a.y[to..to + t.w], from, y, way, most) }
+        else if t.plane == 1 { av1_lap_row(a.film.second[at..at + t.w], mut a.u[to..to + t.w], from, y, way, most) }
+        else { av1_lap_row(a.film.second[at..at + t.w], mut a.v[to..to + t.w], from, y, way, most) }
+    }
+}
+@overflow(wrap)
+priv fn av1_lap_row(s: [i32], mut o: [u16], from: u64, y: u64, way: u64, most: i32) {
+    for x in 0..o.len() {
+        let k = AV_LAPS[from + (if way == 0 { y } else { x })].to_i32()
+        o[x] = ((k * o[x].to_i32() + (64 - k) * avc_dot(s[x], most).to_i32() + 32) >> 6).to_u16()
+    }
+}
+
+// --- Masks ---
+
+const AV_FADE: [u8; 128] = [
+    60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20,
+    19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7,
+    6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+]
+
+/// How much the first of two pieces counts for, dot by dot. Colour uses that of the brightness.
+@overflow(wrap)
+priv fn Av1.make_mask(mut a: Av1, s: Av1Spot, r: Av1Round) {
+    let p = a.p
+    if p.join == 3 {
+        let step = 128 / std.num.max<u64>(s.w, s.h)
+        for y in 0..s.h { for x in 0..s.w {
+            a.film.mask[y * 128 + x] = match p.mix_mode { 0 => 32, 1 => AV_FADE[y * step], 2 => AV_FADE[x * step], _ => AV_FADE[std.num.min<u64>(x, y) * step] }
+        } }
+        return
+    }
+    if s.plane > 0 { return }
+    if p.join == 0 {
+        let k = p.size * 32 + (if p.other_way { 16 } else { 0 }) + p.wedge
+        for y in 0..s.h { for x in 0..s.w { a.film.mask[y * 128 + x] = a.film.wedges[k][y * s.w + x] } }
+        return
+    }
+    let shift = (a.r.depth - 8).to_i32() + r.end
+    let half = if shift > 0 { 1i32 << (shift - 1) } else { 0 }
+    for y in 0..s.h { for x in 0..s.w {
+        let d = a.film.first[y * s.w + x] - a.film.second[y * s.w + x]
+        let n = std.num.min<i32>(38 + ((((if d < 0 { -d } else { d }) + half) >> shift) >> 4), 64)
+        a.film.mask[y * 128 + x] = (if p.other_way { 64 - n } else { n }).to_u8()
+    } }
+}
+
+/// The wedges per shape (high, wide, square): direction, and place across and down. The directions are
+/// 0 level, 1 upright, and slanted by 27, 63, 117 and 153 degrees.
+const AV_WEDGES: [u8; 144] = [
+    2, 4, 4, 3, 4, 4, 4, 4, 4, 5, 4, 4, 0, 4, 2, 0, 4, 4, 0, 4, 6, 1, 4, 4, 2, 4, 2, 2, 4, 6, 5, 4, 2, 5, 4, 6, 3, 2, 4, 3, 6, 4, 4, 2, 4, 4, 6, 4,
+    2, 4, 4, 3, 4, 4, 4, 4, 4, 5, 4, 4, 1, 2, 4, 1, 4, 4, 1, 6, 4, 0, 4, 4, 2, 4, 2, 2, 4, 6, 5, 4, 2, 5, 4, 6, 3, 2, 4, 3, 6, 4, 4, 2, 4, 4, 6, 4,
+    2, 4, 4, 3, 4, 4, 4, 4, 4, 5, 4, 4, 0, 4, 2, 0, 4, 6, 1, 2, 4, 1, 6, 4, 2, 4, 2, 2, 4, 6, 5, 4, 2, 5, 4, 6, 3, 2, 4, 3, 6, 4, 4, 2, 4, 4, 6, 4
+]
+/// The slopes from 0 to 64, from place 26 on, for odd and even rows and for upright ones.
+const AV_SLOPES: [[u8; 12]; 3] = [[0, 0, 1, 2, 6, 18, 37, 53, 60, 63, 64, 64], [0, 0, 1, 4, 11, 27, 46, 58, 62, 63, 64, 64], [0, 0, 0, 2, 7, 21, 43, 57, 62, 64, 64, 64]]
+
+priv fn av1_slope(kind: u64, at: i64) -> u8 { if at < 26 { 0 } else if at >= 38 { 64 } else { AV_SLOPES[kind][(at - 26).to_u64()] } }
+
+/// Masks for all wedges, by size of block, direction and number.
+fn av1_wedges() -> Vec<Vec<u8>> {
+    let whole: Vec<Vec<u8>> = []
+    for _ in 0..6u64 { whole.push(Vec.filled(4096, 0u8)) }
+    for y in 0..64u64 { for x in 0..64u64 {
+        let shift = 16 - (y / 2).to_i64()
+        let v = if y % 2 == 0 { av1_slope(1, x.to_i64() - shift) } else { av1_slope(0, x.to_i64() - shift + 1) }
+        whole[3][y * 64 + x] = v
+        whole[2][x * 64 + y] = v
+        whole[4][y * 64 + 63 - x] = 64 - v
+        whole[5][(63 - x) * 64 + y] = 64 - v
+        let u = av1_slope(2, x.to_i64())
+        whole[1][y * 64 + x] = u
+        whole[0][x * 64 + y] = u
+    } }
+    let out: Vec<Vec<u8>> = []
+    for size in 0..22u64 { for k in 0..32u64 {
+        if !av1_wedged(size) { out.push([]); continue }
+        let (w, h) = (4u64 << AV_W[size], 4u64 << AV_H[size])
+        let shape: u64 = if h > w { 0 } else if h < w { 1 } else { 2 }
+        let at = shape * 48 + k % 16 * 3
+        let way = AV_WEDGES[at].to_u64()
+        let (x0, y0) = (32 - ((AV_WEDGES[at + 1].to_u64() * w) >> 3), 32 - ((AV_WEDGES[at + 2].to_u64() * h) >> 3))
+        let sum: u64 = 0
+        for x in 0..w { sum += whole[way][y0 * 64 + x0 + x].to_u64() }
+        for y in 1..h { sum += whole[way][(y0 + y) * 64 + x0].to_u64() }
+        let flip = (sum + (w + h - 1) / 2) / (w + h - 1) < 32
+        let m: Vec<u8> = Vec.with_capacity(w * h)
+        for y in 0..h { for x in 0..w {
+            let v = whole[way][(y0 + y) * 64 + x0 + x]
+            m.push(if (k >= 16) == flip { v } else { 64 - v })
+        } }
+        out.push(move m)
+    } }
+    out
+}

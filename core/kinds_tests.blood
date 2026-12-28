@@ -56,6 +56,7 @@ const RTF: str = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 A;}{\\f1\\fcharset20
 
 /// A small file of this kind, or nothing for kinds that can be made from others.
 priv fn specimen(f: Format) -> Vec<u8> {
+    if f.family() == .Video { return film_specimen(f) }
     match f {
         .Svg => std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><path d='M0 0L9 9z'/></svg>")
         .Psd => unhex(PHOTOSHOP)
@@ -145,7 +146,7 @@ priv fn try_row(k: Kind) needs { std.test.Asserts } fails { Error, image.Error }
     if data.len() == 0 {
         assert k.from != .None
         for source in FORMATS {
-            if data.len() > 0 || source.format == k.format || !targets(source.format).contains(k.format) { continue }
+            if data.len() > 0 || source.format == k.format || source.family == .Video && k.family != .Video || !targets(source.format).contains(k.format) { continue }
             let start = match source.family {
                 .Image => image.png_encode(image.Image { w: 40u32, h: 20u32, pixels: Vec.filled(3200, 200u8) })?
                 .Data => std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2, \"b\": \" é\"}]")
@@ -154,9 +155,10 @@ priv fn try_row(k: Kind) needs { std.test.Asserts } fails { Error, image.Error }
                 .Archive => write_bundle([Packed { name: "a/b.txt", data: [65u8, 66], time: 1773565200 }], if source.single { .Gz } else { .Zip })?
                 .Font => specimen(.Ttf)
                 .Model => write_model(Model { meshes: [box_mesh(Dot3 { x: 1.0, y: 2.0, z: 3.0 })] }, .Stl)?
+                .Video => film_specimen(.Y4m)
                 .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: one_note() }, .Wav, .Good)?
             }
-            let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Font => .Ttf, .Model => .Stl, .Archive => if source.single { .Gz } else { .Zip } }
+            let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Video => .Y4m, .Font => .Ttf, .Model => .Stl, .Archive => if source.single { .Gz } else { .Zip } }
             data = if known == k.format { move start } else { convert(start, known, k.format)? }
         }
     }
@@ -166,7 +168,7 @@ priv fn try_row(k: Kind) needs { std.test.Asserts } fails { Error, image.Error }
     if !k.by_name { assert detect("x", data) == .Some(k.format) }
     // It opens, unless this is the PDF without words.
     if !k.opens || k.format == .Pdf { return }
-    for to in targets(k.format) {
+    for to in choices(data, k.format) {
         // Once open, one sound is like any other.
         if k.family == .Audio && k.format != .Wav && to != .Wav { continue }
         // Not every sound has a melody to find.

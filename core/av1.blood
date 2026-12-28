@@ -1,5 +1,5 @@
-/// AV1 pictures, the inside of AVIF: headers, tiles and blocks. Written from AV1's specification, with dav1d's transforms; see THIRD-PARTY.md.
-/// Only pictures that stand on their own are read here, not the ones that borrow from an earlier one.
+/// AV1 pictures, the inside of AVIF and of many films: headers, tiles and blocks. Written from AV1's specification, with dav1d's transforms; see THIRD-PARTY.md.
+/// Pictures that borrow from earlier ones have more in av1_film.blood, av1_inter.blood and av1_motion.blood.
 namespace transfuse
 
 /// The rules for all pictures in a file.
@@ -11,7 +11,9 @@ struct Av1Rules {
     big: bool = false, filter_intra: bool = false, edges: bool = false, order_bits: u64 = 0, screen: u64 = 2, whole: u64 = 2,
     superres: bool = false, cdef: bool = false, restore: bool = false,
     depth: u64 = 8, mono: bool = false, sx: u64 = 1, sy: u64 = 1, primaries: u64 = 2, transfer: u64 = 2, matrix: u64 = 2, full: bool = false,
-    split_delta: bool = false, grain: bool = false, middle: bool = true
+    split_delta: bool = false, grain: bool = false, middle: bool = true,
+    /// What films may do: mix in a guess, mask, bend, use two filters, weigh by time, and use earlier motion.
+    mix: bool = false, mask: bool = false, bend: bool = false, dual: bool = false, by_time: bool = false, drift: bool = false
 }
 
 /// Film grain, as drawn over the picture at the end.
@@ -30,10 +32,26 @@ struct Av1Frame {
     segments: bool = false, on: Vec<bool> = [], data: Vec<i64> = [], early: bool = false, last_segment: u64 = 0,
     delta_q: bool = false, delta_q_step: i64 = 0, delta_lf: bool = false, delta_lf_step: i64 = 0, delta_lf_many: bool = false,
     exact: [bool; 8] = [false; 8], all_exact: bool = false,
-    lf: [i64; 4] = [0i64; 4], sharp: i64 = 0, lf_delta: bool = false, lf_intra: i64 = 1,
+    lf: [i64; 4] = [0i64; 4], sharp: i64 = 0, lf_delta: bool = false,
     cdef: bool = false, damping: i64 = 3, cdef_bits: u64 = 0, cdef_y: [i64; 16] = [0i64; 16], cdef_uv: [i64; 16] = [0i64; 16],
     restore: [u64; 3] = [0; 3], unit: [u64; 3] = [64; 3], pick_tx: bool = false, few_tx: bool = false,
-    grain: Vec<Speck> = []
+    grain: Vec<Speck> = [],
+    /// For films. `again` is the place in stock to show once more, `order` the time and `renew` which places get this picture.
+    again: i64 = -1, showable: bool = false, steady: bool = true, whole: bool = false, order: u64 = 0, renew: u64 = 255, primary: u64 = 7,
+    /// The places in stock of the seven pictures to borrow from, the time of each, and whether that lies ahead.
+    refs: [u64; 7] = [0u64; 7], orders: [u64; 8] = [0u64; 8], ahead: [bool; 8] = [false; 8], hints: Vec<u64> = [],
+    fine: bool = false, sweep: u64 = 4, lively: bool = false, drift: bool = false, keep: bool = false, last_tile: u64 = 0,
+    pairs: bool = false, easy: bool = false, easy_pair: [i8; 2] = [0i8, 0], bend: bool = false,
+    global_kind: [u64; 8] = [0u64; 8], global: Vec<[i64; 6]> = [], seg_new: bool = true, seg_time: bool = false,
+    lf_refs: [i64; 8] = [1i64, 0, 0, 0, -1, 0, -1, -1], lf_modes: [i64; 2] = [0i64; 2]
+}
+
+/// What a header needs to know about the pictures in stock.
+struct Av1Slot {
+    /// Where the picture itself is, if there is one.
+    at: u64 = AVC_NONE, kind: u64 = 0, order: u64 = 0, up: u64 = 0, h: u64 = 0, cols: u64 = 0, rows: u64 = 0, showable: bool = false,
+    orders: [u64; 8] = [0u64; 8], global: Vec<[i64; 6]> = [], lf_refs: [i64; 8] = [0i64; 8], lf_modes: [i64; 2] = [0i64; 2],
+    on: Vec<bool> = [], data: Vec<i64> = [], grain: Vec<Speck> = []
 }
 
 /// Reads answers with chances. `v` has 15 bits in use and `have` more behind them, all of them flipped.
@@ -41,7 +59,11 @@ struct Dice { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0, v: u64 = 0, have: u64 
 
 /// What later blocks want to know about 4 by 4 dots.
 @derive(Copy)
-struct Crumb { size: u8 = 255, mode: u8 = 0, uv: u8 = 0, skip: bool = false, copy: bool = false, seg: u8 = 0, pal: u8 = 0, pal_uv: u8 = 0 }
+struct Crumb {
+    size: u8 = 255, mode: u8 = 0, uv: u8 = 0, skip: bool = false, copy: bool = false, seg: u8 = 0, pal: u8 = 0, pal_uv: u8 = 0,
+    /// Which pictures it comes from: 0 this one, -1 none.
+    a: i8 = 0, b: i8 = -1, easy: bool = false, group: u8 = 0, even: u8 = 0, down: u8 = 0, across: u8 = 0, seg_same: bool = false
+}
 
 /// How a part of the picture is restored: 0 not, 1 Wiener, 2 self guided.
 @derive(Copy)
@@ -52,12 +74,17 @@ struct Mender { kind: u8 = 0, set: u8 = 0, c: [i16; 6] = [0i16; 6] }
 struct Tuft {
     row: u64 = 0, col: u64 = 0, size: u64 = 0, bw: u64 = 0, bh: u64 = 0, uv: bool = false, up: bool = false, left: bool = false, up_uv: bool = false, left_uv: bool = false,
     skip: bool = false, copy: bool = false, seg: u64 = 0, exact: bool = false, mode: u64 = 0, uv_mode: u64 = 0, angle: i64 = 0, uv_angle: i64 = 0,
-    filter: u64 = 5, cfl_u: i32 = 0, cfl_v: i32 = 0, pal: u64 = 0, pal_uv: u64 = 0, tx: u64 = 0, mv: [i64; 2] = [0i64; 2], seen_w: u64 = 0, seen_h: u64 = 0
+    filter: u64 = 5, cfl_u: i32 = 0, cfl_v: i32 = 0, pal: u64 = 0, pal_uv: u64 = 0, tx: u64 = 0, seen_w: u64 = 0, seen_h: u64 = 0,
+    /// Where it is copied from: down and across in eighths of a dot, for one or two pictures.
+    mv: [i32; 4] = [0i32; 4],
+    /// For films: the pictures it comes from (0 this one, -1 none), the filters, and how two pictures are put together.
+    moves: bool = false, a: i8 = 0, b: i8 = -1, easy: bool = false, seg_same: bool = false, down: u8 = 0, across: u8 = 0, group: u8 = 0, even: u8 = 0,
+    motion: u64 = 0, join: u64 = 2, wedge: u64 = 0, other_way: bool = false, mix: bool = false, mix_mode: u64 = 0
 }
 
 struct Av1 {
     r: Av1Rules, f: Av1Frame, b: Dice = Dice {}, p: Tuft = Tuft {},
-    cells: Vec<Crumb> = [], txs: Vec<u8> = [], waves: Vec<u8> = [], mvs: Vec<[i64; 2]> = [], lfs: Vec<i8> = [],
+    cells: Vec<Crumb> = [], txs: Vec<u8> = [], waves: Vec<u8> = [], mvs: Vec<[i32; 4]> = [], lfs: Vec<i8> = [],
     seam_y: Vec<u8> = [], seam_uv: Vec<u8> = [], cdefs: Vec<i8> = [], menders: Vec<Vec<Mender>> = [],
     /// Per plane, above and to the left: how strong the waves were and the sign of the average.
     above: Vec<Vec<u8>> = [], beside: Vec<Vec<u8>> = [], above_dc: Vec<Vec<u8>> = [], beside_dc: Vec<Vec<u8>> = [],
@@ -66,7 +93,10 @@ struct Av1 {
     r0: u64 = 0, r1: u64 = 0, c0: u64 = 0, c1: u64 = 0,
     q: i64 = 0, lf: [i64; 4] = [0i64; 4], fresh: bool = false, wiener: [i64; 18] = [0i64; 18], guided: [i64; 6] = [0i64; 6],
     done: Vec<bool> = [], line_up: Vec<i32> = [], line_side: Vec<i32> = [], spare: Vec<i32> = [],
-    coded: Vec<u8> = [], c: Vec<i32> = [], tmp: Vec<i32> = [], scans: Vec<Vec<u16>> = [], steps: Vec<i64> = [], weights: Vec<Vec<u8>> = []
+    coded: Vec<u8> = [], c: Vec<i32> = [], tmp: Vec<i32> = [], scans: Vec<Vec<u16>> = [], steps: Vec<i64> = [], weights: Vec<Vec<u8>> = [],
+    /// The chances to begin with, and those at the end.
+    odds: Vec<u16> = [], odds_end: Vec<u16> = [],
+    film: Av1Film = Av1Film {}
 }
 
 const AV_W: [u8; 22] = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 0, 2, 1, 3, 2, 4]
@@ -106,7 +136,7 @@ priv fn av1_log(v: u64) -> u64 { 63 - (v | 1).leading_zeros() }
 /// A number with a sign in `n` bits.
 priv fn Plain.signed(mut b: Plain, n: u64) -> i64 { let v = b.u(n).to_i64(); if v >= (1i64 << (n - 1).to_i64()) { v - (1i64 << n.to_i64()) } else { v } }
 /// A number below `n`, all of them equally likely.
-priv fn Plain.below(mut b: Plain, n: u64) -> u64 {
+fn Plain.below(mut b: Plain, n: u64) -> u64 {
     let w = av1_log(n) + 1
     let m = (1u64 << w) - n
     let v = b.u(w - 1)
@@ -114,7 +144,7 @@ priv fn Plain.below(mut b: Plain, n: u64) -> u64 {
 }
 priv fn Plain.delta(mut b: Plain) -> i64 { if b.flag() { b.signed(7) } else { 0 } }
 
-priv fn av1_rules(d: [u8]) -> Av1Rules fails { Error } {
+fn av1_rules(d: [u8]) -> Av1Rules fails { Error } {
     let b = Plain { d: d.to_vec() }
     let r = Av1Rules {}
     r.profile = b.u(3)
@@ -155,9 +185,12 @@ priv fn av1_rules(d: [u8]) -> Av1Rules fails { Error } {
     r.filter_intra = b.flag()
     r.edges = b.flag()
     if !r.still {
-        let _ = b.u(4)
+        r.mix = b.flag()
+        r.mask = b.flag()
+        r.bend = b.flag()
+        r.dual = b.flag()
         let order = b.flag()
-        if order { let _ = b.u(2) }
+        if order { r.by_time = b.flag(); r.drift = b.flag() }
         r.screen = if b.flag() { 2 } else { b.u(1) }
         r.whole = if r.screen == 0 || b.flag() { 2 } else { b.u(1) }
         if order { r.order_bits = b.u(3) + 1 }
@@ -186,42 +219,62 @@ priv fn av1_rules(d: [u8]) -> Av1Rules fails { Error } {
     r
 }
 
-/// A picture's header. The reader ends up behind it.
-priv fn av1_frame(mut b: Plain, r: Av1Rules, layer: u64) -> Av1Frame fails { Error } {
-    let f = Av1Frame {}
-    let steady = true
-    if !r.still {
-        if b.flag() { fail av1_unusual("a picture from before") }
-        f.kind = b.u(2)
-        f.shown = b.flag()
-        if f.shown && r.model && !r.even_time { let _ = b.u(r.time_bits) }
-        let could = if f.shown { f.kind != 0 } else { b.flag() }
-        steady = if f.kind == 3 || f.kind == 0 && f.shown { true } else { b.flag() }
-        if f.kind != 0 && f.kind != 2 { fail av1_unusual("pictures that build on each other") }
-        f.grain = if r.grain && (f.shown || could) { [Speck {}] } else { [] }
-    } else if r.grain { f.grain = [Speck {}] }
-    f.learn = !b.flag()
-    f.screen = if r.screen == 2 { b.flag() } else { r.screen == 1 }
-    if f.screen && r.whole == 2 { let _ = b.u(1) }
-    if r.ids { let _ = b.u(r.id_bits) }
-    let other = !r.still && b.flag()
-    let _ = b.u(r.order_bits)
-    if r.model && b.flag() {
-        for p in r.points { if p.1 && (p.0 == 0 || ((p.0 >> (layer & 7)) & 1) == 1 && ((p.0 >> ((layer >> 3) + 8)) & 1) == 1) { let _ = b.u(r.removal_bits) } }
+/// The size of a picture, unless it is that of the pictures before.
+priv fn av1_size(mut b: Plain, r: Av1Rules, mut f: Av1Frame, other: bool, past: [Av1Slot], borrows: bool) fails { Error } {
+    let known = false
+    if borrows && other && !f.steady {
+        for i in 0..7u64 { if b.flag() { let s = past[f.refs[i]]; f.up = s.up; f.h = s.h; known = true; break } }
     }
-    let refresh = if f.kind == 0 && f.shown { 255 } else { b.u(8) }
-    if refresh != 255 && steady && r.order_bits > 0 { for _ in 0..8u64 { let _ = b.u(r.order_bits) } }
-    f.up = if other { b.u(r.wide_bits) + 1 } else { r.w }
-    f.h = if other { b.u(r.high_bits) + 1 } else { r.h }
+    if !known {
+        f.up = if other { b.u(r.wide_bits) + 1 } else { r.w }
+        f.h = if other { b.u(r.high_bits) + 1 } else { r.h }
+    }
+    if f.up == 0 || f.h == 0 { fail av1_damaged() }
     if r.superres && b.flag() { f.denom = b.u(3) + 9 }
     // At least 16 wide, unless the picture itself is narrower.
     f.w = std.num.max<u64>((f.up * 8 + f.denom / 2) / f.denom, std.num.min<u64>(f.up, 16))
     if f.up * f.h > image.MAX_RASTER_PIXELS { fail Error { message: "This picture is too large (${f.up} × ${f.h} pixels)." } }
     f.cols = 2 * ((f.w + 7) >> 3)
     f.rows = 2 * ((f.h + 7) >> 3)
-    if b.flag() { let _ = b.u(32) }
-    f.copy = f.screen && f.up == f.w && b.flag()
-    if !(r.still || !f.learn) { let _ = b.u(1) }
+    if !known && b.flag() { let _ = b.u(32) }
+}
+
+/// A picture's header. The reader ends up behind it. `past` tells of the eight places in stock, and is empty for stills.
+fn av1_frame(mut b: Plain, r: Av1Rules, layer: u64, past: [Av1Slot]) -> Av1Frame fails { Error } {
+    let f = Av1Frame {}
+    if !r.still {
+        if b.flag() {
+            if past.len() == 0 { fail av1_unusual("a picture from before") }
+            f.again = b.u(3).to_i64()
+            return f
+        }
+        f.kind = b.u(2)
+        f.shown = b.flag()
+        if f.shown && r.model && !r.even_time { let _ = b.u(r.time_bits) }
+        f.showable = if f.shown { f.kind != 0 } else { b.flag() }
+        f.steady = if f.kind == 3 || f.kind == 0 && f.shown { true } else { b.flag() }
+        if f.kind != 0 && f.kind != 2 && past.len() == 0 { fail av1_unusual("pictures that build on each other") }
+        f.grain = if r.grain && (f.shown || f.showable) { [Speck {}] } else { [] }
+    } else if r.grain { f.grain = [Speck {}] }
+    let intra = f.kind == 0 || f.kind == 2
+    f.learn = !b.flag()
+    f.screen = if r.screen == 2 { b.flag() } else { r.screen == 1 }
+    if f.screen { f.whole = if r.whole == 2 { b.flag() } else { r.whole == 1 } }
+    if intra { f.whole = true }
+    if r.ids { let _ = b.u(r.id_bits) }
+    let other = if f.kind == 3 { true } else { !r.still && b.flag() }
+    f.order = b.u(r.order_bits)
+    if !intra && !f.steady { f.primary = b.u(3) }
+    if r.model && b.flag() {
+        for p in r.points { if p.1 && (p.0 == 0 || ((p.0 >> (layer & 7)) & 1) == 1 && ((p.0 >> ((layer >> 3) + 8)) & 1) == 1) { let _ = b.u(r.removal_bits) } }
+    }
+    f.renew = if f.kind == 3 || f.kind == 0 && f.shown { 255 } else { b.u(8) }
+    if (!intra || f.renew != 255) && f.steady && r.order_bits > 0 { for _ in 0..8u64 { f.hints.push(b.u(r.order_bits)) } }
+    if intra {
+        av1_size(mut b, r, mut f, other, past, false)?
+        f.copy = f.screen && f.up == f.w && b.flag()
+    } else { av1_borrow(mut b, r, mut f, other, past)? }
+    f.keep = !(r.still || !f.learn) && !b.flag()
     av1_tiles(mut b, r, mut f)?
     let base = b.u(8).to_i64()
     f.q = base
@@ -243,16 +296,24 @@ priv fn av1_frame(mut b: Plain, r: Av1Rules, layer: u64) -> Av1Frame fails { Err
     f.data = Vec.filled(64, 0i64)
     f.segments = b.flag()
     if f.segments {
+        let fresh = true
+        if f.primary != 7 {
+            f.seg_new = b.flag()
+            f.seg_time = f.seg_new && b.flag()
+            fresh = b.flag()
+            let s = past[f.refs[f.primary]]
+            if !fresh && s.on.len() == 64 { f.on = s.on.clone(); f.data = s.data.clone() }
+        }
         for i in 0..64u64 {
-            if !b.flag() { continue }
-            f.on[i] = true
             let k = i % 8
-            let bits = [8u64, 6, 6, 6, 6, 3, 0, 0][k]
-            f.data[i] = if k < 5 { b.signed(bits + 1) } else { b.u(bits).to_i64() }
-            let most: i64 = if k == 0 { 255 } else { 63 }
-            f.data[i] = std.num.min<i64>(std.num.max<i64>(f.data[i], -most), most)
-            f.last_segment = i / 8
-            if k >= 5 { f.early = true }
+            if fresh && b.flag() {
+                f.on[i] = true
+                let bits = [8u64, 6, 6, 6, 6, 3, 0, 0][k]
+                f.data[i] = if k < 5 { b.signed(bits + 1) } else { b.u(bits).to_i64() }
+                let most: i64 = if k == 0 { 255 } else { 63 }
+                f.data[i] = std.num.min<i64>(std.num.max<i64>(f.data[i], -most), most)
+            }
+            if f.on[i] { f.last_segment = i / 8; if k >= 5 { f.early = true } }
         }
     }
     f.delta_q = base > 0 && b.flag()
@@ -269,12 +330,13 @@ priv fn av1_frame(mut b: Plain, r: Av1Rules, layer: u64) -> Av1Frame fails { Err
     }
     f.all_exact = exact
     if !exact && !f.copy {
+        if f.primary != 7 { let s = past[f.refs[f.primary]]; f.lf_refs = s.lf_refs; f.lf_modes = s.lf_modes }
         f.lf[0] = b.u(6).to_i64()
         f.lf[1] = b.u(6).to_i64()
         if !r.mono && (f.lf[0] > 0 || f.lf[1] > 0) { f.lf[2] = b.u(6).to_i64(); f.lf[3] = b.u(6).to_i64() }
         f.sharp = b.u(3).to_i64()
         f.lf_delta = b.flag()
-        if f.lf_delta && b.flag() { for i in 0..10u64 { if b.flag() { let v = b.signed(7); if i == 0 { f.lf_intra = v } } } }
+        if f.lf_delta && b.flag() { for i in 0..10u64 { if b.flag() { let v = b.signed(7); if i < 8 { f.lf_refs[i] = v } else { f.lf_modes[i - 8] = v } } } }
         if r.cdef {
             f.cdef = true
             f.damping = b.u(2).to_i64() + 3
@@ -301,13 +363,29 @@ priv fn av1_frame(mut b: Plain, r: Av1Rules, layer: u64) -> Av1Frame fails { Err
         }
     }
     f.pick_tx = !exact && b.flag()
+    if !intra {
+        f.pairs = b.flag()
+        if f.pairs && r.order_bits > 0 { av1_easy(mut b, r, mut f, past) }
+        f.bend = !f.steady && r.bend && b.flag()
+    }
     f.few_tx = b.flag()
-    if f.grain.len() > 0 { if b.flag() { f.grain = [av1_grain_rules(mut b, r)] } else { f.grain = [] } }
+    f.global = av1_global_plain()
+    if !intra { av1_global(mut b, mut f, past) }
+    if f.grain.len() > 0 {
+        if !b.flag() { f.grain = [] }
+        else {
+            let seed = b.u(16)
+            if f.kind == 1 && !b.flag() {
+                f.grain = past[b.u(3)].grain.clone()
+                if f.grain.len() > 0 { f.grain[0].seed = seed }
+            } else { f.grain = [av1_grain_rules(mut b, r, seed)] }
+        }
+    }
     f
 }
 
-priv fn av1_grain_rules(mut b: Plain, r: Av1Rules) -> Speck {
-    let g = Speck { seed: b.u(16) }
+priv fn av1_grain_rules(mut b: Plain, r: Av1Rules, seed: u64) -> Speck {
+    let g = Speck { seed }
     for _ in 0..b.u(4) { let x = b.u(8); g.luma.push((x, b.u(8))) }
     g.from_luma = !r.mono && b.flag()
     if !(r.mono || g.from_luma || r.sx == 1 && r.sy == 1 && g.luma.len() == 0) {
@@ -380,24 +458,24 @@ priv fn av1_tiles(mut b: Plain, r: Av1Rules, mut f: Av1Frame) fails { Error } {
     f.tile_bits = log_c + log_r
     f.col_starts.push(f.cols)
     f.row_starts.push(f.rows)
-    if f.tile_bits > 0 { let _ = b.u(f.tile_bits); f.size_bytes = b.u(2) + 1 }
+    if f.tile_bits > 0 { f.last_tile = b.u(f.tile_bits); f.size_bytes = b.u(2) + 1 }
 }
 
-/// Reads the first picture that is meant to be shown.
-fn read_av1(d: [u8]) -> Planes fails { Error } {
-    let rules: Vec<Av1Rules> = []
-    let state: Vec<Av1> = []
-    let next: u64 = 0
+/// One part of the stream: what kind, which layer, and where it is.
+@derive(Copy)
+struct Av1Part { kind: u64 = 0, layer: u64 = 0, layered: bool = false, from: u64 = 0, to: u64 = 0 }
+
+fn av1_parts(d: [u8]) -> Vec<Av1Part> fails { Error } {
+    let out: Vec<Av1Part> = []
     let at: u64 = 0
     while at < d.len() {
         let head = d[at]
         at += 1
         if (head & 128) != 0 { fail av1_damaged() }
-        let kind = (head >> 3) & 15
-        let layer: u64 = 0
-        if (head & 4) != 0 {
+        let p = Av1Part { kind: ((head >> 3) & 15).to_u64(), layered: (head & 4) != 0 }
+        if p.layered {
             if at >= d.len() { break }
-            layer = (d[at] >> 5).to_u64() | (((d[at] >> 3) & 3).to_u64() << 3)
+            p.layer = (d[at] >> 5).to_u64() | (((d[at] >> 3) & 3).to_u64() << 3)
             at += 1
         }
         let size = d.len() - at
@@ -413,44 +491,60 @@ fn read_av1(d: [u8]) -> Planes fails { Error } {
             if n > d.len() - at { fail av1_damaged() }
             size = n
         }
-        let part = d[at..at + size]
+        p.from = at
         at += size
-        if kind == 1 { if rules.len() == 0 { rules.push(av1_rules(part)?) } }
-        else if kind == 3 || kind == 6 || kind == 4 {
+        p.to = at
+        out.push(p)
+    }
+    out
+}
+
+/// Reads the first picture that is meant to be shown.
+fn read_av1(d: [u8]) -> Planes fails { Error } {
+    let rules: Vec<Av1Rules> = []
+    let state: Vec<Av1> = []
+    let next: u64 = 0
+    for p in av1_parts(d)? {
+        let part = d[p.from..p.to]
+        if p.kind == 1 { if rules.len() == 0 { rules.push(av1_rules(part)?) } }
+        else if p.kind == 3 || p.kind == 6 || p.kind == 4 {
             if rules.len() == 0 { fail av1_damaged() }
             let from: u64 = 0
-            if kind != 4 {
+            if p.kind != 4 {
                 // The same header again is allowed, to be safe.
                 if state.len() > 0 && next > 0 { continue }
                 let b = Plain { d: part.to_vec() }
-                let f = av1_frame(mut b, rules[0], layer)?
+                let f = av1_frame(mut b, rules[0], p.layer, [])?
                 from = (b.at + 7) / 8
-                if b.at > size * 8 { fail av1_damaged() }
+                if b.at > part.len() * 8 { fail av1_damaged() }
                 state = [Av1.open(rules[0].clone(), move f)]
                 next = 0
             }
-            if kind == 3 { continue }
+            if p.kind == 3 { continue }
             if state.len() == 0 { fail av1_damaged() }
             next = state[0].tiles(part[from..part.len()], next)?
-            if next == (state[0].f.col_starts.len() - 1) * (state[0].f.row_starts.len() - 1) {
+            if next == state[0].f.count() {
                 let a = state.pop() ?? Av1 { r: Av1Rules {}, f: Av1Frame {} }
                 next = 0
-                if a.f.shown { return a.finish() }
+                if a.f.shown { let done = a.finish(); return av1_view(move done, a.r, a.f.up, a.f.h, a.f.grain) }
             }
         }
     }
     fail av1_damaged()
 }
 
+fn Av1Frame.count(f: Av1Frame) -> u64 { (f.col_starts.len() - 1) * (f.row_starts.len() - 1) }
+fn Av1Frame.borrows(f: Av1Frame) -> bool { f.kind == 1 || f.kind == 3 }
+
 fn av1_numbers(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
 
-priv fn Av1.open(move r: Av1Rules, move f: Av1Frame) -> Av1 {
+fn Av1.open(move r: Av1Rules, move f: Av1Frame) -> Av1 {
     let (cols, rows) = (f.cols, f.rows)
     let n = cols * rows
     let a = Av1 { r: move r, f: move f }
     a.cells = Vec.filled(n, Crumb {})
     a.txs = Vec.filled(n, 0u8)
-    if a.f.copy { a.waves = Vec.filled(n, 0u8); a.mvs = Vec.filled(n, [0i64, 0]) }
+    if a.f.copy || a.f.borrows() { a.waves = Vec.filled(n, 0u8); a.mvs = Vec.filled(n, [0i32, 0, 0, 0]) }
     if a.f.delta_lf { a.lfs = Vec.filled(n * 4, 0i8) }
     a.seam_y = Vec.filled(n, 0u8)
     a.seam_uv = Vec.filled(n, 0u8)
@@ -495,6 +589,7 @@ priv fn Av1.open(move r: Av1Rules, move f: Av1Frame) -> Av1 {
         }
         a.scans.push(move scan)
     }
+    a.odds = av1_chances(a.f.q)
     let steps = av1_numbers(AV_STEPS)
     for i in 0..steps.len() / 2 { a.steps.push(steps[i * 2].to_i64() | (steps[i * 2 + 1].to_i64() << 8)) }
     for p in 0..3u64 { a.weights.push(if a.f.weights && a.f.levels[p] < 15 { av1_weights(a.f.levels[p], p > 0) } else { [] }) }
@@ -608,7 +703,7 @@ fn Dice.below(mut b: Dice, n: u64) -> u64 {
 }
 
 /// 0, 1, 2, 3 and so on become numbers ever further from `r`.
-priv fn av1_around(r: u64, v: u64) -> u64 { if v > 2 * r { v } else if v % 2 == 1 { r - (v + 1) / 2 } else { r + v / 2 } }
+fn av1_around(r: u64, v: u64) -> u64 { if v > 2 * r { v } else if v % 2 == 1 { r - (v + 1) / 2 } else { r + v / 2 } }
 
 /// A number from `low` up to `high`, short when near `want`.
 priv fn Dice.close_to(mut b: Dice, low: i64, high: i64, k: u64, want: i64) -> i64 {
@@ -628,8 +723,20 @@ priv fn Dice.close_to(mut b: Dice, low: i64, high: i64, k: u64, want: i64) -> i6
 
 // --- Tiles ---
 
+/// The chances to begin with, which depend on how rough the picture is.
+fn av1_chances(q: i64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let raw = av1_numbers(AV_CHANCES)
+    let set = AV_COMMON + AV_SET * (if q <= 20 { 0 } else if q <= 60 { 1 } else if q <= 120 { 2 } else { 3u64 })
+    for i in 0..AV_COMMON + AV_SET {
+        let k = if i < AV_COMMON { i } else { set + i - AV_COMMON }
+        out.push(raw[k * 2].to_u16() | (raw[k * 2 + 1].to_u16() << 8))
+    }
+    out
+}
+
 /// Reads a run of tiles. Returns which one comes next.
-priv fn Av1.tiles(mut a: Av1, d: [u8], next: u64) -> u64 fails { Error } {
+fn Av1.tiles(mut a: Av1, d: [u8], next: u64) -> u64 fails { Error } {
     let across = a.f.col_starts.len() - 1
     let all = across * (a.f.row_starts.len() - 1)
     let h = Plain { d: d[0..std.num.min<u64>(d.len(), 8)].to_vec() }
@@ -637,13 +744,6 @@ priv fn Av1.tiles(mut a: Av1, d: [u8], next: u64) -> u64 fails { Error } {
     if all > 1 && h.flag() { first = h.u(a.f.tile_bits); last = h.u(a.f.tile_bits) }
     if first != next || last < first || last >= all { fail av1_damaged() }
     let at = (h.at + 7) / 8
-    let chances: Vec<u16> = []
-    let raw = av1_numbers(AV_CHANCES)
-    let set = AV_COMMON + AV_SET * (if a.f.q <= 20 { 0 } else if a.f.q <= 60 { 1 } else if a.f.q <= 120 { 2 } else { 3u64 })
-    for i in 0..AV_COMMON + AV_SET {
-        let k = if i < AV_COMMON { i } else { set + i - AV_COMMON }
-        chances.push(raw[k * 2].to_u16() | (raw[k * 2 + 1].to_u16() << 8))
-    }
     a.b.d = d.to_vec()
     a.b.learn = a.f.learn
     for t in first..last + 1 {
@@ -657,7 +757,7 @@ priv fn Av1.tiles(mut a: Av1, d: [u8], next: u64) -> u64 fails { Error } {
             size = n
         }
         if size == 0 { fail av1_damaged() }
-        a.b.odds = chances.clone()
+        a.b.odds = a.odds.clone()
         a.b.start(at, at + size)
         a.r0 = a.f.row_starts[t / across]
         a.r1 = a.f.row_starts[t / across + 1]
@@ -667,6 +767,7 @@ priv fn Av1.tiles(mut a: Av1, d: [u8], next: u64) -> u64 fails { Error } {
         // Long after the end, only made up blocks would follow.
         if a.b.at > a.b.end + 64 { fail av1_damaged() }
         at += size
+        if a.f.keep && t == a.f.last_tile { a.odds_end = std.mem.replace(mut a.b.odds, []) }
     }
     last + 1
 }

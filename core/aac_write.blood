@@ -419,21 +419,21 @@ pub fn write_m4a(a: flac.Audio, quality: Quality) -> Vec<u8> fails { Error } {
     m4a_file(rate, index, ways, feed.count, sizes, sound)
 }
 
-priv fn boxed(name: str, body: [u8]) -> Vec<u8> {
+fn boxed(name: str, body: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(body.len() + 8)
     heic_box(mut b, name, body)
     std.bytes.Bytes.into_vec(move b)
 }
 
 /// Several boxes behind each other in one.
-priv fn boxes_in(name: str, parts: [Vec<u8>]) -> Vec<u8> {
+fn boxes_in(name: str, parts: [Vec<u8>]) -> Vec<u8> {
     let all: Vec<u8> = []
     for p in parts { for b in p { all.push(b) } }
     boxed(name, all)
 }
 
 /// A box of numbers, 32 bits each.
-priv fn numbers(name: str, values: [u64]) -> Vec<u8> {
+fn numbers(name: str, values: [u64]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     for v in values { b.push_u32_be(v.to_u32()) }
     boxed(name, std.bytes.Bytes.into_vec(move b))

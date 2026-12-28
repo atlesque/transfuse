@@ -103,12 +103,18 @@ addEventListener('drop', e => {
 })
 addEventListener('paste', e => { if (e.clipboardData?.files.length) load(e.clipboardData.files[0]) })
 
-// After each step the converter may still have sizes to work out. One at a time, so the liquid keeps moving.
+// After each step the converter may still have sizes to work out, or a film to make. A little at a time, so the liquid keeps moving.
 let weighing = 0
 function weigh() {
   weighing = 0
   if (ui.dead) return
-  try { if (ui.guard(() => ui.exports.file_weigh(ui.handle))) send() } catch (err) { fail(err) }
+  const { exports: e, handle } = ui
+  const until = performance.now() + 30
+  try {
+    let some = ui.guard(() => e.file_weigh(handle))
+    while (some && e.file_busy(handle) && performance.now() < until) some = ui.guard(() => e.file_weigh(handle))
+    if (some) send()
+  } catch (err) { fail(err) }
 }
 
 // The labels are painted once, so their font has to be there first. Without it the system's font does.
@@ -128,7 +134,7 @@ start({
     nextScene()
     // Runs inside the click that caused it, so the browser allows the file dialog.
     const ask = ui.exports.file_ask(ui.handle)
-    if (!ask || ask === SAY) weighing ||= setTimeout(weigh, 40)
+    if (!ask || ask === SAY) weighing ||= setTimeout(weigh, ui.exports.file_busy(ui.handle) ? 0 : 40)
     if (ask === OPEN) picker.click()
     if (ask === SAVE) save()
     if (ask === SAY) $('said').textContent = text(ui.exports.file_said)

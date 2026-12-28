@@ -1,0 +1,552 @@
+/// MPEG's own files: programs (MPG, VOB), transport (TS, M2TS) and bare strands of pictures.
+namespace transfuse
+
+/// For a beat whose time nobody told.
+const NOWHEN: i64 = -0x4000000000000000
+
+/// A strand while it is gathered from its packets: all bytes, and the times that belong to places in them.
+priv struct Gather { id: u64 = 0, kind: u64 = 0, d: Vec<u8> = [], marks: Vec<(u64, i64)> = [], seen: bool = false, dolby: bool = false, opus: Vec<u8> = [], tongue: str = "" }
+
+/// Reads the head of a packet of either kind: its time and where the body starts.
+priv fn pes_head(d: [u8], at: u64, end: u64) -> (Option<i64>, u64) {
+    let p = at
+    if p < end && (d[p] >> 6) == 2 {
+        if p + 3 > end { return (.None, end) }
+        let body = std.num.min<u64>(p + 3 + d[p + 2].to_u64(), end)
+        if (d[p + 1] & 128) != 0 && p + 8 <= end { return (.Some(pes_time(d, p + 3)), body) }
+        return (.None, body)
+    }
+    // MPEG-1: filler, a size, then perhaps times.
+    while p < end && d[p] == 255 { p += 1 }
+    if p + 2 <= end && (d[p] >> 6) == 1 { p += 2 }
+    if p + 5 <= end && (d[p] >> 4) == 2 { return (.Some(pes_time(d, p)), p + 5) }
+    if p + 10 <= end && (d[p] >> 4) == 3 { return (.Some(pes_time(d, p)), p + 10) }
+    (.None, std.num.min<u64>(p + 1, end))
+}
+priv fn pes_time(d: [u8], p: u64) -> i64 {
+    (((d[p].to_u64() >> 1 & 7) << 30) | (d[p + 1].to_u64() << 22) | ((d[p + 2].to_u64() >> 1) << 15) | (d[p + 3].to_u64() << 7) | (d[p + 4].to_u64() >> 1)).to_i64()
+}
+
+/// Pictures without anything around them begin with their settings.
+fn bare_film(d: [u8]) -> Option<Format> {
+    let at: u64 = if starts(d, b"\0\0\0\x01") { 4 } else if starts(d, b"\0\0\x01") { 3 } else { return .None }
+    if at + 6 > d.len() { return .None }
+    let (a, b) = (d[at], d[at + 1])
+    if (a == 0x40 || a == 0x42 || a == 0x46) && b == 1 { return .Some(.H265) }
+    let known = b == 66 || b == 77 || b == 88 || b == 100 || b == 110 || b == 122 || b == 244 || b == 44 || b == 118 || b == 128
+    if (a & 31) == 7 && a > 32 && a < 128 && known || a == 9 && (b & 31) == 16 { .Some(.H264) } else { .None }
+}
+
+fn is_mpg(d: [u8]) -> bool { starts(d, b"\0\0\x01\xba") || is_bare_mpeg(d) }
+/// Bare pictures. Zeros may stand in front.
+fn is_bare_mpeg(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < 64 && at < d.len() && d[at] == 0 { at += 1 }
+    at >= 2 && starts(d[at - 2..d.len()], b"\0\0\x01\xb3")
+}
+
+fn read_mpg(d: [u8]) -> Movie fails { Error } {
+    if is_bare_mpeg(d) { return bare_reel(d, .Mpeg2)? }
+    let all: Vec<Gather> = []
+    let at: u64 = 0
+    while at + 6 <= d.len() {
+        if d[at] != 0 || d[at + 1] != 0 || d[at + 2] != 1 { at += 1; continue }
+        let id = d[at + 3].to_u64()
+        if id == 0xba { at += if at + 14 <= d.len() && (d[at + 4] >> 6) == 1 { 14 + (d[at + 13] & 7).to_u64() } else { 12 }; continue }
+        if id < 0xbb { at += 3; continue }
+        let size = BIG.u16(d, at + 4)
+        let end = std.num.min<u64>(at + 6 + size, d.len())
+        if id == 0xbd || id >= 0xc0 && id <= 0xef || id == 0xfd {
+            let (time, body) = pes_head(d, at + 6, end)
+            let (key, from, kind) = (id, body, if id >= 0xe0 { 2u64 } else { 3 })
+            if id == 0xbd {
+                if body >= end { at = end; continue }
+                let sub = d[body].to_u64()
+                key = 0x100 | sub
+                // Dolby and plain sound on a DVD have a few bytes more in front.
+                if sub >= 0x80 && sub < 0x88 { from = std.num.min<u64>(body + 4, end); kind = 0x81 }
+                else if sub >= 0xa0 && sub < 0xa8 { from = std.num.min<u64>(body + 7, end); kind = 0xa0 }
+                else if sub >= 0x88 && sub < 0x90 { kind = 0x82 }
+                else if body + 2 <= end && d[body] == 0x0b && d[body + 1] == 0x77 { key = 0x180; kind = 0x81 }
+                else { at = end; continue }
+            }
+            let i = gather_of(mut all, key, kind)
+            if i < all.len() {
+                if kind == 0xa0 && all[i].opus.len() == 0 && body + 7 <= end { all[i].opus = d[body..body + 7].to_vec() }
+                if time is .Some(t) { let n = all[i].d.len(); all[i].marks.push((n, t)) }
+                all[i].d.push_bytes(d[from..end])
+            }
+        }
+        at = end
+    }
+    from_gather(move all, "film")?
+}
+
+priv fn gather_of(mut all: Vec<Gather>, id: u64, kind: u64) -> u64 {
+    for i in 0..all.len() { if all[i].id == id { return i } }
+    if all.len() >= 64 { return 64 }
+    all.push(Gather { id, kind })
+    all.len() - 1
+}
+
+/// The size of a packet and where the first one starts: 188 bytes, with 4 in front on discs and cameras or 16 behind.
+priv fn ts_shape(d: [u8]) -> Option<(u64, u64)> {
+    for size in [188u64, 192, 204] {
+        for from in 0..std.num.min<u64>(size, d.len()) {
+            if d[from] != 0x47 { continue }
+            let (n, good) = (0u64, true)
+            while n < 8 && from + n * size < d.len() { if d[from + n * size] != 0x47 { good = false; break }; n += 1 }
+            if good && n >= std.num.min<u64>(5, d.len() / size) && n > 1 { return .Some((size, from)) }
+        }
+    }
+    .None
+}
+fn is_ts(d: [u8]) -> bool { d.len() >= 376 && (d[0] == 0x47 || d[4] == 0x47) && ts_shape(d) is .Some(_) }
+
+fn read_ts(d: [u8]) -> Movie fails { Error } {
+    let .Some((size, from)) = ts_shape(d) else { fail film_bad("film") }
+    let all: Vec<Gather> = []
+    let maps: Vec<u64> = []
+    let program: u64 = 0
+    let at = from
+    while at + 188 <= d.len() {
+        if d[at] != 0x47 {
+            // Find the rhythm again.
+            let p = at + 1
+            while p + size < d.len() && !(d[p] == 0x47 && d[p + size] == 0x47) { p += 1 }
+            if p + size >= d.len() { break }
+            at = p
+            continue
+        }
+        let p = d[at..at + 188]
+        at += size
+        let pid = BIG.u16(p, 1) & 0x1fff
+        let (begins, how) = ((p[1] & 64) != 0, (p[3] >> 4) & 3)
+        if (how & 1) == 0 || (p[1] & 128) != 0 { continue }
+        let body: u64 = if how == 3 { 5 + p[4].to_u64() } else { 4 }
+        if body >= 188 { continue }
+        if pid == 0 || maps.contains(pid) {
+            if !begins { continue }
+            let b = body + 1 + p[body].to_u64()
+            if b + 12 > 188 { continue }
+            let end = std.num.min<u64>(b + 3 + (BIG.u16(p, b + 1) & 0xfff), 188)
+            if pid == 0 && p[b] == 0 {
+                let q = b + 8
+                while q + 8 <= end { if BIG.u16(p, q) != 0 { let m = BIG.u16(p, q + 2) & 0x1fff; if !maps.contains(m) && maps.len() < 64 { maps.push(m) } }; q += 4 }
+            } else if pid != 0 && p[b] == 2 {
+                if program == 0 { program = pid }
+                // A file from the air can hold several stations. The first will do.
+                if program != pid { continue }
+                let q = b + 12 + (BIG.u16(p, b + 10) & 0xfff)
+                while q + 5 <= end {
+                    let (kind, id, n) = (p[q].to_u64(), BIG.u16(p, q + 1) & 0x1fff, BIG.u16(p, q + 3) & 0xfff)
+                    let i = gather_of(mut all, id, kind)
+                    if i < all.len() {
+                        let k = q + 5
+                        while k + 2 <= std.num.min<u64>(q + 5 + n, 188) {
+                            let long = p[k + 1].to_u64()
+                            let tag = p[k]
+                            if k + 2 + long > 188 { break }
+                            let inside = p[k + 2..k + 2 + long]
+                            if tag == 0x6a || tag == 0x7a || starts(inside, b"AC-3") || starts(inside, b"EAC3") { all[i].dolby = true }
+                            if tag == 5 && starts(inside, b"HEVC") { all[i].kind = 0x24 }
+                            if tag == 5 && starts(inside, b"Opus") { all[i].kind = 0x100 }
+                            if tag == 0x7f && long > 1 && inside[0] == 0x80 && all[i].kind == 0x100 { all[i].opus = inside.to_vec() }
+                            if tag == 10 && long >= 3 && all[i].tongue.len() == 0 { all[i].tongue = std.text.from_utf8_lossy(inside[0..3]) }
+                            k += 2 + long
+                        }
+                    }
+                    q += 5 + n
+                }
+            }
+            continue
+        }
+        let i: u64 = 0
+        while i < all.len() && all[i].id != pid { i += 1 }
+        if i == all.len() { continue }
+        if begins {
+            if body + 9 > 188 || !starts(p[body..188], b"\0\0\x01") { continue }
+            let (time, inside) = pes_head(p, body + 6, 188)
+            if time is .Some(t) { let n = all[i].d.len(); all[i].marks.push((n, t)) }
+            all[i].seen = true
+            all[i].d.push_bytes(p[inside..188])
+        } else if all[i].seen { all[i].d.push_bytes(p[body..188]) }
+    }
+    from_gather(move all, "film")?
+}
+
+/// Makes strands of what was gathered, and cuts them into beats.
+priv fn from_gather(move all: Vec<Gather>, what: str) -> Movie fails { Error } {
+    let r = Movie { loose: true }
+    let zero = 0x7fffffffffffffffi64
+    for g in all {
+        if g.d.len() == 0 { continue }
+        let s = Strand { kind: .Sight, scale: 90000, tongue: g.tongue.clone() }
+        match g.kind {
+            1 | 2 | 0x80 => { s.pack = .Mpeg2; if g.kind == 0x80 && g.dolby { continue }; let own = mpeg_pace(g.d); s.every = 90000 * own.1 / own.0 }
+            0x10 => s.pack = .Mpeg4
+            0x1b => s.pack = .Avc
+            0x24 => s.pack = .Hevc
+            3 | 4 => { s.kind = .Sound; s.pack = if g.d.len() > 1 && ((g.d[1] >> 1) & 3) == 1 { .Mp3 } else { .Mp2 } }
+            0x0f => { s.kind = .Sound; s.pack = .Adts; s.called = "AAC" }
+            0x81 | 0x87 | 0x84 => { s.kind = .Sound; s.pack = .Ac3 }
+            6 => { s.kind = .Sound; if g.dolby { s.pack = .Ac3 } else { continue } }
+            0x82 | 0x85 | 0x86 | 0x8a => { s.kind = .Sound; s.called = "DTS" }
+            0x83 => { s.kind = .Sound; s.called = "TrueHD" }
+            0x11 => { s.kind = .Sound; s.called = "AAC in LATM" }
+            0x100 => { s.kind = .Sound; s.called = "Opus" }
+            0xa0 => {
+                // Plain sound of a DVD: 16 bits is simple, more is folded together.
+                s.kind = .Sound; s.called = "LPCM"
+                let h = byte_at(g.opus, 5)
+                let bits: u64 = (h >> 6).to_u64() * 4 + 16
+                let rates: [u64; 4] = [48000, 96000, 44100, 32000]
+                s.rate = rates[(h >> 4 & 3).to_u64()]; s.ways = (h & 7).to_u64() + 1
+                if bits == 16 { s.pack = .Pcm; s.big = true; s.wave = wave_head(1, s.ways, s.rate, 2 * s.ways, 16) }
+            }
+            0xea => s.called = "VC-1"
+            _ => continue
+        }
+        // The clock starts over after 26 hours.
+        let marks: Vec<(u64, i64)> = []
+        let (was, add): (i64, i64) = (NOWHEN, 0)
+        for m in g.marks {
+            let t = m.1 + add
+            if was != NOWHEN && t < was - 0x100000000 { add += 0x200000000; t += 0x200000000 }
+            if was != NOWHEN && t > was + 0x100000000 && add > 0 { t -= 0x200000000 }
+            marks.push((m.0, t))
+            was = t
+            zero = std.num.min<i64>(zero, t)
+        }
+        if s.kind == .Sight { s.beats = cut_beats(g.d, s.pack) } else {
+            for i in 0..marks.len() {
+                let to = if i + 1 < marks.len() { marks[i + 1].0 } else { g.d.len() }
+                if to > marks[i].0 { s.beats.push(Beat { at: marks[i].0, size: to - marks[i].0, show: 0, key: true }) }
+            }
+            if marks.len() == 0 { s.beats.push(Beat { at: 0, size: g.d.len(), show: 0, key: true }) }
+        }
+        // A time belongs to the first beat that starts at or behind it. The zero in front of a start code can end up in the packet before.
+        let k: u64 = 0
+        for i in 0..s.beats.len() {
+            s.beats[i].show = NOWHEN
+            let from = s.beats[i].at
+            while k < marks.len() && marks[k].0 <= from + 1 { s.beats[i].show = marks[k].1; k += 1 }
+            s.beats[i].at += r.own.len()
+        }
+        r.own.push_bytes(g.d)
+        if s.beats.len() > 0 { r.strands.push(move s) }
+    }
+    for i in 0..r.strands.len() { for k in 0..r.strands[i].beats.len() { if r.strands[i].beats[k].show != NOWHEN { r.strands[i].beats[k].show -= zero } } }
+    if r.strands.len() == 0 { fail film_bad(what) }
+    r
+}
+
+/// Cuts a bare strand where the next picture starts.
+fn cut_beats(d: [u8], p: Pack) -> Vec<Beat> {
+    let out: Vec<Beat> = []
+    if p == .Av1 {
+        let (from, at, key): (u64, u64, bool) = (0, 0, false)
+        for o in obu_places(d) {
+            if o.0 == 2 { if at > from { out.push(Beat { at: from, size: at - from, show: out.len().to_i64(), key }) }; from = at; key = false }
+            if o.0 == 1 { key = true }
+            at = o.2
+        }
+        if at > from { out.push(Beat { at: from, size: at - from, show: out.len().to_i64(), key }) }
+        return out
+    }
+    // `open` once the beat has a picture in it: what may only stand before one then starts the next.
+    let (from, open, key): (u64, bool, bool) = (0, false, false)
+    let (field, number): (u64, u64) = (0, 0)
+    let begun = false
+    let at: u64 = 0
+    while at + 4 <= d.len() {
+        if d[at + 2] > 1 { at += 3; continue }
+        if d[at] != 0 || d[at + 1] != 0 || d[at + 2] != 1 { at += 1; continue }
+        // An MPEG-2 slice may end in a zero of its own.
+        let start = if at > 0 && d[at - 1] == 0 && p != .Mpeg2 { at - 1 } else { at }
+        let b = d[at + 3]
+        let (picture, front, alone) = (false, false, false)
+        match p {
+            .Avc => {
+                let k = b & 31
+                front = k >= 6 && k <= 9 || k >= 14 && k <= 18
+                if (k == 1 || k == 5 || k == 2) && byte_at(d, at + 4) >= 128 { picture = true; alone = k == 5 }
+            }
+            .Hevc => {
+                let k = (b >> 1) & 63
+                front = k >= 32 && k <= 35 || k == 39 || k >= 41 && k <= 44 || k >= 48 && k <= 55
+                if k < 32 && byte_at(d, at + 5) >= 128 { picture = true; alone = k >= 16 && k <= 23 }
+            }
+            .Mpeg2 => {
+                front = b == 0xb3 || b == 0xb8
+                if b == 0 {
+                    picture = true
+                    alone = (byte_at(d, at + 5) >> 3 & 7) == 1
+                    // Two fields of one picture stay together.
+                    let n = BIG.u16(d, at + 4) >> 6
+                    let shape = mpeg_shape(d, at + 4)
+                    if open && field == 1 && shape != 3 && n == number { picture = false; field = 2 } else { field = if shape != 3 { 1 } else { 0 }; number = n }
+                }
+            }
+            _ => { front = b == 0xb0 || b < 0x30 || b == 0xb3 || b == 0xb5; if b == 0xb6 { picture = true; alone = (byte_at(d, at + 4) >> 6) == 0 } }
+        }
+        if !begun && (picture || front) { begun = true; from = start }
+        if (picture || front) && open { out.push(Beat { at: from, size: start - from, show: out.len().to_i64(), key }); from = start; open = false; key = false; if front { field = 0 } }
+        if picture { open = true; key = alone }
+        at += 4
+    }
+    if open { out.push(Beat { at: from, size: d.len() - from, show: out.len().to_i64(), key }) }
+    out
+}
+
+/// Whether an MPEG-2 picture is a whole one (3) or one of two fields.
+priv fn mpeg_shape(d: [u8], at: u64) -> u8 {
+    for i in at..std.num.min<u64>(at + 40, d.len()) {
+        if starts(d[i..d.len()], b"\0\0\x01") {
+            if byte_at(d, i + 3) == 0xb5 && (byte_at(d, i + 4) >> 4) == 8 { return byte_at(d, i + 6) & 3 }
+            if byte_at(d, i + 3) != 0xb2 && byte_at(d, i + 3) != 0xb5 { return 3 }
+        }
+    }
+    3
+}
+
+/// A number of AV1 in sevens of bits, and the place behind it.
+priv fn av1_seven(d: [u8], at: u64) -> (u64, u64) {
+    let n: u64 = 0
+    for i in 0..8u64 {
+        let c = byte_at(d, at + i).to_u64()
+        n |= (c & 127) << (7 * i)
+        if c < 128 { return (n, at + i + 1) }
+    }
+    (n, at + 8)
+}
+
+/// Whether a bare AV1 file keeps its parts in boxes: moments, pictures and then parts (annex B).
+priv fn av1_is_nested(d: [u8]) -> bool {
+    let (moment, a) = av1_seven(d, 0)
+    let (picture, b) = av1_seven(d, a)
+    let (part, c) = av1_seven(d, b)
+    moment <= d.len() && picture < moment && part < picture && part > 0 && part < 4 && (byte_at(d, c) >> 3) == 2
+}
+
+/// The same parts one after another, each with its own length.
+priv fn av1_flat(d: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let (moment, a) = av1_seven(d, at)
+        at = a
+        if moment > d.len() - std.num.min<u64>(at, d.len()) { fail film_bad("film") }
+        let end = at + moment
+        while at < end {
+            let (picture, b) = av1_seven(d, at)
+            at = b
+            if at > end || picture > end - at { fail film_bad("film") }
+            let stop = at + picture
+            while at < stop {
+                let (part, c) = av1_seven(d, at)
+                at = c
+                if at > stop || part > stop - at || part == 0 { fail film_bad("film") }
+                let head = d[at]
+                let more: u64 = if (head & 4) != 0 { 1 } else { 0 }
+                if (head & 2) != 0 || part < 1 + more { out.push_bytes(d[at..at + part]) }
+                else {
+                    out.push(head | 2)
+                    if more == 1 { out.push(d[at + 1]) }
+                    let n = part - 1 - more
+                    while n > 127 { out.push(((n & 127) | 128).to_u8()); n = n >> 7 }
+                    out.push(n.to_u8())
+                    out.push_bytes(d[at + 1 + more..at + part])
+                }
+                at += part
+            }
+        }
+    }
+    out
+}
+
+/// A file that is nothing but pictures. They follow each other at the pace that they name themselves.
+fn bare_reel(d: [u8], p: Pack) -> Movie fails { Error } {
+    if p == .Av1 && av1_is_nested(d) {
+        let flat = av1_flat(d)?
+        let r = bare_reel(flat, p)?
+        r.own = move flat
+        r.loose = true
+        return r
+    }
+    let s = Strand { kind: .Sight, pack: p, scale: 25, beats: cut_beats(d, p) }
+    if s.beats.len() == 0 { fail film_bad("film") }
+    if p == .Avc || p == .Hevc {
+        // The pictures themselves say in which order they show.
+        for i in 0..s.beats.len() { s.beats[i].show = NOWHEN }
+        let own = if p == .Avc { avc_pace(d) } else { hevc_pace(d) }
+        if own.0 > 0 && own.1 > 0 { s.scale = own.0; s.every = own.1 }
+    }
+    if p == .Mpeg2 {
+        for i in 0..s.beats.len() { s.beats[i].show = NOWHEN }
+        let own = mpeg_pace(d)
+        s.scale = own.0; s.every = own.1
+    }
+    let r = Movie {}
+    r.strands.push(move s)
+    r
+}
+
+// --- Pictures that aren't packed at all ---
+
+/// What a Y4M says about its colours: how they are thinned (0 grey, 1, 2, 3 as in `Planes`) and the bits.
+priv fn y4m_kind(c: str) -> Option<(u64, u64)> {
+    let bits: u64 = if c.contains("p10") { 10 } else if c.contains("p12") { 12 } else if c.contains("p14") { 14 } else if c.contains("p16") || c == "mono16" { 16 } else if c.contains("p9") { 9 } else { 8 }
+    if c.starts_with("420") { .Some((1, bits)) } else if c.starts_with("422") { .Some((2, bits)) } else if c == "444alpha" { .None } else if c.starts_with("444") { .Some((3, bits)) } else if c.starts_with("mono") { .Some((0, if c == "mono" { 8 } else if bits == 8 { 16 } else { bits })) } else { .None }
+}
+
+fn dots_size(w: u64, h: u64, chroma: u64, bits: u64) -> u64 {
+    let one = match chroma { 0 => 0, 1 => (w + 1) / 2 * ((h + 1) / 2), 2 => (w + 1) / 2 * h, _ => w * h }
+    (w * h + one * 2) * (if bits > 8 { 2 } else { 1 })
+}
+
+fn read_y4m(d: [u8]) -> Movie fails { Error } {
+    if !starts(d, b"YUV4MPEG2") { fail film_bad("film") }
+    let end: u64 = 0
+    while end < d.len() && end < 1000 && d[end] != 10 { end += 1 }
+    let s = Strand { kind: .Sight, pack: .Dots, scale: 25 }
+    let (chroma, bits, unit, a, b): (u64, u64, u64, u64, u64) = (1, 8, 1, 1, 1)
+    for part in std.text.from_utf8_lossy(d[9..std.num.max<u64>(end, 9)]).split(" ") {
+        if part.len() < 2 { continue }
+        let v = part[1..]
+        match part.byte(0) {
+            'W' => s.w = std.text.parse_u64(v) ?? 0
+            'H' => s.h = std.text.parse_u64(v) ?? 0
+            'F' => if ratio_of(v) is .Some(f) { s.scale = f.0; unit = f.1 }
+            'A' => if ratio_of(v) is .Some(f) { a = f.0; b = f.1 }
+            'C' => { let .Some(k) = y4m_kind(v) else { fail Error { message: "This Y4M has colours in a form that can't be read yet." } }; chroma = k.0; bits = k.1 }
+            _ => {}
+        }
+    }
+    if s.w == 0 || s.h == 0 || s.w * s.h > 67108864 || s.w > 65535 || s.h > 65535 { fail film_bad("film") }
+    let size = dots_size(s.w, s.h, chroma, bits)
+    s.setup = [1u8, chroma.to_u8(), bits.to_u8(), (s.w >> 8).to_u8(), (s.w & 255).to_u8(), (s.h >> 8).to_u8(), (s.h & 255).to_u8()]
+    if a > 0 && b > 0 && a < 65536 && b < 65536 { s.w = std.num.clamp<u64>((s.w * a + b / 2) / b, 1, 65535) }
+    let at = end + 1
+    while at + 6 <= d.len() && starts(d[at..d.len()], b"FRAME") {
+        while at < d.len() && d[at] != 10 { at += 1 }
+        at += 1
+        if at + size > d.len() { break }
+        s.beats.push(Beat { at, size, show: (s.beats.len() * unit).to_i64(), key: true })
+        at += size
+    }
+    if s.beats.len() == 0 { fail film_bad("film") }
+    let r = Movie {}
+    r.strands.push(move s)
+    r
+}
+
+priv fn ratio_of(v: str) -> Option<(u64, u64)> {
+    let parts: Vec<u64> = []
+    for p in v.split(":") { let n = std.text.parse_u64(p) ?? 0; parts.push(n) }
+    if parts.len() == 2 && parts[0] > 0 && parts[1] > 0 && parts[0] < 4294967296 && parts[1] < 4294967296 { .Some((parts[0], parts[1])) } else { .None }
+}
+
+/// The sizes that raw video usually has.
+const RAW_SIZES: [(u64, u64); 34] = [
+    (176, 144), (352, 288), (320, 240), (640, 480), (128, 96), (160, 120), (320, 180), (416, 240), (426, 240), (480, 270), (480, 320), (640, 360), (704, 480), (704, 576), (720, 480), (720, 576), (768, 432), (800, 600), (832, 480)
+    (848, 480), (854, 480), (960, 540), (1024, 576), (1024, 768), (1280, 720), (1280, 960), (1280, 1024), (1440, 1080), (1920, 800), (1920, 1080), (1920, 1088), (2048, 1080), (2560, 1440), (3840, 2160)
+]
+
+/// Raw video says nothing about itself. The size that fits the file and gives the calmest picture is most likely the right one.
+fn read_yuv(d: [u8]) -> Movie fails { Error } {
+    let best: Option<(u64, u64)> = .None
+    let least: f64 = 1.0e30
+    for s in RAW_SIZES {
+        let n = s.0 * s.1 * 3 / 2
+        if d.len() < n || d.len() % n != 0 { continue }
+        // Rows of the middle picture beside each other.
+        let from = d.len() / n / 2 * n
+        let (sum, count): (u64, u64) = (0, 0)
+        let y: u64 = 0
+        while y + 1 < s.1 {
+            let p = from + y * s.0
+            let x: u64 = 0
+            while x < s.0 { sum += std.i64.abs(d[p + x].to_i64() - d[p + x + s.0].to_i64()).to_u64(); count += 1; x += 3 }
+            y += 5
+        }
+        let mean = sum.to_f64() / count.to_f64()
+        if mean < least { least = mean; best = .Some(s) }
+    }
+    let .Some((w, h)) = best else { fail Error { message: "This raw video has a size that can't be guessed. Y4M files say it themselves." } }
+    let n = w * h * 3 / 2
+    let s = Strand { kind: .Sight, pack: .Dots, scale: 25, w, h, setup: [1u8, 1u8, 8u8, (w >> 8).to_u8(), (w & 255).to_u8(), (h >> 8).to_u8(), (h & 255).to_u8()] }
+    for i in 0..d.len() / n { s.beats.push(Beat { at: i * n, size: n, show: i.to_i64(), key: true }) }
+    let r = Movie {}
+    r.strands.push(move s)
+    r
+}
+
+// --- OGV ---
+
+/// The pictures of an OGV. Its sound is read as in any other OGG.
+fn read_ogv(d: [u8]) -> Movie fails { Error } {
+    let r = Movie { loose: true }
+    let at: u64 = 0
+    let (serial, seen): (u64, bool) = (0, false)
+    let s = Strand { kind: .Sight, pack: .Theora, called: "Theora" }
+    let (from, heads): (u64, u64) = (0, 0)
+    let sizes: Vec<u64> = []
+    let count: i64 = 0
+    while at + 27 <= d.len() {
+        if !starts(d[at..d.len()], b"OggS") { at += 1; continue }
+        let n = d[at + 26].to_u64()
+        let body = at + 27 + n
+        if body > d.len() { break }
+        let id = LITTLE.u32(d, at + 14)
+        if !seen && starts(d[body..d.len()], b"\x80theora") { seen = true; serial = id }
+        let p = body
+        for i in 0..n {
+            let size = d[at + 27 + i].to_u64()
+            if seen && id == serial {
+                r.own.push_bytes(d[std.num.min<u64>(p, d.len())..std.num.min<u64>(p + size, d.len())])
+                if size < 255 {
+                    if heads < 3 {
+                        s.setup.push_bytes(r.own[from..r.own.len()]); sizes.push(r.own.len() - from); heads += 1
+                    } else {
+                        // An empty one shows the picture before it once more.
+                        s.beats.push(Beat { at: from, size: r.own.len() - from, show: count, key: r.own.len() > from && (r.own[from] & 0x40) == 0 })
+                        count += 1
+                    }
+                    from = r.own.len()
+                }
+            }
+            p += size
+        }
+        at = p
+    }
+    if heads < 3 || s.beats.len() == 0 || sizes[0] < 40 { fail Error { message: "This OGV holds no pictures that can be read." } }
+    let h = s.setup.clone()
+    s.scale = std.num.max<u64>(BIG.u32(h, 22), 1)
+    let unit = std.num.max<u64>(BIG.u32(h, 26), 1).to_i64()
+    for i in 0..s.beats.len() { s.beats[i].show = s.beats[i].show * unit }
+    s.w = BIG.u32(h, 13) & 0xffffff; s.h = BIG.u32(h, 16) & 0xffffff
+    let (a, b) = (BIG.u32(h, 30) >> 8, BIG.u32(h, 33) >> 8)
+    if a > 0 && b > 0 { s.w = std.num.clamp<u64>((s.w * a + b / 2) / b, 1, 65535) }
+    let lengths: Vec<u8> = []
+    push_high(mut lengths, sizes[0], 4); push_high(mut lengths, sizes[1], 4)
+    lengths.push_bytes(h)
+    s.setup = move lengths
+    r.strands.push(move s)
+    r
+}
+
+fn is_ogv(d: [u8]) -> bool {
+    // Heads of all strands come first, each on a page of its own.
+    let at: u64 = 0
+    for _ in 0..8u64 {
+        if at + 28 > d.len() || !starts(d[at..d.len()], b"OggS") { return false }
+        let n = d[at + 26].to_u64()
+        let (body, size): (u64, u64) = (at + 27 + n, 0)
+        if body > d.len() { return false }
+        for i in 0..n { size += d[at + 27 + i].to_u64() }
+        if starts(d[body..d.len()], b"\x80theora") { return true }
+        at = body + size
+    }
+    false
+}

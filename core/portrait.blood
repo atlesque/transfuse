@@ -40,6 +40,8 @@ pub fn portrait(data: [u8], f: Format) -> Portrait {
     try {
         match f.family() {
             .Image => of_image(decode_image(data, f)?)
+            // A film whose pictures can't be read is still a sound.
+            .Video => if choices(data, f).contains(.Png) { of_film(data, f)? } else { of_audio(film_sound(data, f)?) }
             .Audio => of_audio(read_audio(data, f)?)
             .Data => of_data(read_data(data, f)?)
             .Archive => of_bundle(data, f)?
@@ -317,4 +319,17 @@ priv fn of_text(text: str) -> Portrait {
     }
     let plural = if words == 1 { "" } else { "s" }
     Portrait { dots: filled(move dots), note: "${words} word${plural}" }
+}
+
+/// A film is one of its pictures, and the note says how long it runs.
+priv fn of_film(data: [u8], f: Format) -> Portrait fails { Error } {
+    let m = Making.open(data, f, .Png, .Good)?
+    while m.step(data)? {}
+    let look = of_image(decode_image(m.take(), .Png)?)
+    let s = m.movie.strands[m.sight ?? 0]
+    let (first, last): (i64, i64) = (0x3fffffffffffffff, 0)
+    for b in s.beats { if b.show != NOWHEN { first = std.num.min<i64>(first, b.show); last = std.num.max<i64>(last, b.show) } }
+    let seconds = if last > first { ((last - first).to_f64() / s.scale.to_f64() + m.pace[1].to_f64() / m.pace[0].to_f64() + 0.5).to_u64() } else { 0 }
+    look.note = "${s.w} × ${s.h}, ${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}"
+    look
 }

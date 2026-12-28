@@ -1,0 +1,586 @@
+/// Films in VP9 (VP9 Bitstream & Decoding Process Specification, version 0.6): heads, odds and the cutting of a picture into blocks.
+namespace transfuse
+
+/// Where each kind of odds starts in `Vp9.odds`.
+const VP9_AT_SKIP: u64 = 1728
+const VP9_AT_MOVE: u64 = 1731
+const VP9_AT_FILTER: u64 = 1752
+const VP9_AT_INTER: u64 = 1760
+const VP9_AT_PAIR: u64 = 1764
+const VP9_AT_ONE: u64 = 1769
+const VP9_AT_OTHER: u64 = 1779
+const VP9_AT_LIGHT: u64 = 1784
+const VP9_AT_COLOUR: u64 = 1820
+const VP9_AT_CUT: u64 = 1910
+const VP9_AT_TX: [u64; 4] = [0, 1958, 1960, 1964]
+const VP9_AT_MV: u64 = 1970
+
+/// Where the matching counts start in `Vp9.seen`.
+const VP9_N_SKIP: u64 = 2880
+const VP9_N_MOVE: u64 = 2886
+const VP9_N_FILTER: u64 = 2914
+const VP9_N_INTER: u64 = 2926
+const VP9_N_PAIR: u64 = 2934
+const VP9_N_ONE: u64 = 2944
+const VP9_N_OTHER: u64 = 2964
+const VP9_N_LIGHT: u64 = 2974
+const VP9_N_COLOUR: u64 = 3014
+const VP9_N_CUT: u64 = 3114
+const VP9_N_TX: [u64; 4] = [0, 3178, 3182, 3188]
+const VP9_N_MV: u64 = 3196
+
+/// Choices as trees: above zero is the next pair, otherwise it is the choice itself.
+const VP9_WAYS: [i8; 18] = [0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7]
+const VP9_MOVES: [i8; 6] = [-2, 2, 0, 4, -1, -3]
+const VP9_FOUR: [i8; 6] = [0, 2, -1, 4, -2, -3]
+const VP9_THREE: [i8; 4] = [0, 2, -1, -2]
+const VP9_SPANS: [i8; 20] = [0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10]
+const VP9_SETS: [i8; 14] = [2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7]
+
+/// By size of block, from 4 × 4 to 64 × 64: width and height as powers of two of 4 dots.
+const VP9_WIDE: [u8; 13] = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+const VP9_HIGH: [u8; 13] = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4]
+/// What a block leaves behind for the cutting of its neighbours.
+const VP9_CUT_ABOVE: [u8; 13] = [15, 15, 14, 14, 14, 12, 12, 12, 8, 8, 8, 0, 0]
+const VP9_CUT_LEFT: [u8; 13] = [15, 14, 15, 14, 12, 14, 12, 8, 12, 8, 0, 8, 0]
+
+const VP9_REMAP: [u8; 20] = [7, 20, 33, 46, 59, 72, 85, 98, 111, 124, 137, 150, 163, 176, 189, 202, 215, 228, 241, 254]
+
+/// One block: how it is guessed, and what its neighbours need to know of it.
+@derive(Copy)
+struct Vp9Rec {
+    size: u8 = 0, skip: bool = false, set: u8 = 0, foreseen: bool = false, tx: u8 = 0
+    /// 0 to 9 are the ways to guess from the picture itself, 10 to 13 say where the motion comes from.
+    way: u8 = 0, colour: u8 = 0, filter: u8 = 3
+    /// Which pictures it comes from: 1 last, 2 golden, 3 other, 0 none.
+    a: u8 = 0, b: u8 = 0
+    ways: [u8; 4] = [0, 0, 0, 0]
+    /// Motion of each quarter, for both pictures.
+    mv: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+struct Vp9Pic { w: u64 = 0, h: u64 = 0, sx: u64 = 1, sy: u64 = 1, depth: u64 = 8, stride: u64 = 0, space: u64 = 0, full: bool = false, luma: Vec<u16> = [], cb: Vec<u16> = [], cr: Vec<u16> = [] }
+
+/// How an earlier picture is scaled: 1 << 14 is not at all.
+@derive(Copy)
+struct Vp9Ref { at: u64 = 0, x: i64 = 16384, y: i64 = 16384, dx: i64 = 16, dy: i64 = 16, scaled: bool = false, fits: bool = false }
+
+struct Vp9 {
+    w: u64 = 0, h: u64 = 0, sx: u64 = 1, sy: u64 = 1, depth: u64 = 8, space: u64 = 0, full: bool = false
+    /// Size in blocks of 8.
+    cols: u64 = 0, rows: u64 = 0
+    /// Pictures in stock, and the eight places that point to them.
+    pool: Vec<Vp9Pic> = [], slots: [u64; 8] = [AVC_NONE, AVC_NONE, AVC_NONE, AVC_NONE, AVC_NONE, AVC_NONE, AVC_NONE, AVC_NONE]
+    now: Vp9Pic = Vp9Pic {}
+    refs: [Vp9Ref; 4] = [Vp9Ref {}; 4], flips: [bool; 4] = [false, false, false, false]
+    /// The state of the head.
+    key: bool = true, alone: bool = true, careful: bool = false, fine: bool = false, filter: u8 = 0, tx_mode: u64 = 0, lossless: bool = false, counting: bool = false
+    pairs: u64 = 0, fixed: u8 = 0, free: [u8; 2] = [0, 0]
+    level: i64 = 0, sharp: i64 = 0, lean: bool = false, by_ref: [i64; 4] = [1, 0, -1, -1], by_way: [i64; 2] = [0, 0]
+    /// Parts of a picture with settings of their own.
+    parts: bool = false, new_map: bool = false, foresee: bool = false, whole: bool = false, set_odds: [u8; 7] = [255, 255, 255, 255, 255, 255, 255], guess_odds: [u8; 3] = [255, 255, 255]
+    /// Per part: step, level, picture and skipping, and whether they are set.
+    set_on: [bool; 32] = [false; 32], set_to: [i64; 32] = [0; 32]
+    scales: [i32; 32] = [0; 32], levels: [u8; 64] = [0; 64]
+    odds: Vec<u8> = [], kept: Vec<Vec<u8>> = [], seen: Vec<u32> = []
+    /// Per block of 8: which entry of `recs` it belongs to. `old` is the picture before.
+    grid: Vec<u32> = [], recs: Vec<Vp9Rec> = [], old_grid: Vec<u32> = [], old_recs: Vec<Vp9Rec> = [], old_use: bool = false
+    map: Vec<u8> = [], old_map: Vec<u8> = []
+    last_w: u64 = 0, last_h: u64 = 0, last_alone: bool = false, last_shown: bool = false, last_key: bool = false, fresh: bool = false
+    /// Where the strip starts and ends, in blocks of 8.
+    from: u64 = 0, to: u64 = 0
+    cut_above: Vec<u8> = [], cut_left: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    some_above: Vec<u8> = [], some_left: Vec<u8> = [], some_wide: u64 = 0
+    c: Vec<i32> = [], cache: Vec<u8> = [], top: Vec<u16> = [], side: Vec<u16> = [], mid: Vec<u16> = [], pad: Vec<u16> = []
+}
+
+fn vp9_open() -> Vp9 {
+    Vp9 { c: Vec.filled(1024, 0i32), cache: Vec.filled(1024, 0u8), top: Vec.filled(80, 0u16), side: Vec.filled(32, 0u16), mid: Vec.filled(64 * 144, 0u16), pad: Vec.filled(160 * 160, 0u16), some_left: Vec.filled(96, 0u8) }
+}
+
+/// A piece of a film may hold several pictures, with a list of their sizes at the end.
+fn Vp9.feed(mut v: Vp9, d: [u8], show: i64, mut out: Vec<Shown>) fails { Error } {
+    if d.len() == 0 { return }
+    let last = d[d.len() - 1].to_u64()
+    if last >> 5 == 6 {
+        let (n, bytes) = ((last & 7) + 1, ((last >> 3) & 3) + 1)
+        let size = 2 + n * bytes
+        if d.len() >= size && d[d.len() - size].to_u64() == last {
+            let end = d.len() - size
+            let (at, p) = (0u64, end + 1)
+            let first = true
+            for _ in 0..n {
+                let len: u64 = 0
+                for i in 0..bytes { len |= d[p + i].to_u64() << (8 * i) }
+                p += bytes
+                if at + len > end { fail film_bad("film") }
+                if len > 0 && v.picture(d[at..at + len], if first { show } else { NOWHEN }, mut out)? { first = false }
+                at += len
+            }
+            return
+        }
+    }
+    let _ = v.picture(d, show, mut out)?
+}
+
+
+/// Reads one picture, and says whether it is shown.
+fn Vp9.picture(mut v: Vp9, d: [u8], show: i64, mut out: Vec<Shown>) -> bool fails { Error } {
+    let bad = film_bad("film")
+    let t = Plain { d: d[0..std.num.min<u64>(d.len(), 256)].to_vec() }
+    if t.u(2) != 2 { fail bad }
+    let profile = t.u(1) + 2 * t.u(1)
+    if profile == 3 && t.flag() { fail bad }
+    if t.flag() {
+        // Shows a picture from stock once more.
+        let at = v.slots[t.u(3)]
+        if at == AVC_NONE { fail bad }
+        out.push(Shown { planes: .Some(vp9_view(v.pool[at])), show })
+        return true
+    }
+    let key = !t.flag()
+    let shown = t.flag()
+    v.careful = t.flag()
+    v.key = key
+    let alone = key
+    let reset: u64 = 0
+    let renew: u64 = 255
+    let chosen: [u64; 4] = [0, 0, 0, 0]
+    if key {
+        if t.u(24) != 0x498342 { fail bad }
+        v.colours(mut t, profile)?
+        let (w, h) = (t.u(16) + 1, t.u(16) + 1)
+        v.resize(w, h)?
+        if t.flag() { t.u(32) }
+    } else {
+        alone = !shown && t.flag()
+        if !v.careful { reset = t.u(2) }
+        if alone {
+            if t.u(24) != 0x498342 { fail bad }
+            if profile > 0 { v.colours(mut t, profile)? } else { v.sx = 1; v.sy = 1; v.depth = 8; v.space = 1; v.full = false }
+            renew = t.u(8)
+            let (w, h) = (t.u(16) + 1, t.u(16) + 1)
+            v.resize(w, h)?
+            if t.flag() { t.u(32) }
+        } else {
+            renew = t.u(8)
+            for i in 1..4u64 {
+                chosen[i] = v.slots[t.u(3)]
+                v.flips[i] = t.flag()
+                if chosen[i] == AVC_NONE { fail bad }
+            }
+            let (w, h): (u64, u64) = (0, 0)
+            for i in 1..4u64 { if t.flag() { w = v.pool[chosen[i]].w; h = v.pool[chosen[i]].h; break } }
+            if w == 0 { w = t.u(16) + 1; h = t.u(16) + 1 }
+            let any = false
+            for i in 1..4u64 {
+                let p = v.pool[chosen[i]]
+                if p.depth != v.depth || p.sx != v.sx || p.sy != v.sy { fail bad }
+                v.refs[i] = vp9_ref(chosen[i], p.w, p.h, w, h)
+                if v.refs[i].fits { any = true }
+            }
+            if !any { fail bad }
+            v.resize(w, h)?
+            if t.flag() { t.u(32) }
+            v.fine = t.flag()
+            v.filter = if t.flag() { 4u8 } else { match t.u(2) { 0 => 1u8, 1 => 0u8, 2 => 2u8, _ => 3u8 } }
+        }
+    }
+    v.alone = alone
+    let (saves, still) = (false, true)
+    if !v.careful { saves = t.flag(); still = t.flag() }
+    let place = t.u(2)
+    if alone || v.careful {
+        v.set_on = [false; 32]; v.set_to = [0; 32]; v.whole = false
+        for i in 0..v.map.len() { v.map[i] = 0; v.old_map[i] = 0 }
+        v.by_ref = [1, 0, -1, -1]; v.by_way = [0, 0]
+        v.odds = Vec.with_capacity(2039)
+        for o in VP9_ODDS { v.odds.push(o) }
+        if v.kept.len() == 0 || key || v.careful || reset == 3 {
+            v.kept = []
+            for _ in 0..4 { v.kept.push(v.odds.clone()) }
+        } else if reset == 2 { v.kept[place] = v.odds.clone() }
+        v.flips = [false, false, false, false]
+        place = 0
+    }
+    if v.kept.len() == 0 { fail bad }
+    v.level = t.u(6).to_i64(); v.sharp = t.u(3).to_i64()
+    v.lean = t.flag()
+    if v.lean && t.flag() {
+        for i in 0..4u64 { if t.flag() { v.by_ref[i] = vp9_signed(mut t, 6) } }
+        for i in 0..2u64 { if t.flag() { v.by_way[i] = vp9_signed(mut t, 6) } }
+    }
+    let q = t.u(8).to_i64()
+    let off: [i64; 3] = [0, 0, 0]
+    for i in 0..3u64 { if t.flag() { off[i] = vp9_signed(mut t, 4) } }
+    v.lossless = q == 0 && off[0] == 0 && off[1] == 0 && off[2] == 0
+    v.read_parts(mut t)
+    v.set_scales(q, off)
+    let (tile_cols, tile_rows): (u64, u64) = (0, 0)
+    let wide = (v.cols + 7) / 8
+    while (64u64 << tile_cols) < wide { tile_cols += 1 }
+    let most: u64 = 1
+    while (wide >> most) >= 4 { most += 1 }
+    most -= 1
+    while tile_cols < most && t.flag() { tile_cols += 1 }
+    if t.flag() { tile_rows = 1 + t.u(1) }
+    let head = t.u(16)
+    let at = (t.at + 7) / 8
+    if head == 0 || at + head > d.len() { fail bad }
+    v.old_use = !v.careful && v.w == v.last_w && v.h == v.last_h && !v.last_alone && v.last_shown && !v.last_key && v.old_grid.len() == v.grid.len()
+    v.fresh = v.last_key
+    v.last_w = v.w; v.last_h = v.h; v.last_alone = alone; v.last_shown = shown; v.last_key = key
+    v.odds = v.kept[place].clone()
+    v.counting = !still
+    if v.counting { v.seen = Vec.filled(3302, 0u32) }
+    v.read_odds(toss(d[at..at + head]))?
+    at += head
+
+    // The strips follow each other. Each row of a strip can be read by itself, so they take turns.
+    let (nc, nr) = (1u64 << tile_cols, 1u64 << tile_rows)
+    v.start_picture()
+    let any = false
+    for r in 0..nr {
+        let readers: Vec<Toss> = []
+        for c in 0..nc {
+            let len = d.len() - at
+            if r + 1 < nr || c + 1 < nc {
+                if len < 4 { fail bad }
+                len = BIG.u32(d, at)
+                at += 4
+                if len > d.len() - at { fail bad }
+            }
+            if len == 0 { fail bad }
+            let one = toss(d[at..at + len])
+            if one.flag() { fail bad }
+            readers.push(move one)
+            at += len
+        }
+        let (top, end) = (vp9_edge(r, v.rows, tile_rows), vp9_edge(r + 1, v.rows, tile_rows))
+        let row = top
+        while row < end {
+            for c in 0..nc {
+                v.from = vp9_edge(c, v.cols, tile_cols); v.to = vp9_edge(c + 1, v.cols, tile_cols)
+                v.cut_left = [0, 0, 0, 0, 0, 0, 0, 0]
+                for i in 0..96u64 { v.some_left[i] = 0 }
+                let col = v.from
+                while col < v.to {
+                    if readers[c].dry() { fail bad }
+                    v.square(mut readers[c], row, col, 3)?
+                    col += 8
+                }
+            }
+            row += 8
+        }
+        any = true
+    }
+    if !any { fail bad }
+    if v.level > 0 { v.smooth() }
+    if v.counting { v.learn(place) }
+    if saves { v.kept[place] = v.odds.clone() }
+    if v.parts { let m = std.mem.replace(mut v.map, []); v.map = std.mem.replace(mut v.old_map, move m) }
+    v.old_grid = std.mem.replace(mut v.grid, []); v.old_recs = std.mem.replace(mut v.recs, [])
+    v.grid = Vec.filled(v.old_grid.len(), 0u32)
+    if shown { out.push(Shown { planes: .Some(vp9_view(v.now)), show }) }
+    v.store(renew)
+    shown
+}
+
+/// Puts the picture in a free place in stock.
+priv fn Vp9.store(mut v: Vp9, renew: u64) {
+    if renew == 0 { return }
+    let before = v.slots
+    for i in 0..8u64 { if (renew >> i) & 1 == 1 { v.slots[i] = AVC_NONE } }
+    let at = v.pool.len()
+    for i in 0..v.pool.len() {
+        let used = false
+        for s in v.slots { if s == i { used = true } }
+        if !used { at = i; break }
+    }
+    if at == v.pool.len() { v.pool.push(Vp9Pic {}) }
+    v.now = std.mem.replace(mut v.pool[at], std.mem.replace(mut v.now, Vp9Pic {}))
+    for i in 0..8u64 { v.slots[i] = if (renew >> i) & 1 == 1 { at } else { before[i] } }
+}
+
+priv fn vp9_edge(i: u64, size: u64, by: u64) -> u64 { std.num.min<u64>(((i * ((size + 7) / 8)) >> by) * 8, size) }
+priv fn vp9_signed(mut t: Plain, n: u64) -> i64 { let a = t.u(n).to_i64(); if t.flag() { -a } else { a } }
+
+priv fn vp9_ref(at: u64, rw: u64, rh: u64, w: u64, h: u64) -> Vp9Ref {
+    let x = ((rw << 14) / w).to_i64()
+    let y = ((rh << 14) / h).to_i64()
+    Vp9Ref { at, x, y, dx: (16 * x) >> 14, dy: (16 * y) >> 14, scaled: rw != w || rh != h, fits: 2 * w >= rw && 2 * h >= rh && w <= 16 * rw && h <= 16 * rh }
+}
+
+fn vp9_view(p: Vp9Pic) -> Planes {
+    let (cw, ch) = ((p.w + p.sx) >> p.sx, (p.h + p.sy) >> p.sy)
+    let cs = p.stride >> p.sx
+    let matrix: u64 = match p.space { 1 => 6, 2 => 1, 3 => 6, 4 => 7, 5 => 9, 7 => 0, _ => 2 }
+    let (cb, cr) = (hevc_crop(p.cb, cs, 0, 0, cw, ch), hevc_crop(p.cr, cs, 0, 0, cw, ch))
+    // Colour at half the height but the full width is unusual enough to be spread out here.
+    if p.sx == 0 && p.sy == 1 { cb = vp9_double(cb, cw, p.h); cr = vp9_double(cr, cw, p.h) }
+    let chroma: u64 = if p.sx == 1 { if p.sy == 1 { 1u64 } else { 2u64 } } else { 3u64 }
+    Planes { w: p.w, h: p.h, chroma, depth: p.depth, luma: hevc_crop(p.luma, p.stride, 0, 0, p.w, p.h), cb, cr, full: p.full, matrix, primaries: 2 }
+}
+priv fn vp9_double(p: [u16], w: u64, h: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(w * h)
+    for y in 0..h { for x in 0..w { out.push(p[y / 2 * w + x]) } }
+    out
+}
+
+priv fn Vp9.colours(mut v: Vp9, mut t: Plain, profile: u64) fails { Error } {
+    v.depth = if profile >= 2 { if t.flag() { 12u64 } else { 10u64 } } else { 8u64 }
+    v.space = t.u(3)
+    v.sx = 1; v.sy = 1
+    if v.space == 7 {
+        v.full = true
+        if profile % 2 == 0 { fail film_bad("film") }
+        v.sx = 0; v.sy = 0
+        t.u(1)
+        return
+    }
+    v.full = t.flag()
+    if profile % 2 == 1 {
+        v.sx = t.u(1); v.sy = t.u(1)
+        if v.sx == 1 && v.sy == 1 { fail film_bad("film") }
+        let _ = t.u(1)
+    }
+}
+
+/// Makes room for pictures of this size.
+priv fn Vp9.resize(mut v: Vp9, w: u64, h: u64) fails { Error } {
+    if w * h > 67108864 { fail Error { message: "This film is too large (${w} × ${h} dots)." } }
+    let (cols, rows) = ((w + 7) / 8, (h + 7) / 8)
+    let room = v.map.len() == cols * rows
+    if !room || v.w != w || v.h != h { v.map = Vec.filled(cols * rows, 0u8); v.old_map = Vec.filled(cols * rows, 0u8) }
+    if !room || v.cols != cols { v.grid = Vec.filled(cols * rows, 0u32) }
+    v.w = w; v.h = h; v.cols = cols; v.rows = rows
+    let stride = (cols + 7) / 8 * 64
+    let high = (rows + 7) / 8 * 64
+    if v.now.stride != stride || v.now.luma.len() != stride * high || v.now.sx != v.sx || v.now.sy != v.sy {
+        v.now = Vp9Pic { luma: Vec.filled(stride * high, 0u16), cb: Vec.filled((stride >> v.sx) * (high >> v.sy), 0u16), cr: Vec.filled((stride >> v.sx) * (high >> v.sy), 0u16) }
+    }
+    v.now.w = w; v.now.h = h; v.now.sx = v.sx; v.now.sy = v.sy; v.now.depth = v.depth; v.now.stride = stride; v.now.space = v.space; v.now.full = v.full
+}
+
+priv fn Vp9.read_parts(mut v: Vp9, mut t: Plain) {
+    v.new_map = false
+    v.parts = t.flag()
+    if !v.parts { return }
+    v.new_map = t.flag()
+    if v.new_map {
+        for i in 0..7u64 { v.set_odds[i] = if t.flag() { t.u(8).to_u8() } else { 255u8 } }
+        v.foresee = t.flag()
+        for i in 0..3u64 { v.guess_odds[i] = if v.foresee && t.flag() { t.u(8).to_u8() } else { 255u8 } }
+    }
+    if t.flag() {
+        v.whole = t.flag()
+        let bits: [u64; 4] = [8, 6, 2, 0]
+        for i in 0..32u64 {
+            v.set_on[i] = t.flag(); v.set_to[i] = 0
+            if v.set_on[i] {
+                let n = t.u(bits[i % 4]).to_i64()
+                v.set_to[i] = if i % 4 < 2 && t.flag() { -n } else { n }
+            }
+        }
+    }
+}
+
+/// The steps between values and the strength of smoothing, for each part.
+priv fn Vp9.set_scales(mut v: Vp9, q: i64, off: [i64; 3]) {
+    let at = (v.depth - 8) / 2 * 256
+    for i in 0..8u64 {
+        let one = q
+        if v.parts && v.set_on[i * 4] { one = if v.whole { v.set_to[i * 4] } else { q + v.set_to[i * 4] } }
+        one = std.num.clamp<i64>(one, 0, 255)
+        v.scales[i * 4] = VP9_FLAT[at + vp9_near(one + off[0])].to_i32(); v.scales[i * 4 + 1] = VP9_STEPS[at + vp9_near(one)].to_i32()
+        v.scales[i * 4 + 2] = VP9_FLAT[at + vp9_near(one + off[1])].to_i32(); v.scales[i * 4 + 3] = VP9_STEPS[at + vp9_near(one + off[2])].to_i32()
+        let level = v.level
+        if v.parts && v.set_on[i * 4 + 1] { level = std.num.clamp<i64>(if v.whole { v.set_to[i * 4 + 1] } else { level + v.set_to[i * 4 + 1] }, 0, 63) }
+        let up: i64 = if v.level >= 32 { 2 } else { 1 }
+        for r in 0..4u64 {
+            for m in 0..2u64 {
+                let l = level
+                if v.lean { l += v.by_ref[r] * up; if r > 0 { l += v.by_way[m] * up } }
+                v.levels[i * 8 + r * 2 + m] = std.num.clamp<i64>(l, 0, 63).to_u8()
+            }
+        }
+    }
+}
+priv fn vp9_near(q: i64) -> u64 { std.num.clamp<i64>(q, 0, 255).to_u64() }
+
+// --- Odds ---
+
+/// Follows a tree to a choice.
+@inline
+fn vp9_leaf(mut t: Toss, tree: [i8], odds: [u8]) -> u8 {
+    let i: u64 = 0
+    while true {
+        let n = tree[i + (if t.bit(odds[i / 2].to_u64()) { 1u64 } else { 0u64 })]
+        if n <= 0 { return (-n).to_u8() }
+        i = n.to_u64()
+    }
+    0
+}
+
+/// Changes of the odds come as steps, small ones cheapest (section 6.3.5).
+priv fn vp9_renew(mut t: Toss, mut odds: [u8]) {
+    for i in 0..odds.len() {
+        if !t.bit(252) { continue }
+        let step: u64 = 0
+        if !t.flag() { step = t.u(4) } else if !t.flag() { step = 16 + t.u(4) } else if !t.flag() { step = 32 + t.u(5) } else {
+            step = t.u(7)
+            if step >= 65 { step = step * 2 - 65 + t.u(1) }
+            step += 64
+        }
+        // The first twenty steps are far apart, all others fill the gaps.
+        let far: u64 = 0
+        if step < 20 { far = VP9_REMAP[step].to_u64() } else { far = step - 19; for r in VP9_REMAP { if r.to_u64() <= far { far += 1 } }; far = std.num.min<u64>(far, 253) }
+        let now = odds[i].to_u64() - 1
+        odds[i] = (if now * 2 <= 255 { 1 + vp9_around(far, now) } else { 255 - vp9_around(far, 254 - now) }).to_u8()
+    }
+}
+priv fn vp9_around(d: u64, m: u64) -> u64 { if d > 2 * m { d } else if d % 2 == 1 { m - (d + 1) / 2 } else { m + d / 2 } }
+priv fn vp9_replace(mut t: Toss, mut odds: [u8]) { for i in 0..odds.len() { if t.bit(252) { odds[i] = (t.u(7) * 2 + 1).to_u8() } } }
+
+priv fn Vp9.read_odds(mut v: Vp9, move t: Toss) fails { Error } {
+    if t.flag() { fail film_bad("film") }
+    v.tx_mode = 0
+    if !v.lossless { v.tx_mode = t.u(2); if v.tx_mode == 3 { v.tx_mode += t.u(1) } }
+    if v.tx_mode == 4 { vp9_renew(mut t, mut v.odds[1958..1970]) }
+    for tx in 0..std.num.min<u64>(v.tx_mode, 3) + 1 {
+        if !t.flag() { continue }
+        for i in 0..144u64 { if i % 36 < 3 || i % 36 >= 6 { vp9_renew(mut t, mut v.odds[tx * 432 + i * 3..tx * 432 + i * 3 + 3]) } }
+    }
+    vp9_renew(mut t, mut v.odds[VP9_AT_SKIP..VP9_AT_SKIP + 3])
+    if !v.alone {
+        vp9_renew(mut t, mut v.odds[VP9_AT_MOVE..VP9_AT_MOVE + 21])
+        if v.filter == 4 { vp9_renew(mut t, mut v.odds[VP9_AT_FILTER..VP9_AT_FILTER + 8]) }
+        vp9_renew(mut t, mut v.odds[VP9_AT_INTER..VP9_AT_INTER + 4])
+        v.pairs = 0
+        if v.flips[2] != v.flips[1] || v.flips[3] != v.flips[1] {
+            if t.flag() { v.pairs = 1 + t.u(1) }
+            if v.flips[1] == v.flips[2] { v.fixed = 3; v.free = [1, 2] } else if v.flips[1] == v.flips[3] { v.fixed = 2; v.free = [1, 3] } else { v.fixed = 1; v.free = [2, 3] }
+        }
+        if v.pairs == 2 { vp9_renew(mut t, mut v.odds[VP9_AT_PAIR..VP9_AT_PAIR + 5]) }
+        if v.pairs != 1 { vp9_renew(mut t, mut v.odds[VP9_AT_ONE..VP9_AT_ONE + 10]) }
+        if v.pairs != 0 { vp9_renew(mut t, mut v.odds[VP9_AT_OTHER..VP9_AT_OTHER + 5]) }
+        vp9_renew(mut t, mut v.odds[VP9_AT_LIGHT..VP9_AT_LIGHT + 36])
+        vp9_renew(mut t, mut v.odds[VP9_AT_CUT..VP9_AT_CUT + 48])
+        vp9_replace(mut t, mut v.odds[VP9_AT_MV..VP9_AT_MV + 3])
+        for c in 0..2u64 { let at = VP9_AT_MV + 3 + c * 33; vp9_replace(mut t, mut v.odds[at..at + 22]) }
+        for c in 0..2u64 { let at = VP9_AT_MV + 3 + c * 33; vp9_replace(mut t, mut v.odds[at + 22..at + 31]) }
+        if v.fine { for c in 0..2u64 { let at = VP9_AT_MV + 3 + c * 33; vp9_replace(mut t, mut v.odds[at + 31..at + 33]) } }
+    }
+    if t.dry() { fail film_bad("film") }
+}
+
+/// Moves the odds towards what was seen in this picture (section 8.4.2).
+priv fn Vp9.learn(mut v: Vp9, place: u64) {
+    let rate: u64 = if !v.alone && v.fresh { 128 } else { 112 }
+    for i in 0..576u64 {
+        if i % 36 >= 3 && i % 36 < 6 { continue }
+        let n = i * 5
+        let (none, one, more, end, all) = (v.seen[n].to_u64(), v.seen[n + 1].to_u64(), v.seen[n + 2].to_u64(), v.seen[n + 3].to_u64(), v.seen[n + 4].to_u64())
+        v.odds[i * 3] = vp9_move(v.kept[place][i * 3], end, all - end, 24, rate)
+        v.odds[i * 3 + 1] = vp9_move(v.kept[place][i * 3 + 1], none, one + more, 24, rate)
+        v.odds[i * 3 + 2] = vp9_move(v.kept[place][i * 3 + 2], one, more, 24, rate)
+    }
+    if v.alone { return }
+    v.learn_pairs(place, VP9_AT_INTER, VP9_N_INTER, 4)
+    v.learn_pairs(place, VP9_AT_PAIR, VP9_N_PAIR, 5)
+    v.learn_pairs(place, VP9_AT_ONE, VP9_N_ONE, 10)
+    v.learn_pairs(place, VP9_AT_OTHER, VP9_N_OTHER, 5)
+    for i in 0..7u64 { let _ = v.learn_tree(place, VP9_MOVES, 0, VP9_AT_MOVE + i * 3, VP9_N_MOVE + i * 4) }
+    for i in 0..4u64 { let _ = v.learn_tree(place, VP9_WAYS, 0, VP9_AT_LIGHT + i * 9, VP9_N_LIGHT + i * 10) }
+    for i in 0..10u64 { let _ = v.learn_tree(place, VP9_WAYS, 0, VP9_AT_COLOUR + i * 9, VP9_N_COLOUR + i * 10) }
+    for i in 0..16u64 { let _ = v.learn_tree(place, VP9_FOUR, 0, VP9_AT_CUT + i * 3, VP9_N_CUT + i * 4) }
+    if v.filter == 4 { for i in 0..4u64 { let _ = v.learn_tree(place, VP9_THREE, 0, VP9_AT_FILTER + i * 2, VP9_N_FILTER + i * 3) } }
+    if v.tx_mode == 4 {
+        for tx in 1..4u64 {
+            for i in 0..2u64 {
+                let left: u64 = 0
+                let n = VP9_N_TX[tx] + i * (tx + 1)
+                for k in 0..tx + 1 { left += v.seen[n + k].to_u64() }
+                for k in 0..tx {
+                    let one = v.seen[n + k].to_u64()
+                    left -= one
+                    v.learn_one(place, VP9_AT_TX[tx] + i * tx + k, one, left)
+                }
+            }
+        }
+    }
+    v.learn_pairs(place, VP9_AT_SKIP, VP9_N_SKIP, 3)
+    let _ = v.learn_tree(place, VP9_FOUR, 0, VP9_AT_MV, VP9_N_MV)
+    for c in 0..2u64 {
+        let (at, n) = (VP9_AT_MV + 3 + c * 33, VP9_N_MV + 4 + c * 51)
+        v.learn_pairs(place, at, n, 1)
+        let _ = v.learn_tree(place, VP9_SPANS, 0, at + 1, n + 2)
+        v.learn_pairs(place, at + 11, n + 13, 11)
+        for k in 0..2u64 { let _ = v.learn_tree(place, VP9_FOUR, 0, at + 22 + k * 3, n + 35 + k * 4) }
+        let _ = v.learn_tree(place, VP9_FOUR, 0, at + 28, n + 43)
+        if v.fine { v.learn_pairs(place, at + 31, n + 47, 2) }
+    }
+}
+priv fn Vp9.learn_one(mut v: Vp9, place: u64, at: u64, a: u64, b: u64) { v.odds[at] = vp9_move(v.kept[place][at], a, b, 20, 128) }
+priv fn Vp9.learn_pairs(mut v: Vp9, place: u64, at: u64, n: u64, count: u64) {
+    for i in 0..count { v.learn_one(place, at + i, v.seen[n + i * 2].to_u64(), v.seen[n + i * 2 + 1].to_u64()) }
+}
+priv fn Vp9.learn_tree(mut v: Vp9, place: u64, tree: [i8], i: u64, at: u64, n: u64) -> u64 {
+    let sums: [u64; 2] = [0, 0]
+    for k in 0..2u64 {
+        let one = tree[i + k]
+        sums[k] = if one <= 0 { v.seen[n + (-one).to_u64()].to_u64() } else { v.learn_tree(place, tree, one.to_u64(), at, n) }
+    }
+    v.learn_one(place, at + i / 2, sums[0], sums[1])
+    sums[0] + sums[1]
+}
+priv fn vp9_move(was: u8, a: u64, b: u64, most: u64, rate: u64) -> u8 {
+    let all = a + b
+    if all == 0 { return was }
+    let seen = std.num.clamp<u64>((a * 256 + all / 2) / all, 1, 255)
+    let part = rate * std.num.min<u64>(all, most) / most
+    ((was.to_u64() * (256 - part) + seen * part + 128) >> 8).to_u8()
+}
+
+// --- Cutting the picture into blocks ---
+
+priv fn Vp9.start_picture(mut v: Vp9) {
+    let wide = (v.cols + 7) / 8 * 8
+    v.cut_above = Vec.filled(wide, 0u8)
+    v.some_wide = wide * 2 + 16
+    v.some_above = Vec.filled(v.some_wide * 3, 0u8)
+    v.recs = []
+    v.recs.push(Vp9Rec {})
+}
+
+@inline
+fn Vp9.note(mut v: Vp9, at: u64) { if v.counting { v.seen[at] += 1 } }
+
+/// Cuts a square of 8 << level dots.
+priv fn Vp9.square(mut v: Vp9, mut t: Toss, row: u64, col: u64, level: u64) fails { Error } {
+    if row >= v.rows || col >= v.cols { return }
+    let half = (1u64 << level) / 2
+    let (low, right) = (row + half < v.rows, col + half < v.cols)
+    let near = ((v.cut_left[row % 8].to_u64() >> level) & 1) * 2 + ((v.cut_above[col].to_u64() >> level) & 1) + level * 4
+    let odds: [u8; 3] = [0, 0, 0]
+    for i in 0..3u64 { odds[i] = if v.alone { VP9_ALONE_CUTS[near * 3 + i] } else { v.odds[VP9_AT_CUT + near * 3 + i] } }
+    let cut: u64 = 3
+    if low && right { cut = vp9_leaf(mut t, VP9_FOUR, odds).to_u64() } else if right { if !t.bit(odds[1].to_u64()) { cut = 1 } } else if low { if !t.bit(odds[2].to_u64()) { cut = 2 } }
+    v.note(VP9_N_CUT + near * 4 + cut)
+    let size = 3 * level + (match cut { 0 => 3u64, 1 => 2u64, 2 => 1u64, _ => 0u64 })
+    if half == 0 { v.block(mut t, row, col, size, 1, 1)? } else {
+        let whole = half * 2
+        match cut {
+            0 => v.block(mut t, row, col, size, whole, whole)?
+            1 => { v.block(mut t, row, col, size, whole, half)?; if low { v.block(mut t, row + half, col, size, whole, half)? } }
+            2 => { v.block(mut t, row, col, size, half, whole)?; if right { v.block(mut t, row, col + half, size, half, whole)? } }
+            _ => {
+                v.square(mut t, row, col, level - 1)?; v.square(mut t, row, col + half, level - 1)?
+                v.square(mut t, row + half, col, level - 1)?; v.square(mut t, row + half, col + half, level - 1)?
+            }
+        }
+    }
+    if level == 0 || cut != 3 {
+        for i in 0..1u64 << level { v.cut_above[col + i] = VP9_CUT_ABOVE[size]; v.cut_left[row % 8 + i] = VP9_CUT_LEFT[size] }
+    }
+}

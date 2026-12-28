@@ -30,7 +30,7 @@ fn mp4_path(d: [u8], from: u64, to: u64, names: str) -> Option<(u64, u64)> {
 }
 
 /// The tracks that `moov` holds, as places.
-priv fn mp4_tracks(d: [u8]) -> Vec<(u64, u64)> {
+fn mp4_tracks(d: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     if mp4_box(d, 0, d.len(), b"moov") is .Some(m) {
         let at = m.0
@@ -39,7 +39,7 @@ priv fn mp4_tracks(d: [u8]) -> Vec<(u64, u64)> {
     out
 }
 
-priv fn mp4_kind(d: [u8], t: (u64, u64), kind: [u8]) -> bool {
+fn mp4_kind(d: [u8], t: (u64, u64), kind: [u8]) -> bool {
     if mp4_path(d, t.0, t.1, "mdia hdlr") is .Some(h) { h.0 + 12 <= d.len() && starts(d[h.0 + 8..d.len()], kind) } else { false }
 }
 
@@ -82,7 +82,7 @@ priv fn mp4_frames(d: [u8], t: (u64, u64)) -> Vec<(u64, u64)> {
             }
         }
     }
-    let id = if mp4_box(d, t.0, t.1, b"tkhd") is .Some(h) { BIG.u32(d, h.0 + (if d[h.0] == 1 { 20 } else { 12 })) } else { 0 }
+    let id = if mp4_box(d, t.0, t.1, b"tkhd") is .Some(h) { BIG.u32(d, h.0 + (if byte_at(d, h.0) == 1 { 20 } else { 12 })) } else { 0 }
     let usual: u64 = 0
     if mp4_path(d, 0, d.len(), "moov mvex") is .Some(m) {
         let at = m.0
@@ -250,7 +250,7 @@ priv fn mp4_margins(d: [u8], t: (u64, u64), rate: u64, held: u64, half: bool) ->
     }
     let all = held
     let own = rate
-    if mp4_path(d, t.0, t.1, "mdia mdhd") is .Some(m) { own = BIG.u32(d, m.0 + (if d[m.0] == 1 { 20 } else { 12 })) }
+    if mp4_path(d, t.0, t.1, "mdia mdhd") is .Some(m) { own = BIG.u32(d, m.0 + (if byte_at(d, m.0) == 1 { 20 } else { 12 })) }
     if own == rate {
         if mp4_path(d, t.0, t.1, "mdia minf stbl stts") is .Some(s) {
             let sum: u64 = 0
@@ -260,8 +260,8 @@ priv fn mp4_margins(d: [u8], t: (u64, u64), rate: u64, held: u64, half: bool) ->
     }
     let .Some(e) = mp4_path(d, t.0, t.1, "edts elst") else { return (0, all) }
     let scale: u64 = 0
-    if mp4_path(d, 0, d.len(), "moov mvhd") is .Some(m) { scale = BIG.u32(d, m.0 + (if d[m.0] == 1 { 20 } else { 12 })) }
-    let wide = d[e.0] == 1
+    if mp4_path(d, 0, d.len(), "moov mvhd") is .Some(m) { scale = BIG.u32(d, m.0 + (if byte_at(d, m.0) == 1 { 20 } else { 12 })) }
+    let wide = byte_at(d, e.0) == 1
     // The first part that isn't a pause.
     for i in 0..std.num.min<u64>(BIG.u32(d, e.0 + 4), 4) {
         let p = e.0 + 8 + i * (if wide { 20 } else { 12 })

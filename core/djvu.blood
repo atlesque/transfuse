@@ -961,7 +961,7 @@ fn bits_png(bits: [u8], w: u64, h: u64, dpi: u64) -> Vec<u8> {
     png_part(mut out, "IEND", [])
     out.into_vec()
 }
-priv fn png_part(mut out: std.bytes.Bytes, name: str, d: [u8]) {
+fn png_part(mut out: std.bytes.Bytes, name: str, d: [u8]) {
     out.push_u32_be(d.len().to_u32())
     let whole = std.bytes.Bytes.new()
     whole.push_str(name)

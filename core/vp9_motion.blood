@@ -1,0 +1,460 @@
+/// Blocks of VP9 that come from earlier pictures (sections 6.4.17 to 6.4.20 and 8.5.2).
+namespace transfuse
+
+/// Reads which pictures a block comes from and how it moved.
+fn Vp9.find_motion(mut v: Vp9, mut t: Toss, mut r: Vp9Rec, over: Vp9Rec, beside: Vp9Rec, sides: u64, row: u64, col: u64, w: u64, h: u64, sw: u64, sh: u64, skips: bool, tied: bool) fails { Error } {
+    let size = r.size.to_u64()
+    if tied { r.a = v.set_to[r.set.to_u64() * 4 + 2].to_u8() } else {
+        let pair = v.pairs == 1
+        if v.pairs == 2 {
+            let near = vp9_near_pair(over, beside, sides, v.fixed)
+            pair = t.bit(v.odds[VP9_AT_PAIR + near].to_u64())
+            v.note(VP9_N_PAIR + near * 2 + (if pair { 1u64 } else { 0u64 }))
+        }
+        if pair {
+            let back = v.flips[v.fixed.to_u64()]
+            let near = vp9_near_other(over, beside, sides, v.fixed, v.free, if back { 0 } else { 1 })
+            let k: u64 = if t.bit(v.odds[VP9_AT_OTHER + near].to_u64()) { 1 } else { 0 }
+            v.note(VP9_N_OTHER + near * 2 + k)
+            if back { r.a = v.free[k]; r.b = v.fixed } else { r.a = v.fixed; r.b = v.free[k] }
+        } else {
+            let near = vp9_near_last(over, beside, sides)
+            let far = t.bit(v.odds[VP9_AT_ONE + near * 2].to_u64())
+            v.note(VP9_N_ONE + near * 4 + (if far { 1u64 } else { 0u64 }))
+            r.a = 1
+            if far {
+                near = vp9_near_golden(over, beside, sides)
+                let other = t.bit(v.odds[VP9_AT_ONE + near * 2 + 1].to_u64())
+                v.note(VP9_N_ONE + near * 4 + 2 + (if other { 1u64 } else { 0u64 }))
+                r.a = if other { 3 } else { 2 }
+            }
+        }
+    }
+    let count: u64 = if r.b > 0 { 2 } else { 1 }
+    // How the two nearest neighbours got their motion.
+    let sum: u64 = 0
+    for i in 0..2u64 {
+        let door = v.door(size, i, row, col)
+        if door != AVC_NONE { let way = v.recs[door].way; sum += if way < 10 { 9u64 } else if way == 12 { 3u64 } else if way == 13 { 1u64 } else { 0u64 } }
+    }
+    let near: u64 = match sum { 0 => 2, 1 | 4 => 3, 2 => 4, 3 => 1, 6 => 0, 18 => 6, _ => 5 }
+    if skips { r.way = 12; if size < 3 { fail film_bad("film") } } else if size >= 3 { r.way = v.read_move(mut t, near) }
+    r.filter = v.filter
+    if v.filter == 4 {
+        let (a, b) = (beside.filter, over.filter)
+        let at = (if a == b || b == 3 { a } else if a == 3 { b } else { 3 }).to_u64()
+        r.filter = vp9_leaf(mut t, VP9_THREE, v.odds[VP9_AT_FILTER + at * 2..VP9_AT_FILTER + at * 2 + 2])
+        v.note(VP9_N_FILTER + at * 3 + r.filter.to_u64())
+    }
+    if size >= 3 {
+        for i in 0..count {
+            let m: i32 = 0
+            if r.way != 12 {
+                let both = v.hunt(if i == 0 { r.a } else { r.b }, size, row, col, w, h, AVC_NONE)
+                m = v.coarse(if r.way == 11 { both.1 } else { both.0 })
+                r.mv[i] = m
+            }
+        }
+        if r.way == 13 { for i in 0..count { r.mv[i] = v.read_mv(mut t, r.mv[i]) } }
+        for k in 1..4u64 { r.mv[k * 2] = r.mv[0]; r.mv[k * 2 + 1] = r.mv[1] }
+        return
+    }
+    let best: [i32; 2] = [0, 0]
+    let known = false
+    let y: u64 = 0
+    while y < 2 {
+        let x: u64 = 0
+        while x < 2 {
+            let k = y * 2 + x
+            r.way = v.read_move(mut t, near)
+            if r.way == 13 && !known {
+                for i in 0..count { let both = v.hunt(if i == 0 { r.a } else { r.b }, size, row, col, w, h, AVC_NONE); best[i] = v.coarse(both.0) }
+                known = true
+            }
+            for i in 0..count {
+                let m: i32 = 0
+                if r.way == 13 { m = v.read_mv(mut t, best[i]) } else if r.way != 12 { m = v.quarter(r, k, i, size, row, col, w, h) }
+                r.mv[k * 2 + i] = m
+            }
+            for i in 0..2u64 {
+                let m = r.mv[k * 2 + i]
+                if sw == 2 { r.mv[k * 2 + 2 + i] = m }
+                if sh == 2 { r.mv[k * 2 + 4 + i] = m }
+            }
+            x += sw
+        }
+        y += sh
+    }
+}
+
+priv fn Vp9.read_move(mut v: Vp9, mut t: Toss, near: u64) -> u8 {
+    let way = vp9_leaf(mut t, VP9_MOVES, v.odds[VP9_AT_MOVE + near * 3..VP9_AT_MOVE + near * 3 + 3])
+    v.note(VP9_N_MOVE + near * 4 + way.to_u64())
+    way + 10
+}
+
+/// The entry of the block at a neighbouring place, if that is within the strip.
+priv fn Vp9.door(v: Vp9, size: u64, i: u64, row: u64, col: u64) -> u64 {
+    let y = row.to_i64() + VP9_DOORS[size * 16 + i * 2].to_i64()
+    let x = col.to_i64() + VP9_DOORS[size * 16 + i * 2 + 1].to_i64()
+    if y < 0 || x < v.from.to_i64() || y >= v.rows.to_i64() || x >= v.to.to_i64() { return AVC_NONE }
+    v.grid[y.to_u64() * v.cols + x.to_u64()].to_u64()
+}
+
+/// The motion of the nearest and the next nearest block that differs, looking around and in the picture before.
+priv fn Vp9.hunt(v: Vp9, who: u8, size: u64, row: u64, col: u64, w: u64, h: u64, quarter: u64) -> (i32, i32) {
+    let list: [i32; 2] = [0, 0]
+    let n: u64 = 0
+    let any = false
+    for i in 0..8u64 {
+        let door = v.door(size, i, row, col)
+        if door == AVC_NONE { continue }
+        any = true
+        let r = v.recs[door]
+        if r.a != who && r.b != who { continue }
+        // Among small blocks the quarter that touches counts.
+        let k: u64 = 3
+        if quarter != AVC_NONE && i < 2 && r.size < 3 {
+            let below = VP9_DOORS[size * 16 + i * 2 + 1] == 0
+            k = match quarter { 0 => if below { 2u64 } else { 1u64 }, 1 => if below { 3u64 } else { 1u64 }, 2 => if below { 2u64 } else { 3u64 }, _ => 3u64 }
+        }
+        if vp9_note(mut list, mut n, r.mv[k * 2 + (if r.a == who { 0u64 } else { 1u64 })]) { return v.within(list, row, col, w, h) }
+    }
+    let old = Vp9Rec {}
+    if v.old_use {
+        old = v.old_recs[v.old_grid[row * v.cols + col].to_u64()]
+        if old.a == who { if vp9_note(mut list, mut n, old.mv[6]) { return v.within(list, row, col, w, h) } } else if old.b == who { if vp9_note(mut list, mut n, old.mv[7]) { return v.within(list, row, col, w, h) } }
+    }
+    if any {
+        for i in 0..8u64 {
+            let door = v.door(size, i, row, col)
+            if door != AVC_NONE && v.others(v.recs[door], who, mut list, mut n) { return v.within(list, row, col, w, h) }
+        }
+    }
+    if v.old_use { let _ = v.others(old, who, mut list, mut n) }
+    v.within(list, row, col, w, h)
+}
+
+/// Motion that points to another picture, turned round if that lies on the other side in time.
+priv fn Vp9.others(v: Vp9, r: Vp9Rec, who: u8, mut list: [i32; 2], mut n: u64) -> bool {
+    if r.a == 0 { return false }
+    let flip = v.flips[who.to_u64()]
+    if r.a != who {
+        if vp9_note(mut list, mut n, if v.flips[r.a.to_u64()] != flip { vp9_back(r.mv[6]) } else { r.mv[6] }) { return true }
+    }
+    if r.b > 0 && r.b != who && r.mv[7] != r.mv[6] {
+        if vp9_note(mut list, mut n, if v.flips[r.b.to_u64()] != flip { vp9_back(r.mv[7]) } else { r.mv[7] }) { return true }
+    }
+    false
+}
+@overflow(wrap)
+priv fn vp9_back(m: i32) -> i32 { vp9_mv(0i32 - vp9_down(m), 0i32 - vp9_right(m)) }
+priv fn vp9_note(mut list: [i32; 2], mut n: u64, m: i32) -> bool {
+    if n == 0 { list[0] = m; n = 1; return false }
+    if list[0] == m { return false }
+    list[1] = m
+    n = 2
+    true
+}
+
+/// Motion may not point further than 16 dots outside the picture.
+priv fn Vp9.within(v: Vp9, list: [i32; 2], row: u64, col: u64, w: u64, h: u64) -> (i32, i32) { (v.within_one(list[0], row, col, w, h), v.within_one(list[1], row, col, w, h)) }
+priv fn Vp9.within_one(v: Vp9, m: i32, row: u64, col: u64, w: u64, h: u64) -> i32 {
+    let x = std.num.clamp<i32>(vp9_right(m), -(col.to_i32() * 64) - 128, (v.cols.to_i32() - w.to_i32() - col.to_i32()) * 64 + 128)
+    let y = std.num.clamp<i32>(vp9_down(m), -(row.to_i32() * 64) - 128, (v.rows.to_i32() - h.to_i32() - row.to_i32()) * 64 + 128)
+    vp9_mv(y, x)
+}
+
+/// Eighths of a dot are only for small motion.
+priv fn Vp9.coarse(v: Vp9, m: i32) -> i32 {
+    if v.fine && vp9_little(m) { return m }
+    vp9_mv(vp9_even(vp9_down(m)), vp9_even(vp9_right(m)))
+}
+priv fn vp9_little(m: i32) -> bool { let (y, x) = (vp9_down(m), vp9_right(m)); y > -64 && y < 64 && x > -64 && x < 64 }
+priv fn vp9_even(n: i32) -> i32 { if n % 2 == 0 { n } else if n > 0 { n - 1 } else { n + 1 } }
+
+/// The motion of a quarter that follows its neighbours.
+priv fn Vp9.quarter(v: Vp9, r: Vp9Rec, k: u64, i: u64, size: u64, row: u64, col: u64, w: u64, h: u64) -> i32 {
+    let who = if i == 0 { r.a } else { r.b }
+    if k == 0 { let both = v.hunt(who, size, row, col, w, h, 0); return if r.way == 10 { both.0 } else { both.1 } }
+    let first = r.mv[(if k == 3 { 4u64 } else { 0u64 }) + i]
+    if r.way == 10 { return first }
+    if k == 3 {
+        if r.mv[2 + i] != first { return r.mv[2 + i] }
+        if r.mv[i] != first { return r.mv[i] }
+    }
+    let both = v.hunt(who, size, row, col, w, h, k)
+    if both.0 != first { both.0 } else if both.1 != first { both.1 } else { 0 }
+}
+
+priv fn Vp9.read_mv(mut v: Vp9, mut t: Toss, from: i32) -> i32 {
+    let kind = vp9_leaf(mut t, VP9_FOUR, v.odds[VP9_AT_MV..VP9_AT_MV + 3])
+    v.note(VP9_N_MV + kind.to_u64())
+    let fine = v.fine && vp9_little(from)
+    let y = if kind >= 2 { v.read_way(mut t, 0, fine) } else { 0i32 }
+    let x = if kind % 2 == 1 { v.read_way(mut t, 1, fine) } else { 0i32 }
+    vp9_mv(std.num.clamp<i32>(vp9_down(from) + y, -32767, 32767), std.num.clamp<i32>(vp9_right(from) + x, -32767, 32767))
+}
+priv fn Vp9.read_way(mut v: Vp9, mut t: Toss, c: u64, fine: bool) -> i32 {
+    let (at, n) = (VP9_AT_MV + 3 + c * 33, VP9_N_MV + 4 + c * 51)
+    let minus = v.read_one(mut t, at, n)
+    let span = vp9_leaf(mut t, VP9_SPANS, v.odds[at + 1..at + 11]).to_u64()
+    v.note(n + 2 + span)
+    let far: u64 = 0
+    let base: u64 = 0
+    if span == 0 { far = v.read_one(mut t, at + 11, n + 13) } else {
+        for i in 0..span { far |= v.read_one(mut t, at + 12 + i, n + 15 + i * 2) << i }
+        base = 2u64 << (span + 2)
+    }
+    let (qa, qn) = if span == 0 { (at + 22 + far * 3, n + 35 + far * 4) } else { (at + 28, n + 43) }
+    let quarter = vp9_leaf(mut t, VP9_FOUR, v.odds[qa..qa + 3]).to_u64()
+    v.note(qn + quarter)
+    let k: u64 = if span == 0 { 0 } else { 1 }
+    // An eighth that isn't stored counts as seen all the same.
+    let eighth: u64 = 1
+    if fine { eighth = v.read_one(mut t, at + 31 + k, n + 47 + k * 2) } else { v.note(n + 47 + k * 2 + 1) }
+    let far_out = (base + (far << 3) + (quarter << 1) + eighth + 1).to_i32()
+    if minus == 1 { -far_out } else { far_out }
+}
+priv fn Vp9.read_one(mut v: Vp9, mut t: Toss, at: u64, n: u64) -> u64 {
+    let b: u64 = if t.bit(v.odds[at].to_u64()) { 1 } else { 0 }
+    v.note(n + b)
+    b
+}
+
+// --- What the neighbours suggest (section 9.3.1) ---
+
+priv fn vp9_near_pair(a: Vp9Rec, l: Vp9Rec, sides: u64, fixed: u8) -> u64 {
+    if sides == 0 { return 1 }
+    if sides != 3 { let e = if sides == 1 { a } else { l }; return if e.b > 0 { 3 } else if e.a == fixed { 1 } else { 0 } }
+    if a.b == 0 && l.b == 0 { return if (a.a == fixed) != (l.a == fixed) { 1 } else { 0 } }
+    if a.b == 0 { return if a.a == fixed || a.a == 0 { 3 } else { 2 } }
+    if l.b == 0 { return if l.a == fixed || l.a == 0 { 3 } else { 2 } }
+    4
+}
+
+/// `side` says which of the two pictures of a pair is the free one.
+priv fn vp9_near_other(a: Vp9Rec, l: Vp9Rec, sides: u64, fixed: u8, free: [u8; 2], side: u64) -> u64 {
+    if sides == 0 { return 2 }
+    if sides != 3 {
+        let e = if sides == 1 { a } else { l }
+        if e.a == 0 { return 2 }
+        return if e.b > 0 { if vp9_free(e, side) != free[1] { 4 } else { 0 } } else if e.a != free[1] { 3 } else { 0 }
+    }
+    if a.a == 0 && l.a == 0 { return 2 }
+    if a.a == 0 || l.a == 0 { return if vp9_free(if a.a == 0 { l } else { a }, side) != free[1] { 3 } else { 1 } }
+    let (fa, fl) = (vp9_free(a, side), vp9_free(l, side))
+    if fa == fl && free[1] == fa { return 0 }
+    if a.b == 0 && l.b == 0 {
+        if (fa == fixed && fl == free[0]) || (fl == fixed && fa == free[0]) { return 4 }
+        return if fa == fl { 3 } else { 1 }
+    }
+    if a.b == 0 || l.b == 0 {
+        let pair = if l.b == 0 { fa } else { fl }
+        let one = if a.b == 0 { fa } else { fl }
+        return if pair == free[1] && one != free[1] { 1 } else if one == free[1] && pair != free[1] { 2 } else { 4 }
+    }
+    if fa == fl { 4 } else { 2 }
+}
+priv fn vp9_free(e: Vp9Rec, side: u64) -> u8 { if e.b > 0 && side == 1 { e.b } else { e.a } }
+
+priv fn vp9_near_last(a: Vp9Rec, l: Vp9Rec, sides: u64) -> u64 {
+    if sides == 0 { return 2 }
+    if sides != 3 || a.a == 0 || l.a == 0 {
+        let e = if sides == 1 { a } else if sides == 2 { l } else if a.a == 0 { l } else { a }
+        if e.a == 0 { return 2 }
+        return if e.b == 0 { if e.a == 1 { 4 } else { 0 } } else if e.a == 1 || e.b == 1 { 2 } else { 1 }
+    }
+    if a.b > 0 && l.b > 0 { return if a.a == 1 || a.b == 1 || l.a == 1 || l.b == 1 { 2 } else { 1 } }
+    if a.b > 0 || l.b > 0 {
+        let one = if a.b == 0 { a } else { l }
+        let pair = if a.b == 0 { l } else { a }
+        let k: u64 = if pair.a == 1 || pair.b == 1 { 1 } else { 0 }
+        return if one.a == 1 { 3 + k } else { k }
+    }
+    (if a.a == 1 { 2u64 } else { 0u64 }) + (if l.a == 1 { 2u64 } else { 0u64 })
+}
+
+priv fn vp9_near_golden(a: Vp9Rec, l: Vp9Rec, sides: u64) -> u64 {
+    if sides == 0 { return 2 }
+    if sides != 3 {
+        let e = if sides == 1 { a } else { l }
+        if e.a == 0 || (e.a == 1 && e.b == 0) { return 2 }
+        return if e.b == 0 { if e.a == 2 { 4 } else { 0 } } else if e.a == 2 || e.b == 2 { 3 } else { 0 }
+    }
+    if a.a == 0 && l.a == 0 { return 2 }
+    if a.a == 0 || l.a == 0 {
+        let e = if a.a == 0 { l } else { a }
+        if e.b == 0 { return if e.a == 1 { 3 } else if e.a == 2 { 4 } else { 0 } }
+        return if e.a == 2 || e.b == 2 { 3 } else { 1 }
+    }
+    if a.b > 0 && l.b > 0 {
+        if a.a == l.a && a.b == l.b { return if a.a == 2 || a.b == 2 { 3 } else { 0 } }
+        return 2
+    }
+    if a.b > 0 || l.b > 0 {
+        let one = if a.b == 0 { a } else { l }
+        let pair = if a.b == 0 { l } else { a }
+        let k: u64 = if pair.a == 2 || pair.b == 2 { 1 } else { 0 }
+        return if one.a == 2 { 3 + k } else if one.a == 3 { k } else { 1 + 2 * k }
+    }
+    if a.a == 1 && l.a == 1 { return 3 }
+    if a.a == 1 || l.a == 1 { return if (if a.a == 1 { l.a } else { a.a }) == 2 { 4 } else { 0 } }
+    (if a.a == 2 { 2u64 } else { 0u64 }) + (if l.a == 2 { 2u64 } else { 0u64 })
+}
+
+// --- Fetching ---
+
+fn Vp9.move_block(mut v: Vp9, r: Vp9Rec, row: u64, col: u64, w: u64, h: u64) fails { Error } {
+    let count: u64 = if r.b > 0 { 2 } else { 1 }
+    for i in 0..count {
+        let f = v.refs[(if i == 0 { r.a } else { r.b }).to_u64()]
+        if !f.fits { fail film_bad("film") }
+        for p in 0..3u64 {
+            let (sx, sy) = if p > 0 { (v.sx, v.sy) } else { (0u64, 0u64) }
+            let (pw, ph) = ((w * 8) >> sx, (h * 8) >> sy)
+            let spot = Vp9Spot { row, col, w, h, sx, sy, pw, ph, mean: i > 0, filter: r.filter.to_u64() }
+            if r.size >= 3 { v.fetch(f, p, spot, 0, 0, pw, ph, r.mv[i]); continue }
+            let k: u64 = 0
+            for y in 0..ph / 4 {
+                for x in 0..pw / 4 {
+                    // With colour at half size the motion is the mean of the quarters that it covers.
+                    // In 4:2:2 the second square takes quarters 1 and 2, because the reference decoder does.
+                    let m = if sx == 0 && sy == 0 { r.mv[k * 2 + i] } else if sx == 1 && sy == 1 { vp9_mean4(r, i) } else { vp9_mean2(r.mv[k * 2 + i], r.mv[(if sx == 1 { k + 1 } else { k + 2 }) * 2 + i]) }
+                    v.fetch(f, p, spot, x * 4, y * 4, 4, 4, m)
+                    k += 1
+                }
+            }
+        }
+    }
+}
+priv fn vp9_mean2(a: i32, b: i32) -> i32 { vp9_mv(vp9_half(vp9_down(a) + vp9_down(b)), vp9_half(vp9_right(a) + vp9_right(b))) }
+priv fn vp9_half(n: i32) -> i32 { (if n < 0 { n - 1 } else { n + 1 }) / 2 }
+priv fn vp9_mean4(r: Vp9Rec, i: u64) -> i32 {
+    let (y, x): (i32, i32) = (0, 0)
+    for k in 0..4u64 { y += vp9_down(r.mv[k * 2 + i]); x += vp9_right(r.mv[k * 2 + i]) }
+    vp9_mv((if y < 0 { y - 2 } else { y + 2 }) / 4, (if x < 0 { x - 2 } else { x + 2 }) / 4)
+}
+
+@derive(Copy)
+struct Vp9Spot { row: u64, col: u64, w: u64, h: u64, sx: u64, sy: u64, pw: u64, ph: u64, mean: bool, filter: u64 }
+
+@derive(Copy)
+struct Vp9Go { x: i64, y: i64, fx: u64, fy: u64, dx: u64, dy: u64, w: u64, h: u64, mean: bool, filter: u64, max: i32, iw: u64, ih: u64, stride: u64, at: u64, to: u64 }
+
+priv fn Vp9.fetch(mut v: Vp9, f: Vp9Ref, p: u64, s: Vp9Spot, ox: u64, oy: u64, w: u64, h: u64, m: i32) {
+    let (bx, by) = (((s.col * 8) >> s.sx).to_i64(), ((s.row * 8) >> s.sy).to_i64())
+    let (px, py) = (bx + ox.to_i64(), by + oy.to_i64())
+    let (mx, my) = (vp9_right(m).to_i64() * (2 >> s.sx.to_i64()), vp9_down(m).to_i64() * (2 >> s.sy.to_i64()))
+    let q = v.pool[f.at]
+    let g = Vp9Go { x: 0, y: 0, fx: 0, fy: 0, dx: 16, dy: 16, w, h, mean: s.mean, filter: s.filter * 128, max: (1i32 << v.depth.to_i32()) - 1, iw: (q.w + s.sx) >> s.sx, ih: (q.h + s.sy) >> s.sy, stride: q.stride >> s.sx, at: 0, to: v.now.stride >> s.sx }
+    g.at = py.to_u64() * g.to + px.to_u64()
+    if f.scaled {
+        // Motion is first kept near the picture, then scaled along with the place (section 8.5.2.3).
+        let ux = std.num.clamp<i64>(mx, -(bx * 16) - ((4 + s.pw.to_i64()) << 4), (((v.cols.to_i64() - s.w.to_i64() - s.col.to_i64()) * 128) >> s.sx.to_i64()) + ((4 + s.pw.to_i64()) << 4) - 16)
+        let uy = std.num.clamp<i64>(my, -(by * 16) - ((4 + s.ph.to_i64()) << 4), (((v.rows.to_i64() - s.h.to_i64() - s.row.to_i64()) * 128) >> s.sy.to_i64()) + ((4 + s.ph.to_i64()) << 4) - 16)
+        let tx = ((ux * f.x) >> 14) + (((((s.col * 8).to_i64() + ox.to_i64()) * 16 * f.x) >> 14) & 15)
+        let ty = ((uy * f.y) >> 14) + (((((s.row * 8).to_i64() + oy.to_i64()) * 16 * f.y) >> 14) & 15)
+        g.x = ((px * f.x) >> 14) + (tx >> 4); g.y = ((py * f.y) >> 14) + (ty >> 4)
+        g.fx = (tx & 15).to_u64(); g.fy = (ty & 15).to_u64()
+        g.dx = f.dx.to_u64(); g.dy = f.dy.to_u64()
+    } else {
+        g.x = px + (mx >> 4); g.y = py + (my >> 4)
+        g.fx = (mx & 15).to_u64(); g.fy = (my & 15).to_u64()
+    }
+    if p == 0 { vp9_go(q.luma, mut v.now.luma, g, mut v.mid, mut v.pad) } else if p == 1 { vp9_go(q.cb, mut v.now.cb, g, mut v.mid, mut v.pad) } else { vp9_go(q.cr, mut v.now.cr, g, mut v.mid, mut v.pad) }
+}
+
+/// Fetches a block, and spreads out the edge of the picture where it reaches outside.
+priv fn vp9_go(src: [u16], mut dst: Vec<u16>, g: Vp9Go, mut mid: Vec<u16>, mut pad: Vec<u16>) {
+    let across = ((g.w - 1) * g.dx + g.fx) / 16 + 8
+    let down = ((g.h - 1) * g.dy + g.fy) / 16 + 8
+    let (x, y) = (g.x - 3, g.y - 3)
+    if x >= 0 && y >= 0 && x + across.to_i64() <= g.iw.to_i64() && y + down.to_i64() <= g.ih.to_i64() {
+        vp9_lay(src, g.stride, y.to_u64() * g.stride + x.to_u64(), mut dst, g, down, mut mid)
+        return
+    }
+    let (ex, ey) = (g.iw.to_i64() - 1, g.ih.to_i64() - 1)
+    for j in 0..down {
+        let row = std.num.clamp<i64>(y + j.to_i64(), 0, ey).to_u64() * g.stride
+        // The part inside in one go, the rest from the edge.
+        let a = std.num.clamp<i64>(-x, 0, across.to_i64()).to_u64()
+        let b = std.num.clamp<i64>(ex + 1 - x, a.to_i64(), across.to_i64()).to_u64()
+        let to = j * 160
+        for i in 0..a { pad[to + i] = src[row] }
+        if b > a { let from = (row.to_i64() + x + a.to_i64()).to_u64(); avc_same_row(src[from..from + b - a], mut pad[to + a..to + b]) }
+        for i in b..across { pad[to + i] = src[row + ex.to_u64()] }
+    }
+    vp9_lay(pad, 160, 0, mut dst, g, down, mut mid)
+}
+
+/// `at` is three dots up and to the left of where the block comes from.
+priv fn vp9_lay(src: [u16], stride: u64, at: u64, mut dst: Vec<u16>, g: Vp9Go, down: u64, mut mid: Vec<u16>) {
+    let (w, h) = (g.w, g.h)
+    let line: [u16; 64] = [0; 64]
+    if g.dx == 16 && g.dy == 16 {
+        let from = at + 3 * stride + 3
+        if g.fx == 0 && g.fy == 0 {
+            for y in 0..h {
+                let (a, b) = (from + y * stride, g.at + y * g.to)
+                if g.mean { avc_mean_row(src[a..a + w], mut dst[b..b + w]) } else { avc_same_row(src[a..a + w], mut dst[b..b + w]) }
+            }
+            return
+        }
+        let kx = vp9_weights(g.filter + g.fx * 8)
+        if g.fy == 0 {
+            for y in 0..h {
+                let (a, b) = (from + y * stride, g.at + y * g.to)
+                if g.mean { vp9_eight_mean(src[a - 3..a - 3 + w], src[a - 2..a - 2 + w], src[a - 1..a - 1 + w], src[a..a + w], src[a + 1..a + 1 + w], src[a + 2..a + 2 + w], src[a + 3..a + 3 + w], src[a + 4..a + 4 + w], kx, mut dst[b..b + w], g.max) } else { vp9_eight(src[a - 3..a - 3 + w], src[a - 2..a - 2 + w], src[a - 1..a - 1 + w], src[a..a + w], src[a + 1..a + 1 + w], src[a + 2..a + 2 + w], src[a + 3..a + 3 + w], src[a + 4..a + 4 + w], kx, mut dst[b..b + w], g.max) }
+            }
+            return
+        }
+        let ky = vp9_weights(g.filter + g.fy * 8)
+        if g.fx == 0 { vp9_columns(src, stride, at + 3, mut dst, g, ky); return }
+        for y in 0..h + 7 {
+            let a = at + y * stride
+            vp9_eight(src[a..a + w], src[a + 1..a + 1 + w], src[a + 2..a + 2 + w], src[a + 3..a + 3 + w], src[a + 4..a + 4 + w], src[a + 5..a + 5 + w], src[a + 6..a + 6 + w], src[a + 7..a + 7 + w], kx, mut mid[y * 64..y * 64 + w], g.max)
+        }
+        vp9_columns(mid, 64, 0, mut dst, g, ky)
+        return
+    }
+    // Scaled: every dot has a place and weights of its own.
+    for y in 0..down {
+        for x in 0..w {
+            let q = g.fx + x * g.dx
+            mid[y * 64 + x] = vp9_one(src[at + y * stride + q / 16..at + y * stride + q / 16 + 8], vp9_weights(g.filter + q % 16 * 8), g.max)
+        }
+    }
+    for y in 0..h {
+        let q = g.fy + y * g.dy
+        let a = q / 16 * 64
+        vp9_eight(mid[a..a + w], mid[a + 64..a + 64 + w], mid[a + 128..a + 128 + w], mid[a + 192..a + 192 + w], mid[a + 256..a + 256 + w], mid[a + 320..a + 320 + w], mid[a + 384..a + 384 + w], mid[a + 448..a + 448 + w], vp9_weights(g.filter + q % 16 * 8), mut line[0..w], g.max)
+        let b = g.at + y * g.to
+        if g.mean { avc_mean_row(line[0..w], mut dst[b..b + w]) } else { avc_same_row(line[0..w], mut dst[b..b + w]) }
+    }
+}
+priv fn vp9_columns(src: [u16], stride: u64, at: u64, mut dst: Vec<u16>, g: Vp9Go, k: [i32; 8]) {
+    let (w, s) = (g.w, stride)
+    for y in 0..g.h {
+        let (a, b) = (at + y * s, g.at + y * g.to)
+        if g.mean { vp9_eight_mean(src[a..a + w], src[a + s..a + s + w], src[a + 2 * s..a + 2 * s + w], src[a + 3 * s..a + 3 * s + w], src[a + 4 * s..a + 4 * s + w], src[a + 5 * s..a + 5 * s + w], src[a + 6 * s..a + 6 * s + w], src[a + 7 * s..a + 7 * s + w], k, mut dst[b..b + w], g.max) } else { vp9_eight(src[a..a + w], src[a + s..a + s + w], src[a + 2 * s..a + 2 * s + w], src[a + 3 * s..a + 3 * s + w], src[a + 4 * s..a + 4 * s + w], src[a + 5 * s..a + 5 * s + w], src[a + 6 * s..a + 6 * s + w], src[a + 7 * s..a + 7 * s + w], k, mut dst[b..b + w], g.max) }
+    }
+}
+@inline
+priv fn vp9_weights(at: u64) -> [i32; 8] { let k: [i32; 8] = [0; 8]; for i in 0..8u64 { k[i] = VP9_WEIGHTS[at + i] }; k }
+@inline @overflow(wrap)
+priv fn vp9_one(s: [u16], k: [i32; 8], max: i32) -> u16 { let n: i32 = 64; for i in 0..8u64 { n += s[i].to_i32() * k[i] }; avc_dot(n >> 7, max) }
+@overflow(wrap)
+fn vp9_eight(a: [u16], b: [u16], c: [u16], d: [u16], e: [u16], f: [u16], g: [u16], h: [u16], k: [i32; 8], mut o: [u16], max: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n || g.len() != n || h.len() != n { return }
+    let (k0, k1, k2, k3, k4, k5, k6, k7) = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7])
+    for x in 0..n { o[x] = avc_dot((a[x].to_i32() * k0 + b[x].to_i32() * k1 + c[x].to_i32() * k2 + d[x].to_i32() * k3 + e[x].to_i32() * k4 + f[x].to_i32() * k5 + g[x].to_i32() * k6 + h[x].to_i32() * k7 + 64i32) >> 7, max) }
+}
+@overflow(wrap)
+fn vp9_eight_mean(a: [u16], b: [u16], c: [u16], d: [u16], e: [u16], f: [u16], g: [u16], h: [u16], k: [i32; 8], mut o: [u16], max: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n || g.len() != n || h.len() != n { return }
+    let (k0, k1, k2, k3, k4, k5, k6, k7) = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7])
+    for x in 0..n { o[x] = ((o[x].to_u32() + avc_dot((a[x].to_i32() * k0 + b[x].to_i32() * k1 + c[x].to_i32() * k2 + d[x].to_i32() * k3 + e[x].to_i32() * k4 + f[x].to_i32() * k5 + g[x].to_i32() * k6 + h[x].to_i32() * k7 + 64i32) >> 7, max).to_u32() + 1u32) >> 1).to_u16() }
+}

@@ -17,6 +17,7 @@ pub fn convert(data: [u8], from: Format, to: Format) -> Vec<u8> fails { Error } 
 pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec<u8> fails { Error } {
     if data.len() == 0 { fail Error { message: "This file is empty." } }
     if from == to { return data.to_vec() }
+    if from == .Gif && films_of_gif(data).contains(to) { return film_as(data, from, to, quality)? }
     if !targets(from).contains(to) {
         fail Error { message: "${from.code()} can't become ${to.code()}." }
     }
@@ -26,6 +27,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
     if from == .Svg && to == .Svgz { return press(data, .Gzip, "") }
     if from == .Svgz && to == .Svg { return unpress(data)? }
     match from.family() {
+        .Video => film_as(data, from, to, quality)?
         .Image => encode_image(decode_image(data, from)?, to, quality)?
         .Data => {
             // These two are the same thing in bytes and in text, sizes of numbers included.
@@ -45,4 +47,49 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
             _ => write_prose(read_prose(data, from)?, to)?
         }
     }
+}
+
+/// Everything that this very file can become. A film without sound has none to give, and a GIF that moves is a film too.
+pub fn choices(data: [u8], f: Format) -> Vec<Format> {
+    let all = targets(f)
+    if f == .Gif { for to in films_of_gif(data) { all.push(to) }; return all }
+    if f.family() != .Video { return all }
+    let .Ok(m) = try read_reel(data, f) else { return if f == .Wmv { only_sound(all) } else { all } }
+    let some: Vec<Format> = []
+    let sound = false
+    if m.first(.Sound) is .Some(i) { sound = m.strands[i].pack != .Other }
+    if f == .Ogv { sound = ogg_sings(data) }
+    let (sight, bare) = (false, false)
+    if m.first(.Sight) is .Some(i) { sight = can_watch(m.strands[i].pack); if !sight && f != .Mkv { bare = lay_sight(m, i, data, .Mkv) is .Some(_) } }
+    for to in all { if if to.family() == .Audio { sound } else { sight || bare && to == .Mkv } { some.push(to) } }
+    // Rather a word on what is wrong than nothing at all.
+    if some.len() == 0 { all } else { some }
+}
+/// Whether an OGG says at its start that it has sound of a known kind.
+fn ogg_sings(d: [u8]) -> bool {
+    for i in 0..std.num.min<u64>(d.len(), 20000) { if starts(d[i..d.len()], b"\x01vorbis") || starts(d[i..d.len()], b"OpusHead") || starts(d[i..d.len()], b"\x7fFLAC") || starts(d[i..d.len()], b"Speex   ") { return true } }
+    false
+}
+priv fn only_sound(all: Vec<Format>) -> Vec<Format> { let some: Vec<Format> = []; for f in all { if f.family() == .Audio { some.push(f) } }; some }
+
+/// What a GIF can become besides pictures, when it moves.
+fn films_of_gif(d: [u8]) -> Vec<Format> {
+    let out: Vec<Format> = []
+    let .Ok(m) = try read_turns(d) else { return out }
+    if m.strands[0].beats.len() < 2 { return out }
+    for f in saves(.Video) { if f.family() == .Video { out.push(f) } }
+    out
+}
+
+/// Whether this conversion goes picture by picture, so that `Making` can show how far it is.
+pub fn takes_steps(data: [u8], from: Format, to: Format) -> bool {
+    if to.family() != .Video && to != .Gif || from == to { return false }
+    from.family() == .Video || from == .Gif && films_of_gif(data).contains(to)
+}
+
+/// Turns a film into something else in one go.
+fn film_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec<u8> fails { Error } {
+    let m = Making.open(data, from, to, quality)?
+    while m.step(data)? {}
+    m.take()
 }
