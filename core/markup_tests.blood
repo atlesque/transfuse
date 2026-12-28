@@ -1,0 +1,117 @@
+namespace transfuse
+
+priv fn read_as(text: str, f: Format) -> str fails { Error } { utf8(convert(std.bytes.of_str(text), f, .Markdown)?)? }
+priv fn same_words(got: str, want: str) needs { std.test.Asserts } { if got != want { std.r#test.fail_msg("${got}") } }
+
+const MARKS: str = "# A *title*\n\nSome **bold**, *slant*, ~~gone~~ and `code_x` with a [link](https://a.b/?c=1&d=2).\\\nNext line, 5 \\* 3 and \\_x\\_.\n\n1. one\n2. two\n   - inner\n\nBetween\n\n> quoted\n\n```python\nif a < b:\n    print(\"*\")\n```\n\n## Second\n\n| a | b |\n| --- | ---: |\n| 1 | é 日 |\n\n![alt](p.png)\n\nend\n"
+
+test "every kind of markup gives back what went in" {
+    for f in [Format.Rst, Format.Org, Format.Latex, Format.Asciidoc, Format.MediaWiki, Format.Dokuwiki, Format.Jira, Format.Textile, Format.Docbook, Format.Xhtml, Format.Man, Format.Ipynb, Format.Opml] {
+        let made = convert(std.bytes.of_str(MARKS), .Markdown, f)?
+        let back = words_of_file(made, f)?
+        for w in ["title", "bold", "slant", "gone", "code", "link", "Next line, 5", "one", "two", "inner", "Between", "quoted", "if a < b:", "print(", "Second", "é 日", "end"] { if !back.contains(w) { std.r#test.fail_msg("${f.code()} lost ${w}: ${back}") } }
+        // Once through, a second time changes nothing. Manuals have no links and fewer kinds of heading.
+        if f == .Man { continue }
+        let again = words_of_file(convert(std.bytes.of_str(back), .Markdown, f)?, f)?
+        if again != back { std.r#test.fail_msg("${f.code()} first: ${back}\nthen: ${again}") }
+        assert convert(b"\n", .Markdown, f)?.len() > 0
+    }
+}
+
+test "reStructuredText, Org and AsciiDoc" {
+    same_words(read_as("Title\n=====\n\nSee `site <http://a.b>`_, :math:`x^2` and |me|.\n\n.. |me| replace:: *you*\n\n.. note:: careful\n\n1. a\n#. b\n\n=== ==\nh   k\n=== ==\n1   2\n=== ==\n\n::\n\n   raw *x*\n", .Rst)?, "# Title\n\nSee [site](http://a.b), $$`x^2`$$ and *you*.\n\n> **Note**\n>\n> careful\n\n1. a\n2. b\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n\n```\nraw *x*\n```\n")
+    same_words(read_as("#+title: T\n* TODO One :tag:\n/a/ =b= [[http://a.b][c]]\n- [X] done\n- t :: d\n|a|b|\n|-+-|\n|1|2|\n#+begin_src c\nint *x;\n#+end_src\n", .Org)?, read_as("#+title: T\n* TODO One :tag:\n/a/ =b= [[http://a.b][c]]\n- [X] done\n- t :: d\n|a|b|\n|-+-|\n|1|2|\n#+begin_src c\nint *x;\n#+end_src\n", .Org)?)
+    same_words(read_as("= Doc\n:who: Ann\n\n== One\n\n*b* _i_ `c` {who} https://a.b[x]\n\n* a\n** b\n\n|===\n|h |k\n\n|1 |2\n|===\n", .Asciidoc)?, "# Doc\n\n## One\n\n**b** *i* `c` Ann [x](https://a.b)\n\n- a\n  - b\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n")
+}
+
+test "LaTeX with macros, formulas and tables" {
+    let got = read_as("\\documentclass{article}\n\\newcommand{\\hi}[1]{hello \\textbf{#1}}\n\\begin{document}\n\\section{One}\n\\hi{you} \\& caf\\'e, $$a_1$$ 5\\% % gone\n\\begin{enumerate}\\item x \\item y\\end{enumerate}\n\\begin{tabular}{l|r}a & b \\\\ \\hline 1 & 2\\end{tabular}\n\\[ x^2 \\]\n\\end{document}\nafter", .Latex)?
+    for w in ["One", "hello **you** & café, $$`a_1`$$ 5%", "1. x\n2. y", "| a | b |", "```math\nx^2\n```"] { if !got.contains(w) { std.r#test.fail_msg("no ${w} in ${got}") } }
+    assert !got.contains("gone") && !got.contains("after")
+}
+
+test "four wikis" {
+    same_words(read_as("== One ==\n'''b''' ''i'' [[Page|word]] [http://a.b c]<ref>note</ref>\n* a\n** b\n{| class=\"x\"\n! h !! k\n|-\n| 1 || 2\n|}\n", .MediaWiki)?, "## One\n\n**b** *i* word [c](http://a.b) (note)\n\n- a\n  - b\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n")
+    same_words(read_as("====== One ======\n**b** //i// ''m'' [[http://a.b|c]] \\\\ d\n  * a\n    * b\n^ h ^ k ^\n| 1 | 2 |\n", .Dokuwiki)?, "# One\n\n**b** *i* `m` [c](http://a.b)\\\nd\n\n- a\n  - b\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n")
+    same_words(read_as("h2. One\n*b* _i_ {{m}} [c|http://a.b]\n* a\n** b\n||h||k||\n|1|2|\n{quote}q{quote}\n", .Jira)?, "## One\n\n**b** *i* `m` [c](http://a.b)\n\n- a\n  - b\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n\n> q\n")
+    same_words(read_as("h2. One\n\n*b* _i_ @m@ \"c\":http://a.b\n\n* a\n** b\n\n|_. h|_. k|\n|1|2|\n\nbq. q\n", .Textile)?, "## One\n\n**b** *i* `m` [c](http://a.b)\n\n- a\n  - b\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n\n> q\n")
+}
+
+test "manuals of Linux and BSD" {
+    same_words(read_as(".TH LS 1\n.SH NAME\nls \\- list \\fBall\\fR\n.TP\n.B \\-a\nshow \\(lqdots\\(rq\n.nf\na  b\n.fi\n", .Man)?, read_as(".TH LS 1\n.SH NAME\nls \\- list \\fBall\\fR\n.TP\n.B \\-a\nshow \\(lqdots\\(rq\n.nf\na  b\n.fi\n", .Man)?)
+    let got = read_as(".Dd May 1\n.Dt LS 1\n.Sh NAME\n.Nm ls\n.Nd list\n.Sh OPTIONS\n.Bl -tag\n.It Fl a Ar file\nshow\n.El\n", .Man)?
+    for w in ["ls", "list", "-a", "file", "show"] { assert got.contains(w) }
+}
+
+test "DocBook and outlines" {
+    same_words(read_as("<book><title>B</title><chapter><title>One</title><para>a <emphasis>i</emphasis> <literal>m</literal> <ulink url='http://a.b'>c</ulink></para><variablelist><varlistentry><term>t</term><listitem><para>d</para></listitem></varlistentry></variablelist><table><tgroup cols='2'><thead><row><entry>h</entry><entry>k</entry></row></thead><tbody><row><entry>1</entry><entry>2</entry></row></tbody></tgroup></table><programlisting language='c'>x &lt; y</programlisting></chapter></book>", .Docbook)?, "# B\n\n## One\n\na *i* `m` [c](http://a.b)\n\n- **t**\n\n  d\n\n| h | k |\n| --- | --- |\n| 1 | 2 |\n\n```c\nx < y\n```\n")
+    assert detect("m.xml", b"<book xmlns=\"http://docbook.org/ns/docbook\"/>") == .Some(.Docbook)
+    let feeds = "<opml version='2.0'><head><title>Feeds</title></head><body><outline text='News &amp; more'><outline text='A' xmlUrl='http://a.b/f.xml'/></outline></body></opml>"
+    same_words(read_as(feeds, .Opml)?, "# Feeds\n\n- News & more\n  - [A](http://a.b/f.xml)\n")
+    let back = utf8(convert(std.bytes.of_str(read_as(feeds, .Opml)?), .Markdown, .Opml)?)?
+    assert back.contains("<outline text=\"News &amp; more\">") && back.contains("xmlUrl=\"http://a.b/f.xml\"")
+    assert (try convert(b"<rss/>", .Opml, .Markdown)).is_err()
+}
+
+test "notebooks keep code, words and what was printed" {
+    let book = "{\"cells\":[{\"cell_type\":\"markdown\",\"source\":[\"# A\\n\",\"$$x^2$$\"]},{\"cell_type\":\"code\",\"source\":\"print(1)\",\"outputs\":[{\"output_type\":\"stream\",\"text\":[\"1\\n\"]},{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"iVBO\"}},{\"output_type\":\"error\",\"traceback\":[\"\\u001b[31mbad\\u001b[0m\"]}]}],\"metadata\":{\"language_info\":{\"name\":\"python\"}},\"nbformat\":4,\"nbformat_minor\":5}"
+    same_words(read_as(book, .Ipynb)?, "# A\n$$x^2$$\n\n```python\nprint(1)\n```\n\n```\n1\n```\n\n![](data:image/png;base64,iVBO)\n\n```\nbad\n```\n")
+    let made = utf8(convert(b"# A\n\n```r\nx <- 1\n```\n\n1. a\n\n   ```r\n   y\n   ```\n", .Markdown, .Ipynb)?)?
+    let cells: u64 = 0
+    for l in made.lines() { if l.contains("\"cell_type\"") { cells += 1 } }
+    assert cells == 3 && made.contains("\"name\": \"r\"")
+    assert (try convert(b"{}", .Ipynb, .Markdown)).is_err()
+}
+
+test "a formula between dollars is one, and money is not" {
+    same_words(dollars("a $$x^2$$, $$5 and $$6, `$$y$$` \\$$z$$\n\n$$$$\na\n$$$$\n\n    $$q$$\n"), "a $$`x^2`$$, $$5 and $$6, `$$y$$` \\$$z$$\n\n```math\na\n```\n\n    $$q$$\n")
+}
+
+/// One of each: a book with two people, an article with a crossref, and a site.
+priv const BOOK_SAMPLE: str = "@string{ac = \"Academic\" # { Press}}\n@book{knuth84, author = {Donald E. Knuth and van der Berg, Jan and {W3C}}, title = \"The {\\TeX}book: \\emph{all} of it\", year = 1984, month = jan, publisher = ac, isbn = {0-201-13447-0}}\n@inproceedings{kid, author={G{\\\"o}del, K.}, title={On $$x^2$$}, pages={1--5}, crossref={vol}}\n@proceedings{vol, title={Proc. of Things}, date={2001-05-03/2001-05-06}, publisher={ACM}}\n@online{site, title={A site}, url={https://a.b/c_d?e=1&f=2}, urldate={2020-01-02}}\n"
+
+test "references keep who, what and when" {
+    let n = read_bib(BOOK_SAMPLE)?
+    let rows = utf8(write_data(reference_rows(n), .Csv)?)?
+    for w in ["knuth84,book,The TeXbook: all of it,\"Knuth, Donald E.; van der Berg, Jan; W3C\",1984-01,", "Academic Press", "On x2,\"Gödel, K.\",2001-05-03/2001-05-06,Proc. of Things,1-5,", "https://a.b/c_d?e=1&f=2", "2020-01-02"] { if !rows.contains(w) { std.r#test.fail_msg("no ${w} in ${rows}") } }
+    // Each kind of file gives the same rows again, but for what it has no place for.
+    for f in [Format.Bib, Format.Csljson, Format.Ris, Format.EndnoteXml] {
+        let back = utf8(write_data(reference_rows(read_data(write_data(n, f)?, f)?), .Csv)?)?
+        for w in ["The TeXbook: all of it,\"Knuth, Donald E.; van der Berg, Jan; W3C\",1984-01", "Academic Press", "\"Gödel, K.\",2001-05-03", "Proc. of Things", "1-5", "https://a.b/c_d?e=1&f=2"] { if !back.contains(w) { std.r#test.fail_msg("${f.code()}: no ${w} in ${back}") } }
+        if f == .Bib || f == .Csljson { same_words(back, rows) }
+    }
+    // A table gives references when it has a title or an author.
+    let made = utf8(convert(b"Title,Author,Year,Journal\nOn dogs,\"Doe, Ann; Roe, Bo\",1999,Pets\n", .Csv, .Bib)?)?
+    assert made.contains("author = {Doe, Ann and Roe, Bo}") && made.contains("@misc{doe1999,") && made.contains("year = {1999}")
+    assert (try convert(b"a,b\n1,2\n", .Csv, .Bib)).is_err()
+    assert (try convert(b"nothing here", .Bib, .Json)).is_err()
+    assert detect("r.xml", convert(std.bytes.of_str(BOOK_SAMPLE), .Bib, .EndnoteXml)?) == .Some(.EndnoteXml)
+    assert detect("r.json", convert(std.bytes.of_str(BOOK_SAMPLE), .Bib, .Csljson)?) == .Some(.Csljson)
+}
+
+test "damaged markup never traps" {
+    let whole: Vec<(Format, Vec<u8>)> = []
+    for f in [Format.Rst, Format.Org, Format.Latex, Format.Asciidoc, Format.MediaWiki, Format.Dokuwiki, Format.Jira, Format.Textile, Format.Docbook, Format.Xhtml, Format.Man, Format.Ms, Format.Ipynb, Format.Opml] { whole.push((f, convert(std.bytes.of_str(MARKS), .Markdown, f)?)) }
+    verify.property(seed: 71, trials: 3000) { mut t =>
+        let n = t.pick(whole.len())
+        let d = whole[n].1.clone()
+        hurt(mut t, mut d)
+        let at = t.pick(whole.len())
+        if (try read_prose(d, whole[n].0)) is .Ok(text) { let _ = try write_prose(text, whole[at].0) }
+        true
+    }
+}
+
+test "damaged references never trap" {
+    let n = read_bib(BOOK_SAMPLE)?
+    let whole: Vec<(Format, Vec<u8>)> = []
+    for f in [Format.Bib, Format.Csljson, Format.Ris, Format.EndnoteXml] { whole.push((f, write_data(n, f)?)) }
+    whole.push((.Bib, std.bytes.of_str(BOOK_SAMPLE)))
+    verify.property(seed: 72, trials: 3000) { mut t =>
+        let n = t.pick(whole.len())
+        let d = whole[n].1.clone()
+        hurt(mut t, mut d)
+        if (try read_data(d, whole[n].0)) is .Ok(got) { let _ = try write_data(got, whole[t.pick(4)].0); let _ = try write_data(reference_rows(got), .Csv) }
+        true
+    }
+}

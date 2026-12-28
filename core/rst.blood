@@ -1,0 +1,779 @@
+/// reStructuredText, the markup of Python's manuals, read as Markdown.
+namespace transfuse
+
+/// The lines of a text without their ends, and with tabs as spaces up to the next stop.
+fn clean_lines(text: str, stop: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if !l.contains("\t") || stop == 0 { out.push(l.trim_end()); continue }
+        let line: str = ""
+        let at: u64 = 0
+        for part in l.split("\t") {
+            if at > 0 { line.push(spaces(stop - line.len() % stop)) }
+            line.push(part)
+            at += 1
+        }
+        out.push(line.trim_end())
+    }
+    out
+}
+
+/// How far a line stands in. Empty lines don't count.
+fn indent_of(l: str) -> u64 { let n: u64 = 0; while n < l.len() && l.byte(n) == ' ' { n += 1 }; n }
+
+/// The lines from `at` that stand in by at least `wide`, moved back by that much, and where they end.
+fn moved_out(lines: [str], at: u64, wide: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let i = at
+    while i < lines.len() && (lines[i].len() == 0 || indent_of(lines[i]) >= wide) {
+        out.push(if lines[i].len() == 0 { "" } else { lines[i][wide..lines[i].len()].clone() })
+        i += 1
+    }
+    while out.len() > 0 && out[out.len() - 1].len() == 0 { out.truncate(out.len() - 1); i -= 1 }
+    (out, i)
+}
+
+/// The least any line stands in.
+fn least_indent(lines: [str]) -> u64 { let n: u64 = 1000000; for l in lines { if l.len() > 0 { n = std.num.min<u64>(n, indent_of(l)) } }; if n == 1000000 { 0 } else { n } }
+
+fn sign_at(t: [u8], i: u64) -> u8 { if i < t.len() { t[i] } else { 32 } }
+
+/// Where a bare link ends, without the dot or bracket behind it.
+fn link_end(t: [u8], at: u64) -> u64 {
+    let i = at
+    let deep: i64 = 0
+    while i < t.len() && t[i] > 32 && t[i] != '<' && t[i] != '>' && t[i] != '"' && t[i] != '`' && t[i] != '|' && t[i] != '[' && t[i] != ']' && t[i] != '{' && t[i] != '}' { if t[i] == '(' { deep += 1 }; if t[i] == ')' { deep -= 1; if deep < 0 { break } }; i += 1 }
+    while i > at && (t[i - 1] == '.' || t[i - 1] == ',' || t[i - 1] == ';' || t[i - 1] == ':' || t[i - 1] == '!' || t[i - 1] == '?' || t[i - 1] == '\'' || t[i - 1] == '*') { i -= 1 }
+    i
+}
+fn web_at(t: [u8], i: u64) -> bool { (t[i] == 'h' && (starts(t[i..t.len()], b"http://") || starts(t[i..t.len()], b"https://"))) || (t[i] == 'f' && starts(t[i..t.len()], b"ftp://")) }
+
+fn joined(lines: [str], sep: str) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for l in lines { if n > 0 { out.push(sep) }; out.push(l); n += 1 }
+    out
+}
+
+/// What a name stands for, or nothing.
+fn looked(names: Map<str, str>, key: str) -> str { names.get(key) ?? "" }
+
+fn str_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+/// Where `sign` comes next, from `at`. Gives the length of the text when it doesn't.
+fn sign_from(t: [u8], at: u64, sign: [u8]) -> u64 {
+    let i = at
+    while i + sign.len() <= t.len() { if starts(t[i..t.len()], sign) { return i }; i += 1 }
+    t.len()
+}
+
+priv struct Stand { name: str, picture: bool, value: str }
+
+priv struct RstBook {
+    p: Page
+    links: Map<str, str>
+    stands: Vec<Stand> = []
+    notes: Map<str, str>
+    loose: Vec<str> = []
+    next: u64 = 0
+    styles: Vec<str> = []
+}
+
+/// Names in links don't mind capitals or line ends.
+priv fn known_as(name: str) -> str { let out: Vec<str> = []; for w in lower(name.replace("\\", "")).split_whitespace() { out.push(w.clone()) }; joined(out, " ") }
+
+pub fn read_rst(text: str) -> str {
+    let lines = clean_lines(text, 8)
+    let b = RstBook { p: Page.new(), links: Map.new(), notes: Map.new() }
+    b.learn(lines)
+    b.blocks(lines, 0, true)
+    b.p.q.finish()
+}
+
+/// First the targets of links, the notes and what stands for something else.
+priv fn RstBook.learn(mut b: RstBook, lines: [str]) {
+    let i: u64 = 0
+    let waiting: Vec<str> = []
+    while i < lines.len() {
+        let l = lines[i].trim_start()
+        let deep = indent_of(lines[i])
+        i += 1
+        if l.starts_with("__ ") { b.loose.push(l[3..l.len()].clone().trim()); continue }
+        if !l.starts_with(".. ") { if l.len() > 0 { waiting.truncate(0) }; continue }
+        let rest = l[3..l.len()].clone().trim_start()
+        let (more, to) = moved_out(lines, i, deep + 1)
+        let after_all: str = ""
+        for m in more { after_all.push(" "); after_all.push(m.trim()) }
+        if rest.starts_with("_") {
+            let t = std.bytes.of_str(rest)
+            let end: u64 = 1
+            if sign_at(t, 1) == '`' { end = sign_from(t, 2, b"`") + 1 }
+            while end < t.len() && !(t[end] == ':' && t[end - 1] != '\\' && (end + 1 == t.len() || t[end + 1] <= 32)) { end += 1 }
+            if end >= t.len() { continue }
+            let name = known_as(str_of(t[1..end]).replace("`", ""))
+            let url = "${str_of(t[end + 1..t.len()]).trim()}${after_all.replace(" ", "")}"
+            if name == "_" { b.loose.push(move url); continue }
+            if url.len() == 0 { waiting.push(move name); continue }
+            if url.ends_with("_") && !url.contains("/") { let known = looked(b.links, known_as(url[0..url.len() - 1].clone().replace("`", ""))); if known.len() > 0 { url = known } }
+            for w in waiting { b.links.insert(w.clone(), url.clone()) }
+            waiting.truncate(0)
+            b.links.insert(move name, move url)
+            continue
+        }
+        waiting.truncate(0)
+        if rest.starts_with("[") && rest.contains("]") {
+            let end = rest.find("]") ?? 1
+            b.notes.insert(rest[1..end].clone().replace("#", ""), "${rest[end + 1..rest.len()].clone().trim()}${after_all}".trim())
+            i = to
+            continue
+        }
+        if rest.starts_with("|") {
+            let body = rest[1..rest.len()].clone()
+            let end = body.find("|") ?? 0
+            if end == 0 { continue }
+            let rule = body[end + 1..body.len()].clone().trim()
+            if rule.starts_with("image::") { b.stands.push(Stand { name: body[0..end].clone(), picture: true, value: rule[7..rule.len()].clone().trim() }) }
+            else if rule.starts_with("replace::") { b.stands.push(Stand { name: body[0..end].clone(), picture: false, value: "${rule[9..rule.len()].clone().trim()}${after_all}" }) }
+            else if rule.starts_with("unicode::") {
+                let out: str = ""
+                for w in rule[9..rule.len()].split_whitespace() {
+                    if w == ".." { break }
+                    let hex: str = if w.starts_with("0x") || w.starts_with("U+") || w.starts_with("u+") { w[2..w.len()].clone() } else { "" }
+                    if hex.len() > 0 && hex.len() < 7 { out.push(xml.decode(std.bytes.of_str("&#x${hex};"))) } else { out.push(w) }
+                }
+                b.stands.push(Stand { name: body[0..end].clone(), picture: false, value: move out })
+            }
+        }
+    }
+}
+
+priv fn rst_before(c: u8) -> bool { c <= 32 || c == '\'' || c == '"' || c == '(' || c == '[' || c == '{' || c == '<' || c == '-' || c == '/' || c == ':' || c >= 128 }
+priv fn rst_after(c: u8) -> bool { c <= 32 || c == '\'' || c == '"' || c == ')' || c == ']' || c == '}' || c == '>' || c == '-' || c == '/' || c == ':' || c == '.' || c == ',' || c == ';' || c == '!' || c == '?' || c == '\\' || c >= 128 }
+
+/// Text without the backslashes that kept its signs quiet.
+priv fn unslashed(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() { if t[i] == '\\' && i + 1 < t.len() { i += 1; if t[i] > 32 { out.push_byte(t[i]) } } else { out.push_byte(t[i]) }; i += 1 }
+    str_of(out.view_of())
+}
+
+/// The end of marked words: a sign that doesn't follow a space, with a space or a sign behind it.
+priv fn rst_close(t: [u8], from: u64, sign: [u8]) -> u64 {
+    let i = from
+    while i + sign.len() <= t.len() {
+        if t[i] == '\\' && sign[0] != '`' { i += 2; continue }
+        if i > from && t[i - 1] > 32 && starts(t[i..t.len()], sign) && (rst_after(sign_at(t, i + sign.len())) || (sign.len() == 1 && sign[0] == '`' && (sign_at(t, i + 1) == '_' || sign_at(t, i + 1) == ':'))) { return i }
+        i += 1
+    }
+    t.len()
+}
+
+priv fn RstBook.ink(mut b: RstBook, text: str, deep: u64) {
+    let t = std.bytes.of_str(text)
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let before: u8 = if i > 0 { t[i - 1] } else { 32 }
+        let next = sign_at(t, i + 1)
+        if c == '\\' && i + 1 < t.len() { if next > 32 { run.push_byte(next) }; i += 2; continue }
+        if rst_before(before) && web_at(t, i) { let end = link_end(t, i); run.push_bytes(t[i..end]); i = end; continue }
+        if rst_before(before) && next > 32 {
+            if c == '*' && next == '*' {
+                let end = rst_close(t, i + 2, b"**")
+                if end < t.len() { b.p.words(str_of(run.view_of())); run.clear(); b.p.q.bold += 1; b.p.words(unslashed(t[i + 2..end].clone())); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); i = end + 2; continue }
+            } else if c == '*' {
+                let end = rst_close(t, i + 1, b"*")
+                if end < t.len() { b.p.words(str_of(run.view_of())); run.clear(); b.p.q.slant += 1; b.p.words(unslashed(t[i + 1..end].clone())); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1); i = end + 1; continue }
+            } else if c == '`' && next == '`' {
+                let end = rst_close(t, i + 2, b"``")
+                if end < t.len() { b.p.words(str_of(run.view_of())); run.clear(); b.p.q.mono(str_of(t[i + 2..end].clone())); i = end + 2; continue }
+            } else if c == '`' || c == ':' {
+                let role: str = ""
+                let from = i
+                if c == ':' {
+                    let e = i + 1
+                    while e < t.len() && (is_word(t[e]) || t[e] == ':' || t[e] == '-' || t[e] == '_' || t[e] == '+' || t[e] == '.') { e += 1 }
+                    if e > i + 1 && t[e - 1] == ':' && sign_at(t, e) == '`' { role = str_of(t[i + 1..e - 1]); from = e } else { run.push_byte(c); i += 1; continue }
+                }
+                let end = rst_close(t, from + 1, b"`")
+                if end < t.len() {
+                    let words = str_of(t[from + 1..end])
+                    let after_ = end + 1
+                    b.p.words(str_of(run.view_of()))
+                    run.clear()
+                    if role.len() == 0 && sign_at(t, after_) == '_' {
+                        let two = sign_at(t, after_ + 1) == '_'
+                        b.goes(words, two, deep)
+                        i = after_ + (if two { 2 } else { 1 })
+                        continue
+                    }
+                    if role.len() == 0 && sign_at(t, after_) == ':' {
+                        let e = after_ + 1
+                        while e < t.len() && (is_word(t[e]) || t[e] == '-') { e += 1 }
+                        if e > after_ + 1 && sign_at(t, e) == ':' { role = str_of(t[after_ + 1..e]); after_ = e + 1 }
+                    }
+                    b.role(role, words)
+                    i = after_
+                    continue
+                }
+            } else if c == '|' {
+                let end = rst_close(t, i + 1, b"|")
+                if end >= t.len() { end = sign_from(t, i + 1, b"|_") }
+                if end < t.len() && deep < 8 {
+                    let name = str_of(t[i + 1..end])
+                    let found = false
+                    for s in b.stands.clone() {
+                        if found || lower(s.name) != lower(name) { continue }
+                        found = true
+                        b.p.words(str_of(run.view_of()))
+                        run.clear()
+                        if s.picture { b.p.q.picture(name, s.value) } else { b.ink(s.value, deep + 1) }
+                    }
+                    if found { i = end + 1; while sign_at(t, i) == '_' { i += 1 }; continue }
+                }
+            } else if c == '_' && next == '`' {
+                let end = rst_close(t, i + 2, b"`")
+                if end < t.len() { run.push_bytes(t[i + 2..end]); i = end + 1; continue }
+            }
+        }
+        if c == '[' {
+            let end = i + 1
+            while end < t.len() && (is_word(t[end]) || t[end] == '#' || t[end] == '*' || t[end] == '-' || t[end] == '_' || t[end] == '.') { end += 1 }
+            if end > i + 1 && end < t.len() && t[end] == ']' && sign_at(t, end + 1) == '_' && rst_after(sign_at(t, end + 2)) {
+                let label = str_of(t[i + 1..end]).replace("#", "")
+                let said = looked(b.notes, label)
+                if said.len() > 0 && deep < 3 {
+                    b.p.words("${str_of(run.view_of()).trim_end()} (")
+                    run.clear()
+                    b.ink(said, deep + 3)
+                    b.p.words(")")
+                } else { run.push_bytes(t[i..end + 1]) }
+                i = end + 2
+                continue
+            }
+        }
+        if c == '_' && is_word(before) && (rst_after(next) || (next == '_' && rst_after(sign_at(t, i + 2)))) {
+            // One word with an underscore behind it is a link, when it leads somewhere.
+            let from = i
+            while from > 0 && (is_word(t[from - 1]) || t[from - 1] == '-' || t[from - 1] == '.' || t[from - 1] == '_') { from -= 1 }
+            let name = str_of(t[from..i])
+            let to: str = if next == '_' { if b.next < b.loose.len() { b.next += 1; b.loose[b.next - 1].clone() } else { "" } } else { looked(b.links, known_as(name)) }
+            if to.len() > 0 && run.len() >= i - from {
+                run.truncate(run.len() - (i - from))
+                b.p.words(str_of(run.view_of()))
+                run.clear()
+                b.p.q.link(name, to)
+                i += if next == '_' { 2 } else { 1 }
+                continue
+            }
+        }
+        run.push_byte(c)
+        i += 1
+    }
+    b.p.words(str_of(run.view_of()))
+}
+
+/// A link in backticks: the address stands within it, or somewhere else in the text.
+priv fn RstBook.goes(mut b: RstBook, words: str, loose: bool, deep: u64) {
+    let _ = deep
+    let t = words.trim()
+    if t.ends_with(">") && t.contains("<") {
+        let at = t.rfind("<") ?? 0
+        let said = unslashed(std.bytes.of_str(t[0..at].clone())).trim()
+        let to: str = t[at + 1..t.len() - 1].clone().replace("\n", "").replace(" ", "")
+        if to.ends_with("_") && !to.contains("/") { to = looked(b.links, known_as(to[0..to.len() - 1].clone())) }
+        if to.len() > 0 { b.p.q.link(if said.len() > 0 { said } else { to.clone() }, to) } else { b.p.words(said) }
+        return
+    }
+    let to: str = if loose { if b.next < b.loose.len() { b.next += 1; b.loose[b.next - 1].clone() } else { "" } } else { looked(b.links, known_as(t)) }
+    b.p.q.link(unslashed(std.bytes.of_str(t)), to)
+}
+
+priv fn RstBook.role(mut b: RstBook, role: str, words: str) {
+    let plain_ = unslashed(std.bytes.of_str(words))
+    let kind = role.clone()
+    while kind.contains(":") { kind = kind[(kind.find(":") ?? 0) + 1..kind.len()].clone() }
+    match kind {
+        "strong" | "guilabel" => { b.p.q.bold += 1; b.p.words(plain_); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+        "" | "emphasis" | "title-reference" | "title" | "t" | "dfn" => { b.p.q.slant += 1; b.p.words(plain_); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+        "math" | "eq" => b.p.q.formula(words)
+        "sup" | "superscript" => b.p.words(raised(plain_, true))
+        "sub" | "subscript" => b.p.words(raised(plain_, false))
+        "literal" | "code" | "file" | "samp" | "command" | "program" | "kbd" | "option" | "envvar" | "makevar" | "regexp" => b.p.q.mono(plain_)
+        "raw-html" | "raw-latex" => {}
+        "ref" | "doc" | "term" | "numref" | "any" | "download" | "abbr" | "menuselection" | "pep" | "rfc" | "cite" | "index" | "keyword" | "token" => {
+            let said = plain_.clone()
+            if said.ends_with(">") && said.contains("<") { said = said[0..said.rfind("<") ?? 0].clone().trim_end() }
+            if kind == "pep" { said = "PEP ${said}" } else if kind == "rfc" { said = "RFC ${said}" }
+            b.p.words(said)
+        }
+        _ => {
+            // Names of functions and the like. A `~` shows only the last part.
+            let said = plain_.clone()
+            if said.ends_with(">") && said.contains("<") { said = said[0..said.rfind("<") ?? 0].clone().trim_end() }
+            if said.starts_with("~") { said = said[1..said.len()].clone(); while said.contains(".") && !said.ends_with(".") { said = said[(said.find(".") ?? 0) + 1..said.len()].clone() } }
+            if said.starts_with("!") { said = said[1..said.len()].clone() }
+            b.p.q.mono(said)
+        }
+    }
+}
+
+/// A line of one sign over and over, as under headings.
+priv fn ruled(l: str) -> u8 {
+    if l.len() < 2 { return 0 }
+    let c = l.byte(0)
+    if is_word(c) || c <= 32 { return 0 }
+    for x in std.bytes.of_str(l) { if x != c { return 0 } }
+    c
+}
+
+/// How many letters wide a line is, not how many bytes.
+fn letters_in(l: str) -> u64 { let n: u64 = 0; for c in std.bytes.of_str(l) { if c < 128 || c >= 192 { n += 1 } }; n }
+
+/// The number of a listed line such as `3.`, `(c)` or `iv)`, and where its text starts.
+priv fn numbered(l: str, letters: bool) -> Option<(u64, u64)> {
+    let t = std.bytes.of_str(l)
+    let i: u64 = if sign_at(t, 0) == '(' { 1 } else { 0 }
+    let from = i
+    while i < t.len() && i < from + 9 && is_word(t[i]) && t[i] < 128 { i += 1 }
+    let name = lower(str_of(t[from..i].clone()))
+    let n: u64 = 1
+    if name.len() == 0 { if sign_at(t, i) != '#' { return .None }; i += 1 }
+    else if name.byte(0) <= '9' { n = std.text.parse_u64(name) ?? 1 }
+    else if !letters { return .None }
+    else {
+        let roman: i64 = 0
+        let last: i64 = 1000
+        for c in std.bytes.of_str(name) { let v: i64 = match c { 'i' => 1, 'v' => 5, 'x' => 10, 'l' => 50, 'c' => 100, 'd' => 500, 'm' => 1000, _ => 0 }; if v == 0 { roman = -1000000 }; roman += if v > last { v - 2 * last } else { v }; last = v }
+        if name.len() == 1 && name != "i" { n = (name.byte(0) - 'a').to_u64() + 1 } else if roman > 0 { n = roman.to_u64() } else { return .None }
+    }
+    let end = sign_at(t, i)
+    if !(end == ')' || (end == '.' && from == 0)) || (i + 1 < t.len() && t[i + 1] != ' ') { return .None }
+    i += 1
+    while i < t.len() && t[i] == ' ' { i += 1 }
+    .Some((n, if i == t.len() { i + 1 } else { i }))
+}
+
+/// Which signs a number has around it, and whether it is a letter.
+priv fn rst_kind(l: str) -> u64 { let i: u64 = if l.byte(0) == '(' { 1 } else { 0 }; let k: u64 = if i < l.len() && l.byte(i) > '9' { 4 } else { 0 }; while i < l.len() && l.byte(i) != '.' && l.byte(i) != ')' { i += 1 }; k + (if l.byte(0) == '(' { 2 } else if i < l.len() && l.byte(i) == '.' { 1 } else { 0 }) }
+
+priv fn rst_bullet(l: str) -> u64 {
+    if l.len() == 0 { return 0 }
+    let c = l.byte(0)
+    let wide: u64 = 1
+    if l.starts_with("•") || l.starts_with("‣") || l.starts_with("⁃") { wide = 3 } else if c != '*' && c != '-' && c != '+' { return 0 }
+    if l.len() == wide { return wide + 1 }
+    if l.byte(wide) != ' ' { return 0 }
+    while wide < l.len() && l.byte(wide) == ' ' { wide += 1 }
+    wide
+}
+
+priv fn RstBook.para(mut b: RstBook, lines: [str]) { b.ink(joined(lines, "\n"), 0); b.p.q.end() }
+
+priv fn RstBook.blocks(mut b: RstBook, lines: [str], deep: u64, top: bool) {
+    if deep > 24 { b.para(lines); return }
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i].clone()
+        if l.len() == 0 { i += 1; continue }
+        let after_: str = if i + 1 < lines.len() { lines[i + 1].clone() } else { "" }
+        if l.byte(0) == ' ' {
+            let (inside, to) = moved_out(lines, i, 1)
+            let back = least_indent(inside)
+            let (all, _) = moved_out(inside, 0, back)
+            b.p.q.quote_open(); b.blocks(all, deep + 1, false); b.p.q.quote_close()
+            i = to
+            continue
+        }
+        let d = ruled(l)
+        if d > 0 && top {
+            // A heading between two lines, or a line of its own.
+            if i + 2 < lines.len() && after_.len() > 0 && lines[i + 2] == l && ruled(after_) == 0 { b.headed(after_.trim(), "${str_of([d])}^"); i += 3; continue }
+        }
+        if d > 0 && l.len() >= 4 && after_.len() == 0 && d != ':' && d != '.' { b.p.q.rule(); i += 1; continue }
+        if top && ruled(after_) > 0 && (after_.len() >= letters_in(l) || after_.len() >= 4) && !l.starts_with(".. ") && !(ruled(after_) == ':' ) && !l.starts_with("+-") && rst_table(l) == 0 { b.headed(l, str_of([ruled(after_)])); i += 2; continue }
+        if l.starts_with("+-") && l.ends_with("+") || l.starts_with("+=") {
+            let to = i
+            while to < lines.len() && (lines[to].starts_with("+") || lines[to].starts_with("|")) { to += 1 }
+            b.grid(lines[i..to], deep)
+            i = to
+            continue
+        }
+        if rst_table(l) > 0 && after_.len() > 0 { i = b.simple(lines, i, deep); continue }
+        if l == ".." || l.starts_with(".. ") { i = b.rule(lines, i, deep); continue }
+        if l.starts_with("__ ") { i += 1; continue }
+        if l.starts_with("| ") || l == "|" {
+            while i < lines.len() && lines[i].starts_with("|") {
+                let said = lines[i][1..lines[i].len()].clone().trim()
+                i += 1
+                while i < lines.len() && lines[i].starts_with("  ") { said.push(" "); said.push(lines[i].trim()); i += 1 }
+                b.ink(said, 0)
+                b.p.q.turn()
+            }
+            b.p.q.end()
+            continue
+        }
+        if l.starts_with(">>> ") {
+            let from = i
+            while i < lines.len() && lines[i].len() > 0 { i += 1 }
+            b.p.q.block_of_code("python", joined(lines[from..i], "\n"))
+            continue
+        }
+        let wide = rst_bullet(l)
+        if wide > 0 {
+            b.p.q.list_open(false, 1)
+            while i < lines.len() && rst_bullet(lines[i]) > 0 && lines[i].byte(0) == l.byte(0) { i = b.item(lines, i, rst_bullet(lines[i]), deep); let on = i; while on < lines.len() && lines[on].len() == 0 { on += 1 }; if on < lines.len() && rst_bullet(lines[on]) > 0 { i = on } }
+            b.p.q.list_close()
+            continue
+        }
+        if numbered(l, true) is .Some(n) && (after_.len() == 0 || after_.byte(0) == ' ' || numbered(after_, true) is .Some(_)) {
+            b.p.q.list_open(true, n.0)
+            while i < lines.len() {
+                let .Some(m) = numbered(lines[i], true) else { break }
+                if rst_kind(lines[i]) != rst_kind(l) { break }
+                i = b.item(lines, i, m.1, deep)
+                let on = i
+                while on < lines.len() && lines[on].len() == 0 { on += 1 }
+                if on < lines.len() && numbered(lines[on], true) is .Some(_) { i = on }
+            }
+            b.p.q.list_close()
+            continue
+        }
+        // Fields: `:name: value`.
+        if l.byte(0) == ':' && rst_field(l) > 0 {
+            b.p.q.list_open(false, 1)
+            while i < lines.len() && rst_field(lines[i]) > 0 {
+                let at = rst_field(lines[i])
+                let first = lines[i][at + 1..lines[i].len()].clone().trim()
+                b.p.q.item()
+                b.p.q.bold += 1; b.ink(lines[i][1..at], 0); b.p.words(":"); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.words(" ")
+                let (more, to) = moved_out(lines, i + 1, 1)
+                let (all, _) = moved_out(more, 0, least_indent(more))
+                let _ = try all.insert(0, first)
+                b.blocks(all, deep + 1, false)
+                b.p.q.end()
+                i = to
+                while i < lines.len() && lines[i].len() == 0 { i += 1 }
+            }
+            b.p.q.list_close()
+            continue
+        }
+        // Options of a command: `-a, --all  what it does`.
+        if l.byte(0) == '-' && l.len() > 1 && (is_word(l.byte(1)) || l.byte(1) == '-') && (l.contains("  ") || after_.starts_with("  ")) {
+            b.p.q.list_open(false, 1)
+            while i < lines.len() && lines[i].len() > 1 && lines[i].byte(0) == '-' && lines[i].byte(1) > 32 {
+                let at = lines[i].find("  ") ?? lines[i].len()
+                b.p.q.item()
+                b.p.q.mono(lines[i][0..at])
+                b.p.words(" ")
+                let (more, to) = moved_out(lines, i + 1, 1)
+                let (all, _) = moved_out(more, 0, least_indent(more))
+                let _ = try all.insert(0, lines[i][at..lines[i].len()].clone().trim())
+                b.blocks(all, deep + 1, false)
+                b.p.q.end()
+                i = to
+                while i < lines.len() && lines[i].len() == 0 { i += 1 }
+            }
+            b.p.q.list_close()
+            continue
+        }
+        // A word with what it means below it, standing in.
+        if after_.len() > 0 && after_.byte(0) == ' ' && !l.ends_with("::") {
+            b.p.q.list_open(false, 1)
+            while i + 1 < lines.len() && lines[i].len() > 0 && lines[i].byte(0) != ' ' && lines[i + 1].starts_with(" ") && !lines[i].starts_with(".. ") && rst_bullet(lines[i]) == 0 {
+                b.p.q.item()
+                b.p.q.bold += 1; b.ink(lines[i], 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1)
+                b.p.q.end()
+                let (more, to) = moved_out(lines, i + 1, 1)
+                let (all, _) = moved_out(more, 0, least_indent(more))
+                b.blocks(all, deep + 1, false)
+                i = to
+                while i < lines.len() && lines[i].len() == 0 { i += 1 }
+            }
+            b.p.q.list_close()
+            continue
+        }
+        let from = i
+        while i < lines.len() && lines[i].len() > 0 && (i == from || lines[i].byte(0) != ' ' || !lines[i - 1].ends_with("::")) { i += 1 }
+        let last = lines[i - 1].clone()
+        if !last.ends_with("::") { b.para(lines[from..i]); continue }
+        // Two colons at the end: code follows.
+        let all = lines[from..i].to_vec()
+        all[all.len() - 1] = if last == "::" { "" } else if last.ends_with(" ::") { last[0..last.len() - 3].clone() } else { last[0..last.len() - 1].clone() }
+        b.para(all)
+        while i < lines.len() && lines[i].len() == 0 { i += 1 }
+        if i < lines.len() && lines[i].byte(0) == ' ' {
+            let (more, to) = moved_out(lines, i, 1)
+            let (code, _) = moved_out(more, 0, least_indent(more))
+            b.p.q.block_of_code("", joined(code, "\n"))
+            i = to
+        } else if i < lines.len() && !is_word(lines[i].byte(0)) {
+            let sign = lines[i].byte(0)
+            let start = i
+            while i < lines.len() && lines[i].len() > 0 && lines[i].byte(0) == sign { i += 1 }
+            b.p.q.block_of_code("", joined(lines[start..i], "\n"))
+        }
+    }
+    b.p.q.end()
+}
+
+priv fn RstBook.headed(mut b: RstBook, text: str, style: str) {
+    let level: u64 = 0
+    for i in 0..b.styles.len() { if b.styles[i] == style { level = i + 1 } }
+    if level == 0 { b.styles.push(style.clone()); level = b.styles.len() }
+    b.p.q.heading(level)
+    b.ink(text, 0)
+    b.p.q.end()
+}
+
+priv fn RstBook.item(mut b: RstBook, lines: [str], at: u64, wide: u64, deep: u64) -> u64 {
+    let l = lines[at].clone()
+    let (all, to) = moved_out(lines, at + 1, wide)
+    // What stands in, but not as far as the text did, still belongs to an item that wraps.
+    if to == at + 1 && to < lines.len() && lines[to].starts_with(" ") && l.len() > wide { let r = moved_out(lines, at + 1, indent_of(lines[to])); all = r.0; to = r.1 }
+    let _ = try all.insert(0, if l.len() > wide { l[wide..l.len()].clone() } else { "" })
+    b.p.q.item()
+    b.blocks(all, deep + 1, false)
+    to
+}
+
+priv fn rst_field(l: str) -> u64 {
+    if l.len() < 3 || l.byte(0) != ':' || l.byte(1) <= 32 || l.byte(1) == ':' { return 0 }
+    let i: u64 = 1
+    while i < l.len() { if l.byte(i) == ':' && l.byte(i - 1) != '\\' && (i + 1 == l.len() || l.byte(i + 1) == ' ') { return i }; if l.byte(i) == '`' { return 0 }; i += 1 }
+    0
+}
+
+/// Notes, code, pictures and everything else that starts with two dots.
+priv fn RstBook.rule(mut b: RstBook, lines: [str], at: u64, deep: u64) -> u64 {
+    let (more, to) = moved_out(lines, at + 1, 1)
+    let (body, _) = moved_out(more, 0, least_indent(more))
+    let first = if lines[at].len() > 3 { lines[at][3..lines[at].len()].clone().trim() } else { "" }
+    if first.starts_with("_") || first.starts_with("|") || first.starts_with("[") { return to }
+    // Two dots and an empty line end whatever stood before.
+    if first.len() == 0 && at + 1 < lines.len() && lines[at + 1].len() == 0 { return at + 1 }
+    let end = first.find("::") ?? 0
+    if end == 0 || first[0..end].contains(" ") { return to }
+    let name = lower(first[0..end].clone())
+    while name.contains(":") { name = name[(name.find(":") ?? 0) + 1..name.len()].clone() }
+    let words = first[end + 2..first.len()].clone().trim()
+    let i: u64 = 0
+    let lead: Vec<str> = []
+    if words.len() > 0 { lead.push(words.clone()) }
+    // More of the first line, then options, then an empty line.
+    let codes = name == "code-block" || name == "code" || name == "sourcecode" || name == "parsed-literal" || name == "literalinclude"
+    let options: Map<str, str> = Map.new()
+    if words.len() > 0 || codes || name == "list-table" || name == "csv-table" || name == "math" || name == "toctree" || name == "contents" {
+        while i < body.len() && body[i].len() > 0 && rst_field(body[i]) == 0 && !codes && name != "math" && words.len() > 0 { lead.push(body[i].trim()); i += 1 }
+        while i < body.len() && rst_field(body[i]) > 0 { let e = rst_field(body[i]); options.insert(lower(body[i][1..e].clone()), body[i][e + 1..body[i].len()].clone().trim()); i += 1 }
+    }
+    let rest = body[i..body.len()].to_vec()
+    while rest.len() > 0 && rest[0].len() == 0 { let _ = try rest.remove(0) }
+    let title = joined(lead, " ")
+    match name {
+        "code-block" | "code" | "sourcecode" => { if looked(options, "caption").len() > 0 { let c = looked(options, "caption"); b.p.q.bold += 1; b.ink(c, 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() }; b.p.q.block_of_code(words, joined(rest, "\n")) }
+        "parsed-literal" | "productionlist" => b.p.q.block_of_code("", joined(rest, "\n"))
+        "math" => { let all = lead.clone(); for r in rest { all.push(r.clone()) }; b.p.q.block_of_code("math", joined(all, "\n")) }
+        "image" => {
+            let to = looked(options, "target")
+            if to.ends_with("_") { to = looked(b.links, known_as(to[0..to.len() - 1].clone())) }
+            if to.contains("/") { b.p.q.link_open() }
+            b.p.q.picture(looked(options, "alt"), title)
+            if to.contains("/") { b.p.q.link_close(to) }
+            b.p.q.end()
+        }
+        "figure" => { b.p.q.picture(looked(options, "alt"), title); b.p.q.end(); b.blocks(rest, deep + 1, false) }
+        "note" | "warning" | "tip" | "important" | "caution" | "hint" | "danger" | "error" | "attention" | "admonition" | "seealso" | "todo" | "deprecated" | "versionadded" | "versionchanged" | "topic" | "sidebar" => {
+            b.p.q.quote_open()
+            b.p.q.bold += 1
+            let head: str = match name { "admonition" | "topic" | "sidebar" => "", "seealso" => "See also", "versionadded" => "New in version ${title}", "versionchanged" => "Changed in version ${title}", "deprecated" => "Deprecated since version ${title}", _ => "${upper(name[0..1])}${name[1..name.len()]}" }
+            if head.len() == 0 { b.ink(title, 0) } else { b.p.words(head) }
+            b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1)
+            b.p.q.end()
+            let own = head.len() > 0 && !name.starts_with("version") && name != "deprecated"
+            if own && lead.len() > 0 { b.para(lead) }
+            b.blocks(rest, deep + 1, false)
+            b.p.q.quote_close()
+        }
+        "epigraph" | "highlights" | "pull-quote" => { b.p.q.quote_open(); let all = lead.clone(); for r in rest { all.push(r.clone()) }; b.blocks(all, deep + 1, false); b.p.q.quote_close() }
+        "rubric" | "centered" => { b.p.q.bold += 1; b.ink(title, 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() }
+        "table" => { b.caption(title); b.blocks(rest, deep + 1, false) }
+        "list-table" => {
+            b.caption(title)
+            b.p.q.table_open()
+            let r: u64 = 0
+            while r < rest.len() {
+                let wide = rst_bullet(rest[r])
+                if wide == 0 { r += 1; continue }
+                let (inside, on) = moved_out(rest, r + 1, wide)
+                let _ = try inside.insert(0, if rest[r].len() > wide { rest[r][wide..rest[r].len()].clone() } else { "" })
+                r = on
+                b.p.q.row_open()
+                let c: u64 = 0
+                while c < inside.len() {
+                    let w = rst_bullet(inside[c])
+                    if w == 0 { c += 1; continue }
+                    let (cell, next) = moved_out(inside, c + 1, w)
+                    let _ = try cell.insert(0, if inside[c].len() > w { inside[c][w..inside[c].len()].clone() } else { "" })
+                    b.p.q.cell_open(1, 1); b.blocks(cell, deep + 2, false); b.p.q.cell_close()
+                    c = next
+                }
+                b.p.q.row_close()
+            }
+            b.p.q.table_close()
+        }
+        "csv-table" => {
+            b.caption(title)
+            b.p.q.table_open()
+            let all: Vec<str> = []
+            if looked(options, "header").len() > 0 { all.push(looked(options, "header")) }
+            all.push(joined(rest, "\n"))
+            for row in csv_rows(joined(all, "\n")) { b.p.q.row_open(); for c in row { b.p.q.cell_open(1, 1); b.ink(c, 0); b.p.q.cell_close() }; b.p.q.row_close() }
+            b.p.q.table_close()
+        }
+        "contents" | "raw" | "include" | "toctree" | "index" | "highlight" | "role" | "default-role" | "meta" | "sectnum" | "header" | "footer" | "automodule" | "autoclass" | "autofunction" | "currentmodule" | "module" | "moduleauthor" | "sectionauthor" | "tabularcolumns" | "literalinclude" | "graphviz" | "date" | "title" | "class" => { if name == "class" && title.contains("(") { b.signature(title, rest, deep) } else if name == "class" { b.blocks(rest, deep + 1, false) } }
+        "container" | "compound" | "only" | "ifconfig" | "tabs" | "hlist" | "line-block" | "grid" => b.blocks(rest, deep + 1, false)
+        _ => if title.len() > 0 { b.signature(title, rest, deep) } else { b.blocks(rest, deep + 1, false) }
+    }
+    to
+}
+
+/// A function or another thing that is explained: its name as code, then the rest.
+priv fn RstBook.signature(mut b: RstBook, title: str, rest: [str], deep: u64) {
+    b.p.q.mono(title)
+    b.p.q.end()
+    b.p.q.quote_open(); b.blocks(rest, deep + 1, false); b.p.q.quote_close()
+}
+priv fn RstBook.caption(mut b: RstBook, title: str) { if title.len() > 0 { b.p.q.bold += 1; b.ink(title, 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() } }
+
+/// Rows with commas, and quotes around what holds one.
+fn csv_rows(text: str) -> Vec<Vec<str>> {
+    let t = std.bytes.of_str(text)
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let inside = false
+    let i: u64 = 0
+    while i <= t.len() {
+        let c: u8 = if i < t.len() { t[i] } else { 10 }
+        if inside && i < t.len() { if c == '"' { if sign_at(t, i + 1) == '"' { cell.push_byte(c); i += 1 } else { inside = false } } else { cell.push_byte(c) }; i += 1; continue }
+        if c == '"' { inside = true }
+        else if c == ',' || c == '\n' {
+            row.push(str_of(cell.view_of()).trim())
+            cell.clear()
+            if c == '\n' { if row.len() > 1 || row[0].len() > 0 { rows.push(row.clone()) }; row = [] }
+        } else { cell.push_byte(c) }
+        i += 1
+    }
+    rows
+}
+
+/// How many columns the `=== ===` line of a simple table has, or none.
+priv fn rst_table(l: str) -> u64 {
+    if !l.starts_with("=") || !l.contains(" ") { return 0 }
+    let n: u64 = 0
+    let last: u8 = 32
+    for c in std.bytes.of_str(l) { if c != '=' && c != ' ' { return 0 }; if c == '=' && last == ' ' { n += 1 }; last = c }
+    n
+}
+
+/// A line as single letters, with wide ones taking two places as they do in tables.
+priv fn places(l: str) -> Vec<u32> { let out: Vec<u32> = []; for c in l.chars() { let code: u32 = c; out.push(code); if code >= 0x1100 && (code <= 0x115F || (code >= 0x2E80 && code <= 0xA4CF) || (code >= 0xAC00 && code <= 0xD7A3) || (code >= 0xF900 && code <= 0xFAFF) || (code >= 0xFF00 && code <= 0xFF60)) { out.push(0) } }; out }
+priv fn cut_places(d: [u32], from: u64, to: u64) -> str { let out: str = ""; for i in from..std.num.min<u64>(to, d.len()) { if d[i] != 0 { out.push_scalar(d[i]) } }; out.trim_end() }
+
+priv fn RstBook.simple(mut b: RstBook, lines: [str], at: u64, deep: u64) -> u64 {
+    let border = lines[at].clone()
+    let edges: Vec<u64> = []
+    let last: u8 = 32
+    let n: u64 = 0
+    for c in std.bytes.of_str(border) { if c == '=' && last == ' ' { edges.push(n) }; last = c; n += 1 }
+    let rows: Vec<Vec<Vec<str>>> = []
+    let i = at + 1
+    let fresh = true
+    while i < lines.len() {
+        let l = lines[i].clone()
+        if rst_table(l) > 0 { i += 1; if i >= lines.len() || lines[i].len() == 0 { break }; fresh = true; continue }
+        i += 1
+        if l.len() == 0 { if i >= lines.len() || (lines[i].len() == 0) { break }; fresh = true; continue }
+        if l.starts_with("-") && ruled(l.replace(" ", "")) == '-' { continue }
+        let d = places(l)
+        let cells: Vec<str> = []
+        for c in 0..edges.len() {
+            // The last column has no edge on the right.
+            let end = if c + 1 < edges.len() { edges[c + 1] } else { d.len() }
+            cells.push(if edges[c] < d.len() { cut_places(d, edges[c], end) } else { "" })
+        }
+        if cells.len() == 0 { break }
+        if cells[0].len() == 0 && !fresh && rows.len() > 0 { let r = rows.len() - 1; for c in 0..cells.len() { rows[r][c].push(cells[c].clone()) }; continue }
+        fresh = false
+        let row: Vec<Vec<str>> = []
+        for c in cells { row.push([c.clone()]) }
+        rows.push(move row)
+    }
+    b.p.q.table_open()
+    for r in rows { b.p.q.row_open(); for c in r { b.p.q.cell_open(1, 1); b.blocks(c, deep + 1, false); b.p.q.cell_close() }; b.p.q.row_close() }
+    b.p.q.table_close()
+    i
+}
+
+/// A table ruled with `+---+` around its cells.
+priv fn RstBook.grid(mut b: RstBook, lines: [str], deep: u64) {
+    let d: Vec<Vec<u32>> = []
+    let wide: u64 = 0
+    for l in lines { let r = places(l); wide = std.num.max<u64>(wide, r.len()); d.push(move r) }
+    for i in 0..d.len() { while d[i].len() < wide { d[i].push(32) } }
+    let high = d.len()
+    if high < 3 || wide < 3 || high > 5000 || wide > 2000 { b.p.q.block_of_code("", joined(lines, "\n")); return }
+    // Every cell as its top, left, bottom and right.
+    let cells: Vec<[u64; 4]> = []
+    for y in 0..high - 1 {
+        for x in 0..wide - 1 {
+            if d[y][x] != '+' || (d[y][x + 1] != '-' && d[y][x + 1] != '=' ) || (d[y + 1][x] != '|' && d[y + 1][x] != '+') { continue }
+            let right = x + 1
+            let found = false
+            while !found && right < wide && (d[y][right] == '-' || d[y][right] == '=' || d[y][right] == '+') {
+                if d[y][right] == '+' {
+                    let low = y + 1
+                    while !found && low < high && (d[low][right] == '|' || d[low][right] == '+') && (d[low][x] == '|' || d[low][x] == '+') {
+                        if d[low][right] == '+' && d[low][x] == '+' {
+                            let whole = true
+                            for k in x + 1..right { if d[low][k] != '-' && d[low][k] != '=' && d[low][k] != '+' { whole = false; break } }
+                            if whole { found = true; cells.push([y, x, low, right]) }
+                        }
+                        low += 1
+                    }
+                }
+                right += 1
+            }
+        }
+    }
+    if cells.len() == 0 { b.p.q.block_of_code("", joined(lines, "\n")); return }
+    let tops: Vec<u64> = []
+    let lefts: Vec<u64> = []
+    for c in cells { if !tops.contains(c[0]) { tops.push(c[0]) }; if !lefts.contains(c[1]) { lefts.push(c[1]) } }
+    tops.sort()
+    lefts.sort()
+    b.p.q.table_open()
+    for top in tops {
+        b.p.q.row_open()
+        for left in lefts {
+            for c in cells {
+                if c[0] != top || c[1] != left { continue }
+                let across: u64 = 0
+                for l in lefts { if l >= left && l < c[3] { across += 1 } }
+                let below: u64 = 0
+                for t in tops { if t >= top && t < c[2] { below += 1 } }
+                let text: Vec<str> = []
+                for y in c[0] + 1..c[2] { text.push(cut_places(d[y], c[1] + 1, c[3])) }
+                b.p.q.cell_open(across, below)
+                let (inside, _) = moved_out(text, 0, least_indent(text))
+                b.blocks(inside, deep + 1, false)
+                b.p.q.cell_close()
+            }
+        }
+        b.p.q.row_close()
+    }
+    b.p.q.table_close()
+}

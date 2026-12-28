@@ -12,12 +12,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Names |
 |---|---|
-| Transfuse knows them | 287 |
-| New in stage 1 or 2 below | 125 |
+| Transfuse knows them | 315 |
+| New in stage 1 or 2 below | 97 |
 | Rare, to look at later | 619 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and so can the sound files AC3, WMA, AMR, APE, WavPack, MP2, Speex, DSD, MIDI and tracker music, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and so can the sound files AC3, WMA, AMR, APE, WavPack, MP2, Speex, DSD, MIDI and tracker music, PDF gives only its text, and Typst can only be saved. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,10 +28,9 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. Markup and references
-2. Word and PowerPoint from before 2007, e-books, e-mail
-3. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
-4. Video
+1. Word and PowerPoint from before 2007, e-books, e-mail
+2. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
+3. Video
 
 ## Stage 1: what people use every day
 
@@ -139,8 +138,8 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | ☑ | Minecraft data | nbt snbt | open, save | M | convert |
 | ☑ | Maps | geojson pbf | open | M | both |
 | ☑ | Web traffic | har | open | S | convert |
-| ☐ | References | bib bibtex biblatex | open, save | M | both |
-| ☐ | References, other kinds | ris csljson endnotexml | open, save | M | both |
+| ☑ | References | bib bibtex biblatex | open, save | M | both |
+| ☑ | References, other kinds | ris csljson endnotexml | open, save | M | both |
 | ☑ | Flat ODS | fods | open, save | S | ConvertX |
 | ☑ | Old spreadsheets | wk1 dbf dif | open | M | ConvertX |
 | ☑ | TOON | toon | open, save | S | convert |
@@ -149,20 +148,20 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | reStructuredText | rst | open, save | M | both |
-| ☐ | LaTeX | latex tex | open, save | L | both |
-| ☐ | Org | org | open, save | M | both |
-| ☐ | AsciiDoc | asciidoc adoc asciidoctor asciidoc_legacy | open, save | M | both |
-| ☐ | Typst | typst typ | save | M | both |
-| ☐ | Jupyter notebook | ipynb | open, save | S | both |
-| ☐ | Wikipedia | mediawiki | open, save | M | both |
-| ☐ | Other wikis | dokuwiki jira textile | open, save | M | both |
+| ☑ | reStructuredText | rst | open, save | M | both |
+| ☑ | LaTeX | latex tex | open, save | L | both |
+| ☑ | Org | org | open, save | M | both |
+| ☑ | AsciiDoc | asciidoc adoc asciidoctor asciidoc_legacy | open, save | M | both |
+| ☑ | Typst | typst typ | save | M | both |
+| ☑ | Jupyter notebook | ipynb | open, save | S | both |
+| ☑ | Wikipedia | mediawiki | open, save | M | both |
+| ☑ | Other wikis | dokuwiki jira textile | open, save | M | both |
 | ☐ | FictionBook | fb2 | open, save | S | both |
 | ☐ | Kindle without copy protection | mobi azw3 azw4 | open | L | both |
-| ☐ | Outlines | opml | open, save | S | both |
-| ☐ | DocBook | docbook docbook4 docbook5 | open, save | M | both |
-| ☐ | Unix manuals | man ms | open, save | M | both |
-| ☐ | Strict HTML | xhtml | open, save | S | both |
+| ☑ | Outlines | opml | open, save | S | both |
+| ☑ | DocBook | docbook docbook4 docbook5 | open, save | M | both |
+| ☑ | Unix manuals | man ms | open, save | M | both |
+| ☑ | Strict HTML | xhtml | open, save | S | both |
 | ☐ | Templates and other covers of office files | fodt fodp ott ots otp docm dotx dotm pptm ppsx ppsm potx potm sxw stw | open | S | ConvertX |
 | ☐ | Hangul | hwpx hwp | open | M | both |
 | ☐ | AbiWord | abw zabw | open | S | ConvertX |

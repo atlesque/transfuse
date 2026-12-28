@@ -1,0 +1,381 @@
+/// Jupyter notebooks and OPML outlines as Markdown and back, and formulas between dollars.
+namespace transfuse
+
+priv fn list_in(n: Node, key: str) -> Vec<Node> { match field(n, key) { .List(l) => l, _ => [] } }
+
+/// Text in a notebook is one string or a list of lines.
+priv fn text_in(n: Node) -> str {
+    match n {
+        .Str(t) => t.clone()
+        .List(l) => { let out: str = ""; for x in l { if x is .Str(t) { out.push(t) } }; out }
+        _ => ""
+    }
+}
+
+/// A fence longer than any in the text.
+priv fn fenced(lang: str, text: str) -> str {
+    let fence: str = "```"
+    while text.contains(fence) { fence.push("`") }
+    "${fence}${lang}\n${text.trim_end()}\n${fence}"
+}
+
+/// Programs color what they print with codes that start with an escape.
+priv fn without_colors(text: str) -> str {
+    let d = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == 27 && sign_at(d, i + 1) == '[' { i += 2; while i < d.len() && (d[i] < 64 || d[i] > 126) { i += 1 }; i += 1; continue }
+        if d[i] != 27 { out.push_byte(d[i]) }
+        i += 1
+    }
+    str_of(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn read_ipynb(text: str) -> str fails { Error } {
+    let book = read_json(text)?
+    let cells = list_in(book, "cells")
+    for w in list_in(book, "worksheets") { for c in list_in(w, "cells") { cells.push(c.clone()) } }
+    if cells.len() == 0 && field(book, "cells") == .Null && field(book, "worksheets") == .Null { fail Error { message: "This isn't a notebook: it holds no cells." } }
+    let about = field(book, "metadata")
+    let lang = text_in(field(field(about, "language_info"), "name"))
+    if lang.len() == 0 { lang = text_in(field(field(about, "kernelspec"), "language")) }
+    if lang.len() == 0 { lang = "python" }
+    let word: str = ""
+    for c in std.bytes.of_str(lang) { if c <= 32 || c == '`' || c >= 128 { break }; word.push_byte(c) }
+    lang = lower(word)
+    let out: Vec<str> = []
+    for c in cells {
+        let kind = text_in(field(c, "cell_type"))
+        let said = text_in(field(c, "source"))
+        match kind {
+            "markdown" => {
+                // Pictures dropped into a cell are kept beside it.
+                if field(c, "attachments") is .Map(files) {
+                    for f in files { if f.value is .Map(kinds) { for k in kinds { said = said.replace("(attachment:${f.key})", "(data:${k.key};base64,${text_in(k.value).replace("\n", "")})"); break } } }
+                }
+                if said.trim().len() > 0 { out.push(said.trim_end().clone()) }
+            }
+            "heading" => { let level = count_in(match field(c, "level") { .Num(n) => n, _ => "1" }, 1); out.push("${"#".repeat(std.num.max<u64>(1, std.num.min<u64>(level, 6)))} ${said.replace("\n", " ")}") }
+            "raw" => if said.trim().len() > 0 {
+                let mime = text_in(field(field(c, "metadata"), "raw_mimetype"))
+                if mime.len() == 0 { mime = text_in(field(field(c, "metadata"), "format")) }
+                out.push(if mime == "text/markdown" { said.trim_end().clone() } else if mime == "text/html" { read_page(said, false).trim_end().clone() } else { fenced(if mime == "text/latex" { "latex" } else { "" }, said) })
+            }
+            _ => {
+                if said.len() == 0 { said = text_in(field(c, "input")) }
+                if said.trim().len() > 0 { out.push(fenced(lang, said)) }
+                let printed: str = ""
+                for o in list_in(c, "outputs") {
+                    let sort = text_in(field(o, "output_type"))
+                    if sort == "stream" { printed.push(without_colors(text_in(field(o, "text")))); continue }
+                    if printed.trim().len() > 0 { out.push(fenced("", printed)) }
+                    printed = ""
+                    if sort == "error" || sort == "pyerr" {
+                        let trace = ""
+                        for l in list_in(o, "traceback") { trace = "${trace}${text_in(l)}\n" }
+                        if trace.trim().len() == 0 { trace = "${text_in(field(o, "ename"))}: ${text_in(field(o, "evalue"))}" }
+                        out.push(fenced("", without_colors(trace)))
+                        continue
+                    }
+                    if shown_by(field(o, "data"), o) is .Some(s) { out.push(s) }
+                }
+                if printed.trim().len() > 0 { out.push(fenced("", printed)) }
+            }
+        }
+    }
+    "${std.text.join(out, "\n\n").trim()}\n"
+}
+
+/// What a cell shows comes in several forms; the one Markdown keeps best is taken.
+priv fn shown_by(data: Node, old: Node) -> Option<str> {
+    let t = form_of(data, old, "text/markdown", "markdown")
+    if t.trim().len() > 0 { return .Some(t.trim_end()) }
+    for (mime, short) in [("image/png", "png"), ("image/jpeg", "jpeg"), ("image/gif", "gif"), ("image/webp", "webp")] {
+        let raw = form_of(data, old, mime, short).replace("\n", "").trim()
+        if raw.len() > 0 { return .Some("![](data:${mime};base64,${raw})") }
+    }
+    let drawing = form_of(data, old, "image/svg+xml", "svg")
+    if drawing.trim().len() > 0 { return .Some("![](data:image/svg+xml;base64,${std.enc.base64_str(std.bytes.of_str(drawing), .Standard)})") }
+    let page = form_of(data, old, "text/html", "html")
+    if page.trim().len() > 0 { let md = read_page(page, false).trim(); if md.len() > 0 { return .Some(md) } }
+    let tex = form_of(data, old, "text/latex", "latex")
+    if tex.trim().len() > 0 { return .Some(tex.trim()) }
+    let words = form_of(data, old, "text/plain", "text")
+    if words.trim().len() > 0 { return .Some(fenced("", without_colors(words))) }
+    .None
+}
+
+priv fn form_of(data: Node, old: Node, mime: str, short: str) -> str { let t = text_in(field(data, mime)); if t.trim().len() == 0 { text_in(field(old, short)) } else { t } }
+
+/// Where a fence opens: its sign, how many of them, and what comes after.
+priv struct CodeGate { sign: u8, many: u64, said: str }
+priv fn fence_of(line: str, deep: bool) -> Option<CodeGate> {
+    let d = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < d.len() && d[i] == ' ' { i += 1 }
+    if (i > 3 && !deep) || i >= d.len() || (d[i] != '`' && d[i] != '~') { return .None }
+    let sign = d[i]
+    let from = i
+    while i < d.len() && d[i] == sign { i += 1 }
+    let said = str_of(d[i..d.len()]).trim()
+    if i - from < 3 || (sign == '`' && said.contains("`")) { return .None }
+    .Some(CodeGate { sign, many: i - from, said })
+}
+priv fn fence_ends(line: str, f: CodeGate) -> bool { if fence_of(line, true) is .Some(g) { g.sign == f.sign && g.many >= f.many && g.said.len() == 0 } else { false } }
+
+pub fn write_ipynb(text: str) -> Vec<u8> {
+    let lines: Vec<str> = []
+    for l in text.replace("\r\n", "\n").split("\n") { lines.push(l.clone()) }
+    // Code in the language most of the pieces are in becomes cells that run; the rest stays text.
+    let seen: Map<str, u64> = Map.new()
+    let lang: str = "python"
+    let most: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        if fence_of(lines[i], true) is .Some(f) {
+            let name = lower(first_word(f.said))
+            if name.len() > 0 && name != "math" && name != "text" && name != "markdown" && name != "mermaid" {
+                let n = (seen.get(name.clone()) ?? 0) + 1
+                seen.insert(name.clone(), n)
+                if n > most { most = n; lang = name }
+            }
+            i += 1
+            while i < lines.len() && !fence_ends(lines[i], f) { i += 1 }
+        }
+        i += 1
+    }
+    let cells: Vec<Node> = []
+    let words: Vec<str> = []
+    i = 0
+    while i < lines.len() {
+        let start = i
+        if fence_of(lines[i], true) is .Some(f) {
+            i += 1
+            while i < lines.len() && !fence_ends(lines[i], f) { i += 1 }
+            let to = i
+            i = std.num.min<u64>(i + 1, lines.len())
+            let gap = lines[start][0..lines[start].len() - lines[start].trim_start().len()].clone()
+            if gap.len() == 0 && lower(first_word(f.said)) == lang {
+                cells_push(mut cells, mut words, "markdown")
+                let code: Vec<str> = []
+                for k in start + 1..to { code.push(lines[k].clone()) }
+                cells_push(mut cells, mut code, "code")
+            } else if first_word(f.said) == "math" {
+                words.push("${gap}$$$$")
+                for k in start + 1..to { words.push(lines[k].clone()) }
+                words.push("${gap}$$$$")
+            } else { for k in start..i { words.push(lines[k].clone()) } }
+            continue
+        }
+        words.push(lines[i].replace("$$`", "$$").replace("`$$", "$$"))
+        i += 1
+    }
+    cells_push(mut cells, mut words, "markdown")
+    let shown = if lang == "python" { "Python 3" } else { "${upper(lang[0..1])}${lang[1..lang.len()]}" }
+    let kernel = if lang == "python" { "python3" } else { lang.clone() }
+    let about = Node.Map([
+        Pair { key: "kernelspec", value: .Map([Pair { key: "display_name", value: .Str(shown) }, Pair { key: "language", value: .Str(lang.clone()) }, Pair { key: "name", value: .Str(kernel) }]) }
+        Pair { key: "language_info", value: .Map([Pair { key: "name", value: .Str(lang) }]) }
+    ])
+    let book = Node.Map([Pair { key: "cells", value: .List(cells) }, Pair { key: "metadata", value: about }, Pair { key: "nbformat", value: .Num("4") }, Pair { key: "nbformat_minor", value: .Num("5") }])
+    let out = std.bytes.Bytes.new()
+    put_json(mut out, book, 0, true)
+    out.push_byte('\n')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn first_word(text: str) -> str { for w in text.split_whitespace() { return w.clone() }; "" }
+
+/// Closes a cell with the lines gathered so far, unless there is nothing in them.
+priv fn cells_push(mut cells: Vec<Node>, mut lines: Vec<str>, kind: str) {
+    while lines.len() > 0 && lines[lines.len() - 1].trim().len() == 0 { lines.truncate(lines.len() - 1) }
+    let from: u64 = 0
+    while from < lines.len() && lines[from].trim().len() == 0 { from += 1 }
+    if from == lines.len() { lines.clear(); return }
+    let source: Vec<Node> = []
+    for k in from..lines.len() { source.push(.Str(if k + 1 < lines.len() { "${lines[k]}\n" } else { lines[k].clone() })) }
+    lines.clear()
+    let cell: Vec<Pair> = [Pair { key: "cell_type", value: Node.Str(kind.clone()) }]
+    if kind == "code" { cell.push(Pair { key: "execution_count", value: .Null }) }
+    cell.push(Pair { key: "id", value: .Str("cell-${cells.len() + 1}") })
+    cell.push(Pair { key: "metadata", value: .Map([]) })
+    if kind == "code" { cell.push(Pair { key: "outputs", value: .List([]) }) }
+    cell.push(Pair { key: "source", value: .List(source) })
+    cells.push(.Map(cell))
+}
+
+// --- Formulas between dollars ---
+
+/// Most Markdown writes a formula as $x^2$ or, on lines of its own, between $$. Here they become the forms
+/// GitHub also knows, $`x^2`$ and a piece of code named math, which can't be mistaken for money.
+pub fn dollars(text: str) -> str {
+    if !text.contains("$$") { return text.clone() }
+    let d = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if i == 0 || d[i - 1] == '\n' {
+            let end = line_end_at(d, i)
+            if fence_of(str_of(d[i..end]), true) is .Some(f) {
+                let at = std.num.min<u64>(end + 1, d.len())
+                while at < d.len() { let to = line_end_at(d, at); let shut = fence_ends(str_of(d[at..to]), f); at = std.num.min<u64>(to + 1, d.len()); if shut { break } }
+                push_run(mut out, d[i..at])
+                i = at
+                continue
+            }
+            if starts(d[i..end], b"    ") && (i < 2 || d[i - 2] == '\n') { push_run(mut out, d[i..end]); i = end; continue }
+        }
+        let c = d[i]
+        if c == '\\' && i + 1 < d.len() { push_run(mut out, d[i..i + 2]); i += 2; continue }
+        if c == '`' {
+            let many: u64 = 0
+            while i + many < d.len() && d[i + many] == '`' { many += 1 }
+            let at = i + many
+            let run: u64 = 0
+            while at < d.len() { if d[at] == '`' { run += 1 } else { if run == many { break }; run = 0 }; at += 1 }
+            let to = if run == many { at } else { i + many }
+            push_run(mut out, d[i..to])
+            i = to
+            continue
+        }
+        if c != '$' { out.push_byte(c); i += 1; continue }
+        if sign_at(d, i + 1) == '`' { let to = sign_from(d, i + 2, b"`$$"); if to < d.len() { push_run(mut out, d[i..to + 2]); i = to + 2; continue } }
+        let two = sign_at(d, i + 1) == '$'
+        let from = if two { i + 2 } else { i + 1 }
+        let to = from
+        while to < d.len() {
+            if d[to] == '\\' { to += 2; continue }
+            if d[to] == '`' && !two { to = d.len(); break }
+            if d[to] == '\n' && !two && (sign_at(d, to + 1) == '\n') { to = d.len(); break }
+            if d[to] == '$' {
+                if two { if sign_at(d, to + 1) == '$' { break } } else {
+                    let next = sign_at(d, to + 1)
+                    if d[to - 1] > 32 && !(next >= '0' && next <= '9') { break }
+                }
+            }
+            to += 1
+        }
+        let shut = to < d.len() && to > from
+        if shut && !two && d[from] <= 32 { shut = false }
+        if !shut { push_run(mut out, d[i..from]); i = from; continue }
+        let words = str_of(d[from..to]).trim()
+        if !two { out.push_str("$$`${words.replace("\n", " ")}`$$"); i = to + 1; continue }
+        // Where the line starts, and what stands before it there.
+        let line = i
+        while line > 0 && d[line - 1] != '\n' { line -= 1 }
+        let lead = str_of(d[line..i])
+        let after_it = line_end_at(d, to + 2)
+        if lead.trim().len() == 0 && str_of(d[to + 2..after_it]).trim().len() == 0 && words.len() > 0 && !words.contains("```") {
+            out.push_str("```math\n")
+            for l in words.split("\n") { if l.trim().len() > 0 { out.push_str("${lead}${l.trim()}\n") } }
+            out.push_str("${lead}```")
+            i = after_it
+        } else { out.push_str("$$`${words.replace("\n", " ")}`$$"); i = to + 2 }
+    }
+    str_of(std.bytes.Bytes.into_vec(move out))
+}
+priv fn push_run(mut out: std.bytes.Bytes, d: [u8]) { for c in d { out.push_byte(c) } }
+priv fn line_end_at(d: [u8], at: u64) -> u64 { let i = std.num.min<u64>(at, d.len()); while i < d.len() && d[i] != '\n' { i += 1 }; i }
+
+// --- Outlines ---
+
+/// Headings become outlines in outlines, with what stands below one as its note. A document that is only a
+/// list becomes one line per item, as feed readers and outliners write them.
+pub fn write_opml(text: str) -> str {
+    let parts = parts_of(text)
+    let title = first_title(parts)
+    let headings: u64 = 0
+    let listed = true
+    for p in parts { if p.shape == .Heading { headings += 1 } else if p.shape != .Para || p.depth == 0 || p.quote > 0 { listed = false } }
+    if headings > 1 { listed = false }
+    let out: str = ""
+    let deep: u64 = 0
+    let open: Vec<bool> = []
+    if listed {
+        for p in parts {
+            if p.shape == .Heading { continue }
+            let words: str = ""
+            let to: str = ""
+            for r in p.runs { words.push(r.text); if r.link.len() > 0 { to = r.link.clone() } }
+            if !p.marked { continue }
+            while open.len() >= p.depth { shut_outline(mut out, mut open) }
+            if open.len() > 0 && !open[open.len() - 1] { out.push(">\n"); open[open.len() - 1] = true }
+            let feed = to.ends_with(".xml") || to.ends_with(".rss") || to.ends_with(".atom")
+            out.push("${"  ".repeat(open.len() + 2)}<outline text=\"${xml_line(words.trim())}\"${if to.len() == 0 { "" } else if feed { " type=\"rss\" xmlUrl=\"${xml_line(to)}\"" } else { " type=\"link\" url=\"${xml_line(to)}\"" }}")
+            open.push(false)
+        }
+        while open.len() > 0 { shut_outline(mut out, mut open) }
+    } else {
+        let lines: Vec<str> = []
+        for l in text.replace("\r\n", "\n").split("\n") { lines.push(l.clone()) }
+        let levels: Vec<u64> = []
+        let note: Vec<str> = []
+        let started = false
+        let i: u64 = 0
+        while i <= lines.len() {
+            let level: u64 = 0
+            let said: str = ""
+            if i < lines.len() {
+                if fence_of(lines[i], true) is .Some(f) {
+                    note.push(lines[i].clone())
+                    i += 1
+                    while i < lines.len() { note.push(lines[i].clone()); let shut = fence_ends(lines[i], f); i += 1; if shut { break } }
+                    continue
+                }
+                let l = lines[i].trim()
+                if !lines[i].starts_with("    ") { while level < l.len() && l.byte(level) == '#' { level += 1 } }
+                if level > 6 || (level > 0 && level < l.len() && l.byte(level) != ' ') { level = 0 }
+                if level > 0 { said = l[level..l.len()].trim(); let k = said.len(); while k > 0 && said.byte(k - 1) == '#' { k -= 1 }; if k == 0 { said = "" } else if said.byte(k - 1) == ' ' { said = said[0..k].trim() } }
+                else if i + 1 < lines.len() && l.len() > 0 && !lines[i].starts_with(" ") && (i == 0 || lines[i - 1].trim().len() == 0) {
+                    let under = lines[i + 1].trim()
+                    if under.len() > 0 && !l.starts_with("|") && !l.starts_with(">") && !l.starts_with("- ") { if under.replace("=", "").len() == 0 { level = 1 } else if under.len() > 1 && under.replace("-", "").len() == 0 { level = 2 } }
+                    if level > 0 { said = l; i += 1 }
+                }
+            }
+            if level > 0 || i >= lines.len() {
+                let kept = std.text.join(note, "\n").trim()
+                note.clear()
+                if started { if kept.len() > 0 { out.push(" _note=\"${xml_note(kept)}\"") } }
+                else if kept.len() > 0 { out.push("    <outline text=\"\" _note=\"${xml_note(kept)}\" />\n") }
+            }
+            if i >= lines.len() { break }
+            if level > 0 {
+                while levels.len() > 0 && levels[levels.len() - 1] >= level { levels.truncate(levels.len() - 1); shut_outline(mut out, mut open) }
+                if open.len() > 0 && !open[open.len() - 1] { out.push(">\n"); open[open.len() - 1] = true }
+                out.push("${"  ".repeat(open.len() + 2)}<outline text=\"${xml_line(plain_line(said))}\"")
+                open.push(false)
+                levels.push(level)
+                started = true
+            } else { note.push(lines[i].clone()) }
+            i += 1
+        }
+        while open.len() > 0 { shut_outline(mut out, mut open) }
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head>\n    <title>${xml_line(title)}</title>\n  </head>\n  <body>\n${if out.len() > 0 { out } else { "    <outline text=\"\" />\n" }}  </body>\n</opml>\n"
+}
+priv fn shut_outline(mut out: str, mut open: Vec<bool>) {
+    if open.len() == 0 { return }
+    if open[open.len() - 1] { out.push("${"  ".repeat(open.len() + 1)}</outline>\n") } else { out.push(" />\n") }
+    open.truncate(open.len() - 1)
+}
+priv fn xml_line(text: str) -> str { xml_quiet(for_xml(text)).replace("\n", " ") }
+priv fn xml_note(text: str) -> str { xml_quiet(for_xml(text)).replace("\n", "&#10;") }
+priv fn line_of(text: str) -> str { let words: Vec<str> = []; for w in text.split_whitespace() { words.push(w.clone()) }; joined(words, " ") }
+/// XML allows no signs below the space but tabs and line ends.
+priv fn for_xml(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) { if c >= 32 || c == '\n' || c == '\t' { out.push_byte(c) } }
+    str_of(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The words of a line of Markdown, without its marks.
+priv fn plain_line(text: str) -> str { let out: str = ""; for p in parts_of(text) { for r in p.runs { out.push(r.text) } }; out }
+
+/// The text of an outline as Markdown. Some programs keep web page tags in it.
+pub fn outline_words(text: str) -> str {
+    if text.contains("<") && text.contains(">") { return line_of(read_page(text, false)) }
+    let q = Inkwell.new()
+    q.words(text)
+    q.finish().trim()
+}

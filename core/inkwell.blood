@@ -1,0 +1,421 @@
+/// Writes Markdown from what a reader finds, one piece at a time: words and their style, blocks, and the lists and
+/// quotes they stand in. Every reader of markup ends here.
+namespace transfuse
+
+/// A quote or a list that is open.
+priv struct Nest {
+    quote: bool = false
+    ordered: bool = false
+    next: u64 = 1
+    /// The sign of an item that has nothing in it yet.
+    mark: str = ""
+    wide: u64 = 2
+    /// Signs other than the usual ones, for a list right after another.
+    other: bool = false
+}
+
+const SHELVES: u64 = 64
+
+pub struct Inkwell {
+    out: std.bytes.Bytes
+    line: std.bytes.Bytes
+    /// How many of each style are open, and what the end of `line` is set in.
+    bold: u64 = 0
+    slant: u64 = 0
+    struck: u64 = 0
+    is_bold: bool = false
+    is_slant: bool = false
+    is_struck: bool = false
+    /// The level of the heading under way.
+    title: u64 = 0
+    shelves: Vec<Nest> = []
+    /// The fewest shelves open since the last block, and what that block was.
+    low: u64 = 0
+    tight: bool = false
+    closed: u64 = 0
+    other: bool = false
+    numbered: bool = false
+    rows: Vec<Vec<str>> = []
+    aligns: Vec<md.Align> = []
+    /// Cells that reach down into the next rows: how many columns in, and how many rows are left.
+    down: Vec<u64> = []
+    depth: u64 = 0
+    base: u64 = 0
+    cell: std.bytes.Bytes
+    in_cell: bool = false
+    wide: u64 = 1
+    tall: u64 = 1
+    /// Quotes and lists deeper than anyone reads; they only count, so that they close as they opened.
+    over: u64 = 0
+}
+
+pub fn Inkwell.new() -> Inkwell { Inkwell { out: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), cell: std.bytes.Bytes.new() } }
+
+fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 128 }
+
+/// Whether a letter or number comes at `i`. Spaces and signs beyond the plain ones don't count.
+fn word_next(t: [u8], i: u64) -> bool {
+    if i >= t.len() { return false }
+    let next = sign_at(t, i + 1)
+    is_word(t[i]) && !(t[i] == 0xc2 && next < 0xb5) && !(t[i] == 0xe2 && (next == 0x80 || next == 0x81)) && !(t[i] == 0xe3 && next == 0x80)
+}
+/// The same for what stands before `i`.
+fn word_before(t: [u8], i: u64) -> bool {
+    if i == 0 || i > t.len() { return false }
+    let k = i - 1
+    while k > 0 && t[k] >= 128 && t[k] < 192 && i - k < 4 { k -= 1 }
+    word_next(t, k)
+}
+
+priv fn Inkwell.last(p: Inkwell) -> u8 { if p.line.len() > 0 { p.line.byte(p.line.len() - 1) } else { 10 } }
+priv fn Inkwell.space(mut p: Inkwell) { let c = p.last(); if c != ' ' && c != '\n' { p.line.push_byte(' ') } }
+
+/// Opens and closes marks. They never stand next to a space on the inside, or Markdown would not see them.
+priv fn Inkwell.dress_as(mut p: Inkwell, bold: bool, slant: bool, struck: bool, next: u8) {
+    if bold == p.is_bold && slant == p.is_slant && struck == p.is_struck { return }
+    let was = p.is_bold || p.is_slant || p.is_struck
+    let gap = was && p.last() == ' '
+    if gap { p.line.truncate(p.line.len() - 1) }
+    // Nor do closing marks work between a sign and a letter: the sign moves behind them.
+    let held: u8 = 0
+    if was && !gap && is_word(next) && p.line.len() > 1 {
+        let c = p.last()
+        let before = p.line.byte(p.line.len() - 2)
+        if (c == ':' || c == '.' || c == ',' || c == ';' || c == '!' || c == '?' || c == '"' || c == '\'') && before != '\\' && before != '*' && before != '~' { held = c; p.line.truncate(p.line.len() - 1) }
+    }
+    if p.is_struck { p.line.push_str("~~") }
+    if p.is_slant { p.line.push_byte('*') }
+    if p.is_bold { p.line.push_str("**") }
+    if held > 0 { p.line.push_byte(held) }
+    if gap { p.line.push_byte(' ') }
+    if bold { p.line.push_str("**") }
+    if slant { p.line.push_byte('*') }
+    if struck { p.line.push_str("~~") }
+    p.is_bold = bold
+    p.is_slant = slant
+    p.is_struck = struck
+}
+
+/// Adds words in the styles that are open. Any run of spaces and line ends becomes one space.
+pub fn Inkwell.words(mut p: Inkwell, text: str) {
+    let d = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < d.len() && d[i] <= 32 { i += 1 }
+    if i > 0 { p.space() }
+    if i == d.len() { return }
+    // An opening mark between a letter and a sign would not count as one.
+    if (p.bold > 0) != p.is_bold || (p.slant > 0) != p.is_slant || (p.struck > 0) != p.is_struck {
+        while i < d.len() && is_word(p.last()) && !p.is_bold && !p.is_slant && !p.is_struck && d[i] > 32 && !is_word(d[i]) { p.sign(d[i], if i > 0 { d[i - 1] } else { 32 }, if i + 1 < d.len() { d[i + 1] } else { 32 }); i += 1 }
+        if i == d.len() { return }
+        let (b, s, k) = (p.bold > 0 && p.title == 0, p.slant > 0, p.struck > 0)
+        p.dress_as(b, s, k, d[i])
+    }
+    while i < d.len() {
+        let c = d[i]
+        if c <= 32 { p.space() } else { p.sign(c, if i > 0 { d[i - 1] } else { p.last() }, if i + 1 < d.len() { d[i + 1] } else { 32 }) }
+        i += 1
+    }
+}
+
+/// One byte of text, kept from being read as Markdown.
+priv fn Inkwell.sign(mut p: Inkwell, c: u8, before: u8, next: u8) {
+    if c == '*' || c == '`' || c == '[' || c == ']' || c == '<' || c == '\\' || c == '~' || (c == '$' && next > 32 && !(next >= '0' && next <= '9')) || (c == '$' && before > 32 && !(next >= '0' && next <= '9')) || (c == '_' && !(is_word(before) && is_word(next))) || (c == '&' && (next == '#' || is_word(next))) { p.line.push_byte('\\') }
+    p.line.push_byte(c)
+}
+
+/// Ends any style, for what stands on its own.
+priv fn Inkwell.bare(mut p: Inkwell, next: u8) { p.dress_as(false, false, false, next) }
+
+/// Puts a sign right behind the last word, whatever space came after that.
+pub fn Inkwell.tuck(mut p: Inkwell, sign: str) { p.bare(32); while p.last() == ' ' { p.line.truncate(p.line.len() - 1) }; p.line.push_str(sign) }
+
+/// Adds what is Markdown already.
+pub fn Inkwell.raw(mut p: Inkwell, text: str) { p.bare(32); p.line.push_str(text.replace("\n", " ")) }
+
+/// A few words of code, or whatever else has to stay as it is.
+pub fn Inkwell.mono(mut p: Inkwell, text: str) {
+    let t = text.replace("\n", " ")
+    if t.trim().len() == 0 { p.words(t); return }
+    let (b, s, k) = (p.bold > 0 && p.title == 0, p.slant > 0, p.struck > 0)
+    p.dress_as(b, s, k, '`')
+    // More backticks around than there are inside.
+    let most: u64 = 0
+    let run: u64 = 0
+    for c in std.bytes.of_str(t) { if c == '`' { run += 1; most = std.num.max<u64>(most, run) } else { run = 0 } }
+    let fence = "`".repeat(most + 1)
+    let room: str = if t.starts_with("`") || t.ends_with("`") || (t.starts_with(" ") && t.ends_with(" ")) { " " } else { "" }
+    p.line.push_str("${fence}${room}${t}${room}${fence}")
+}
+
+pub fn Inkwell.formula(mut p: Inkwell, text: str) {
+    let t = text.replace("\n", " ").trim()
+    if t.len() == 0 { return }
+    if t.contains("`") { p.mono(t); return }
+    p.bare(if p.last() == ' ' { ' ' } else { 'x' })
+    p.line.push_str("$$`${t}`$$")
+}
+
+pub fn Inkwell.turn(mut p: Inkwell) {
+    if p.line.len() == 0 { return }
+    p.bare(32)
+    if p.depth > 0 || p.title > 0 { p.space(); return }
+    if p.last() == ' ' { p.line.truncate(p.line.len() - 1) }
+    if p.last() != '\n' { p.line.push_str("\\\n") }
+}
+
+pub fn Inkwell.link_open(mut p: Inkwell) { p.bare(32); if p.last() == '!' { p.line.truncate(p.line.len() - 1); p.line.push_str("\\!") }; p.line.push_byte('[') }
+pub fn Inkwell.link_close(mut p: Inkwell, to: str) {
+    p.bare(32)
+    // A link without words shows where it goes.
+    if p.last() == '[' && !(p.line.len() > 1 && p.line.byte(p.line.len() - 2) == '\\') { p.words(to) }
+    p.line.push_str("](${safe_link(to)})")
+}
+
+priv fn safe_link(to: str) -> str {
+    let d = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(to) { match c { ' ' => d.push_str("%20"), '(' => d.push_str("%28"), ')' => d.push_str("%29"), '<' => d.push_str("%3C"), '>' => d.push_str("%3E"), '\\' => d.push_str("%5C"), _ => if c > 32 { d.push_byte(c) } } }
+    d.to_str() ?? ""
+}
+
+/// A link in one go. Words that say the same as the link stay as they are.
+pub fn Inkwell.link(mut p: Inkwell, words: str, to: str) { if to.trim().len() == 0 { p.words(words); return }; p.link_open(); p.words(words.trim()); p.link_close(to.trim()) }
+
+pub fn Inkwell.picture(mut p: Inkwell, alt: str, at: str) {
+    // A picture within the text itself is far too long to keep.
+    if at.len() == 0 || at.trim_start().starts_with("data:") { if alt.trim().len() > 0 { p.words(alt) }; return }
+    p.bare(32)
+    p.line.push_str("![")
+    p.words(alt.trim())
+    p.bare(32)
+    p.line.push_str("](${safe_link(at.trim())})")
+}
+
+/// Ends the paragraph or heading under way.
+pub fn Inkwell.end(mut p: Inkwell) {
+    p.bare(32)
+    let title = p.title
+    p.title = 0
+    if p.line.len() == 0 { return }
+    let text = std.text.from_utf8_lossy(p.line.view_of()).trim()
+    p.line.clear()
+    if text.ends_with("\\") && !text.ends_with("\\\\") { text = text[0..text.len() - 1].trim_end() }
+    if text.len() == 0 { return }
+    if p.depth > 0 { if p.cell.len() > 0 { p.cell.push_byte(' ') }; p.cell.push_str(text); return }
+    if title > 0 { p.put("${"#".repeat(std.num.min<u64>(title, 6))} ${text}", false); return }
+    if !text.contains("\n") { p.put(first_sign(text), true); return }
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(first_sign(l.trim_start())) }
+    p.put(std.text.join(lines, "\n"), true)
+}
+
+/// What only means something at the start of a line.
+priv fn first_sign(line: str) -> str {
+    if line.len() == 0 { return "" }
+    let c = line.byte(0)
+    let next: u8 = if line.len() > 1 { line.byte(1) } else { 32 }
+    if c == '#' || c == '>' || c == '|' || ((c == '-' || c == '+') && next == 32) || ((c == '-' || c == '=') && line.replace("-", "").replace("=", "").trim().len() == 0) || (c == ':' && next == '-') { return "\\${line}" }
+    let i: u64 = 0
+    while i < line.len() && i < 10 && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+    if i > 0 && i < 10 && i < line.len() && (line.byte(i) == '.' || line.byte(i) == ')') && (i + 1 == line.len() || line.byte(i + 1) == 32) { return "${line[0..i]}\\${line[i..line.len()]}" }
+    line.clone()
+}
+
+/// Starts a heading. The next `end` ends it.
+pub fn Inkwell.heading(mut p: Inkwell, level: u64) { p.end(); p.title = std.num.max<u64>(level, 1) }
+
+pub fn Inkwell.rule(mut p: Inkwell) { p.end(); if p.depth == 0 { p.put("---", false) } }
+
+pub fn Inkwell.block_of_code(mut p: Inkwell, lang: str, text: str) {
+    p.end()
+    let t = text.replace("\r", "").replace("\t", "    ")
+    while t.starts_with("\n") { t = t[1..t.len()].clone() }
+    t = t.trim_end()
+    if t.trim().len() == 0 { return }
+    if p.depth > 0 { p.mono(t.trim()); p.end(); return }
+    let fence: str = "```"
+    while t.contains(fence) { fence.push("`") }
+    let name: str = ""
+    for c in std.bytes.of_str(lang.trim()) { if c <= 32 || c == '`' || c >= 128 { break }; name.push_byte(c) }
+    p.put("${fence}${name}\n${t}\n${fence}", false)
+}
+
+/// Writes a block, with the signs of every list and quote it stands in.
+priv fn Inkwell.put(mut p: Inkwell, text: str, plain: bool) {
+    let fresh = false
+    for s in p.shelves { if s.mark.len() > 0 { fresh = true } }
+    if p.out.len() > 0 {
+        if fresh && p.tight && plain { p.out.push_byte('\n') }
+        else {
+            let between: str = ""
+            for i in 0..std.num.min<u64>(p.low, p.shelves.len()) { let s = p.shelves[i]; between.push(if s.quote { "> " } else { spaces(s.wide) }) }
+            p.out.push_str("\n${between.trim_end()}\n")
+        }
+    }
+    let first: str = ""
+    let rest: str = ""
+    let listed = false
+    for i in 0..p.shelves.len() {
+        if p.shelves[i].quote { first.push("> "); rest.push("> "); continue }
+        listed = true
+        let gap = spaces(p.shelves[i].wide)
+        first.push(if p.shelves[i].mark.len() > 0 { p.shelves[i].mark.clone() } else { gap.clone() })
+        rest.push(gap)
+        p.shelves[i].mark = ""
+    }
+    let n: u64 = 0
+    for l in text.split("\n") {
+        if n > 0 { p.out.push_byte('\n') }
+        p.out.push_str(if n == 0 { if l.len() == 0 { first.trim_end() } else { "${first}${l}" } } else { "${rest}${l}".trim_end() })
+        n += 1
+    }
+    p.low = p.shelves.len()
+    p.tight = plain && listed
+    p.closed = 0
+}
+
+pub fn Inkwell.quote_open(mut p: Inkwell) { p.end(); if p.depth == 0 { if p.shelves.len() >= SHELVES { p.over += 1 } else { p.shelves.push(Nest { quote: true, wide: 2 }) } } }
+pub fn Inkwell.quote_close(mut p: Inkwell) { p.end(); p.shut(true) }
+
+pub fn Inkwell.list_open(mut p: Inkwell, ordered: bool, start: u64) {
+    p.end()
+    if p.depth > 0 { return }
+    if p.shelves.len() >= SHELVES { p.over += 1; return }
+    // Two lists in a row need different signs, or they would become one.
+    let other = p.closed == p.shelves.len() + 1 && !p.other && p.numbered == ordered
+    p.shelves.push(Nest { ordered, next: std.num.min<u64>(start, 999999999), other })
+}
+pub fn Inkwell.item(mut p: Inkwell) {
+    p.end()
+    if p.depth > 0 { return }
+    let at = p.shelves.len()
+    while at > 0 && p.shelves[at - 1].quote { at -= 1 }
+    if at == 0 { p.list_open(false, 1); at = p.shelves.len() }
+    p.shelves.truncate(at)
+    p.unmarked()
+    p.low = std.num.min<u64>(p.low, at - 1)
+    let s = p.shelves[at - 1].clone()
+    let mark: str = if s.ordered { "${s.next}${if s.other { ")" } else { "." }} " } else if s.other { "* " } else { "- " }
+    p.shelves[at - 1].wide = mark.len()
+    p.shelves[at - 1].mark = move mark
+    p.shelves[at - 1].next = std.num.min<u64>(s.next + 1, 999999999)
+}
+pub fn Inkwell.list_close(mut p: Inkwell) { p.end(); p.shut(false) }
+
+/// An item without anything in it still counts.
+priv fn Inkwell.unmarked(mut p: Inkwell) { if p.shelves.len() > 0 && p.shelves[p.shelves.len() - 1].mark.len() > 0 { p.put("", false); p.tight = true } }
+
+/// Closes the nearest quote or list, and whatever was left open within it.
+priv fn Inkwell.shut(mut p: Inkwell, quote: bool) {
+    if p.depth > 0 { return }
+    if p.over > 0 { p.over -= 1; return }
+    let at = p.shelves.len()
+    while at > 0 && p.shelves[at - 1].quote != quote { at -= 1 }
+    if at == 0 { return }
+    p.unmarked()
+    p.other = p.shelves[at - 1].other
+    p.numbered = p.shelves[at - 1].ordered
+    p.closed = if quote { 0 } else { at }
+    p.shelves.truncate(at - 1)
+    p.low = std.num.min<u64>(p.low, at - 1)
+}
+
+/// A word and what it means, as an item that starts with the word.
+pub fn Inkwell.term(mut p: Inkwell, text: str) { p.item(); p.bold += 1; p.words(text); p.bold -= std.num.min<u64>(p.bold, 1); p.end() }
+
+pub fn Inkwell.table_open(mut p: Inkwell) { p.end(); p.depth += 1; if p.depth == 1 { p.rows = []; p.aligns = []; p.down = []; p.base = p.shelves.len(); p.cell.clear(); p.in_cell = false } }
+pub fn Inkwell.row_open(mut p: Inkwell) { if p.depth == 1 { p.cell_close(); p.rows.push([]) } }
+pub fn Inkwell.cell_open(mut p: Inkwell, wide: u64, tall: u64) {
+    if p.depth != 1 { p.end(); return }
+    p.cell_close()
+    if p.rows.len() == 0 { p.rows.push([]) }
+    p.fill()
+    p.cell.clear()
+    p.in_cell = true
+    p.wide = std.num.min<u64>(std.num.max<u64>(wide, 1), 64)
+    p.tall = std.num.min<u64>(std.num.max<u64>(tall, 1), 1000)
+}
+/// Leaves room for cells that come down from the rows above.
+priv fn Inkwell.fill(mut p: Inkwell) {
+    let row = p.rows.len() - 1
+    while p.rows[row].len() < p.down.len() && p.down[p.rows[row].len()] > 0 { let c = p.rows[row].len(); p.down[c] -= 1; p.rows[row].push("") }
+}
+pub fn Inkwell.cell_close(mut p: Inkwell) {
+    p.end()
+    if p.depth != 1 || !p.in_cell { return }
+    p.in_cell = false
+    p.bold = 0; p.slant = 0; p.struck = 0
+    let row = p.rows.len() - 1
+    let text = std.text.from_utf8_lossy(p.cell.view_of())
+    p.cell.clear()
+    // Headings are bold by themselves.
+    if row == 0 && text.len() > 4 && text.starts_with("**") && text.ends_with("**") && !text[2..text.len() - 2].contains("**") { text = text[2..text.len() - 2].clone() }
+    for i in 0..p.wide {
+        let at = p.rows[row].len()
+        if at >= 1024 { return }
+        while p.down.len() <= at { p.down.push(0) }
+        p.down[at] = p.tall - 1
+        p.rows[row].push(if i == 0 { text.replace("|", "\\|").replace("\n", " ") } else { "" })
+    }
+}
+pub fn Inkwell.row_close(mut p: Inkwell) { if p.depth != 1 { p.end(); return }; p.cell_close(); if p.rows.len() > 0 { p.fill() } }
+pub fn Inkwell.aligned(mut p: Inkwell, column: u64, to: md.Align) { if p.depth != 1 || column > 1023 { return }; while p.aligns.len() <= column { p.aligns.push(.None) }; p.aligns[column] = to }
+/// The column that the cell under way stands in.
+pub fn Inkwell.column(p: Inkwell) -> u64 { if p.rows.len() > 0 { p.rows[p.rows.len() - 1].len() } else { 0 } }
+pub fn Inkwell.table_close(mut p: Inkwell) {
+    p.end()
+    if p.depth == 0 { return }
+    if p.depth > 1 { p.depth -= 1; return }
+    p.cell_close()
+    p.depth = 0
+    let wide: u64 = 0
+    for r in p.rows { wide = std.num.max<u64>(wide, r.len()) }
+    if wide == 0 { return }
+    let rows = move p.rows
+    p.rows = []
+    let out: Vec<str> = []
+    for r in rows {
+        if r.len() == 0 { continue }
+        let line: str = "|"
+        for c in 0..wide { line.push(" ${if c < r.len() { r[c].clone() } else { "" }} |") }
+        out.push(move line)
+        if out.len() == 1 {
+            let under: str = "|"
+            for c in 0..wide { let to: md.Align = if c < p.aligns.len() { p.aligns[c] } else { .None }; under.push(match to { .Left => " :--- |", .Right => " ---: |", .Center => " :---: |", .None => " --- |" }) }
+            out.push(move under)
+        }
+    }
+    p.put(std.text.join(out, "\n"), false)
+}
+
+pub fn Inkwell.finish(mut p: Inkwell) -> str {
+    while p.depth > 0 { p.table_close() }
+    p.end()
+    while p.shelves.len() > 0 { let q = p.shelves[p.shelves.len() - 1].quote; p.shut(q) }
+    if p.out.len() > 0 { p.out.push_byte('\n') }
+    std.text.from_utf8_lossy(p.out.view_of())
+}
+
+const RAISED: str = "0⁰1¹2²3³4⁴5⁵6⁶7⁷8⁸9⁹+⁺-⁻−⁻=⁼(⁽)⁾aᵃbᵇcᶜdᵈeᵉfᶠgᵍhʰiⁱjʲkᵏlˡmᵐnⁿoᵒpᵖrʳsˢtᵗuᵘvᵛwʷxˣyʸzᶻ"
+const LOWERED: str = "0₀1₁2₂3₃4₄5₅6₆7₇8₈9₉+₊-₋−₋=₌(₍)₎aₐeₑhₕiᵢjⱼkₖlₗmₘnₙoₒpₚrᵣsₛtₜuᵤvᵥxₓ"
+
+/// Small letters above or below the line, where they exist. Others keep a sign that says so.
+pub fn raised(text: str, up: bool) -> str {
+    let from: Vec<u32> = []
+    let table = if up { RAISED.clone() } else { LOWERED.clone() }
+    for c in table.chars() { let code: u32 = c; from.push(code) }
+    let out: str = ""
+    // Whole words are hard to read that small.
+    let words: u64 = 0
+    for c in std.bytes.of_str(text) { if letter(c) { words += 1 } }
+    for c in text.chars() {
+        let code: u32 = c
+        let at: u64 = if words > 3 { from.len() } else { 0 }
+        while at < from.len() && from[at] != code { at += 2 }
+        if at >= from.len() { return if text.trim().len() == 0 || text.len() > 24 { text.clone() } else if up { "^(${text})" } else { "_(${text})" } }
+        out.push_scalar(from[at + 1])
+    }
+    out
+}
+
+/// A box to tick, at the start of an item.
+pub fn Inkwell.task(mut p: Inkwell, done: bool) { if p.line.len() == 0 { p.line.push_str(if done { "[x] " } else { "[ ] " }) } }

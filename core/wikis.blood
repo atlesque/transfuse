@@ -1,0 +1,1299 @@
+/// The pages of wikis, read as Markdown: MediaWiki (Wikipedia), DokuWiki, Jira and Confluence, and Textile.
+namespace transfuse
+
+/// Code and the like, taken out before the rest is read. A small number in the text says where it was.
+priv struct Kept { hold: Hold, lang: str, text: str }
+
+priv struct WikiBook {
+    p: Page
+    kind: Format
+    kept: Vec<Kept> = []
+    /// The signs of the lists that are open.
+    marks: str = ""
+    /// The words that notes at the bottom stand for.
+    notes: Map<str, str>
+}
+
+priv fn WikiBook.of(kind: Format) -> WikiBook { WikiBook { p: Page.new(), kind, notes: Map.new() } }
+
+priv fn WikiBook.keep(mut b: WikiBook, mut out: std.bytes.Bytes, hold: Hold, lang: str, text: str) { out.push_byte(1); out.push_u64(b.kept.len()); out.push_byte(2); b.kept.push(Kept { hold, lang: lang.clone(), text: text.clone() }) }
+
+/// Puts back what was taken out, when `t[i]` is where it was. Gives where the text goes on.
+priv fn WikiBook.back(mut b: WikiBook, t: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let n: u64 = 0
+    while i < t.len() && t[i] >= '0' && t[i] <= '9' && n < 100000000 { n = n * 10 + (t[i] - '0').to_u64(); i += 1 }
+    if i < t.len() && t[i] == 2 { i += 1 }
+    if n >= b.kept.len() { return i }
+    let k = b.kept[n].clone()
+    match k.hold {
+        .Code => b.p.q.mono(k.text)
+        .Block => b.p.q.block_of_code(k.lang, k.text)
+        .Formula => b.p.q.formula(k.text)
+        .Display => b.p.q.block_of_code("math", k.text)
+        .None => b.p.q.words(k.text)
+    }
+    i
+}
+
+priv fn WikiBook.flush(mut b: WikiBook, mut run: std.bytes.Bytes) { if run.len() > 0 { b.p.words(entities(run.view_of())); run.clear() } }
+
+/// Text without marks, for code that a wiki reads marks in.
+priv fn WikiBook.unmarked_text(b: WikiBook, line: str) -> str {
+    let t = std.bytes.of_str(line)
+    let out: str = ""
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == 1 { let n: u64 = 0; i += 1; while i < t.len() && t[i] >= '0' && t[i] <= '9' && n < 100000000 { n = n * 10 + (t[i] - '0').to_u64(); i += 1 }; i += 1; if n < b.kept.len() { run.push_str(b.kept[n].text) }; continue }
+        if t[i] == '<' && (letter(sign_at(t, i + 1)) || sign_at(t, i + 1) == '/') { i = tag_end(t, i); continue }
+        if t[i] == '\'' && sign_at(t, i + 1) == '\'' { while i < t.len() && t[i] == '\'' { i += 1 }; continue }
+        if t[i] == '&' { let to = i; while to < t.len() && t[to] != ';' && to < i + 10 { to += 1 }; to = std.num.min<u64>(to + 1, t.len()); run.push_str(entities(t[i..to])); i = to; continue }
+        run.push_byte(t[i])
+        i += 1
+    }
+    out.push(str_of(run.view_of()))
+    out
+}
+
+/// Opens and closes lists until they fit `signs`, and starts an item.
+priv fn WikiBook.at_item(mut b: WikiBook, signs: str) {
+    b.p.q.end()
+    let same: u64 = 0
+    while same < b.marks.len() && same < signs.len() && (b.marks.byte(same) == signs.byte(same) || (b.marks.byte(same) == ';' && signs.byte(same) == ':')) { same += 1 }
+    // `*:` goes on with an item, `**` starts a list in it.
+    while b.marks.len() > same { b.shut_one() }
+    let fresh = false
+    while b.marks.len() < signs.len() && b.marks.len() < 24 {
+        let c = signs.byte(b.marks.len())
+        if c == ':' { b.p.q.quote_open() } else { b.p.q.list_open(c == '#', 1) }
+        b.marks.push(signs[b.marks.len()..b.marks.len() + 1])
+        if c != ':' && b.marks.len() <= signs.len() { b.p.q.item() }
+        fresh = true
+    }
+    if !fresh && signs.len() > 0 && signs.byte(signs.len() - 1) != ':' { b.p.q.item() }
+}
+priv fn WikiBook.shut_one(mut b: WikiBook) {
+    let c = b.marks.byte(b.marks.len() - 1)
+    b.marks = b.marks[0..b.marks.len() - 1].clone()
+    if c == ':' { b.p.q.quote_close() } else { b.p.q.list_close() }
+}
+priv fn WikiBook.shut_all(mut b: WikiBook) { b.p.q.end(); while b.marks.len() > 0 { b.shut_one() } }
+
+/// Every style ends where its paragraph does.
+priv fn WikiBook.calm(mut b: WikiBook) { b.p.q.bold = 0; b.p.q.slant = 0; b.p.q.struck = 0; b.p.small = 0; b.p.high = 0 }
+
+/// Reads a tag, if that is what stands at `at`.
+priv fn WikiBook.tagged(mut b: WikiBook, t: [u8], at: u64) -> u64 {
+    let end = tag_end(t, at)
+    let close = sign_at(t, at + 1) == '/'
+    let from = at + (if close { 2 } else { 1 })
+    let to = from
+    while to < end && (letter(t[to]) || (t[to] >= '0' && t[to] <= '9')) { to += 1 }
+    let name = lower(str_of(t[from..to]))
+    if to == from || t[end - 1] != '>' { return at }
+    let rest = t[to..std.num.max<u64>(end - 1, to)]
+    b.p.tag(name, rest, close)
+    if rest.len() > 0 && rest[rest.len() - 1] == '/' && !close && name != "br" && name != "hr" && name != "img" { b.p.tag(name, rest, true) }
+    end
+}
+
+// --- MediaWiki ---
+
+pub fn read_mediawiki(text: str) -> str {
+    let b = WikiBook.of(.MediaWiki)
+    let clean = b.wiki_clean(std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n")), 0)
+    b.wiki_blocks(clean_lines(clean, 0), 0)
+    b.shut_all()
+    if b.p.hold != .None { b.p.let_go() }
+    b.p.q.finish()
+}
+
+/// Takes out comments, code, notes and templates.
+priv fn WikiBook.wiki_clean(mut b: WikiBook, t: [u8], deep: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '<' {
+            if starts(t[i..t.len()], b"<!--") { i = after(t, i, b"-->"); continue }
+            let to = i + 1
+            while to < t.len() && letter(t[to]) { to += 1 }
+            let name = lower(str_of(t[i + 1..to]))
+            if name == "nowiki" || name == "pre" || name == "syntaxhighlight" || name == "source" || name == "math" || name == "chem" || name == "ref" || name == "gallery" || name == "timeline" || name == "references" || name == "templatestyles" || name == "score" {
+                let end = tag_end(t, i)
+                if end < 2 || t[end - 2] == '/' { i = end; continue }
+                let shut = after_close(t, end, name)
+                let last = shut
+                while last > end && t[last - 1] != '<' { last -= 1 }
+                let inside = str_of(t[end..std.num.max<u64>(end, std.num.max<u64>(last, 1) - 1)])
+                let tag = t[to..end]
+                match name {
+                    "nowiki" => b.keep(mut out, .None, "", entities(std.bytes.of_str(inside)))
+                    "pre" => { out.push_byte('\n'); b.keep(mut out, .Block, "", entities(std.bytes.of_str(inside.replace("<nowiki>", "").replace("</nowiki>", "")))); out.push_byte('\n') }
+                    "syntaxhighlight" | "source" => { let one = str_of(tag).contains("inline"); if !one { out.push_byte('\n') }; b.keep(mut out, if one { .Code } else { .Block }, html_attr(tag, "lang"), inside); if !one { out.push_byte('\n') } }
+                    "math" => b.keep(mut out, if html_attr(tag, "display") == "block" { .Display } else { .Formula }, "", inside.trim())
+                    "chem" => b.keep(mut out, .Formula, "", "\\ce{${inside}}")
+                    "ref" => if deep < 4 {
+                        let said = b.wiki_clean(std.bytes.of_str(inside), deep + 1).trim()
+                        if said.len() > 0 { out.push_str(" (${said})") }
+                    }
+                    "gallery" => for l in inside.split("\n") { if l.trim().len() > 0 { let k = l.trim(); let cut = k.find("|") ?? k.len(); out.push_str("\n[[File:${k[0..cut].clone().replace("File:", "").replace("Image:", "")}${k[cut..k.len()]}]]\n") } }
+                    _ => {}
+                }
+                i = shut
+                continue
+            }
+        }
+        if starts(t[i..t.len()], b"{{{") && sign_at(t, i + 3) != '{' {
+            // What a page is given when it stands in another. Only a value of its own shows.
+            let end = sign_from(t, i, b"}}}")
+            if end < t.len() && !str_of(t[i + 3..end]).contains("{{") { let inside = str_of(t[i + 3..end]); if inside.contains("|") { out.push_str(inside[(inside.find("|") ?? 0) + 1..inside.len()]) }; i = end + 3; continue }
+        }
+        if c == '{' && sign_at(t, i + 1) == '{' && deep < 40 {
+            // A template, with any others in it.
+            let open: u64 = 0
+            let end = i
+            while end < t.len() { if t[end] == '{' && sign_at(t, end + 1) == '{' { open += 1; end += 2; continue }; if t[end] == '}' && sign_at(t, end + 1) == '}' { open -= 1; end += 2; if open == 0 { break }; continue }; end += 1 }
+            if open == 0 {
+                out.push_str(b.template(t[i + 2..end - 2], deep))
+                // A template on lines of its own takes them with it.
+                if (out.len() == 0 || out.byte(out.len() - 1) == '\n') && end < t.len() && t[end] == '\n' { end += 1 }
+                i = end
+                continue
+            }
+        }
+        if c == 1 || c == 2 { i += 1; continue }
+        out.push_byte(c)
+        i += 1
+    }
+    str_of(out.view_of())
+}
+
+/// The few templates that hold words of the text itself.
+priv fn WikiBook.template(mut b: WikiBook, t: [u8], deep: u64) -> str {
+    let whole = b.wiki_clean(t, deep + 1)
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let open: u64 = 0
+    let d = std.bytes.of_str(whole)
+    for i in 0..d.len() {
+        if d[i] == '[' { open += 1 }
+        if d[i] == ']' && open > 0 { open -= 1 }
+        if d[i] == '|' && open == 0 { parts.push(str_of(d[from..i]).trim()); from = i + 1 }
+    }
+    parts.push(str_of(d[from..d.len()]).trim())
+    let name = lower(parts[0]).replace("_", " ")
+    let plain_: Vec<str> = []
+    for k in 1..parts.len() { if !parts[k].contains("=") || parts[k].contains("<") { plain_.push(parts[k].clone()) } else if parts[k].starts_with("1=") { plain_.push(parts[k][2..parts[k].len()].clone()) } }
+    if name == "!" { return "|" }
+    if name == "=" { return "=" }
+    if name == "-" || name == "clear" || plain_.len() == 0 { return "" }
+    if name.starts_with("lang-") || name == "nowrap" || name == "nobold" || name == "small" || name == "smaller" || name == "big" || name == "em" || name == "strong" || name == "var" || name == "abbr" || name == "tooltip" || name == "transl" && plain_.len() == 1 || name == "nihongo" || name == "sic" || name == "math" || name == "mvar" || name == "center" || name == "tq" || name == "wikt-lang" && plain_.len() == 1 { return plain_[0].clone() }
+    if name == "lang" || name == "transliteration" || name == "transl" || name == "wikt-lang" || name == "color" || name == "font color" { return plain_[plain_.len() - 1].clone() }
+    if name == "convert" || name == "cvt" { return if plain_.len() > 1 { "${plain_[0]} ${plain_[1]}" } else { plain_[0].clone() } }
+    if name == "code" || name == "tt" || name == "mono" || name == "kbd" { let out = std.bytes.Bytes.new(); b.keep(mut out, .Code, "", entities(std.bytes.of_str(plain_[0]))); return str_of(out.view_of()) }
+    if name == "quote" || name == "blockquote" || name == "cquote" || name == "quotation" { return "\n<blockquote>${plain_[0]}</blockquote>\n" }
+    if name == "sub" { return "<sub>${plain_[0]}</sub>" }
+    if name == "sup" { return "<sup>${plain_[0]}</sup>" }
+    ""
+}
+
+priv fn WikiBook.wiki_ink(mut b: WikiBook, text: str, deep: u64) {
+    let t = std.bytes.of_str(text)
+    if deep > 12 { b.p.words(text); return }
+    let run = std.bytes.Bytes.new()
+    let (bold, slant) = (false, false)
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let next = sign_at(t, i + 1)
+        if c == 1 { b.flush(mut run); i = b.back(t, i); continue }
+        if c == '\'' && next == '\'' {
+            let n: u64 = 0
+            while sign_at(t, i + n) == '\'' && i + n < t.len() { n += 1 }
+            if n == 4 { run.push_byte('\''); n = 3; i += 1 }
+            while n > 5 { run.push_byte('\''); n -= 1; i += 1 }
+            b.flush(mut run)
+            if n != 2 { if bold { b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) } else { b.p.q.bold += 1 }; bold = !bold }
+            if n != 3 { if slant { b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) } else { b.p.q.slant += 1 }; slant = !slant }
+            i += n
+            continue
+        }
+        if c == '<' && (letter(next) || next == '/') { b.flush(mut run); let to = b.tagged(t, i); if to > i { i = to; continue } }
+        if c == '[' && next == '[' {
+            // Pictures have links in what is said below them.
+            let open: u64 = 0
+            let end = i
+            while end + 1 < t.len() { if t[end] == '[' && t[end + 1] == '[' { open += 1; end += 2; continue }; if t[end] == ']' && t[end + 1] == ']' { open -= 1; end += 2; if open == 0 { break }; continue }; end += 1 }
+            if open == 0 { b.flush(mut run); b.wiki_link(str_of(t[i + 2..end - 2]), deep); i = end; continue }
+        }
+        if c == '[' && (web_at(t, std.num.min<u64>(i + 1, t.len() - 1)) || starts(t[i..t.len()], b"[mailto:") || starts(t[i..t.len()], b"[//")) {
+            let end = i + 1
+            while end < t.len() && t[end] != ']' && t[end] != '\n' { end += 1 }
+            if end < t.len() && t[end] == ']' {
+                let cut = i + 1
+                while cut < end && t[cut] != ' ' { cut += 1 }
+                b.flush(mut run)
+                let to = str_of(t[i + 1..cut])
+                if to.starts_with("//") { to = "https:${to}" }
+                if cut < end { b.p.q.link_open(); b.wiki_ink(str_of(t[cut + 1..end]).trim(), deep + 1); b.p.q.link_close(to) } else { b.p.words(to) }
+                i = end + 1
+                continue
+            }
+        }
+        if c == '_' && next == '_' {
+            let end = i + 2
+            while end < t.len() && t[end] >= 'A' && t[end] <= 'Z' { end += 1 }
+            if end > i + 4 && sign_at(t, end) == '_' && sign_at(t, end + 1) == '_' { i = end + 2; continue }
+        }
+        run.push_byte(c)
+        i += 1
+    }
+    b.flush(mut run)
+    if bold { b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+    if slant { b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+}
+
+priv fn WikiBook.wiki_link(mut b: WikiBook, inside: str, deep: u64) {
+    let parts: Vec<str> = []
+    let d = std.bytes.of_str(inside)
+    let from: u64 = 0
+    let open: u64 = 0
+    for i in 0..d.len() { if d[i] == '[' { open += 1 }; if d[i] == ']' && open > 0 { open -= 1 }; if d[i] == '|' && open == 0 { parts.push(str_of(d[from..i])); from = i + 1 } }
+    parts.push(str_of(d[from..d.len()]))
+    let to = parts[0].trim()
+    let space = lower(if to.contains(":") { to[0..to.find(":") ?? 0].clone() } else { "" })
+    if space.len() > 0 && !to.starts_with(":") && (is_picture(to) || space == "file" || space == "image" || space == "media") {
+        let alt: str = ""
+        for k in 1..parts.len() {
+            let o = parts[k].trim()
+            let l = lower(o)
+            if l == "thumb" || l == "thumbnail" || l == "frame" || l == "frameless" || l == "border" || l == "left" || l == "right" || l == "center" || l == "none" || l == "baseline" || l == "middle" || l == "upright" || l.ends_with("px") || l.starts_with("upright=") || l.starts_with("link=") || l.starts_with("class=") || l.starts_with("lang=") || l.starts_with("page=") || l.starts_with("mini") { continue }
+            alt = if l.starts_with("alt=") { if alt.len() > 0 { alt } else { o[4..o.len()].clone() } } else { o }
+        }
+        b.p.q.picture(b.words_only(alt), to[space.len() + 1..to.len()].clone().trim())
+        return
+    }
+    if space == "category" || space == "kategorie" || space == "categorie" || space == "catégorie" || space == "categoría" || space == "categoria" { return }
+    if to.starts_with(":") { to = to[1..to.len()].clone() }
+    let said = if parts.len() > 1 { parts[parts.len() - 1].clone() } else { to.clone() }
+    if said.len() == 0 { said = to.clone(); if said.contains(" (") { said = said[0..said.find(" (") ?? 0].clone() }; if said.contains(":") { said = said[(said.find(":") ?? 0) + 1..said.len()].clone() } }
+    b.wiki_ink(said, deep + 1)
+}
+
+/// The words of a caption, without its links and marks.
+priv fn WikiBook.words_only(b: WikiBook, text: str) -> str {
+    let out = b.unmarked_text(text)
+    while out.contains("[[") && out.contains("]]") {
+        let from = out.find("[[") ?? 0
+        let to = std.text.find_from(out, "]]", from) ?? 0
+        if to <= from { break }
+        let inside = out[from + 2..to].clone()
+        if inside.contains("|") { inside = inside[(inside.rfind("|") ?? 0) + 1..inside.len()].clone() }
+        out = "${out[0..from]}${inside}${out[to + 2..out.len()]}"
+    }
+    while out.contains("[http") {
+        let from = out.find("[http") ?? 0
+        let to = std.text.find_from(out, "]", from) ?? 0
+        if to <= from { break }
+        let inside = out[from + 1..to].clone()
+        out = "${out[0..from]}${if inside.contains(" ") { inside[(inside.find(" ") ?? 0) + 1..inside.len()].clone() } else { inside }}${out[to + 1..out.len()]}"
+    }
+    out
+}
+
+priv fn WikiBook.wiki_blocks(mut b: WikiBook, lines: [str], deep: u64) {
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i].clone()
+        i += 1
+        if b.p.hold == .Block { b.p.words("${l}\n"); continue }
+        if l.len() == 0 { b.shut_all(); b.calm(); continue }
+        let c = l.byte(0)
+        if c == '=' && l.len() > 2 && l.byte(l.len() - 1) == '=' {
+            let n: u64 = 0
+            while n < 6 && n * 2 + 2 < l.len() && l.byte(n) == '=' && l.byte(l.len() - 1 - n) == '=' { n += 1 }
+            b.shut_all(); b.calm()
+            b.p.q.heading(n)
+            b.wiki_ink(l[n..l.len() - n].clone().trim(), 0)
+            b.p.q.end()
+            continue
+        }
+        if l.starts_with("----") { b.shut_all(); b.p.q.rule(); let more = l.trim_bytes(is_dash); if more.len() > 0 { b.wiki_ink(more, 0) }; continue }
+        if c == '*' || c == '#' || c == ':' || c == ';' {
+            let n: u64 = 0
+            while n < l.len() && (l.byte(n) == '*' || l.byte(n) == '#' || l.byte(n) == ':' || l.byte(n) == ';') { n += 1 }
+            let signs = l[0..n].clone()
+            let rest = l[n..l.len()].clone().trim()
+            if rest.starts_with("{|") {
+                let to = wiki_table_end(lines, i - 1)
+                b.at_item(signs)
+                let all = lines[i - 1..to].to_vec()
+                all[0] = rest
+                b.wiki_table(all, deep)
+                i = to
+                continue
+            }
+            b.at_item(signs)
+            if signs.byte(n - 1) == ';' {
+                let cut = rest.find(" : ") ?? rest.find(": ") ?? rest.len()
+                b.p.q.bold += 1; b.wiki_ink(rest[0..cut].clone().trim(), 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1)
+                b.p.q.end()
+                if cut < rest.len() { b.wiki_ink(rest[cut..rest.len()].clone().trim().trim_bytes(is_colon).trim(), 0) }
+            } else { b.wiki_ink(rest, 0) }
+            b.p.q.end()
+            b.calm()
+            continue
+        }
+        if l.trim_start().starts_with("{|") {
+            b.shut_all()
+            let to = wiki_table_end(lines, i - 1)
+            b.wiki_table(lines[i - 1..to], deep)
+            i = to
+            continue
+        }
+        if c == ' ' && l.trim().len() > 0 && b.p.q.depth == 0 && b.p.q.line.len() == 0 && !(l.trim_start().starts_with("<") && !l.trim_start().starts_with("<code")) {
+            b.shut_all()
+            let code: Vec<str> = [b.unmarked_text(l[1..l.len()].clone())]
+            while i < lines.len() && lines[i].starts_with(" ") { code.push(b.unmarked_text(lines[i][1..lines[i].len()].clone())); i += 1 }
+            b.p.q.block_of_code("", joined(code, "\n"))
+            continue
+        }
+        if b.marks.len() > 0 { b.shut_all(); b.calm() }
+        b.wiki_ink(l, 0)
+        if b.p.hold == .Block { b.p.words("\n") } else { b.p.words(" ") }
+    }
+}
+
+priv fn is_dash(c: u8) -> bool { c == '-' }
+priv fn is_colon(c: u8) -> bool { c == ':' }
+
+priv fn wiki_table_end(lines: [str], at: u64) -> u64 {
+    let open: u64 = 0
+    let i = at
+    while i < lines.len() {
+        let l = lines[i].trim_start()
+        if l.starts_with("{|") || (i == at) { open += 1 } else if l.starts_with("|}") { open -= 1; if open == 0 { return i + 1 } }
+        i += 1
+    }
+    lines.len()
+}
+
+/// Splits a row of cells at `||` or `!!`, but not within a link.
+priv fn wiki_cells(l: str, heads: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let d = std.bytes.of_str(l)
+    let from: u64 = 0
+    let open: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '[' && sign_at(d, i + 1) == '[' { open += 1; i += 2; continue }
+        if d[i] == ']' && sign_at(d, i + 1) == ']' && open > 0 { open -= 1; i += 2; continue }
+        if open == 0 && ((d[i] == '|' && sign_at(d, i + 1) == '|') || (heads && d[i] == '!' && sign_at(d, i + 1) == '!')) { out.push(str_of(d[from..i])); i += 2; from = i; continue }
+        i += 1
+    }
+    out.push(str_of(d[from..d.len()]))
+    out
+}
+
+priv fn WikiBook.wiki_table(mut b: WikiBook, lines: [str], deep: u64) {
+    if deep > 8 { return }
+    let marks = b.marks.clone()
+    let caption: str = ""
+    for l in lines { let t = l.trim_start(); if t.starts_with("|+") { caption = t[2..t.len()].clone().trim(); let cut = caption.find("|") ?? 0; if cut > 0 && !caption.contains("[[") { caption = caption[cut + 1..caption.len()].clone() }; break }; if t.starts_with("|-") { break } }
+    if caption.len() > 0 && deep == 0 { b.p.q.bold += 1; b.wiki_ink(caption, 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() }
+    b.p.q.table_open()
+    b.marks = ""
+    b.p.q.row_open()
+    let any = false
+    // The cell under way: its settings and its lines.
+    let open = false
+    let cell: Vec<str> = []
+    let skip = false
+    let i: u64 = 1
+    while i < lines.len() {
+        let t = lines[i].trim_start()
+        if t.starts_with("{|") { let to = wiki_table_end(lines, i); if open { for k in i..to { cell.push(lines[k].clone()) } }; i = to; continue }
+        i += 1
+        if t.starts_with("|}") { break }
+        if t.starts_with("|+") { skip = true; continue }
+        if t.starts_with("|-") { if open { b.wiki_cell(cell, deep); cell = []; open = false }; if any { b.p.q.row_close(); b.p.q.row_open(); any = false }; skip = false; continue }
+        if t.starts_with("|") || t.starts_with("!") {
+            skip = false
+            for part in wiki_cells(t[1..t.len()].clone(), t.byte(0) == '!') { if open { b.wiki_cell(cell, deep) }; cell = [part.clone()]; open = true; any = true }
+            continue
+        }
+        if open && !skip { cell.push(lines[i - 1].clone()) }
+    }
+    if open { b.wiki_cell(cell, deep) }
+    b.p.q.row_close()
+    b.p.q.table_close()
+    b.marks = marks
+}
+
+priv fn WikiBook.wiki_cell(mut b: WikiBook, all: [str], deep: u64) {
+    let lines = all.to_vec()
+    let first = lines[0].clone()
+    let settings: str = ""
+    // `style="..." | text`: a single bar that isn't part of a link.
+    let cut = first.find("|") ?? 0
+    if cut > 0 && !first[0..cut].contains("[[") && !first[0..cut].contains("\u{1}") { settings = first[0..cut].clone(); lines[0] = first[cut + 1..first.len()].clone() } else if first.starts_with("|") { lines[0] = first[1..first.len()].clone() }
+    lines[0] = lines[0].trim()
+    let d = std.bytes.of_str(settings)
+    b.p.q.cell_open(count_in(html_attr(d, "colspan"), 1), count_in(html_attr(d, "rowspan"), 1))
+    let side = lower(settings).replace(" ", "")
+    if side.contains("text-align:right") || side.contains("align=\"right") { let c = b.p.q.column(); if c > 0 || side.len() > 0 { b.p.q.aligned(c, .Right) } }
+    b.wiki_blocks(lines, deep + 1)
+    b.shut_all()
+    b.calm()
+    b.p.q.cell_close()
+}
+
+// --- DokuWiki ---
+
+pub fn read_dokuwiki(text: str) -> str {
+    let b = WikiBook.of(.Dokuwiki)
+    let t = std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n"))
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '%' && sign_at(t, i + 1) == '%' { let end = sign_from(t, i + 2, b"%%"); if end < t.len() { b.keep(mut out, .None, "", str_of(t[i + 2..end])); i = end + 2; continue } }
+        if c == '<' {
+            let to = i + 1
+            while to < t.len() && letter(t[to]) { to += 1 }
+            let name = lower(str_of(t[i + 1..to]))
+            if name == "code" || name == "file" || name == "nowiki" || name == "html" || name == "php" || name == "math" || name == "latex" {
+                let end = sign_from(t, to, b">")
+                let shut = sign_from(t, end, std.bytes.of_str("</${name}>"))
+                if shut < t.len() {
+                    let inside = str_of(t[end + 1..shut])
+                    let lang = str_of(t[to..end]).trim()
+                    if lang.contains(" ") { lang = lang[0..lang.find(" ") ?? 0].clone() }
+                    if lang == "-" || lang.starts_with("[") { lang = "" }
+                    match name {
+                        "nowiki" => b.keep(mut out, .None, "", inside)
+                        "html" | "php" => {}
+                        "math" | "latex" => b.keep(mut out, .Formula, "", inside)
+                        // Within a list code stays with its item.
+                        _ => { b.keep(mut out, .Block, lang, inside) }
+                    }
+                    i = shut + name.len() + 3
+                    continue
+                }
+            }
+        }
+        if c == '$' && sign_at(t, i + 1) == '$' { let end = sign_from(t, i + 2, b"$$"); if end < t.len() { b.keep(mut out, .Display, "", str_of(t[i + 2..end])); i = end + 2; continue } }
+        if c != 1 && c != 2 { out.push_byte(c) }
+        i += 1
+    }
+    b.doku_blocks(clean_lines(str_of(out.view_of()), 2), 0)
+    b.shut_all()
+    b.p.q.finish()
+}
+
+priv fn WikiBook.doku_ink(mut b: WikiBook, text: str, deep: u64) {
+    let t = std.bytes.of_str(text)
+    if deep > 12 { b.p.words(text); return }
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let next = sign_at(t, i + 1)
+        if c == 1 { b.flush(mut run); i = b.back(t, i); continue }
+        if web_at(t, i) && (i == 0 || !word_before(t, i)) { let end = link_end(t, i); run.push_bytes(t[i..end]); i = end; continue }
+        if next == c && (c == '*' || c == '/' || c == '_' || c == '\'') {
+            let sign: [u8; 2] = [c, c]
+            let end = sign_from(t, i + 2, sign)
+            // Of `**x***` the last star belongs to the words.
+            if end < t.len() && end > i + 2 {
+                b.flush(mut run)
+                let inside = str_of(t[i + 2..end])
+                match c {
+                    '*' => { b.p.q.bold += 1; b.doku_ink(inside, deep + 1); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+                    '/' => { b.p.q.slant += 1; b.doku_ink(inside, deep + 1); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+                    '_' => b.doku_ink(inside, deep + 1)
+                    _ => b.p.q.mono(b.unmarked_text(inside))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        if c == '(' && next == '(' { let end = sign_from(t, i, b"))"); if end < t.len() && deep < 4 { b.p.words("${str_of(run.view_of()).trim_end()} ("); run.clear(); b.doku_ink(str_of(t[i + 2..end]), deep + 4); b.p.words(")"); i = end + 2; continue } }
+        if c == '\\' && next == '\\' && (i + 2 >= t.len() || t[i + 2] <= 32) { b.flush(mut run); b.p.q.turn(); i += 3; continue }
+        if (c == '[' && next == '[') || (c == '{' && next == '{') {
+            let end = sign_from(t, i, if c == '[' { b"]]" } else { b"}}" })
+            if end < t.len() {
+                b.flush(mut run)
+                let whole = str_of(t[i + 2..end])
+                let cut = whole.find("|") ?? whole.len()
+                let to = whole[0..cut].clone().trim()
+                let said = if cut < whole.len() { whole[cut + 1..whole.len()].clone().trim() } else { "" }
+                if c == '{' {
+                    if to.contains("?") { to = to[0..to.find("?") ?? 0].clone() }
+                    if to.starts_with("rss>") || to.contains(">") { i = end + 2; continue }
+                    if to.starts_with(":") { to = to[1..to.len()].clone() }
+                    if !to.contains("://") { to = to.replace(":", "/") }
+                    if is_picture(to) { b.p.q.picture(said, to) } else { b.p.q.link(if said.len() > 0 { said } else { to.clone() }, to) }
+                } else if to.contains("://") || to.contains("@") {
+                    let full = if to.contains("@") && !to.contains("://") && !to.starts_with("mailto:") { "mailto:${to}" } else { to.clone() }
+                    if said.len() == 0 && to.contains("://") { b.p.words(to) } else { b.p.q.link_open(); if said.len() > 0 { b.doku_ink(said, deep + 1) } else { b.p.words(to) }; b.p.q.link_close(full) }
+                } else if said.len() > 0 { b.doku_ink(said, deep + 1) } else {
+                    // A page within the wiki, by its last name.
+                    if to.contains(">") { to = to[(to.find(">") ?? 0) + 1..to.len()].clone() }
+                    if to.contains("#") && !to.starts_with("#") { to = to[0..to.find("#") ?? 0].clone() }
+                    while to.contains(":") && !to.ends_with(":") { to = to[(to.find(":") ?? 0) + 1..to.len()].clone() }
+                    b.p.words(to.replace("#", ""))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        if c == '<' {
+            let end = sign_from(t, i, b">")
+            if end < t.len() {
+                let inside = str_of(t[i + 1..end])
+                if inside.contains("@") && !inside.contains(" ") { b.flush(mut run); b.p.q.link(inside, "mailto:${inside}"); i = end + 1; continue }
+                let n = lower(inside.replace("/", ""))
+                if n == "del" || n == "sub" || n == "sup" { b.flush(mut run); i = b.tagged(t, i); continue }
+            }
+        }
+        if c == '~' && next == '~' { let end = sign_from(t, i + 2, b"~~"); if end < t.len() && end > i + 2 && upper(str_of(t[i + 2..end])) == str_of(t[i + 2..end]) { i = end + 2; continue } }
+        if c == '-' && next == '-' { if sign_at(t, i + 2) == '-' { run.push_str("—"); i += 3 } else { run.push_str("–"); i += 2 }; continue }
+        if c == '-' && next == '>' { run.push_str("→"); i += 2; continue }
+        if c == '.' && next == '.' && sign_at(t, i + 2) == '.' { run.push_str("…"); i += 3; continue }
+        run.push_byte(c)
+        i += 1
+    }
+    if run.len() > 0 { b.p.words(str_of(run.view_of())) }
+}
+
+priv fn WikiBook.doku_blocks(mut b: WikiBook, lines: [str], deep: u64) {
+    let i: u64 = 0
+    let quotes: u64 = 0
+    while i < lines.len() {
+        let l = lines[i].clone()
+        i += 1
+        if l.len() > 0 && l.byte(0) == '>' {
+            let n: u64 = 0
+            while n < l.len() && l.byte(n) == '>' { n += 1 }
+            b.shut_all()
+            while quotes < n && quotes < 20 { b.p.q.quote_open(); quotes += 1 }
+            while quotes > n { b.p.q.quote_close(); quotes -= 1 }
+            b.doku_ink(l[n..l.len()].clone().trim(), 0)
+            b.p.q.turn()
+            continue
+        }
+        if quotes > 0 { while quotes > 0 { b.p.q.quote_close(); quotes -= 1 } }
+        if l.len() == 0 { b.shut_all(); continue }
+        let bare = l.trim()
+        if indent_of(l) < 2 && bare.starts_with("==") && bare.ends_with("==") && bare.len() > 4 {
+            let n: u64 = 0
+            while n < 6 && n * 2 + 2 < bare.len() && bare.byte(n) == '=' && bare.byte(bare.len() - 1 - n) == '=' { n += 1 }
+            b.shut_all()
+            b.p.q.heading(7 - n)
+            b.doku_ink(bare[n..bare.len() - n].clone().trim(), 0)
+            b.p.q.end()
+            continue
+        }
+        if l.starts_with("----") && ruled(l) == '-' { b.shut_all(); b.p.q.rule(); continue }
+        let far = indent_of(l)
+        if far >= 2 && (bare.starts_with("*") || bare.starts_with("-")) && !bare.starts_with("**") && !bare.starts_with("--") {
+            let level = std.num.min<u64>(far / 2, 20)
+            // Every level keeps the sign it had, only the last one is new.
+            let signs = b.marks[0..std.num.min<u64>(b.marks.len(), level - 1)].clone()
+            while signs.len() < level - 1 && signs.len() < b.marks.len() + 0 { signs.push("*") }
+            signs.push(if bare.byte(0) == '-' { "#" } else { "*" })
+            b.at_item(signs)
+            b.doku_ink(bare[1..bare.len()].clone().trim(), 0)
+            b.p.q.end()
+            continue
+        }
+        if far >= 2 && bare.len() > 0 && b.p.q.line.len() == 0 && b.marks.len() == 0 {
+            let code: Vec<str> = [l[2..l.len()].clone()]
+            while i < lines.len() && lines[i].starts_with("  ") && !lines[i].trim_start().starts_with("* ") && !lines[i].trim_start().starts_with("- ") { code.push(lines[i][2..lines[i].len()].clone()); i += 1 }
+            b.p.q.block_of_code("", joined(code, "\n"))
+            continue
+        }
+        if (bare.starts_with("|") || bare.starts_with("^")) && (bare.ends_with("|") || bare.ends_with("^")) && bare.len() > 1 {
+            b.shut_all()
+            let from = i - 1
+            while i < lines.len() && (lines[i].trim_start().starts_with("|") || lines[i].trim_start().starts_with("^")) { i += 1 }
+            b.doku_table(lines[from..i])
+            continue
+        }
+        if b.marks.len() > 0 && far < 2 { b.shut_all() }
+        b.doku_ink(l, 0)
+        b.p.words(" ")
+    }
+    let _ = deep
+    while quotes > 0 { b.p.q.quote_close(); quotes -= 1 }
+}
+
+priv fn WikiBook.doku_table(mut b: WikiBook, lines: [str]) {
+    // Cells first: `:::` belongs to the cell above.
+    let rows: Vec<Vec<(str, u64)>> = []
+    for l in lines {
+        let t = std.bytes.of_str(l.trim())
+        let row: Vec<(str, u64)> = []
+        let from: u64 = 1
+        let open: u64 = 0
+        for i in 1..t.len() {
+            if (t[i] == '[' && t[i - 1] == '[') || (t[i] == '{' && t[i - 1] == '{') { open += 1 }
+            if ((t[i] == ']' && t[i - 1] == ']') || (t[i] == '}' && t[i - 1] == '}')) && open > 0 { open -= 1 }
+            if open == 0 && (t[i] == '|' || t[i] == '^') {
+                // Two bars in a row make the cell before them wider.
+                if i == from && row.len() > 0 { let n = row.len() - 1; row[n].1 += 1 } else { row.push((str_of(t[from..i]), 1)) }
+                from = i + 1
+            }
+        }
+        rows.push(move row)
+    }
+    b.p.q.table_open()
+    for r in 0..rows.len() {
+        b.p.q.row_open()
+        for c in 0..rows[r].len() {
+            let cell = rows[r][c].clone()
+            if cell.0.trim() == ":::" { b.p.q.cell_open(1, 1); b.p.q.cell_close(); continue }
+            b.p.q.cell_open(cell.1, 1)
+            if r == 0 && cell.0.trim().len() > 0 {
+                let left = cell.0.starts_with("  ")
+                let right = cell.0.ends_with("  ")
+                let at = b.p.q.column()
+                if left && right { b.p.q.aligned(at, .Center) } else if left { b.p.q.aligned(at, .Right) }
+            }
+            b.doku_ink(cell.0.trim(), 0)
+            b.p.q.cell_close()
+        }
+        b.p.q.row_close()
+    }
+    b.p.q.table_close()
+}
+
+// --- Jira and Confluence ---
+
+pub fn read_jira(text: str) -> str {
+    let b = WikiBook.of(.Jira)
+    let t = std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n"))
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '{' && (i == 0 || t[i - 1] != '\\') {
+            let code = starts(t[i..t.len()], b"{code")
+            if code || starts(t[i..t.len()], b"{noformat") {
+                let end = sign_from(t, i, b"}")
+                let word: str = if code { "{code}" } else { "{noformat}" }
+                let shut = sign_from(t, end, std.bytes.of_str(word))
+                if shut < t.len() && sign_from(t, i, b"\n") >= end {
+                    let lang = str_of(t[std.num.min<u64>(i + 6, end)..end])
+                    if lang.contains("language=") { lang = lang[(lang.find("language=") ?? 0) + 9..lang.len()].clone() }
+                    if lang.contains("|") { lang = lang[0..lang.find("|") ?? 0].clone() }
+                    if lang.contains("=") || lang.contains(".") || !code { lang = "" }
+                    // In a table code stays in its cell.
+                    b.keep(mut out, .Block, lang, str_of(t[end + 1..shut]))
+                    out.push_byte('\n')
+                    i = shut + word.len()
+                    continue
+                }
+            }
+            if sign_at(t, i + 1) == '{' && sign_at(t, i + 2) != '{' {
+                let end = sign_from(t, i, b"}}")
+                if end < t.len() && sign_from(t, i, b"\n") > end && end > i + 2 { while sign_at(t, end + 2) == '}' { end += 1 }; b.keep(mut out, .Code, "", b.jira_bare(t[i + 2..end])); i = end + 2; continue }
+            }
+        }
+        if c != 1 && c != 2 { out.push_byte(c) }
+        i += 1
+    }
+    b.jira_blocks(clean_lines(str_of(out.view_of()), 4))
+    b.shut_all()
+    b.p.q.finish()
+}
+
+priv fn WikiBook.jira_bare(b: WikiBook, t: [u8]) -> str {
+    let _ = b
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() { if t[i] == '\\' && i + 1 < t.len() && !is_word(t[i + 1]) && t[i + 1] != '\\' { i += 1 }; out.push_byte(t[i]); i += 1 }
+    entities(out.view_of())
+}
+
+priv fn WikiBook.jira_ink(mut b: WikiBook, text: str, deep: u64) {
+    let t = std.bytes.of_str(text)
+    if deep > 12 { b.p.words(text); return }
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let next = sign_at(t, i + 1)
+        let before: u8 = if i > 0 { t[i - 1] } else { 32 }
+        if c == 1 { b.flush(mut run); i = b.back(t, i); continue }
+        if c == '\\' {
+            if next == '\\' { b.flush(mut run); b.p.q.turn(); i += 2; continue }
+            if next > 32 && !is_word(next) { b.flush(mut run); b.p.words(str_of([next])); i += 2; continue }
+        }
+        if c == '\n' { b.flush(mut run); b.p.q.turn(); i += 1; continue }
+        if web_at(t, i) && !word_before(t, i) { let end = link_end(t, i); b.flush(mut run); b.p.words(str_of(t[i..end])); i = end; continue }
+        // `{*}like{*} this`: a mark in the middle of a word.
+        let wide: u64 = if c == '{' && sign_at(t, i + 2) == '}' { 3 } else { 1 }
+        let mark = if wide == 3 { next } else { c }
+        if (mark == '*' || mark == '_' || mark == '-' || mark == '+' || mark == '^' || mark == '~') && (wide == 3 || (!word_before(t, i) && next > 32 && next != mark) || ((mark == '^' || mark == '~') && next > 32)) {
+            let end = i + wide
+            let to: u64 = 0
+            while end < t.len() && t[end] != '\n' {
+                if t[end] == '\\' { end += 2; continue }
+                if wide == 3 && t[end] == '{' && sign_at(t, end + 1) == mark && sign_at(t, end + 2) == '}' { to = end + 3; break }
+                if wide == 1 && t[end] == mark && t[end - 1] > 32 && end > i + 1 && !word_next(t, end + 1) { to = end + 1; break }
+                end += 1
+            }
+            if to > 0 {
+                b.flush(mut run)
+                let inside = str_of(t[i + wide..end])
+                match mark {
+                    '*' => { b.p.q.bold += 1; b.jira_ink(inside, deep + 1); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+                    '_' => { b.p.q.slant += 1; b.jira_ink(inside, deep + 1); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+                    '-' => { b.p.q.struck += 1; b.jira_ink(inside, deep + 1); b.p.q.struck -= std.num.min<u64>(b.p.q.struck, 1) }
+                    '+' => b.jira_ink(inside, deep + 1)
+                    _ => b.high_words(inside, mark == '^')
+                }
+                i = to
+                continue
+            }
+        }
+        if c == '(' && !word_before(t, i) { let s = jira_sign(t[i..t.len()]); if s.1 > 0 { run.push_str(s.0); i += s.1; continue } }
+        if c == '?' && next == '?' { let end = sign_from(t, i + 2, b"??"); if end < t.len() { b.flush(mut run); b.p.q.slant += 1; b.jira_ink(str_of(t[i + 2..end]), deep + 1); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1); i = end + 2; continue } }
+        if c == '{' && letter(next) {
+            // Colours, places and other settings.
+            let end = i + 1
+            while end < t.len() && t[end] != '}' && t[end] != '\n' && t[end] != '{' { end += 1 }
+            if end < t.len() && t[end] == '}' { i = end + 1; continue }
+        }
+        if c == '[' && next > 32 {
+            let end = i + 1
+            while end < t.len() && t[end] != ']' && t[end] != '\n' { end += if t[end] == '\\' { 2 } else { 1 } }
+            if end < t.len() && t[end] == ']' {
+                b.flush(mut run)
+                let whole = str_of(t[i + 1..end])
+                let cut = whole.find("|") ?? whole.len()
+                let to = if cut < whole.len() { whole[cut + 1..whole.len()].clone() } else { whole.clone() }
+                if to.contains("|") { to = to[0..to.find("|") ?? 0].clone() }
+                let said = if cut < whole.len() { whole[0..cut].clone() } else { "" }
+                if to.starts_with("mailto:") && said.len() == 0 { said = to[7..to.len()].clone() }
+                if to.starts_with("~") { b.p.words("@${to[1..to.len()].clone().replace("accountid:", "")}") }
+                else if to.starts_with("#") || to.starts_with("^") || !(to.contains(":") || to.contains("/")) { if cut < whole.len() || to.starts_with("#") || to.starts_with("^") { b.jira_ink(if said.len() > 0 { said } else { to[1..to.len()].clone() }, deep + 1) } else { b.p.words("[${whole}]") } }
+                else if said.len() == 0 { b.p.words(to) }
+                else { b.p.q.link_open(); b.jira_ink(said, deep + 1); b.p.q.link_close(to) }
+                i = end + 1
+                continue
+            }
+        }
+        if c == '!' && next > 32 && next != '!' {
+            let end = i + 1
+            while end < t.len() && t[end] != '!' && t[end] != '\n' { end += 1 }
+            if end < t.len() && t[end] == '!' {
+                let whole = str_of(t[i + 1..end])
+                let cut = whole.find("|") ?? whole.len()
+                let to = whole[0..cut].clone()
+                if is_picture(to) || to.contains("://") || cut < whole.len() { b.flush(mut run); b.p.q.picture(tex_option_value(whole[cut..whole.len()].clone(), "alt"), to); i = end + 1; continue }
+            }
+        }
+        if c == '-' && next == '-' && before == ' ' { if sign_at(t, i + 2) == '-' { run.push_str("—"); i += 3 } else { run.push_str("–"); i += 2 }; continue }
+        if c == '&' { let end = i; while end < t.len() && t[end] != ';' && end < i + 9 { end += 1 }; if end < t.len() && t[end] == ';' { b.flush(mut run); b.p.words(entities(t[i..end + 1])); i = end + 1; continue } }
+        run.push_byte(c)
+        i += 1
+    }
+    b.flush(mut run)
+}
+
+priv fn jira_boxed(name: str) -> bool { name == "quote" || name == "panel" || name == "info" || name == "note" || name == "warning" || name == "tip" || name == "expand" }
+
+priv fn WikiBook.jira_blocks(mut b: WikiBook, all: [str]) {
+    // Signs of blocks get lines of their own.
+    let lines: Vec<str> = []
+    for l in all {
+        let rest = l.clone()
+        let split = true
+        while split {
+            split = false
+            for name in ["{quote}", "{panel", "{info", "{note", "{warning", "{tip", "{expand"] {
+                let at = rest.find(name) ?? rest.len()
+                if at == rest.len() { continue }
+                let end = std.text.find_from(rest, "}", at) ?? 0
+                if end == 0 || (at > 0 && rest.byte(at - 1) == '\\') || (rest.byte(at + name.len() - 1) != '}' && rest.byte(at + name.len()) != '}' && rest.byte(at + name.len()) != ':') || rest.starts_with("|") { continue }
+                if at > 0 { lines.push(rest[0..at].clone()) }
+                lines.push(rest[at..end + 1].clone())
+                rest = rest[end + 1..rest.len()].clone()
+                split = rest.len() > 0
+                break
+            }
+            if !split && (rest.len() > 0 || l.len() == 0) { lines.push(rest.clone()) }
+        }
+    }
+    let open: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i].clone()
+        let bare = l.trim()
+        i += 1
+        if bare.len() == 0 { b.shut_all(); continue }
+        if bare.starts_with("{") && bare.ends_with("}") && bare.len() > 2 && letter(bare.byte(1)) {
+            let name = bare[1..bare.len() - 1].clone()
+            let more: str = ""
+            if name.contains(":") { more = name[(name.find(":") ?? 0) + 1..name.len()].clone(); name = name[0..name.find(":") ?? 0].clone() }
+            if jira_boxed(name) {
+                b.shut_all()
+                if open.contains(name) { while open.len() > 0 { let last = open[open.len() - 1].clone(); open.truncate(open.len() - 1); b.p.q.quote_close(); if last == name { break } }; continue }
+                if open.len() < 20 { b.p.q.quote_open(); open.push(name.clone()) }
+                let title = if more.contains("title=") { more[(more.find("title=") ?? 0) + 6..more.len()].clone() } else if name == "expand" { more.clone() } else if name == "quote" || name == "panel" { "" } else { "${upper(name[0..1])}${name[1..name.len()]}" }
+                if title.contains("|") { title = title[0..title.find("|") ?? 0].clone() }
+                if title.len() > 0 { b.p.q.bold += 1; b.p.words(title); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() }
+                continue
+            }
+        }
+        if bare.len() > 3 && bare.byte(0) == 'h' && bare.byte(1) >= '1' && bare.byte(1) <= '6' && bare.byte(2) == '.' {
+            b.shut_all()
+            b.p.q.heading((bare.byte(1) - '0').to_u64())
+            b.jira_ink(bare[3..bare.len()].clone().trim(), 0)
+            b.p.q.end()
+            continue
+        }
+        if bare.starts_with("bq. ") { b.shut_all(); b.p.q.quote_open(); b.jira_ink(bare[4..bare.len()].clone(), 0); b.p.q.quote_close(); continue }
+        if ruled(bare) == '-' && bare.len() >= 4 { b.shut_all(); b.p.q.rule(); continue }
+        let n: u64 = 0
+        while n < bare.len() && (bare.byte(n) == '*' || bare.byte(n) == '#' || bare.byte(n) == '-') { n += 1 }
+        if n > 0 && n < bare.len() && bare.byte(n) == ' ' && !bare.starts_with("-- ") && !bare.starts_with("--- ") {
+            b.at_item(bare[0..n].clone().replace("-", "*"))
+            let said = bare[n..bare.len()].clone().trim()
+            while i < lines.len() && b.jira_goes_on(lines[i]) { said.push("\n"); said.push(lines[i].trim()); i += 1 }
+            b.jira_ink(said, 0)
+            b.p.q.end()
+            continue
+        }
+        if bare.starts_with("|") {
+            b.shut_all()
+            // A row goes on over lines until it ends with a bar.
+            let from = i - 1
+            while i < lines.len() && lines[i].len() > 0 && (lines[i].trim_start().starts_with("|") || !lines[i - 1].ends_with("|")) { i += 1 }
+            let rows: Vec<str> = []
+            for k in from..i { if lines[k].trim_start().starts_with("|") || rows.len() == 0 { rows.push(lines[k].trim()) } else { rows[rows.len() - 1] = "${rows[rows.len() - 1]}\n${lines[k]}" } }
+            b.jira_table(rows)
+            continue
+        }
+        b.shut_all()
+        let said = bare.clone()
+        while i < lines.len() && b.jira_goes_on(lines[i]) { said.push("\n"); said.push(lines[i].trim()); i += 1 }
+        b.jira_ink(said, 0)
+        b.p.q.end()
+    }
+    b.shut_all()
+    for _ in open { b.p.q.quote_close() }
+}
+
+/// Whether a line is more of the paragraph above it.
+priv fn WikiBook.jira_goes_on(b: WikiBook, l: str) -> bool {
+    let _ = b
+    let t = l.trim()
+    if t.len() == 0 || t.starts_with("|") || t.starts_with("bq. ") || (ruled(t) == '-' && t.len() >= 4) { return false }
+    if t.len() > 3 && t.byte(0) == 'h' && t.byte(2) == '.' && t.byte(1) >= '1' && t.byte(1) <= '6' { return false }
+    if t.starts_with("{") && t.ends_with("}") { let name = t[1..t.len() - 1].clone(); if name.contains(":") { name = name[0..name.find(":") ?? 0].clone() }; if jira_boxed(name) { return false } }
+    let n: u64 = 0
+    while n < t.len() && (t.byte(n) == '*' || t.byte(n) == '#' || t.byte(n) == '-') { n += 1 }
+    !(n > 0 && n < t.len() && t.byte(n) == ' ' && !t.starts_with("-- ") && !t.starts_with("--- "))
+}
+
+priv fn WikiBook.jira_table(mut b: WikiBook, rows: [str]) {
+    b.p.q.table_open()
+    for r in rows {
+        let t = std.bytes.of_str(r)
+        b.p.q.row_open()
+        let i: u64 = 0
+        while i < t.len() {
+            while i < t.len() && t[i] == '|' { i += 1 }
+            if i >= t.len() { break }
+            let from = i
+            let open = false
+            while i < t.len() && (t[i] != '|' || open) { if t[i] == '\\' { i += 1 } else if t[i] == '[' { open = str_of(t[i..t.len()]).contains("]") } else if t[i] == ']' { open = false } else if t[i] == '!' && sign_at(t, i + 1) > 32 && !open { let end = sign_from(t, i + 1, b"!"); let bar = sign_from(t, i, b"|"); if bar < end && end < t.len() && is_picture(str_of(t[i + 1..bar])) { i = end } }; i += 1 }
+            b.p.q.cell_open(1, 1)
+            b.jira_ink(str_of(t[from..std.num.min<u64>(i, t.len())]).trim(), 0)
+            b.p.q.cell_close()
+        }
+        b.p.q.row_close()
+    }
+    b.p.q.table_close()
+}
+
+/// Raised words may be bold or slant as a whole.
+priv fn WikiBook.high_words(mut b: WikiBook, text: str, up: bool) {
+    if text.len() > 2 && text.starts_with("*") && text.ends_with("*") { b.p.q.bold += 1; b.p.words(raised(text[1..text.len() - 1].clone(), up)); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); return }
+    if text.len() > 2 && text.starts_with("_") && text.ends_with("_") { b.p.q.slant += 1; b.p.words(raised(text[1..text.len() - 1].clone(), up)); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1); return }
+    b.p.words(raised(text, up))
+}
+
+/// The little pictures of Jira.
+priv fn jira_sign(t: [u8]) -> (str, u64) {
+    for s in [("(/)", "✔"), ("(x)", "❌"), ("(!)", "⚠"), ("(y)", "👍"), ("(n)", "👎"), ("(i)", "ℹ"), ("(?)", "❓"), ("(*)", "⭐"), ("(+)", "➕"), ("(-)", "➖")] { if starts(t, std.bytes.of_str(s.0)) { return (s.1.clone(), 3) } }
+    ("", 0)
+}
+
+// --- Textile ---
+
+pub fn read_textile(text: str) -> str {
+    let b = WikiBook.of(.Textile)
+    let t = std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n"))
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '<' {
+            if starts(t[i..t.len()], b"<!--") { i = after(t, i, b"-->"); continue }
+            let to = i + 1
+            while to < t.len() && letter(t[to]) { to += 1 }
+            let name = lower(str_of(t[i + 1..to]))
+            if name == "pre" || name == "code" || name == "notextile" || name == "script" || name == "style" {
+                let end = tag_end(t, i)
+                let shut = sign_from(t, end, std.bytes.of_str("</${name}>"))
+                if shut < t.len() {
+                    let inside = str_of(t[end..shut])
+                    let on = shut + name.len() + 3
+                    if name == "code" { b.keep(mut out, .Code, "", entities(std.bytes.of_str(inside))) }
+                    // HTML as it is: its tags are read later, its signs are not.
+                    else if name == "notextile" { b.raw_page(mut out, std.bytes.of_str(inside)) }
+                    else if name == "pre" {
+                        let lang = html_attr(t[to..end], "class")
+                        let code = inside.trim_start()
+                        if code.starts_with("<code") { let cut = tag_end(std.bytes.of_str(code), 0); if lang.len() == 0 { lang = html_attr(std.bytes.of_str(code[0..cut]), "class") }; code = code[cut..code.len()].clone().replace("</code>", "") } else { code = inside.clone() }
+                        b.keep(mut out, .Block, lang.replace("language-", "").replace("lang-", ""), entities(std.bytes.of_str(code)))
+                        out.push_byte('\n')
+                    }
+                    i = on
+                    continue
+                }
+            }
+        }
+        if starts(t[i..t.len()], b"==") && sign_at(t, i + 2) > 32 && sign_at(t, i + 2) != '=' { let end = sign_from(t, i + 2, b"=="); if end < t.len() { b.keep(mut out, .None, "", entities(t[i + 2..end])); i = end + 2; continue } }
+        if c == '@' && sign_at(t, i + 1) > 32 && (i == 0 || !word_before(t, i)) {
+            let end = i + 1
+            while end < t.len() && t[end] != '\n' && !(t[end] == '@' && t[end - 1] > 32 && !word_next(t, end + 1)) { end += 1 }
+            if end < t.len() && t[end] == '@' && end > i + 1 {
+                let code = str_of(t[i + 1..end])
+                let boxed = i > 0 && t[i - 1] == '[' && sign_at(t, end + 1) == ']'
+                if boxed { out.truncate(out.len() - 1) }
+                if code.starts_with("|") && code.len() > 1 { let cut = std.text.find_from(code, "|", 1) ?? 0; code = code[cut + 1..code.len()].clone() }
+                b.keep(mut out, .Code, "", entities(std.bytes.of_str(code)))
+                i = end + (if boxed { 2 } else { 1 })
+                continue
+            }
+        }
+        if c != 1 && c != 2 { out.push_byte(c) }
+        i += 1
+    }
+    let lines = clean_lines(str_of(out.view_of()), 4)
+    for k in 0..lines.len() {
+        // Notes are read where they are called.
+        let l = lines[k].clone()
+        if l.starts_with("fn") && l.len() > 4 {
+            let n: u64 = 2
+            while n < l.len() && l.byte(n) >= '0' && l.byte(n) <= '9' { n += 1 }
+            let dot = l.find(". ") ?? 0
+            if n > 2 && dot >= n { let said = l[dot + 2..l.len()].clone(); let j = k + 1; while j < lines.len() && lines[j].len() > 0 { said.push(" "); said.push(lines[j]); j += 1 }; b.notes.insert(l[2..n].clone(), said) }
+        }
+    }
+    b.tile_blocks(lines)
+    b.shut_all()
+    b.p.q.finish()
+}
+
+/// HTML among other text: the tags stay, and what stands between them is kept apart.
+priv fn WikiBook.raw_page(mut b: WikiBook, mut out: std.bytes.Bytes, t: [u8]) {
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '<' && (letter(sign_at(t, i + 1)) || sign_at(t, i + 1) == '/') {
+            let end = tag_end(t, i)
+            if starts(t[i..t.len()], b"<pre") {
+                let shut = sign_from(t, end, b"</pre>")
+                let code = str_of(t[end..shut])
+                let lang: str = ""
+                if code.starts_with("<code") { let cut = tag_end(std.bytes.of_str(code), 0); lang = html_attr(std.bytes.of_str(code[0..cut]), "class").replace("language-", ""); code = code[cut..code.len()].clone().replace("</code>", "") }
+                b.keep(mut out, .Block, lang, entities(std.bytes.of_str(code)))
+                i = std.num.min<u64>(shut + 6, t.len())
+                continue
+            }
+            out.push_bytes(t[i..end])
+            i = end
+            continue
+        }
+        let from = i
+        i += 1
+        while i < t.len() && t[i] != '<' { i += 1 }
+        let words = entities(t[from..i])
+        if words.trim().len() > 0 { b.keep(mut out, .None, "", words) }
+    }
+}
+
+priv fn WikiBook.tile_ink(mut b: WikiBook, text: str, deep: u64) {
+    let t = std.bytes.of_str(text)
+    if deep > 12 { b.p.words(text); return }
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let next = sign_at(t, i + 1)
+        let before: u8 = if i > 0 { t[i - 1] } else { 32 }
+        if c == 1 { b.flush(mut run); i = b.back(t, i); continue }
+        if c == '\n' { b.flush(mut run); b.p.q.turn(); i += 1; continue }
+        if web_at(t, i) && !word_before(t, i) { let end = link_end(t, i); b.flush(mut run); b.p.words(str_of(t[i..end])); i = end; continue }
+        if c == '<' && (letter(next) || next == '/') { b.flush(mut run); let to = b.tagged(t, i); if to > i { i = to; if sign_at(t, i) == '\n' { i += 1 }; continue } }
+        // A link in brackets of its own, where letters stand around it.
+        if c == '[' && next == '"' {
+            let mid = sign_from(t, i, b"\":")
+            let end = sign_from(t, mid, b"]")
+            if end < t.len() { b.flush(mut run); b.p.q.link_open(); b.tile_ink(str_of(t[i + 2..mid]), deep + 1); b.p.q.link_close(str_of(t[mid + 2..end])); i = end + 1; continue }
+        }
+        if c == '[' && next >= '0' && next <= '9' {
+            let end = i + 1
+            while end < t.len() && t[end] >= '0' && t[end] <= '9' { end += 1 }
+            let said = if sign_at(t, end) == ']' { looked(b.notes, str_of(t[i + 1..end])) } else { "" }
+            if said.len() > 0 && deep < 4 { b.p.words("${entities(run.view_of()).trim_end()} ("); run.clear(); b.tile_ink(said, deep + 4); b.p.words(")"); i = end + 1; continue }
+        }
+        if c == '"' && next > 32 && !word_before(t, i) {
+            let mid = i + 1
+            while mid < t.len() && !(t[mid] == '"' && sign_at(t, mid + 1) == ':' && sign_at(t, mid + 2) > 32) { mid += 1 }
+            if mid < t.len() && mid < i + 2000 && !(str_of(t[i + 1..mid]).contains("\" ")) {
+                let end = mid + 2
+                while end < t.len() && t[end] > 32 && t[end] != ']' && t[end] != '"' && t[end] != 1 { end += 1 }
+                while end > mid + 2 && (t[end - 1] == '.' || t[end - 1] == ',' || t[end - 1] == ';' || t[end - 1] == ':' || t[end - 1] == '!' || t[end - 1] == '?' || t[end - 1] == '|' || (t[end - 1] == ')' && !str_of(t[mid..end]).contains("("))) { end -= 1 }
+                b.flush(mut run)
+                let words = str_of(t[i + 1..mid])
+                if words.starts_with("(") && words.contains(")") && !words.ends_with(")") { words = words[(words.find(")") ?? 0) + 1..words.len()].clone() }
+                // `words(title)`: the title shows elsewhere.
+                if words.ends_with(")") && words.contains("(") && (words.find("(") ?? 0) > 0 { words = words[0..words.rfind("(") ?? 0].clone() }
+                if words == "$$" { b.p.words(str_of(t[mid + 2..end])) } else { b.p.q.link_open(); b.tile_ink(words, deep + 1); b.p.q.link_close(str_of(t[mid + 2..end])) }
+                i = end
+                continue
+            }
+        }
+        if c == '!' && next > 32 && next != '!' {
+            let end = i + 1
+            while end < t.len() && t[end] != '!' && t[end] > 32 && t[end] != '(' { end += 1 }
+            let shut = end
+            let alt: str = ""
+            if shut < t.len() && t[shut] == '(' { let p = sign_from(t, shut, b")"); if p < t.len() { alt = str_of(t[shut + 1..p]); shut = p + 1 } }
+            if shut < t.len() && t[shut] == '!' && end > i + 2 {
+                let to = str_of(t[i + 1..end])
+                while to.starts_with(">") || to.starts_with("<") || to.starts_with("=") { to = to[1..to.len()].clone() }
+                b.flush(mut run)
+                i = shut + 1
+                if sign_at(t, i) == ':' && sign_at(t, i + 1) > 32 {
+                    let far = i + 1
+                    while far < t.len() && t[far] > 32 { far += 1 }
+                    b.p.q.link_open(); b.p.q.picture(alt, to); b.p.q.link_close(str_of(t[i + 1..far]))
+                    i = far
+                } else { b.p.q.picture(alt, to) }
+                continue
+            }
+        }
+        let boxed = c == '[' && (next == '*' || next == '_' || next == '-' || next == '+' || next == '^' || next == '~' || next == '%')
+        let at = if boxed { i + 1 } else { i }
+        let mark = t[at]
+        if mark == '*' || mark == '_' || mark == '-' || mark == '+' || mark == '^' || mark == '~' || mark == '%' || (mark == '?' && sign_at(t, at + 1) == '?') {
+            let two = (mark == '*' || mark == '_' || mark == '?') && sign_at(t, at + 1) == mark
+            let wide: u64 = if two { 2 } else { 1 }
+            let small = mark == '^' || mark == '~'
+            if sign_at(t, at + wide) > 32 && sign_at(t, at + wide) != mark && (boxed || small || !word_before(t, i)) {
+                let end = at + wide + 1
+                let found = false
+                while end < t.len() && !found {
+                    if t[end] == '\n' && sign_at(t, end + 1) == '\n' { break }
+                    if t[end] == mark && t[end - 1] > 32 && (!two || sign_at(t, end + 1) == mark) && (boxed && sign_at(t, end + wide) == ']' || !boxed && (small || !word_next(t, end + wide) && sign_at(t, end + wide) != mark)) { found = true } else { end += 1 }
+                }
+                if found {
+                    b.flush(mut run)
+                    let inside = str_of(t[at + wide..end])
+                    // Looks between brackets don't show.
+                    while (inside.starts_with("{") && inside.contains("}")) || (inside.starts_with("(") && inside.contains(")") && !inside.ends_with(")") && !inside[0..inside.find(")") ?? 0].contains(" ")) { inside = inside[(inside.find(if inside.starts_with("{") { "}" } else { ")" }) ?? 0) + 1..inside.len()].clone() }
+                    match mark {
+                        '*' => { b.p.q.bold += 1; b.tile_ink(inside, deep + 1); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+                        '_' | '?' => { b.p.q.slant += 1; b.tile_ink(inside, deep + 1); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+                        '-' => { b.p.q.struck += 1; b.tile_ink(inside, deep + 1); b.p.q.struck -= std.num.min<u64>(b.p.q.struck, 1) }
+                        '^' | '~' => b.high_words(entities(std.bytes.of_str(inside)), mark == '^')
+                        _ => b.tile_ink(inside, deep + 1)
+                    }
+                    i = end + wide + (if boxed { 1 } else { 0 })
+                    continue
+                }
+            }
+        }
+        if c == '-' && next == '-' && before != '-' && sign_at(t, i + 2) != '-' { run.push_str("—"); i += 2; continue }
+        if c == ' ' && next == '-' && sign_at(t, i + 2) == ' ' { run.push_str(" – "); i += 3; continue }
+        if c == '(' {
+            let l = lower(str_of(t[i..std.num.min<u64>(i + 4, t.len())]))
+            if l.starts_with("(c)") { run.push_str("©"); i += 3; continue }
+            if l.starts_with("(r)") { run.push_str("®"); i += 3; continue }
+            if l.starts_with("(tm)") { run.push_str("™"); i += 4; continue }
+        }
+        run.push_byte(c)
+        i += 1
+    }
+    b.flush(mut run)
+}
+
+/// The word a block starts with, such as `h1`, how it stands, and where its text begins.
+priv fn tile_sign(l: str) -> Option<(str, bool, u64)> {
+    let i: u64 = 0
+    while i < l.len() && i < 9 && (l.byte(i) >= 'a' && l.byte(i) <= 'z' || l.byte(i) >= '0' && l.byte(i) <= '9') { i += 1 }
+    let name = l[0..i].clone()
+    if !(name == "p" || name == "bq" || name == "bc" || name == "pre" || name == "notextile" || name == "table" || (name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6') || (name.starts_with("fn") && name.len() > 2)) { return .None }
+    while i < l.len() && l.byte(i) != '.' && l.byte(i) != ' ' {
+        let c = l.byte(i)
+        if c == '(' || c == '{' || c == '[' {
+            let shut: str = if c == '(' { ")" } else if c == '{' { "}" } else { "]" }
+            let end = std.text.find_from(l, shut, i) ?? 0
+            // Brackets without an end make room.
+            i = if end > 0 { end + 1 } else { i + 1 }
+            continue
+        }
+        if c != '<' && c != '>' && c != '=' && c != ')' && c != '^' { return .None }
+        i += 1
+    }
+    if i >= l.len() || l.byte(i) != '.' { return .None }
+    i += 1
+    let long = i < l.len() && l.byte(i) == '.'
+    if long { i += 1 }
+    if i < l.len() && l.byte(i) == ':' { while i < l.len() && l.byte(i) != ' ' { i += 1 } }
+    if i < l.len() && l.byte(i) != ' ' { return .None }
+    .Some((name, long, std.num.min<u64>(i + 1, l.len())))
+}
+
+priv fn WikiBook.tile_blocks(mut b: WikiBook, lines: [str]) {
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i].clone()
+        i += 1
+        if l.len() == 0 { b.shut_all(); b.calm(); continue }
+        if l.len() > 2 && ruled(l) == '-' { b.shut_all(); b.p.q.rule(); continue }
+        if l.starts_with("###. ") { while i < lines.len() && lines[i].len() > 0 { i += 1 }; continue }
+        if tile_sign(l) is .Some(sign) {
+            b.shut_all()
+            let first = l[sign.2..l.len()].clone()
+            let lang: str = if l[0..sign.2].contains("(") { l[(l.find("(") ?? 0) + 1..std.num.max<u64>(l.find(")") ?? 0, (l.find("(") ?? 0) + 1)].clone() } else { "" }
+            let all: Vec<str> = [first]
+            while i < lines.len() && (lines[i].len() > 0 && tile_sign(lines[i]) is .None || (sign.1 && lines[i].len() == 0 && !(i + 1 < lines.len() && tile_sign(lines[i + 1]) is .Some(_)))) { all.push(lines[i].clone()); i += 1 }
+            let name = sign.0.clone()
+            let said = joined(all, "\n")
+            match name {
+                "bc" | "pre" => b.p.q.block_of_code(lang, b.unmarked_code(said))
+                "notextile" => { b.raw_text(said); b.p.q.end() }
+                "bq" => { b.p.q.quote_open(); for part in said.split("\n\n") { b.tile_ink(part.trim(), 0); b.p.q.end() }; b.p.q.quote_close() }
+                "table" => { let rows = all.clone(); let _ = try rows.remove(0); b.tile_table(rows) }
+                "p" => { for part in said.split("\n\n") { b.tile_ink(part.trim(), 0); b.p.q.end() } }
+                _ => if name.starts_with("h") { b.p.q.heading((name.byte(1) - '0').to_u64()); b.tile_ink(said, 0); b.p.q.end() }
+            }
+            continue
+        }
+        let n: u64 = 0
+        while n < l.len() && (l.byte(n) == '*' || l.byte(n) == '#') { n += 1 }
+        let to = n
+        if n > 0 && l.byte(n - 1) == '#' { while to < l.len() && l.byte(to) >= '0' && l.byte(to) <= '9' { to += 1 } }
+        if n > 0 && to < l.len() && l.byte(to) == ' ' {
+            b.at_item(l[0..n].clone())
+            let said = l[to..l.len()].clone().trim()
+            while i < lines.len() && lines[i].len() > 0 && !tile_item(lines[i]) && tile_sign(lines[i]) is .None { said.push("\n"); said.push(lines[i]); i += 1 }
+            b.tile_ink(said, 0)
+            b.p.q.end()
+            continue
+        }
+        if l.starts_with("- ") && l.contains(":=") {
+            b.shut_all()
+            b.p.q.list_open(false, 1)
+            i -= 1
+            while i < lines.len() && lines[i].starts_with("- ") && lines[i].contains(":=") {
+                let k = lines[i].clone()
+                let cut = k.find(":=") ?? 2
+                b.p.q.item()
+                b.p.q.bold += 1; b.tile_ink(k[2..std.num.max<u64>(cut, 2)].clone().trim(), 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1)
+                b.p.q.end()
+                let said = k[cut + 2..k.len()].clone().trim()
+                i += 1
+                // `=:` ends a meaning of several paragraphs.
+                let far = i
+                while far < lines.len() && !lines[far].starts_with("- ") && !lines[far].ends_with("=:") { far += 1 }
+                if far < lines.len() && lines[far].ends_with("=:") { while i <= far { said.push(if lines[i].len() == 0 { "\u{1}" } else { "\n" }); said.push(lines[i]); i += 1 } }
+                while i < lines.len() && !lines[i].starts_with("- ") && !said.ends_with("=:") { if lines[i].len() == 0 && (i + 1 >= lines.len() || !lines[i + 1].starts_with(" ")) { break }; said.push("\n"); said.push(lines[i]); i += 1 }
+                if said.ends_with("=:") { said = said[0..said.len() - 2].clone().trim() }
+                for part in said.split("\u{1}") { b.tile_ink(part.trim(), 0); b.p.q.end() }
+            }
+            b.p.q.list_close()
+            continue
+        }
+        if l.starts_with("|") {
+            b.shut_all()
+            let from = i - 1
+            while i < lines.len() && lines[i].len() > 0 { i += 1 }
+            b.tile_table(lines[from..i])
+            continue
+        }
+        b.shut_all()
+        let said = l.clone()
+        while i < lines.len() && lines[i].len() > 0 && !tile_item(lines[i]) && tile_sign(lines[i]) is .None && !lines[i].starts_with("|") { said.push("\n"); said.push(lines[i]); i += 1 }
+        // Tags of blocks go on past an empty line.
+        b.tile_ink(said, 0)
+        if b.p.q.line.len() > 0 { b.p.q.end() }
+    }
+}
+
+priv fn tile_item(l: str) -> bool { let n: u64 = 0; while n < l.len() && (l.byte(n) == '*' || l.byte(n) == '#') { n += 1 }; n > 0 && n < l.len() && l.byte(n) == ' ' }
+
+priv fn WikiBook.unmarked_code(b: WikiBook, text: str) -> str {
+    let t = std.bytes.of_str(text)
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == 1 { let n: u64 = 0; i += 1; while i < t.len() && t[i] >= '0' && t[i] <= '9' && n < 100000000 { n = n * 10 + (t[i] - '0').to_u64(); i += 1 }; i += 1; if n < b.kept.len() { run.push_str(if b.kept[n].hold == .Code { "@${b.kept[n].text}@" } else { b.kept[n].text.clone() }) }; continue }
+        run.push_byte(t[i])
+        i += 1
+    }
+    str_of(run.view_of())
+}
+
+priv fn WikiBook.raw_text(mut b: WikiBook, text: str) { let t = std.bytes.of_str(b.unmarked_code(text)); let i: u64 = 0; while i < t.len() { i = b.p.step(t, i, false) } }
+
+priv fn WikiBook.tile_table(mut b: WikiBook, lines: [str]) {
+    // A row goes on over lines until its last bar.
+    let rows: Vec<str> = []
+    for l in lines { if rows.len() == 0 || rows[rows.len() - 1].trim_end().ends_with("|") { rows.push(l.clone()) } else { rows[rows.len() - 1] = "${rows[rows.len() - 1]}\n${l}" } }
+    b.p.q.table_open()
+    for r in rows {
+        let t = r.trim()
+        // Settings of a row stand before its first bar.
+        let from = t.find("|") ?? t.len()
+        if from == t.len() || t.starts_with("|^.") || t.starts_with("|-.") || t.starts_with("|~.") || t.starts_with("|=.") || t.starts_with("|:") { continue }
+        t = t[from + 1..t.len()].clone()
+        if t.ends_with("|") { t = t[0..t.len() - 1].clone() }
+        b.p.q.row_open()
+        for c in t.split("|") {
+            let words = c.clone()
+            let (wide, tall): (u64, u64) = (1, 1)
+            let side: md.Align = .None
+            // `_\2>. text`: a heading over two columns, to the right.
+            let k: u64 = 0
+            let d = std.bytes.of_str(words)
+            while k < d.len() && k < 60 {
+                if d[k] == '_' || d[k] == '^' || d[k] == '-' || d[k] == '~' { k += 1; continue }
+                if d[k] == '>' { side = .Right; k += 1; continue }
+                if d[k] == '=' { side = .Center; k += 1; continue }
+                if d[k] == '<' { side = if sign_at(d, k + 1) == '>' { .None } else { .Left }; k += 1; continue }
+                if d[k] == '\\' || d[k] == '/' { let j = k + 1; while j < d.len() && d[j] >= '0' && d[j] <= '9' && j < k + 4 { j += 1 }; if j == k + 1 { break }; let n = std.text.parse_u64(str_of(d[k + 1..j])) ?? 1; if d[k] == '\\' { wide = n } else { tall = n }; k = j; continue }
+                if d[k] == '(' || d[k] == '{' || d[k] == '[' { let end = sign_from(d, k, if d[k] == '(' { b")" } else if d[k] == '{' { b"}" } else { b"]" }); if end >= d.len() { break }; k = end + 1; continue }
+                break
+            }
+            if k > 0 && k < d.len() && d[k] == '.' && (k + 1 == d.len() || d[k + 1] == ' ') { words = str_of(d[k + 1..d.len()]) } else { wide = 1; tall = 1; side = .None }
+            b.p.q.cell_open(wide, tall)
+            if side != .None { let at = b.p.q.column(); b.p.q.aligned(at, side) }
+            b.tile_ink(words.trim(), 0)
+            b.p.q.cell_close()
+        }
+        b.p.q.row_close()
+    }
+    b.p.q.table_close()
+}

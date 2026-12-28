@@ -216,7 +216,7 @@ test "unknown files are called by their name" {
 }
 
 test "web pages become Markdown" {
-    assert read_html("<title>x</title><h2>A <b>b</b></h2><p>One<br>two &eacute; <a href=/c>c</a><ol><li>d<li><p>e</p></ol>") == "x\n\n## A b\n\nOne\\\ntwo é [c](/c)\n\n1. d\n1. e\n"
+    assert read_html("<title>x</title><h2>A <b>b</b></h2><p>One<br>two &eacute; <a href=/c>c</a><ol><li>d<li><p>e</p></ol>") == "## A b\n\nOne\\\ntwo é [c](/c)\n\n1. d\n2. e\n"
 }
 
 priv fn half(b: u8) -> u8 { if b >= 97 { b - 87 } else { b - 48 } }

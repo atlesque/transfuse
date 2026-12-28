@@ -1,0 +1,914 @@
+/// Documents in other people's markup: reStructuredText, LaTeX, Org, AsciiDoc, Typst, wikis, DocBook, manuals and notebooks.
+/// Every one is written from the same tree of blocks; only the signs differ.
+namespace transfuse
+
+/// A block with what stands in it.
+@derive(Copy, Eq)
+enum Growth { Quote, List, Item, Leaf }
+struct Limb { growth: Growth, ordered: bool = false, start: u64 = 1, part: u64 = 0, kids: Vec<Limb> = [] }
+
+/// The parts of a document as a tree. Quotes stand around lists, unless they come after the start of an item.
+fn limbs_of(parts: [Part]) -> Vec<Limb> { let at: u64 = 0; let out: Vec<Limb> = []; while at < parts.len() { for l in limbs(parts, mut at, 0, 0) { out.push(l.clone()) } }; out }
+
+priv fn limbs(parts: [Part], mut at: u64, quote: u64, depth: u64) -> Vec<Limb> {
+    let out: Vec<Limb> = []
+    while at < parts.len() {
+        let p = parts[at]
+        if p.quote < quote || p.depth < depth || (depth > 0 && p.depth == depth && p.marked) { break }
+        if p.quote > quote { out.push(Limb { growth: .Quote, kids: limbs(parts, mut at, quote + 1, depth) }); continue }
+        if p.depth == depth { out.push(Limb { growth: .Leaf, part: at }); at += 1; continue }
+        let list = Limb { growth: .List, ordered: p.ordered, start: p.start }
+        let id = p.list
+        while at < parts.len() {
+            let q = parts[at]
+            if q.quote < quote || q.depth <= depth || (q.depth == depth + 1 && q.marked && q.list != id) { break }
+            let item = Limb { growth: .Item }
+            if q.depth == depth + 1 && q.quote == quote { item.kids.push(Limb { growth: .Leaf, part: at }); at += 1 }
+            for l in limbs(parts, mut at, quote, depth + 1) { item.kids.push(l.clone()) }
+            if item.kids.len() == 0 { at += 1 }
+            list.kids.push(move item)
+        }
+        out.push(move list)
+    }
+    out
+}
+
+struct Scribe { to: Format, parts: Vec<Part> }
+
+priv fn letter_or_digit(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 128 }
+
+/// Whether a sign at `i` could open or close something: it stands at the edge of a word, or is doubled.
+priv fn at_edge(d: [u8], i: u64) -> bool {
+    let before: u8 = if i > 0 { d[i - 1] } else { ' ' }
+    let next: u8 = if i + 1 < d.len() { d[i + 1] } else { ' ' }
+    before == d[i] || next == d[i] || !letter_or_digit(before) || !letter_or_digit(next)
+}
+
+/// Text, with what would be read as a sign made harmless.
+priv fn Scribe.quiet(s: Scribe, text: str, in_table: bool) -> str {
+    let d = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        let c = d[i]
+        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { ' ' }
+        let before: u8 = if i > 0 { d[i - 1] } else { ' ' }
+        let put: str = match s.to {
+            .Rst => if c == '*' || c == '`' || c == '|' || c == '\\' || (c == '_' && !letter_or_digit(next)) { "\\" } else { "" }
+            .Typst => if c == '\\' || c == '*' || c == '_' || c == '`' || c == '#' || c == '$' || c == '@' || c == '<' || c == '>' || c == '~' || c == '[' || c == ']' || (c == '/' && (next == '/' || next == '*')) || (c == '-' && next == '-') || (c == '.' && next == '.') { "\\" } else { "" }
+            .Jira => if c == '{' || c == '}' || c == '[' || c == ']' || c == '!' || ((c == '*' || c == '_' || c == '+' || c == '-' || c == '?') && at_edge(d, i) && (next > 32 || before > 32)) { "\\" } else { "" }
+            _ => ""
+        }
+        if put.len() > 0 { out.push_str(put); out.push_byte(c); continue }
+        let swap: str = match s.to {
+            .Latex => match c { '\\' => "\\textbackslash{}", '~' => "\\textasciitilde{}", '^' => "\\textasciicircum{}", '#' => "\\#", '$' => "\\$$", '%' => "\\%", '&' => "\\&", '_' => "\\_", '{' => "\\{", '}' => "\\}", '-' => if next == '-' { "-{}" } else { "" }, '<' => "\\textless{}", '>' => "\\textgreater{}", '`' => "\\textasciigrave{}", _ => "" }
+            .Asciidoc => match c {
+                '*' => if at_edge(d, i) { "{asterisk}" } else { "" }
+                '`' => "{backtick}"
+                '_' => if at_edge(d, i) { "&#95;" } else { "" }
+                '#' => if at_edge(d, i) { "&#35;" } else { "" }
+                '+' => if at_edge(d, i) { "{plus}" } else { "" }
+                '^' => "{caret}"
+                '~' => "{tilde}"
+                '\\' => "{backslash}"
+                '{' => "&#123;"
+                '[' => "{startsb}"
+                ']' => "{endsb}"
+                '|' => if in_table { "{vbar}" } else { "" }
+                '<' => "&lt;"
+                '>' => "&gt;"
+                '&' => "&amp;"
+                '-' => if next == '-' || next == '>' { "&#45;" } else { "" }
+                '.' => if next == '.' { "&#46;" } else { "" }
+                '=' => if next == '>' { "&#61;" } else { "" }
+                '(' => if next == '(' || next == 'C' || next == 'R' || next == 'T' { "&#40;" } else { "" }
+                '\'' => if letter_or_digit(before) && letter_or_digit(next) { "" } else { "&#39;" }
+                '"' => if next == '`' { "&#34;" } else { "" }
+                _ => ""
+            }
+            .MediaWiki => match c {
+                '[' => "&#91;"
+                ']' => "&#93;"
+                '{' => if next == '{' || next == '|' { "&#123;" } else { "" }
+                '}' => if before == '}' || before == '|' { "&#125;" } else { "" }
+                '\'' => if next == '\'' || before == '\'' { "&#39;" } else { "" }
+                '<' => "&lt;"
+                '>' => "&gt;"
+                '&' => "&amp;"
+                '~' => if next == '~' { "&#126;" } else { "" }
+                '_' => if next == '_' { "&#95;" } else { "" }
+                '|' => if in_table { "&#124;" } else { "" }
+                '!' => if in_table && next == '!' { "&#33;" } else { "" }
+                _ => ""
+            }
+            .Textile => match c {
+                '*' => if at_edge(d, i) { "&#42;" } else { "" }
+                '_' => if at_edge(d, i) { "&#95;" } else { "" }
+                '@' => if at_edge(d, i) { "&#64;" } else { "" }
+                '+' => if at_edge(d, i) { "&#43;" } else { "" }
+                '-' => if at_edge(d, i) { "&#45;" } else { "" }
+                '^' => "&#94;"
+                '~' => "&#126;"
+                '%' => if at_edge(d, i) { "&#37;" } else { "" }
+                '?' => if next == '?' { "&#63;" } else { "" }
+                '=' => if next == '=' { "&#61;" } else { "" }
+                '|' => "&#124;"
+                '!' => if next > 32 { "&#33;" } else { "" }
+                '[' => "&#91;"
+                ']' => "&#93;"
+                '(' => if next == 'c' || next == 'r' || next == 't' || next == 'C' || next == 'R' || next == 'T' { "&#40;" } else { "" }
+                '<' => "&lt;"
+                '&' => if next == '#' || letter_or_digit(next) { "&amp;" } else { "" }
+                '"' => if next == ':' { "&quot;" } else { "" }
+                _ => ""
+            }
+            .Dokuwiki => match c {
+                '*' => if next == '*' || before == '*' { "%%*%%" } else { "" }
+                '/' => if next == '/' && before != ':' || before == '/' && i > 1 && d[i - 2] != ':' { "%%/%%" } else { "" }
+                '_' => if next == '_' || before == '_' { "%%_%%" } else { "" }
+                '\'' => if next == '\'' || before == '\'' { "%%'%%" } else { "" }
+                '\\' => "%%\\%%"
+                '[' => if next == '[' { "%%[%%" } else { "" }
+                '{' => if next == '{' { "%%{%%" } else { "" }
+                '(' => if next == '(' { "%%(%%" } else { "" }
+                '<' => "%%<%%"
+                '|' => if in_table { "%%|%%" } else { "" }
+                '^' => if in_table { "%%^%%" } else { "" }
+                '~' => if next == '~' { "%%~%%" } else { "" }
+                '-' => if next == '-' || next == '>' { "%%-%%" } else { "" }
+                _ => ""
+            }
+            .Jira => match c { '\\' => "&#92;", '^' => "&#94;", '~' => "&#126;", '|' => "&#124;", _ => "" }
+            .Docbook | .Xhtml => match c { '<' => "&lt;", '>' => "&gt;", '&' => "&amp;", '"' => "&quot;", _ => "" }
+            .Man | .Ms => match c { '\\' => "\\e", '-' => "\\-", '~' => "\\(ti", '^' => "\\(ha", '`' => "\\(ga", '\'' => "\\(aq", '.' => if i == 0 { "\\&." } else { "" }, _ => "" }
+            // A space of no width keeps a sign from being one; Org has no other way.
+            .Org => match c {
+                '*' | '/' | '_' | '=' | '~' | '+' => if !letter_or_digit(before) && next > 32 { std.text.from_utf8_lossy([c, 0xe2, 0x80, 0x8b]) } else { "" }
+                '[' => if next == '[' || next == 'f' { "\\lbrack{}" } else { "" }
+                '|' => if in_table { "\\vert{}" } else { "" }
+                '\\' => if next > 32 { std.text.from_utf8_lossy([c, 0xe2, 0x80, 0x8b]) } else { "" }
+                '<' => if next == '<' { "\\lt{}" } else { "" }
+                _ => ""
+            }
+            _ => ""
+        }
+        if swap.len() > 0 { out.push_str(swap) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+// --- Runs of text ---
+
+priv fn sign_row(sign: str, n: u64) -> str { let out: str = ""; for _ in 0..n { out.push(sign) }; out }
+fn xml_quiet(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+priv fn quoted_text(t: str) -> str { "\"${t.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+priv fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") || url.starts_with("ftp://") }
+
+/// Where a line ends within a paragraph.
+priv fn Scribe.turn(s: Scribe, in_table: bool) -> str {
+    match s.to {
+        .Latex => if in_table { " " } else { "\\\\{}\n" }
+        .Org => if in_table { " " } else { "\\\\\n" }
+        .Asciidoc => " +\n"
+        .Typst => " \\\n"
+        .MediaWiki | .Xhtml => "<br />"
+        .Dokuwiki => " \\\\ "
+        .Jira | .Textile => "\n"
+        .Docbook => "<?asciidoc-br?>"
+        .Man | .Ms => "\n.br\n"
+        _ => " "
+    }
+}
+
+/// A formula stands in Markdown as $`x^2`$.
+priv fn math_at(runs: [Run], i: u64) -> bool {
+    runs[i].code && i > 0 && i + 1 < runs.len() && !runs[i - 1].code && !runs[i + 1].code && runs[i - 1].text.ends_with("$$") && runs[i + 1].text.starts_with("$$")
+}
+
+/// Joins what looks the same, and takes the dollars away from around formulas.
+priv struct Dressed { run: Run, math: bool = false }
+priv fn dressed(runs: [Run]) -> Vec<Dressed> {
+    let out: Vec<Dressed> = []
+    for i in 0..runs.len() {
+        let r = runs[i].clone()
+        let math = math_at(runs, i)
+        if i > 0 && !math { if math_at(runs, i - 1) { r.text = r.text[1..r.text.len()].clone() } }
+        if i + 1 < runs.len() && !math { if math_at(runs, i + 1) && r.text.ends_with("$$") { r.text = r.text[0..r.text.len() - 1].clone() } }
+        if r.text.len() == 0 && !r.brk && r.image.len() == 0 { continue }
+        let n = out.len()
+        if n > 0 && !math && !r.brk && r.image.len() == 0 {
+            let l = out[n - 1].run.clone()
+            if !out[n - 1].math && !l.brk && l.image.len() == 0 && l.bold == r.bold && l.slant == r.slant && l.struck == r.struck && l.code == r.code && l.link == r.link { out[n - 1].run.text.push(r.text); continue }
+        }
+        out.push(Dressed { run: move r, math })
+    }
+    out
+}
+
+/// One run in its signs. `tight` tells whether letters touch it on either side.
+priv fn Scribe.dress(s: Scribe, r: Run, math: bool, tight: bool, in_table: bool) -> str {
+    let raw = r.text.clone()
+    if math {
+        match s.to {
+            .Rst => return ":math:`${raw}`"
+            .Latex | .Org | .Dokuwiki => return "$$${raw}$$"
+            .Asciidoc => return "latexmath:[${raw.replace("]", "\\]")}]"
+            .MediaWiki => return "<math>${raw}</math>"
+            .Docbook => return "<inlineequation><mathphrase>${xml_quiet(raw)}</mathphrase></inlineequation>"
+            _ => {}
+        }
+    }
+    let t: str = ""
+    if r.code {
+        match s.to {
+            .Rst => return "``${raw.replace("``", "` `")}``"
+            .Org => t = if raw.contains("~") { if raw.contains("=") { s.quiet(raw, in_table) } else { "=${raw}=" } } else { "~${raw}~" }
+            .Asciidoc => { let inner = if raw.contains("+") || in_table && raw.contains("|") { s.quiet(raw, in_table) } else { "+${raw}+" }; t = if tight { "``${inner}``" } else { "`${inner}`" } }
+            .Typst => t = if raw.contains("`") || raw.contains("\\") { "#raw(${quoted_text(raw)})" } else { "`${raw}`" }
+            .MediaWiki => t = "<code><nowiki>${xml_quiet(raw)}</nowiki></code>"
+            .Dokuwiki => t = "''%%${raw.replace("%%", "% %")}%%''"
+            .Jira => t = "{{${s.quiet(raw, in_table)}}}"
+            .Latex => t = "\\texttt{${s.quiet(raw, in_table)}}"
+            .Docbook => t = "<literal>${xml_quiet(raw)}</literal>"
+            .Textile => t = if raw.contains("@") || in_table && raw.contains("|") { "<code>${xml_quiet(raw)}</code>" } else if tight { "[@${raw}@]" } else { "@${raw}@" }
+            .Xhtml => t = "<code>${xml_quiet(raw)}</code>"
+            .Man | .Ms => t = "\\f(CR${s.quiet(raw, in_table)}\\fR"
+            _ => t = raw.clone()
+        }
+    } else { t = s.quiet(raw, in_table) }
+    let (bold, slant, struck) = (r.bold, r.slant, r.struck)
+    let n: u64 = if tight { 2 } else { 1 }
+    match s.to {
+        .Rst => { if bold { t = "**${t}**" } else if slant { t = "*${t}*" } }
+        .Latex => { if slant { t = "\\emph{${t}}" }; if bold { t = "\\textbf{${t}}" }; if struck { t = "\\sout{${t}}" } }
+        .Org => { if slant { t = "/${t}/" }; if bold { t = "*${t}*" }; if struck { t = "+${t}+" } }
+        .Asciidoc => {
+            if slant { t = "${sign_row("_", n)}${t}${sign_row("_", n)}" }
+            if bold { t = "${sign_row("*", n)}${t}${sign_row("*", n)}" }
+            if struck { t = "[.line-through]${sign_row("#", n)}${t}${sign_row("#", n)}" }
+        }
+        .Typst => {
+            if slant { t = if tight { "#emph[${t}]" } else { "_${t}_" } }
+            if bold { t = if tight { "#strong[${t}]" } else { "*${t}*" } }
+            if struck { t = "#strike[${t}]" }
+        }
+        .MediaWiki => { if slant { t = "''${t}''" }; if bold { t = "'''${t}'''" }; if struck { t = "<s>${t}</s>" } }
+        .Dokuwiki => { if slant { t = "//${t}//" }; if bold { t = "**${t}**" }; if struck { t = "<del>${t}</del>" } }
+        .Jira => {
+            if slant { t = if tight { "{_}${t}{_}" } else { "_${t}_" } }
+            if bold { t = if tight { "{*}${t}{*}" } else { "*${t}*" } }
+            if struck { t = if tight { "{-}${t}{-}" } else { "-${t}-" } }
+        }
+        .Textile => {
+            if slant { t = "_${t}_" }
+            if bold { t = "*${t}*" }
+            if struck { t = "-${t}-" }
+            if tight && (slant || bold || struck) { t = "[${t}]" }
+        }
+        .Docbook => {
+            if slant { t = "<emphasis>${t}</emphasis>" }
+            if bold { t = "<emphasis role=\"strong\">${t}</emphasis>" }
+            if struck { t = "<emphasis role=\"strikethrough\">${t}</emphasis>" }
+        }
+        .Xhtml => { if slant { t = "<em>${t}</em>" }; if bold { t = "<strong>${t}</strong>" }; if struck { t = "<del>${t}</del>" } }
+        .Man | .Ms => if !r.code && (bold || slant) { let font: str = if bold && slant { "\\f(BI" } else if bold { "\\fB" } else { "\\fI" }; t = "${font}${t}\\fR" }
+        _ => {}
+    }
+    t
+}
+
+/// A picture in the text, or on its own.
+priv fn Scribe.picture(s: Scribe, alt: str, url: str, alone: bool) -> str {
+    let words = s.quiet(alt, true)
+    match s.to {
+        .Rst => if alone { ".. image:: ${url}\n   :alt: ${alt}" } else { "`${words} <${url}>`__" }
+        .Latex => if is_web(url) { "\\href{${url.replace("%", "\\%").replace("#", "\\#")}}{${words}}" } else { "\\includegraphics{${url}}" }
+        .Org => "[[${if is_web(url) { "" } else { "file:" }}${url}]]"
+        .Asciidoc => "${if alone { "image::" } else { "image:" }}${url}[${words}]"
+        .Typst => if is_web(url) { "#link(${quoted_text(url)})[${words}]" } else if alone { "#image(${quoted_text(url)}, alt: ${quoted_text(alt)})" } else { "#box(image(${quoted_text(url)}, alt: ${quoted_text(alt)}))" }
+        .MediaWiki => if words.len() > 0 { "[[File:${url}|${words}]]" } else { "[[File:${url}]]" }
+        .Dokuwiki => if words.len() > 0 { "{{${url}|${alt}}}" } else { "{{${url}}}" }
+        .Jira => "!${url}!"
+        .Textile => if alt.len() > 0 && !alt.contains(")") { "!${url}(${words})!" } else { "!${url}!" }
+        .Docbook => {
+            let kind: str = if alone { "mediaobject" } else { "inlinemediaobject" }
+            "<${kind}><imageobject><imagedata fileref=\"${xml_quiet(url)}\"/></imageobject><textobject><phrase>${words}</phrase></textobject></${kind}>"
+        }
+        .Xhtml => "<img src=\"${xml_quiet(url)}\" alt=\"${words}\" />"
+        _ => words
+    }
+}
+
+/// Words that lead somewhere. `same` when they are the address itself.
+priv fn Scribe.linked(s: Scribe, words: str, link: str, same: bool, first: u8, after: u8) -> str {
+    let mail = link.starts_with("mailto:")
+    let near = letter_or_digit(first) || letter_or_digit(after)
+    match s.to {
+        .Rst => {
+            let l = if same && !near { link.replace("mailto:", "") } else { "`${words.replace("<", "\\<")} <${link}>`__" }
+            "${if letter_or_digit(first) { "\\ " } else { "" }}${l}${if letter_or_digit(after) { "\\ " } else { "" }}"
+        }
+        .Latex => { let to = link.replace("\\", "/").replace("%", "\\%").replace("#", "\\#"); if same && is_web(link) && !mail { "\\url{${to}}" } else { "\\href{${to}}{${words}}" } }
+        .Org => if same && !mail { "[[${link}]]" } else { "[[${link.replace("[", "%5B").replace("]", "%5D")}][${words}]]" }
+        .Asciidoc => {
+            let to = link.replace(" ", "%20").replace("_", "%5F").replace("*", "%2A").replace("+", "%2B").replace("^", "%5E").replace("~", "%7E").replace("[", "%5B").replace("]", "%5D")
+            if same && is_web(link) && !near && !mail && to == link { to } else { "link:${to}[${words}]" }
+        }
+        .Typst => "#link(${quoted_text(link)})[${words}]"
+        .MediaWiki => if is_web(link) { "[${link.replace(" ", "%20").replace("[", "%5B").replace("]", "%5D")} ${words}]" } else { "[[${link}|${words}]]" }
+        .Dokuwiki => if same && mail { "<${words}>" } else if same { "[[${link}]]" } else { "[[${link.replace("mailto:", "")}|${words}]]" }
+        .Jira => if same { "[${link}]" } else { "[${words}|${link.replace("|", "%7C").replace("]", "%5D")}]" }
+        .Textile => { let to = link.replace(" ", "%20").replace("]", "%5D"); if after > 32 || first > 32 { "[\"${words}\":${to}]" } else { "\"${words}\":${to}" } }
+        .Docbook => "<link xlink:href=\"${xml_quiet(link)}\">${words}</link>"
+        .Xhtml => "<a href=\"${xml_quiet(link)}\">${words}</a>"
+        .Man | .Ms => if same { words.clone() } else { "${words} (${s.quiet(link, false)})" }
+        _ => words.clone()
+    }
+}
+
+/// A row of runs as text with its signs.
+fn Scribe.ink(s: Scribe, runs: [Run], in_table: bool) -> str {
+    let all = dressed(runs)
+    let out = std.bytes.Bytes.new()
+    let hair = std.text.from_utf8_lossy(b"\xe2\x80\x8b")
+    let i: u64 = 0
+    while i < all.len() {
+        let link = all[i].run.link.clone()
+        let end = i + 1
+        while end < all.len() && all[end].run.link == link && link.len() > 0 { end += 1 }
+        let after: u8 = if end < all.len() && all[end].run.text.len() > 0 { all[end].run.text.byte(0) } else { ' ' }
+        let first: u8 = if out.len() > 0 { out.view_of()[out.len() - 1] } else { ' ' }
+        let inside = std.bytes.Bytes.new()
+        for k in i..end {
+            let r = all[k].run.clone()
+            if r.brk { inside.push_str(s.turn(in_table)); continue }
+            if r.image.len() > 0 { inside.push_str(s.picture(r.text, r.image, false)); continue }
+            // Links hold plain text here.
+            if link.len() > 0 && s.to == .Rst { r.bold = false; r.slant = false; r.code = false }
+            let plain = !(r.bold || r.slant || r.struck || r.code)
+            let (a, b): (u64, u64) = (0, r.text.len())
+            // Signs can't stand next to a space.
+            if !plain && !r.code { while a < b && r.text.byte(a) == ' ' { a += 1 }; while b > a && r.text.byte(b - 1) == ' ' { b -= 1 } }
+            if a == b { inside.push_byte(' '); continue }
+            for _ in 0..a { inside.push_byte(' ') }
+            let before: u8 = if a > 0 { ' ' } else if inside.len() > 0 { inside.view_of()[inside.len() - 1] } else if link.len() > 0 { ' ' } else { first }
+            let next: u8 = if b < r.text.len() { ' ' } else if k + 1 < end { if all[k + 1].run.text.len() > 0 { all[k + 1].run.text.byte(0) } else { ' ' } } else if link.len() > 0 { ' ' } else { after }
+            let tail = r.text.len() - b
+            r.text = r.text[a..b].clone()
+            let tight = !plain && (letter_or_digit(before) || letter_or_digit(next))
+            let apart: str = if plain { "" } else if s.to == .Rst { "\\ " } else if s.to == .Org { hair.clone() } else { "" }
+            if letter_or_digit(before) || before == '*' || before == '`' || before == '/' || before == '=' { inside.push_str(apart) }
+            inside.push_str(s.dress(r, all[k].math, tight, in_table))
+            if letter_or_digit(next) { inside.push_str(apart) }
+            for _ in 0..tail { inside.push_byte(' ') }
+        }
+        let words = inside.to_str() ?? ""
+        let same = end == i + 1 && (all[i].run.text == link || "mailto:${all[i].run.text}" == link)
+        out.push_str(if link.len() > 0 { s.linked(words, link, same, first, after) } else { words })
+        i = end
+    }
+    out.to_str() ?? ""
+}
+
+// --- Blocks ---
+
+/// What stands around a block: the signs of the lists it is in, how deep the quotes go, and whether a block of their kind is open.
+priv struct Deep { marks: str = "", quotes: u64 = 0, open: bool = false }
+
+/// Every line but the empty ones moves to the right.
+priv fn moved_in(text: str, by: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(if line.len() > 0 { "${by}${line}" } else { "" }) }
+    std.text.join(out, "\n")
+}
+
+priv fn code_text(p: Part) -> str {
+    let out: str = ""
+    for r in p.runs { if r.brk { out.push("\n") } else { out.push(r.text) } }
+    out
+}
+
+/// "1. " or "a) " at the start: how long the part before the sign is.
+priv fn counted(t: str) -> u64 {
+    let n: u64 = 0
+    while n < t.len() && n < 9 && letter_or_digit(t.byte(n)) && t.byte(n) < 128 { n += 1 }
+    if n > 0 && n + 1 < t.len() && (t.byte(n) == '.' || t.byte(n) == ')') && t.byte(n + 1) == ' ' && (n < 5 || t.byte(0) <= '9') { n } else { 0 }
+}
+
+/// A line of text that would read as the start of something else gets a sign in front that has no meaning.
+priv fn Scribe.guard(s: Scribe, line: str) -> str {
+    if line.len() == 0 { return line.clone() }
+    let c = line.byte(0)
+    let spaced = line.len() == 1 || line.byte(1) == ' '
+    let n = counted(line)
+    let digits = n > 0 && c <= '9'
+    match s.to {
+        .Rst => if n > 0 || spaced && (c == '-' || c == '+') || line.starts_with("..") || line.starts_with(">>>") || line.starts_with("__") || c == ':' || c == '(' || c == '#' || c == '=' || c == '-' && line.starts_with("--") { "\\${line}" } else { line.clone() }
+        .Org => if digits || spaced && (c == '-' || c == '+') || c == '#' || c == ':' || c == '|' || line.starts_with("-----") { "${std.text.from_utf8_lossy([0xe2u8, 0x80, 0x8b])}${line}" } else { line.clone() }
+        .Asciidoc => {
+            let word: u64 = 0
+            while word < line.len() && line.byte(word) >= 'A' && line.byte(word) <= 'Z' { word += 1 }
+            let label = word > 2 && line[word..line.len()].starts_with(": ")
+            if n > 0 || spaced && c == '-' || c == '.' || c == '=' || c == '/' || c == ':' || c == '\'' || c == '|' || label || line.starts_with("--") { "{empty}${line}" } else { line.clone() }
+        }
+        .Typst => if digits { "${line[0..n]}\\${line[n..line.len()]}" } else if spaced && (c == '-' || c == '+' || c == '/') || c == '=' { "\\${line}" } else { line.clone() }
+        .MediaWiki => if c == '*' || c == '#' || c == ':' || c == ';' || c == '=' || line.starts_with("----") || line.starts_with("{|") || c == '|' { "&#${c.to_u64()};${line[1..line.len()]}" } else { line.clone() }
+        .Dokuwiki => if c == '>' || c == '^' || c == '|' || c == '=' || line.starts_with("----") { "%%${std.text.from_utf8_lossy([c])}%%${line[1..line.len()]}" } else { line.clone() }
+        .Jira => if spaced && (c == '-' || c == '#') || line.starts_with("----") || line.starts_with("bq. ") || c == 'h' && line.len() > 3 && line.byte(2) == '.' && line.byte(3) == ' ' { "\\${line}" } else { line.clone() }
+        .Textile => if c == '#' { "&#35;${line[1..line.len()]}" } else if line.starts_with("p. ") || line.starts_with("bq. ") || line.starts_with("bc. ") || line.starts_with("pre. ") || c == 'h' && line.len() > 3 && line.byte(2) == '.' { "&#${c.to_u64()};${line[1..line.len()]}" } else { line.clone() }
+        .Latex => if c == '[' { "{[}${line[1..line.len()]}" } else { line.clone() }
+        _ => line.clone()
+    }
+}
+
+/// Runs as the text of a paragraph.
+priv fn Scribe.lines(s: Scribe, runs: [Run]) -> str {
+    let out: Vec<str> = []
+    for line in s.ink(runs, false).trim().split("\n") { out.push(s.guard(line)) }
+    let text = std.text.join(out, "\n")
+    // Two colons at the end announce code.
+    if s.to == .Rst && text.ends_with("::") { text = "${text[0..text.len() - 1]}\\:" }
+    text
+}
+
+priv fn alone(p: Part) -> bool { p.runs.len() == 1 && p.runs[0].image.len() > 0 && p.runs[0].link.len() == 0 }
+
+/// How many columns letters take on a page of letters of one width.
+priv fn columns_of(t: str) -> u64 { let n: u64 = 0; for c in std.bytes.of_str(t) { if c < 128 || c >= 192 { n += if c >= 0xe1 { 2 } else { 1 } } }; n }
+
+priv fn Scribe.para(s: Scribe, p: Part) -> str {
+    if alone(p) {
+        let made = s.picture(p.runs[0].text, p.runs[0].image, true)
+        return if s.to == .Xhtml { "<p>${made}</p>" } else if s.to == .Man || s.to == .Ms { "${if s.to == .Man { ".PP" } else { ".LP" }}\n${made}" } else { made }
+    }
+    let t = s.lines(p.runs)
+    let broken = false
+    for r in p.runs { if r.brk { broken = true } }
+    match s.to {
+        .Rst => {
+            if !broken { return t }
+            // Lines that end where they end carry a bar.
+            let out: Vec<str> = []
+            let from: u64 = 0
+            for i in 0..p.runs.len() + 1 { if i == p.runs.len() || p.runs[i].brk { out.push("| ${s.ink(p.runs[from..i], false).trim()}"); from = i + 1 } }
+            std.text.join(out, "\n")
+        }
+        .Docbook => "<para>${t}</para>"
+        .Xhtml => "<p>${t}</p>"
+        .Man => ".PP\n${t}"
+        .Ms => ".LP\n${t}"
+        _ => t
+    }
+}
+
+priv fn Scribe.heading(s: Scribe, p: Part) -> str {
+    let runs: Vec<Run> = []
+    // A title fits on one line and is bold by itself.
+    for r in p.runs { let q = r.clone(); q.bold = false; if s.to == .Man && p.level > 2 { q.slant = false; q.code = false }; if q.brk { q.brk = false; q.text = " " }; runs.push(move q) }
+    let t = s.ink(runs, false).replace("\n", " ").trim()
+    let n = std.num.clamp<u64>(p.level, 1, 6)
+    match s.to {
+        .Rst => { let sign: [str; 6] = ["=", "-", "~", "\"", "'", "^"]; let line = s.guard(t); "${line}\n${sign_row(sign[n - 1], std.num.max<u64>(columns_of(line), 4))}" }
+        .Latex => { let word: [str; 6] = ["section", "subsection", "subsubsection", "paragraph", "subparagraph", "subparagraph"]; "\\${word[n - 1]}{${t}}" }
+        .Org => "${sign_row("*", n)} ${t}"
+        // One sign is for the title of the whole document, so there can be only one.
+        .Asciidoc => "${sign_row("=", if one_title(s.parts) { std.num.min<u64>(n, 6) } else { std.num.min<u64>(n, 5) + 1 })} ${t}"
+        .Typst => "${sign_row("=", n)} ${t}"
+        .MediaWiki => "${sign_row("=", n)} ${t} ${sign_row("=", n)}"
+        .Dokuwiki => { let m = 7 - std.num.min<u64>(n, 5); "${sign_row("=", m)} ${t} ${sign_row("=", m)}" }
+        .Jira | .Textile => "h${n}. ${t}"
+        .Xhtml => "<h${n}>${t}</h${n}>"
+        .Man => if n == 1 { ".SH ${t}" } else if n == 2 { ".SS ${t}" } else { ".PP\n\\fB${t.replace("\\fR", "\\fB")}\\fR" }
+        .Ms => ".SH ${n}\n${t}"
+        _ => t
+    }
+}
+
+/// `within`: inside signs of HTML, where Textile has none of its own.
+priv fn Scribe.code(s: Scribe, p: Part, within: bool) -> str {
+    let raw = code_text(p)
+    let lang = p.lang.clone()
+    match s.to {
+        .Rst => if lang == "math" { ".. math::\n\n${moved_in(raw, "   ")}" } else if lang.len() > 0 { ".. code-block:: ${lang}\n\n${moved_in(raw, "   ")}" } else { "::\n\n${moved_in(raw, "   ")}" }
+        .Latex => if lang == "math" { "\\[\n${raw}\n\\]" } else { "\\begin{verbatim}\n${raw.replace("\\end{verbatim}", "\\end {verbatim}")}\n\\end{verbatim}" }
+        .Org => {
+            if lang == "math" { return "\\[\n${raw}\n\\]" }
+            let safe: Vec<str> = []
+            for l in raw.split("\n") { safe.push(if l.starts_with("*") || l.starts_with("#+") || l.starts_with(",*") || l.starts_with(",#+") { ",${l}" } else { l.clone() }) }
+            if lang.len() > 0 { "#+begin_src ${lang}\n${std.text.join(safe, "\n")}\n#+end_src" } else { "#+begin_example\n${std.text.join(safe, "\n")}\n#+end_example" }
+        }
+        .Asciidoc => {
+            if lang == "math" { return "[latexmath]\n++++\n${raw}\n++++" }
+            let fence: str = if lang.len() > 0 { "----" } else { "...." }
+            while raw.contains(fence) { fence.push(fence[0..1].clone()) }
+            "${if lang.len() > 0 { "[source,${lang}]\n" } else { "" }}${fence}\n${raw}\n${fence}"
+        }
+        .Typst => { let fence: str = "```"; while raw.contains(fence) { fence.push("`") }; "${fence}${lang}\n${raw}\n${fence}" }
+        .MediaWiki => if lang == "math" { "<math display=\"block\">${raw}</math>" } else if lang.len() > 0 { "<syntaxhighlight lang=\"${lang}\">\n${raw}\n</syntaxhighlight>" } else { "<pre>\n${raw.replace("&", "&amp;").replace("&amp; ", "& ").replace("</pre", "&lt;/pre")}\n</pre>" }
+        .Dokuwiki => if lang == "math" { "$$$$${raw}$$$$" } else { "<code${if lang.len() > 0 { " ${lang}" } else { "" }}>\n${raw.replace("</code>", "< /code>")}\n</code>" }
+        .Jira => { let tag: str = if lang.len() > 0 || raw.contains("{noformat}") { "code" } else { "noformat" }; "{${tag}${if lang.len() > 0 { ":${lang}" } else { "" }}}\n${raw}\n{${tag}}" }
+        .Textile => if !within && !raw.contains("\n\n") && raw.trim_start() == raw { "bc${if lang.len() > 0 { "(${lang})" } else { "" }}. ${raw}" } else { "<pre><code${if lang.len() > 0 { " class=\"language-${lang}\"" } else { "" }}>${xml_quiet(raw)}\n</code></pre>" }
+        .Docbook => "<programlisting${if lang.len() > 0 { " language=\"${lang}\"" } else { "" }}>${xml_quiet(raw)}</programlisting>"
+        .Xhtml => "<pre><code${if lang.len() > 0 { " class=\"language-${lang}\"" } else { "" }}>${xml_quiet(raw)}\n</code></pre>"
+        .Man | .Ms => {
+            let out: Vec<str> = []
+            for l in raw.split("\n") { let q = s.quiet(l, false); out.push(if q.starts_with("\\(aq") { "\\&${q}" } else { q }) }
+            if s.to == .Man { ".IP\n.nf\n\\f(CR\n${std.text.join(out, "\n")}\n\\fR\n.fi" } else { ".IP\n.nf\n\\f(CR\n${std.text.join(out, "\n")}\n\\fR\n.fi" }
+        }
+        _ => raw
+    }
+}
+
+priv fn Scribe.table(s: Scribe, p: Part) -> str {
+    let rows: Vec<Vec<str>> = []
+    for r in p.rows { let line: Vec<str> = []; for c in r { line.push(s.ink(c, true).trim()) }; rows.push(move line) }
+    let wide = p.aligns.len()
+    if rows.len() == 0 || wide == 0 { return "" }
+    // A table whose first row is empty has no headings.
+    let headed = false
+    for c in rows[0] { if c.len() > 0 { headed = true } }
+    let first: u64 = if headed { 0 } else { 1 }
+    let out: Vec<str> = []
+    let words: Vec<str> = []
+    for a in p.aligns { words.push(match a { .Right => "right", .Center => "center", .Left => "left", .None => "" }) }
+    match s.to {
+        .Rst => {
+            out.push(".. list-table::${if headed { "\n   :header-rows: 1" } else { "" }}\n")
+            for i in first..rows.len() { for c in 0..wide { out.push("   ${if c == 0 { "* -" } else { "  -" }}${if rows[i][c].len() > 0 { " ${s.guard(rows[i][c])}" } else { "" }}") } }
+        }
+        .Latex => {
+            let how: str = ""
+            for w in words { how.push(if w == "right" { "r" } else if w == "center" { "c" } else { "l" }) }
+            out.push("\\begin{longtable}{${how}}\n\\hline")
+            for i in first..rows.len() { out.push("${std.text.join(rows[i], " & ")} \\\\"); if i == 0 { out.push("\\hline\n\\endhead") } }
+            out.push("\\hline\n\\end{longtable}")
+        }
+        .Org => {
+            if p.aligns.len() > 0 { let marks: Vec<str> = []; let any = false; for w in words { if w.len() > 0 { any = true }; marks.push(if w.len() > 0 { "<${w[0..1]}>" } else { "" }) }; if any { out.push("| ${std.text.join(marks, " | ")} |") } }
+            for i in first..rows.len() { out.push("| ${std.text.join(rows[i], " | ")} |"); if i == 0 { out.push("|${sign_row("---+", wide - 1)}---|") } }
+        }
+        .Asciidoc => {
+            let how: Vec<str> = []
+            for w in words { how.push(if w == "right" { ">1" } else if w == "center" { "^1" } else { "<1" }) }
+            out.push("[cols=\"${std.text.join(how, ",")}\"${if headed { ",options=\"header\"" } else { "" }}]\n|===")
+            for i in first..rows.len() { for c in rows[i] { out.push("|${c}") }; if i + 1 < rows.len() { out.push("") } }
+            out.push("|===")
+        }
+        .Typst => {
+            let how: Vec<str> = []
+            for w in words { how.push(if w.len() > 0 { w.clone() } else { "auto" }) }
+            out.push("#table(\n  columns: ${wide},\n  align: (${std.text.join(how, ", ")},),")
+            for i in first..rows.len() { let cells: str = ""; for c in rows[i] { cells.push("[${c}], ") }; out.push(if i == 0 { "  table.header(${cells.trim_end()})," } else { "  ${cells.trim_end()}" }) }
+            out.push(")")
+        }
+        .MediaWiki => {
+            out.push("{| class=\"wikitable\"")
+            for i in first..rows.len() {
+                out.push("|-")
+                for c in 0..wide { out.push("${if i == 0 { "!" } else { "|" }}${if words[c].len() > 0 { " style=\"text-align: ${words[c]};\" |" } else { "" }} ${rows[i][c]}") }
+            }
+            out.push("|}")
+        }
+        .Dokuwiki => for i in first..rows.len() {
+            let line: str = ""
+            for c in 0..wide {
+                let (a, b): (str, str) = if words[c] == "right" { ("  ", " ") } else if words[c] == "center" { ("  ", "  ") } else { (" ", " ") }
+                line.push(if i == 0 { "^" } else { "|" }); line.push(a); line.push(rows[i][c]); line.push(b)
+            }
+            out.push("${line}${if i == 0 { "^" } else { "|" }}")
+        }
+        .Jira => for i in first..rows.len() {
+            let sign: str = if i == 0 { "||" } else { "|" }
+            let line = sign.clone()
+            for c in rows[i] { line.push(if c.len() > 0 { c } else { " " }); line.push(sign) }
+            out.push(move line)
+        }
+        .Textile => for i in first..rows.len() {
+            let line: str = "|"
+            for c in 0..wide {
+                let how: str = if words[c] == "right" { ">" } else if words[c] == "center" { "=" } else if words[c] == "left" { "<" } else { "" }
+                if i == 0 { line.push("_") }
+                line.push(how); if i == 0 || how.len() > 0 { line.push(". ") }
+                line.push(rows[i][c]); line.push("|")
+            }
+            out.push(move line)
+        }
+        .Docbook => {
+            out.push("<informaltable>\n<tgroup cols=\"${wide}\">")
+            for w in words { out.push(if w.len() > 0 { "<colspec align=\"${w}\"/>" } else { "<colspec/>" }) }
+            for i in first..rows.len() {
+                if i == 0 { out.push("<thead>") }
+                if i == 1 { out.push("<tbody>") }
+                let line: str = ""
+                for c in rows[i] { line.push("<entry>${c}</entry>") }
+                out.push("<row>${line}</row>")
+                if i == 0 { out.push("</thead>") }
+            }
+            if rows.len() == 1 { out.push("<tbody><row><entry/></row>") }
+            out.push("</tbody>\n</tgroup>\n</informaltable>")
+        }
+        .Xhtml => {
+            out.push("<table>")
+            for i in first..rows.len() {
+                if i == 0 { out.push("<thead>") }
+                if i == 1 { out.push("<tbody>") }
+                let tag: str = if i == 0 { "th" } else { "td" }
+                let line: str = ""
+                for c in 0..wide { line.push("<${tag}${if words[c].len() > 0 { " style=\"text-align: ${words[c]}\"" } else { "" }}>${rows[i][c]}</${tag}>") }
+                out.push("<tr>${line}</tr>")
+                if i == 0 { out.push("</thead>") }
+            }
+            if rows.len() > 1 { out.push("</tbody>") }
+            out.push("</table>")
+        }
+        .Man | .Ms => {
+            let how: Vec<str> = []
+            for w in words { how.push(if w == "right" { "r" } else if w == "center" { "c" } else { "l" }) }
+            out.push("${if s.to == .Man { ".PP\n" } else { "" }}.TS\ntab(@);\n${std.text.join(how, " ")}.")
+            for i in first..rows.len() { let line: Vec<str> = []; for c in rows[i] { line.push("T{\n${c.replace("@", "\\(at")}\nT}") }; out.push(std.text.join(line, "@")); if i == 0 { out.push("_") } }
+            out.push(".TE")
+        }
+        _ => {}
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether a list is nothing but lines, so that a wiki's one sign a line will do.
+priv fn Scribe.light(s: Scribe, list: Limb) -> bool {
+    if list.ordered && list.start != 1 && (s.to == .MediaWiki || s.to == .Textile) { return false }
+    for item in list.kids {
+        for i in 0..item.kids.len() {
+            let k = item.kids[i]
+            if i == 0 && (k.growth != .Leaf || s.parts[k.part].shape != .Para) { return false }
+            if i > 0 && (k.growth != .List || !s.light(k)) { return false }
+        }
+    }
+    true
+}
+
+priv fn Scribe.list(s: Scribe, list: Limb, deep: Deep) -> str {
+    let out: Vec<str> = []
+    // Lists of lines stay close together.
+    let close = s.light(list)
+    let n = list.start
+    match s.to {
+        .MediaWiki | .Textile | .Dokuwiki | .Jira => {
+            if s.to == .Textile && !close { return s.as_html([Limb { growth: .List, ordered: list.ordered, start: list.start, kids: list.kids.clone() }]) }
+            if s.to == .MediaWiki && !close {
+                let tag: str = if list.ordered { "ol" } else { "ul" }
+                out.push("<${tag}${if list.ordered && list.start != 1 { " start=\"${list.start}\"" } else { "" }}>")
+                for item in list.kids { out.push("<li>${std.text.join(s.blocks(item.kids, Deep { open: true }), "\n\n")}</li>") }
+                out.push("</${tag}>")
+                return std.text.join(out, "\n")
+            }
+            let marks = "${deep.marks}${if s.to == .Dokuwiki { "  " } else if list.ordered { "#" } else { "*" }}"
+            for item in list.kids {
+                let line = "${marks}${if s.to == .Dokuwiki { if list.ordered { "-" } else { "*" } } else { "" }} "
+                for i in 0..item.kids.len() {
+                    let k = item.kids[i].clone()
+                    if k.growth == .List { if i == 0 { out.push(line.trim_end()) }; if i > 0 && line.len() > 0 { out.push(line.trim_end()) }; line = ""; out.push(s.list(k, Deep { marks: marks.clone() })); continue }
+                    let text = std.text.join(s.blocks([k.clone()], Deep { marks: marks.clone() }), "\n")
+                    let more: str = if i == 0 { "" } else if s.to == .Dokuwiki { " \\\\ " } else { "\n" }
+                    if line.len() == 0 { line = "${marks}${if s.to == .Dokuwiki { "*" } else { "" }} "; more = "" }
+                    line.push(more); line.push(if s.to == .Textile { text.replace("\n", "<br />") } else { text })
+                }
+                if item.kids.len() == 0 || line.trim().len() > 0 && item.kids[item.kids.len() - 1].growth != .List { out.push(line) }
+            }
+            std.text.join(out, "\n")
+        }
+        .Asciidoc => {
+            let marks = "${deep.marks}${if list.ordered { "." } else { "*" }}"
+            // Every list has its own number of signs, counted per kind.
+            let count: u64 = 0
+            for c in std.bytes.of_str(marks) { if c == marks.byte(marks.len() - 1) { count += 1 } }
+            if list.ordered && list.start != 1 { out.push("[start=${list.start}]") }
+            for item in list.kids {
+                let lead = "${sign_row(if list.ordered { "." } else { "*" }, count)} "
+                let line = lead.clone()
+                let nested = false
+                for i in 0..item.kids.len() { if item.kids[i].growth == .List && i + 1 < item.kids.len() { nested = true } }
+                if nested && !deep.open {
+                    out.push("${lead}{empty}\n+\n--\n${std.text.join(s.blocks(item.kids, Deep { open: true }), "\n\n")}\n--")
+                    continue
+                }
+                for i in 0..item.kids.len() {
+                    let k = item.kids[i].clone()
+                    let text = if k.growth == .List { s.list(k, Deep { marks: marks.clone(), quotes: deep.quotes, open: deep.open }) } else { std.text.join(s.blocks([k.clone()], Deep { quotes: deep.quotes, open: deep.open }), "\n\n") }
+                    if i == 0 && k.growth == .Leaf && s.parts[k.part].shape == .Para { line.push(if text.len() > 0 { text } else { "{empty}" }) }
+                    else if k.growth == .List { if i == 0 { line.push("{empty}") }; line.push("\n"); line.push(text) }
+                    else { if i == 0 { line.push("{empty}") }; line.push("\n+\n"); line.push(text) }
+                }
+                out.push(move line)
+            }
+            std.text.join(out, if close { "\n" } else { "\n\n" })
+        }
+        .Latex | .Docbook | .Xhtml => {
+            let (from, to): (str, str) = match s.to {
+                .Latex => if list.ordered { ("\\begin{enumerate}${if n != 1 { "\n\\setcounter{enum${if deep.marks.len() == 0 { "i" } else if deep.marks.len() == 1 { "ii" } else if deep.marks.len() == 2 { "iii" } else { "iv" }}}{${n.to_i64() - 1}}" } else { "" }}", "\\end{enumerate}") } else { ("\\begin{itemize}", "\\end{itemize}") }
+                .Docbook => if list.ordered { ("<orderedlist${if n != 1 { " startingnumber=\"${n}\"" } else { "" }}>", "</orderedlist>") } else { ("<itemizedlist>", "</itemizedlist>") }
+                _ => if list.ordered { ("<ol${if n != 1 { " start=\"${n}\"" } else { "" }}>", "</ol>") } else { ("<ul>", "</ul>") }
+            }
+            out.push(move from)
+            for item in list.kids {
+                let within = Deep { marks: if list.ordered { "${deep.marks}." } else { deep.marks.clone() }, quotes: deep.quotes }
+                let text = std.text.join(s.blocks(item.kids, within), "\n")
+                if s.to == .Latex { out.push("\\item ${std.text.join(s.blocks(item.kids, within), "\n\n")}") }
+                else if s.to == .Docbook { out.push("<listitem>${if text.len() > 0 { text } else { "<para/>" }}</listitem>") }
+                else { out.push("<li>${if close && text.starts_with("<p>") { let end = text.find("</p>") ?? 3; "${text[3..end]}${text[end + 4..text.len()]}" } else { text }}</li>") }
+            }
+            out.push(move to)
+            std.text.join(out, "\n")
+        }
+        .Man | .Ms => {
+            for item in list.kids {
+                let kids = s.blocks(item.kids, deep)
+                for i in 0..kids.len() {
+                    if i == 0 {
+                        let k = kids[0].clone()
+                        let sign: str = if list.ordered { "\"${n}.\" 4" } else { "\\(bu 2" }
+                        let text = if k.starts_with(".PP\n") || k.starts_with(".LP\n") { k[4..k.len()].clone() } else { k }
+                        out.push(".IP ${sign}\n${text}")
+                    } else if kids[i].starts_with(".PP\n") || kids[i].starts_with(".LP\n") { out.push(".IP\n${kids[i][4..kids[i].len()]}") }
+                    else { out.push(".RS ${if list.ordered { "4" } else { "2" }}\n${kids[i]}\n.RE") }
+                }
+                if kids.len() == 0 { out.push(if list.ordered { ".IP \"${n}.\" 4" } else { ".IP \\(bu 2" }) }
+                n += 1
+            }
+            std.text.join(out, "\n")
+        }
+        _ => {
+            for item in list.kids {
+                let lead: str = if list.ordered { if s.to == .Org && n != 1 && n == list.start { "${n}. [@${n}] " } else { "${n}. " } } else { "- " }
+                let by = spaces(if s.to == .Org && list.ordered { "${n}. ".len() } else { lead.len() })
+                let text = moved_in(std.text.join(s.blocks(item.kids, Deep { quotes: deep.quotes }), if close && s.to != .Rst { "\n" } else { "\n\n" }), by)
+                out.push("${lead}${if text.len() > by.len() { text[by.len()..text.len()] } else { "" }}".trim_end())
+                n += 1
+            }
+            std.text.join(out, if close { "\n" } else { "\n\n" })
+        }
+    }
+}
+
+/// What Textile has no signs for goes in as HTML, without blank lines, which would end it.
+priv fn Scribe.as_html(s: Scribe, kids: [Limb]) -> str {
+    let made = std.text.join(Scribe { to: .Xhtml, parts: s.parts.clone() }.blocks(kids, Deep {}), "\n")
+    while made.contains("\n\n") { made = made.replace("\n\n", "\n&#10;") }
+    "<notextile>\n${made}\n</notextile>"
+}
+
+priv fn Scribe.quote(s: Scribe, kids: [Limb], deep: Deep) -> str {
+    if s.to == .Textile && !(kids.len() == 1 && kids[0].growth == .Leaf && s.parts[kids[0].part].shape == .Para) { return s.as_html([Limb { growth: .Quote, kids: kids.to_vec() }]) }
+    let within = Deep { quotes: deep.quotes + 1, open: deep.open }
+    let all = s.blocks(kids, within)
+    // These can't hold a quote within a quote.
+    if deep.quotes > 0 && (s.to == .Org || s.to == .Jira) { return std.text.join(all, "\n\n") }
+    let text = std.text.join(all, "\n\n")
+    match s.to {
+        .Rst => moved_in(text, "   ")
+        .Latex => "\\begin{quote}\n${text}\n\\end{quote}"
+        .Org => "#+begin_quote\n${text}\n#+end_quote"
+        .Asciidoc => { let fence = sign_row("_", 4 + deep.quotes); "[quote]\n${fence}\n${text}\n${fence}" }
+        .Typst => "#quote(block: true)[\n${moved_in(text, "  ")}\n]"
+        .MediaWiki => "<blockquote>\n${text}\n</blockquote>"
+        .Dokuwiki => {
+            let out: Vec<str> = []
+            for k in kids {
+                // Code within a quote can only be marked line by line.
+                let code = k.growth == .Leaf && s.parts[k.part].shape == .Code
+                let b: str = ""
+                if code { let ls: Vec<str> = []; for l in code_text(s.parts[k.part]).split("\n") { ls.push(if l.len() > 0 { "''%%${l}%%''" } else { "" }) }; b = std.text.join(ls, "\n") } else { b = std.text.join(s.blocks([k.clone()], within), "\n") }
+                for l in b.split("\n") { out.push(">${if l.starts_with(">") { "" } else { " " }}${l}") } }; std.text.join(out, "\n") }
+        .Jira => "{quote}\n${text}\n{quote}"
+        .Textile => "bq. ${text}"
+        .Docbook => "<blockquote>\n${std.text.join(all, "\n")}\n</blockquote>"
+        .Xhtml => "<blockquote>\n${std.text.join(all, "\n")}\n</blockquote>"
+        .Man | .Ms => ".RS\n${std.text.join(all, "\n")}\n.RE"
+        _ => text
+    }
+}
+
+fn Scribe.blocks(s: Scribe, kids: [Limb], deep: Deep) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..kids.len() {
+        let k = kids[i].clone()
+        // Two lists in a row would become one, and a quote after a list a part of it.
+        if i > 0 && kids[i - 1].growth == .List && (k.growth == .List || k.growth == .Quote && s.to == .Rst) {
+            match s.to { .Rst => out.push(".."), .Asciidoc => out.push("//-"), .Org => out.push("# "), .Typst => out.push("#[]"), .MediaWiki => out.push("<!-- -->"), _ => {} }
+        }
+        // A quote after code would go on as code.
+        if i > 0 && s.to == .Rst && k.growth == .Quote && kids[i - 1].growth == .Leaf && s.parts[kids[i - 1].part].shape == .Code { out.push("..") }
+        if k.growth == .List { out.push(s.list(k, deep)); continue }
+        if k.growth == .Quote { out.push(s.quote(k.kids, deep)); continue }
+        let p = s.parts[k.part].clone()
+        let made = match p.shape {
+            .Para => s.para(p)
+            .Heading => s.heading(p)
+            .Code => s.code(p, deep.open)
+            .Table => s.table(p)
+            .Rule => match s.to {
+                .Rst | .MediaWiki | .Dokuwiki | .Jira => "----"
+                .Latex => "\\noindent\\rule{\\linewidth}{0.4pt}"
+                .Org => "-----"
+                .Asciidoc => "'''"
+                .Typst => "#line(length: 100%)"
+                .Textile | .Xhtml => "<hr />"
+                .Man => ".PP\n.ce\n* * *"
+                .Ms => ".LP\n.ce\n* * *"
+                _ => ""
+            }
+        }
+        if made.len() > 0 { out.push(move made) }
+    }
+    out
+}
+
+/// The first heading, for formats that give a document a name.
+priv fn first_title(parts: [Part]) -> str { for p in parts { if p.shape == .Heading { let t: str = ""; for r in p.runs { t.push(r.text) }; return t } }; "Document" }
+
+const LATEX_HEAD: str = r#"\documentclass{article}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage{textcomp}
+\else
+  \usepackage{fontspec}
+\fi
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx,longtable}
+\usepackage[normalem]{ulem}
+\usepackage{hyperref}
+\setcounter{secnumdepth}{0}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt plus 2pt minus 1pt}
+\begin{document}
+
+"#
+
+fn write_markup(text: str, to: Format) -> Vec<u8> fails { Error } {
+    let s = Scribe { to, parts: parts_of(text) }
+    // Only a page has headings within lists and quotes; elsewhere they become bold lines.
+    if to != .Xhtml {
+        for i in 0..s.parts.len() {
+            if s.parts[i].shape != .Heading || (s.parts[i].depth == 0 && s.parts[i].quote == 0) { continue }
+            s.parts[i].shape = .Para
+            for j in 0..s.parts[i].runs.len() { s.parts[i].runs[j].bold = true }
+        }
+    }
+    let tree = limbs_of(s.parts)
+    let body: str = ""
+    let named = to == .Docbook && one_title(s.parts)
+    if to == .Docbook { body = s.sections(if named { tree[1..tree.len()].to_vec() } else { tree.clone() }) } else { body = std.text.join(s.blocks(tree, Deep {}), if to == .Man || to == .Ms || to == .Xhtml { "\n" } else { "\n\n" }) }
+    let title = first_title(s.parts)
+    let out = match to {
+        .Latex => "${LATEX_HEAD}${body.replace("☐", "$$\\square$$").replace("☑", "$$\\boxtimes$$")}\n\n\\end{document}\n"
+        .Org => "#+options: ^:{} -:nil H:6\n\n${body}\n"
+        .Typst => "${body}\n"
+        .Docbook => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<article xmlns=\"http://docbook.org/ns/docbook\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" version=\"5.0\">\n<info><title>${if named { s.heading(s.parts[0]) } else { xml_quiet(title) }}</title></info>\n${body}\n</article>\n"
+        .Xhtml => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>${xml_quiet(title)}</title>\n</head>\n<body>\n${body}\n</body>\n</html>\n"
+        .Man => { let name = title.replace("\"", "").replace("\\", ""); groff_letters("'\\\" t\n.TH \"${if name.len() > 0 { name } else { "Document" }}\" \"7\"\n${body}\n") }
+        .Ms => groff_letters("${body}\n")
+        _ => "${body}\n"
+    }
+    std.bytes.of_str(out)
+}
+
+/// Groff reads ASCII; every other letter is written by its number.
+priv fn groff_letters(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        let code: u32 = c
+        let n = code.to_u64()
+        if n < 128 { out.push_char(c); continue }
+        let hex: str = ""
+        let shift: u64 = if n >= 0x100000 { 20 } else if n >= 0x10000 { 16 } else { 12 }
+        while true { hex.push("0123456789ABCDEF"[(n >> shift & 15)..(n >> shift & 15) + 1]); if shift == 0 { break }; shift -= 4 }
+        out.push("\\[u${hex}]")
+    }
+    out
+}
+
+/// DocBook puts what follows a heading inside its section.
+priv fn Scribe.sections(s: Scribe, tree: [Limb]) -> str {
+    let out: Vec<str> = []
+    let open: Vec<u64> = []
+    let filled = true
+    for l in tree {
+        let heading = l.growth == .Leaf && s.parts[l.part].shape == .Heading
+        if !heading { for b in s.blocks([l.clone()], Deep {}) { out.push(b.clone()); filled = true }; continue }
+        let n = s.parts[l.part].level
+        while open.len() > 0 && open[open.len() - 1] >= n { if !filled { out.push("<para/>") }; filled = true; out.push("</section>"); open.truncate(open.len() - 1) }
+        out.push("<section>\n<title>${s.heading(s.parts[l.part])}</title>")
+        filled = false
+        open.push(n)
+    }
+    for _ in open { if !filled { out.push("<para/>") }; filled = true; out.push("</section>") }
+    if out.len() == 0 { out.push("<para/>") }
+    std.text.join(out, "\n")
+}
+
+/// Whether a document opens with its title, and has no other heading like it.
+priv fn one_title(parts: [Part]) -> bool {
+    let tops: u64 = 0
+    for p in parts { if p.shape == .Heading && p.level <= 1 { tops += 1 } }
+    tops == 1 && parts[0].shape == .Heading && parts[0].level <= 1
+}

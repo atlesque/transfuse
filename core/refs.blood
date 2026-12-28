@@ -1,0 +1,1067 @@
+/// Lists of references: BibTeX, RIS, CSL JSON and EndNote XML. In between they are maps with the names that the
+/// Citation Style Language gives to things, so JSON and YAML get those as they are. In tables every reference is
+/// one row with words people know.
+namespace transfuse
+
+/// What a BibTeX file calls it, and what the Citation Style Language does. The first of a kind is the one we write.
+const BIB_KINDS: [(str, str); 52] = [
+    ("article", "article-journal"), ("article", "article-magazine"), ("article", "article-newspaper"), ("article", "article"), ("article", "review"), ("article", "review-book"), ("book", "book"), ("incollection", "chapter")
+    ("inbook", "chapter"), ("inproceedings", "paper-conference"), ("conference", "paper-conference"), ("phdthesis", "thesis"), ("mastersthesis", "thesis"), ("thesis", "thesis"), ("techreport", "report"), ("report", "report")
+    ("misc", "webpage"), ("online", "webpage"), ("electronic", "webpage"), ("www", "webpage"), ("misc", "post-weblog"), ("misc", "post"), ("patent", "patent"), ("unpublished", "manuscript"), ("booklet", "pamphlet"), ("misc", "document")
+    ("mvbook", "book"), ("collection", "book"), ("mvcollection", "book"), ("proceedings", "book"), ("mvproceedings", "book"), ("reference", "book"), ("mvreference", "book"), ("manual", "book"), ("suppbook", "chapter"), ("bookinbook", "chapter"), ("suppcollection", "chapter")
+    ("inreference", "entry-encyclopedia"), ("software", "software"), ("dataset", "dataset"), ("periodical", "periodical"), ("suppperiodical", "article-journal"), ("movie", "motion_picture"), ("video", "motion_picture"), ("audio", "song"), ("music", "song")
+    ("artwork", "graphic"), ("image", "graphic"), ("letter", "personal_communication"), ("legislation", "legislation"), ("jurisdiction", "legal_case"), ("standard", "standard")
+]
+const RIS_KINDS: [(str, str); 48] = [
+    ("JOUR", "article-journal"), ("MGZN", "article-magazine"), ("NEWS", "article-newspaper"), ("BOOK", "book"), ("CHAP", "chapter"), ("CPAPER", "paper-conference"), ("CONF", "paper-conference"), ("THES", "thesis"), ("RPRT", "report"), ("ELEC", "webpage")
+    ("PAT", "patent"), ("UNPB", "manuscript"), ("MANSCPT", "manuscript"), ("DATA", "dataset"), ("COMP", "software"), ("VIDEO", "motion_picture"), ("MPCT", "motion_picture"), ("SOUND", "song"), ("ART", "graphic"), ("FIGURE", "figure"), ("MAP", "map")
+    ("CASE", "legal_case"), ("STAT", "legislation"), ("BILL", "bill"), ("HEAR", "hearing"), ("PCOMM", "personal_communication"), ("ENCYC", "entry-encyclopedia"), ("DICT", "entry-dictionary"), ("BLOG", "post-weblog"), ("PAMP", "pamphlet"), ("STAND", "standard")
+    ("JFULL", "periodical"), ("EJOUR", "article-journal"), ("ABST", "article-journal"), ("INPR", "article-journal"), ("EBOOK", "book"), ("EDBOOK", "book"), ("ECHAP", "chapter"), ("SER", "book"), ("CLSWK", "book"), ("ICOMM", "personal_communication")
+    ("SLIDE", "speech"), ("ADVS", "motion_picture"), ("MUSIC", "musical_score"), ("GEN", "document"), ("GRNT", "document"), ("CTLG", "book"), ("GEN", "article")
+]
+const EN_KINDS: [(str, str, str); 41] = [
+    ("17", "Journal Article", "article-journal"), ("19", "Magazine Article", "article-magazine"), ("23", "Newspaper Article", "article-newspaper"), ("6", "Book", "book"), ("5", "Book Section", "chapter"), ("47", "Conference Paper", "paper-conference")
+    ("10", "Conference Proceedings", "paper-conference"), ("32", "Thesis", "thesis"), ("27", "Report", "report"), ("12", "Web Page", "webpage"), ("16", "Online Database", "webpage"), ("45", "Online Multimedia", "webpage"), ("25", "Patent", "patent"), ("36", "Manuscript", "manuscript"), ("34", "Unpublished Work", "manuscript")
+    ("59", "Dataset", "dataset"), ("9", "Computer Program", "software"), ("21", "Film or Broadcast", "motion_picture"), ("3", "Audiovisual Material", "song"), ("2", "Artwork", "graphic"), ("38", "Chart or Table", "figure"), ("37", "Figure", "figure"), ("20", "Map", "map"), ("7", "Case", "legal_case")
+    ("31", "Statute", "legislation"), ("50", "Legal Rule or Regulation", "legislation"), ("4", "Bill", "bill"), ("18", "Hearing", "hearing"), ("26", "Personal Communication", "personal_communication"), ("53", "Encyclopedia", "entry-encyclopedia"), ("52", "Dictionary", "entry-dictionary"), ("56", "Blog", "post-weblog")
+    ("24", "Pamphlet", "pamphlet"), ("58", "Standard", "standard"), ("43", "Electronic Article", "article-journal"), ("44", "Electronic Book", "book"), ("60", "Electronic Book Section", "chapter"), ("28", "Edited Book", "book"), ("1", "Aggregated Database", "webpage"), ("13", "Generic", "document"), ("13", "Generic", "article")
+]
+/// How a table calls it, in the order of its columns, and the name in between.
+const REF_COLUMNS: [(str, str); 27] = [
+    ("key", "id"), ("type", "type"), ("title", "title"), ("authors", "author"), ("date", "issued"), ("published in", "container-title"), ("volume", "volume"), ("issue", "issue"), ("pages", "page"), ("editors", "editor"), ("translators", "translator"), ("edition", "edition")
+    ("series", "collection-title"), ("series number", "collection-number"), ("publisher", "publisher"), ("place", "publisher-place"), ("doi", "DOI"), ("url", "URL"), ("visited", "accessed"), ("isbn", "ISBN"), ("issn", "ISSN"), ("language", "language"), ("keywords", "keyword"), ("kind", "genre"), ("number", "number"), ("abstract", "abstract"), ("note", "note")
+]
+/// What other tables call the same columns.
+const REF_WORDS: [(str, str); 34] = [
+    ("id", "id"), ("citation key", "id"), ("citekey", "id"), ("item type", "type"), ("author", "author"), ("editor", "editor"), ("translator", "translator"), ("year", "issued"), ("publication year", "issued"), ("publication date", "issued"), ("journal", "container-title"), ("publication title", "container-title"), ("publication", "container-title"), ("book title", "container-title"), ("booktitle", "container-title"), ("source title", "container-title"), ("container title", "container-title")
+    ("number", "issue"), ("page", "page"), ("address", "publisher-place"), ("location", "publisher-place"), ("publisher place", "publisher-place"), ("link", "URL"), ("abstract note", "abstract"), ("tags", "keyword"), ("keyword", "keyword"), ("notes", "note"), ("access date", "accessed"), ("accessed", "accessed"), ("num pages", "number-of-pages"), ("collection title", "collection-title"), ("issued", "issued"), ("genre", "genre"), ("manual tags", "keyword")
+]
+const PEOPLE_KEYS: [str; 12] = ["author", "editor", "translator", "container-author", "collection-editor", "editorial-director", "director", "composer", "illustrator", "interviewer", "recipient", "reviewed-author"]
+const DATE_KEYS: [str; 5] = ["issued", "accessed", "event-date", "original-date", "submitted"]
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// One reference, by the names of the Citation Style Language.
+priv struct Work { at: Vec<Pair> = [] }
+
+priv fn Work.has(w: Work, key: str) -> bool { for p in w.at { if p.key == key { return true } }; false }
+priv fn Work.of(w: Work, key: str) -> str { for p in w.at { if p.key == key { return match p.value { .Str(t) => t.clone(), .Num(t) => t.clone(), .List(l) => { let all: Vec<str> = []; for x in l { all.push(cell_text(x)) }; joined(all, ", ") }, _ => "" } } }; "" }
+priv fn Work.node(w: Work, key: str) -> Node { for p in w.at { if p.key == key { return p.value.clone() } }; .Null }
+/// Keeps the first that is given for a name.
+priv fn Work.set(mut w: Work, key: str, value: str) { let t = value.trim(); if t.len() > 0 && !w.has(key) { w.at.push(Pair { key: key.clone(), value: .Str(t) }) } }
+priv fn Work.add(mut w: Work, key: str, value: str, between: str) {
+    if value.trim().len() == 0 { return }
+    for i in 0..w.at.len() { if w.at[i].key == key { if w.at[i].value.clone() is .Str(t) { w.at[i].value = .Str("${t}${between}${value.trim()}") }; return } }
+    w.set(key, value)
+}
+priv fn Work.put(mut w: Work, key: str, value: Node) { if value != .Null && !w.has(key) { w.at.push(Pair { key: key.clone(), value: value.clone() }) } }
+priv fn Work.person(mut w: Work, key: str, who: Node) {
+    if who == .Null { return }
+    for i in 0..w.at.len() { if w.at[i].key == key { if w.at[i].value.clone() is .List(l) { let all = l; all.push(who.clone()); w.at[i].value = .List(all) }; return } }
+    w.at.push(Pair { key: key.clone(), value: .List([who.clone()]) })
+}
+
+// --- Names and dates ---
+
+priv fn person_of(family: str, given: str, small: str, after: str) -> Node {
+    let out: Vec<Pair> = []
+    for (k, v) in [("family", family.clone()), ("given", given.clone()), ("non-dropping-particle", small.clone()), ("suffix", after.clone())] { if v.trim().len() > 0 { out.push(Pair { key: k.clone(), value: .Str(v.trim().clone()) }) } }
+    if out.len() == 0 { .Null } else if out.len() == 1 { .Map([Pair { key: "literal", value: out[0].value.clone() }]) } else { .Map(out) }
+}
+
+/// `Last, First`, `Last, First, Jr` or a whole name.
+priv fn person_in(text: str) -> Node {
+    let t = line_of(text)
+    if t.len() == 0 { return .Null }
+    let bits: Vec<str> = []
+    for b in t.split(",") { bits.push(b.trim().clone()) }
+    while bits.len() > 1 && bits[bits.len() - 1].len() == 0 { bits.truncate(bits.len() - 1) }
+    if bits.len() >= 2 { return person_of(bits[0], bits[1], "", if bits.len() > 2 { bits[2].clone() } else { "" }) }
+    let words: Vec<str> = []
+    for w in bits[0].split_whitespace() { words.push(w.clone()) }
+    if words.len() < 2 || words.len() > 4 { return .Map([Pair { key: "literal", value: .Str(bits[0].clone()) }]) }
+    person_of(words[words.len() - 1], joined(words[0..words.len() - 1], " "), "", "")
+}
+
+/// Family name with what stands before it, given names, what comes after, and the whole when it isn't split.
+priv struct Known { family: str = "", given: str = "", after: str = "", whole: str = "" }
+priv fn split_name(who: Node) -> Known {
+    if who is .Str(t) { return Known { whole: t.clone() } }
+    let whole = text_in(field(who, "literal"))
+    if whole.len() == 0 { whole = text_in(field(who, "name")) }
+    let small = text_in(field(who, "non-dropping-particle"))
+    let family = text_in(field(who, "family"))
+    if small.len() > 0 && family.len() > 0 { family = if small.ends_with("'") || small.ends_with("’") { "${small}${family}" } else { "${small} ${family}" } }
+    let given = text_in(field(who, "given"))
+    let dropped = text_in(field(who, "dropping-particle"))
+    if dropped.len() > 0 { given = "${given} ${dropped}".trim() }
+    if family.len() == 0 { if whole.len() == 0 { whole = given.clone() }; return Known { whole } }
+    Known { family, given, after: text_in(field(who, "suffix")) }
+}
+priv fn person_line(who: Node) -> str {
+    let k = split_name(who)
+    if k.whole.len() > 0 || k.family.len() == 0 { return k.whole.clone() }
+    if k.after.len() > 0 { return "${k.family}, ${k.given}, ${k.after}" }
+    if k.given.len() > 0 { "${k.family}, ${k.given}" } else { k.family.clone() }
+}
+priv fn people_in(n: Node) -> Vec<Node> { match n { .List(l) => l.clone(), .Null => [], .Str(t) => { let all: Vec<Node> = []; for x in t.split(if t.contains(";") { ";" } else if t.contains(" and ") { " and " } else { "\n" }) { let p = person_in(x); if p != .Null { all.push(p) } }; all }, .Map(_) => [n.clone()], _ => [] } }
+
+/// A day as up to three numbers.
+priv fn day_parts(text: str) -> Vec<i64> {
+    let t = lower(text.trim())
+    let out: Vec<i64> = []
+    if t.len() == 0 { return out }
+    let old = t.starts_with("-")
+    let words: Vec<str> = []
+    let word: str = ""
+    for c in t.chars() {
+        let n: u32 = c
+        let sort: u8 = if n >= 48 && n <= 57 { 1 } else if n >= 97 && n <= 122 { 2 } else { 0 }
+        let was: u8 = if word.len() == 0 { 0 } else if word.byte(0) <= '9' { 1 } else { 2 }
+        if sort != was && word.len() > 0 { words.push(word.clone()); word = "" }
+        if sort > 0 { word.push_char(c) }
+        // The hour does not count.
+        if sort == 2 && c == 't' && was == 1 && words.len() >= 3 { word = ""; break }
+    }
+    if word.len() > 0 { words.push(word) }
+    let month: i64 = 0
+    let numbers: Vec<i64> = []
+    let year: i64 = -1
+    for w in words {
+        if w.byte(0) <= '9' {
+            if w.len() > 8 { continue }
+            let n = count_in(w, 0).to_i64()
+            if w.len() == 8 && year < 0 { year = n / 10000; numbers.push(n / 100 % 100); numbers.push(n % 100) }
+            else if w.len() >= 3 && year < 0 { year = n } else { numbers.push(n) }
+        } else if month == 0 && w.len() >= 3 { for i in 0..12u64 { if w.starts_with(MONTHS[i]) { month = i.to_i64() + 1 } } }
+    }
+    if year < 0 {
+        // Only two numbers for a year: 99 is 1999.
+        if month == 0 && numbers.len() == 1 && words.len() == 1 { let n = numbers[0]; out.push(if n > 40 && n < 100 { n + 1900 } else if n < 100 { n + 2000 } else { n }) }
+        return out
+    }
+    out.push(if old { -year } else { year })
+    if month > 0 { out.push(month); if numbers.len() > 0 { if numbers[0] > 0 && numbers[0] < 32 { out.push(numbers[0]) } } }
+    else if numbers.len() > 0 && numbers[0] > 0 && numbers[0] < 13 { out.push(numbers[0]); if numbers.len() > 1 { if numbers[1] > 0 && numbers[1] < 32 { out.push(numbers[1]) } } }
+    out
+}
+
+priv fn date_node(first: [i64], last: [i64]) -> Node {
+    let spans: Vec<Node> = []
+    for d in [first, last] { if d.len() > 0 { let one: Vec<Node> = []; for n in d { one.push(.Num("${n}")) }; spans.push(.List(one)) } }
+    if spans.len() == 0 { return .Null }
+    .Map([Pair { key: "date-parts", value: .List(spans) }])
+}
+
+/// One day, or two with a slash between them.
+priv fn date_in(text: str) -> Node {
+    let t = text.trim()
+    if t.len() == 0 { return .Null }
+    let first = day_parts(t)
+    let last: Vec<i64> = []
+    // 2001/09/01 is one day, and 2001/2004 are two years.
+    if t.contains("/") {
+        let bits: Vec<str> = []
+        for b in t.split("/") { bits.push(b.trim().clone()) }
+        if bits.len() == 2 && (bits[1].len() >= 4 || bits[1].len() == 0 || bits[1] == "..") { first = day_parts(bits[0]); last = day_parts(bits[1]) }
+    }
+    let known = date_node(first, last)
+    if known == .Null { .Map([Pair { key: "literal", value: .Str(t) }]) } else { known }
+}
+
+priv fn spans_of(n: Node) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []
+    if list_in(n, "date-parts").len() > 0 {
+        for d in list_in(n, "date-parts") {
+            let one: Vec<i64> = []
+            if d is .List(l) { for x in l { let t = match x { .Num(t) => t.clone(), .Str(t) => t.clone(), _ => "" }; let below = t.starts_with("-"); if below { t = t[1..t.len()].clone() }; if t.len() == 0 || t.len() > 6 { break }; let k = count_in(t, 0).to_i64(); one.push(if below { -k } else { k }); if one.len() == 3 { break } } }
+            if one.len() > 0 { out.push(one) }
+        }
+        return out
+    }
+    let t = match n { .Str(t) => t.clone(), .Num(t) => t.clone(), _ => { let r = text_in(field(n, "raw")); if r.len() > 0 { r } else { text_in(field(n, "literal")) } } }
+    if date_in(t) is .Map(p) { if p[0].key == "date-parts" { return spans_of(.Map(p)) } }
+    out
+}
+priv fn two_wide(n: i64) -> str { if n < 10 && n >= 0 { "0${n}" } else { "${n}" } }
+priv fn day_line(d: [i64], sep: str) -> str {
+    let year = if d[0] < 0 { "-${four(-d[0])}" } else { four(d[0]) }
+    if d.len() == 1 { year } else if d.len() == 2 { "${year}${sep}${two_wide(d[1])}" } else { "${year}${sep}${two_wide(d[1])}${sep}${two_wide(d[2])}" }
+}
+priv fn four(n: i64) -> str { let t = "${n}"; while t.len() < 4 { t = "0${t}" }; t }
+priv fn date_line(n: Node) -> str {
+    let all: Vec<str> = []
+    for d in spans_of(n) { all.push(day_line(d, "-")) }
+    if all.len() > 0 { return joined(all[0..std.num.min<u64>(all.len(), 2)], "/") }
+    match n { .Str(t) => t.clone(), .Num(t) => t.clone(), _ => { let r = text_in(field(n, "literal")); if r.len() > 0 { r } else { text_in(field(n, "raw")) } } }
+}
+
+// --- To and from rows ---
+
+priv fn works_node(works: [Work]) -> Node { let out: Vec<Node> = []; for w in works { out.push(.Map(w.at.clone())) }; .List(out) }
+
+/// References as a table that people can read.
+pub fn reference_rows(n: Node) -> Node {
+    let out: Vec<Node> = []
+    let items: Vec<Node> = match n { .List(l) => l.clone(), _ => { let one: Vec<Node> = [n.clone()]; one } }
+    // Every row has the same columns, in the same order.
+    let used: Vec<bool> = Vec.filled(REF_COLUMNS.len(), false)
+    for x in items { if x is .Map(pairs) { for p in pairs { for i in 0..REF_COLUMNS.len() { if REF_COLUMNS[i].1 == p.key { used[i] = true } } } } }
+    for x in items {
+        let .Map(pairs) = x else { continue }
+        let row: Vec<Pair> = []
+        for i in 0..REF_COLUMNS.len() {
+            if !used[i] { continue }
+            let said: str = ""
+            for p in pairs { if p.key == REF_COLUMNS[i].1 { said = shown_as(p.key, p.value) } }
+            row.push(Pair { key: REF_COLUMNS[i].0.clone(), value: .Str(said) })
+        }
+        for p in pairs { let known = false; for c in REF_COLUMNS { if c.1 == p.key { known = true } }; if !known { row.push(Pair { key: p.key.clone(), value: .Str(shown_as(p.key, p.value)) }) } }
+        out.push(.Map(row))
+    }
+    .List(out)
+}
+priv fn shown_as(key: str, n: Node) -> str {
+    for k in PEOPLE_KEYS { if k == key { let all: Vec<str> = []; for p in people_in(n) { all.push(person_line(p)) }; return joined(all, "; ") } }
+    for k in DATE_KEYS { if k == key { return date_line(n) } }
+    match n { .Str(t) => without_tags(t), .List(l) => { let all: Vec<str> = []; for x in l { all.push(cell_text(x)) }; joined(all, ", ") }, _ => cell_text(n) }
+}
+/// Titles can hold <i>, <b>, <sup> and <sub>.
+priv fn without_tags(text: str) -> str {
+    if !text.contains("<") { return text.clone() }
+    let t = text.clone()
+    for x in ["<i>", "</i>", "<b>", "</b>", "<sup>", "</sup>", "<sub>", "</sub>", "</span>", "<span class=\"nocase\">", "<span style=\"font-variant:small-caps;\">", "<span style=\"font-variant: small-caps;\">"] { t = t.replace(x, "") }
+    t
+}
+
+/// Any rows with a title or a writer, whatever the columns are called.
+priv fn works_in(n: Node) -> Vec<Work> fails { Error } {
+    let items = match n { .Map(pairs) => { let inner: Vec<Node> = []; for p in pairs { if p.key == "items" || p.key == "references" { if p.value is .List(l) { inner = l.clone() } } }; if inner.len() == 0 { inner.push(n.clone()) }; inner }, .List(l) => l.clone(), _ => [] }
+    let out: Vec<Work> = []
+    for x in items {
+        let .Map(pairs) = x else { continue }
+        let w = Work {}
+        for p in pairs {
+            if p.value == .Null { continue }
+            let key = p.key.clone()
+            let near = lower(key).replace("_", " ").replace("-", " ").trim()
+            // The names of the language itself go first; its own `number` differs from a column of that name.
+            let own = false
+            for c in REF_COLUMNS { if c.1 == key { own = true } }
+            if !own { for c in REF_COLUMNS { if c.0 == near { key = c.1.clone(); own = true } } }
+            if !own { for c in REF_WORDS { if c.0 == near { key = c.1.clone(); own = true } } }
+            let person = false
+            for k in PEOPLE_KEYS { if k == key { person = true } }
+            let day = false
+            for k in DATE_KEYS { if k == key { day = true } }
+            if person { for one in people_in(p.value) { w.person(key, one) } }
+            else if day { if p.value is .Map(_) { w.put(key, p.value.clone()) } else { w.put(key, date_in(cell_text(p.value))) } }
+            else if p.value is .Str(t) { w.set(key, t) } else { w.put(key, p.value.clone()) }
+        }
+        if w.has("type") { w.at = typed(w.at) }
+        if w.has("title") || w.has("author") || w.has("editor") || w.has("container-title") || (w.has("type") && w.has("id")) { out.push(w) }
+    }
+    if out.len() == 0 { fail Error { message: "There are no references here: no row has a title or an author." } }
+    out
+}
+/// Tables can say `Journal Article` or `book`.
+priv fn typed(at: [Pair]) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for p in at {
+        if p.key == "type" { if p.value is .Str(t) {
+            let kind = t.clone()
+            let near = lower(t).replace(" ", "")
+            let known = false
+            for k in RIS_KINDS { if k.1 == t { known = true } }
+            if !known { for k in EN_KINDS { if !known && lower(k.1).replace(" ", "") == near { kind = k.2.clone(); known = true } } }
+            if !known { for k in BIB_KINDS { if !known && k.0 == near { kind = k.1.clone(); known = true } } }
+            out.push(Pair { key: "type", value: .Str(kind) }); continue
+        } }
+        out.push(p.clone())
+    }
+    out
+}
+
+// --- BibTeX ---
+
+/// Where a brace that opens at `at` closes, or the end.
+priv fn brace_end(d: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < d.len() {
+        if d[i] == '\\' { i += 2; continue }
+        if d[i] == '{' { depth += 1 }
+        if d[i] == '}' { depth -= std.num.min<u64>(depth, 1); if depth == 0 { return i } }
+        i += 1
+    }
+    d.len()
+}
+
+/// The LaTeX in a field as words, with the few marks that titles may hold.
+priv fn tex_words(d: [u8], math: bool, depth: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    if depth > 60 { return str_of(d) }
+    while i < d.len() {
+        let c = d[i]
+        if c == '{' {
+            let to = brace_end(d, i)
+            let from = i + 1
+            // {\em words} and its kin hold for the group.
+            let inner = d[from..std.num.max<u64>(from, to)]
+            let mark: str = ""
+            let skip: u64 = 0
+            if inner.len() > 1 && inner[0] == '\\' {
+                let n: u64 = 1
+                while n < inner.len() && letter(inner[n]) { n += 1 }
+                mark = match str_of(inner[1..n]) { "em" | "it" | "itshape" | "sl" => "i", "bf" | "bfseries" => "b", _ => "" }
+                if mark.len() > 0 { skip = n }
+            }
+            let said = tex_words(inner[skip..inner.len()], math, depth + 1)
+            out.push(if mark.len() > 0 { "<${mark}>${said.trim_start()}</${mark}>" } else { said })
+            i = to + 1
+            continue
+        }
+        if c == '}' { i += 1; continue }
+        if c == '$' {
+            let to = i + 1
+            while to < d.len() && d[to] != '$' { if d[to] == '\\' { to += 1 }; to += 1 }
+            to = std.num.min<u64>(to, d.len())
+            out.push(tex_words(d[std.num.min<u64>(i + 1, to)..to], true, depth + 1))
+            i = to + 1
+            continue
+        }
+        if math && (c == '^' || c == '_') && i + 1 < d.len() {
+            let to = i + 2
+            if d[i + 1] == '{' { to = std.num.min<u64>(brace_end(d, i + 1) + 1, d.len()) } else if d[i + 1] == '\\' { while to < d.len() && letter(d[to]) { to += 1 } } else { while to < d.len() && d[to] >= 128 && d[to] < 192 { to += 1 } }
+            let tag = if c == '^' { "sup" } else { "sub" }
+            out.push("<${tag}>${tex_words(d[i + 1..to], true, depth + 1)}</${tag}>")
+            i = to
+            continue
+        }
+        if c == '\\' {
+            if i + 1 >= d.len() { break }
+            let k = d[i + 1]
+            let from = i + 1
+            let to = from + 1
+            if letter(k) { while to < d.len() && letter(d[to]) { to += 1 } } else { while to < d.len() && d[to] >= 128 && d[to] < 192 { to += 1 } }
+            let name = str_of(d[from..to])
+            let accent = match name { "'" | "`" | "^" | "~" | "\"" | "=" | "." | "c" | "v" | "u" | "H" | "r" | "k" | "d" | "b" => true, _ => false }
+            if accent {
+                while to < d.len() && d[to] <= 32 { to += 1 }
+                let end = to
+                if to < d.len() {
+                    if d[to] == '{' { end = std.num.min<u64>(brace_end(d, to) + 1, d.len()) }
+                    else if d[to] == '\\' { end = to + 1; while end < d.len() && letter(d[end]) { end += 1 } }
+                    else { end = to + 1; while end < d.len() && d[end] >= 128 && d[end] < 192 { end += 1 } }
+                }
+                out.push(accented(name, str_of(d[to..end])))
+                if to < d.len() && d[to] == '\\' { while end < d.len() && d[end] <= 32 { end += 1 } }
+                i = end
+                continue
+            }
+            if !letter(k) {
+                match k { '&' | '%' | '$' | '#' | '_' | '{' | '}' => out.push_byte(k), ' ' | '\n' | '\t' | '\\' | ',' | ';' | ':' => if !math || k == ' ' { out.push(" ") }, _ => {} }
+                i = to
+                continue
+            }
+            // What stands in braces behind it.
+            let at = to
+            while at < d.len() && d[at] <= 32 { at += 1 }
+            let braced = at < d.len() && d[at] == '{'
+            let end = if braced { brace_end(d, at) } else { at }
+            let sign = latex_sign(name)
+            if sign.len() > 0 { out.push(sign); i = if braced && end == at + 1 { end + 1 } else { at }; continue }
+            if name == "href" && braced { i = end + 1; continue }
+            let wrap = match name { "emph" | "textit" | "textsl" | "mkbibemph" => ("<i>", "</i>"), "textbf" | "mkbibbold" => ("<b>", "</b>"), "textsuperscript" | "mkbibsuperscript" => ("<sup>", "</sup>"), "textsubscript" | "mkbibsubscript" => ("<sub>", "</sub>"), "mkbibquote" | "enquote" => ("“", "”"), "slash" => ("/", ""), _ => ("", "") }
+            if name == "url" && braced { out.push(str_of(d[at + 1..end])); i = end + 1; continue }
+            if braced { out.push(wrap.0); out.push(tex_words(d[at + 1..end], math, depth + 1)); out.push(wrap.1); i = end + 1; continue }
+            out.push(match name { "slash" => "/", "hyphen" => "-", "par" | "newline" | "quad" | "qquad" => " ", _ => if math { name.clone() } else { "" } })
+            if math && i > 0 && at > to { out.push(" ") }
+            i = at
+            continue
+        }
+        if c == '~' { out.push(" "); i += 1; continue }
+        if c == '-' && !math && i + 1 < d.len() && d[i + 1] == '-' { if i + 2 < d.len() && d[i + 2] == '-' { out.push("—"); i += 3 } else { out.push("–"); i += 2 }; continue }
+        if c == '`' && i + 1 < d.len() && d[i + 1] == '`' { out.push("“"); i += 2; continue }
+        if c == '\'' && i + 1 < d.len() && d[i + 1] == '\'' { out.push("”"); i += 2; continue }
+        let from = i
+        i += 1
+        while i < d.len() && d[i] >= 128 && d[i] < 192 { i += 1 }
+        out.push(str_of(d[from..i]))
+    }
+    out
+}
+priv fn tex_line(raw: str) -> str { line_of(tex_words(std.bytes.of_str(raw), false, 0)) }
+
+/// Splits at a word or a sign that stands outside all braces.
+priv fn outside(raw: str, at: str) -> Vec<str> {
+    let d = std.bytes.of_str(raw)
+    let mark = std.bytes.of_str(at)
+    let out: Vec<str> = []
+    let (from, i, depth): (u64, u64, u64) = (0, 0, 0)
+    while i < d.len() {
+        if d[i] == '\\' { i += 2; continue }
+        if d[i] == '{' { depth += 1 } else if d[i] == '}' { depth -= std.num.min<u64>(depth, 1) }
+        else if depth == 0 && i + mark.len() <= d.len() && lower(str_of(d[i..i + mark.len()])) == at { out.push(str_of(d[from..i])); i += mark.len(); from = i; continue }
+        i += 1
+    }
+    out.push(str_of(d[std.num.min<u64>(from, d.len())..d.len()]))
+    out
+}
+
+priv fn bib_person(raw: str) -> Node {
+    let t = line_of(raw)
+    if t.len() == 0 { return .Null }
+    if t == "others" { return .Map([Pair { key: "literal", value: .Str("others") }]) }
+    if t.byte(0) == '{' && brace_end(std.bytes.of_str(t), 0) == t.len() - 1 { return .Map([Pair { key: "literal", value: .Str(tex_line(t)) }]) }
+    let bits = outside(t, ",")
+    // Biber also reads names in parts that say what they are.
+    if t.contains("=") && bits.len() > 1 {
+        let (family, given, small, after): (str, str, str, str) = ("", "", "", "")
+        for b in bits { let at = b.find("=") ?? 0; if at == 0 { continue }; let said = tex_line(b[at + 1..b.len()]); match lower(b[0..at].trim()) { "family" => family = said, "given" => given = said, "prefix" => small = said, "suffix" => after = said, _ => {} } }
+        if family.len() > 0 { return person_of(family, given, small, after) }
+    }
+    let words: Vec<str> = []
+    for w in outside(bits[0].replace("~", " "), " ") { if w.trim().len() > 0 { words.push(w.trim().clone()) } }
+    if words.len() == 0 { return person_of(tex_line(if bits.len() > 1 { bits[1].clone() } else { "" }), "", "", "") }
+    if bits.len() > 1 {
+        let small: u64 = 0
+        while small + 1 < words.len() && begins_small(words[small]) { small += 1 }
+        let last = tex_line(joined(words[small..words.len()], " "))
+        let first = tex_line(bits[bits.len() - 1])
+        return person_of(last, first, tex_line(joined(words[0..small], " ")), if bits.len() > 2 { tex_line(bits[1]) } else { "" })
+    }
+    if words.len() == 1 { return .Map([Pair { key: "family", value: .Str(tex_line(words[0])) }]) }
+    let from = words.len() - 1
+    for i in 1..words.len() - 1 { if begins_small(words[i]) && from == words.len() - 1 { from = i } }
+    let to = from
+    while to + 1 < words.len() && begins_small(words[to]) { to += 1 }
+    person_of(tex_line(joined(words[to..words.len()], " ")), tex_line(joined(words[0..from], " ")), tex_line(joined(words[from..to], " ")), "")
+}
+priv fn begins_small(word: str) -> bool {
+    let t = tex_line(word)
+    if word.starts_with("{") && !word.starts_with("{\\") { return false }
+    t.len() > 0 && t.byte(0) >= 'a' && t.byte(0) <= 'z'
+}
+
+priv struct BibEntry { kind: str, id: str, fields: Vec<(str, str)> = [] }
+priv fn BibEntry.of(e: BibEntry, name: str) -> str { for f in e.fields { if f.0 == name { return f.1.clone() } }; "" }
+
+priv fn bib_entries(text: str) -> Vec<BibEntry> {
+    let d = std.bytes.of_str(text)
+    let words: Map<str, str> = Map.new()
+    let out: Vec<BibEntry> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '@' { i += 1; continue }
+        i += 1
+        while i < d.len() && d[i] <= 32 { i += 1 }
+        let from = i
+        while i < d.len() && letter(d[i]) { i += 1 }
+        let kind = lower(str_of(d[from..i]))
+        while i < d.len() && d[i] <= 32 { i += 1 }
+        if kind.len() == 0 || i >= d.len() || (d[i] != '{' && d[i] != '(') { continue }
+        if kind == "comment" { i = if d[i] == '{' { brace_end(d, i) + 1 } else { i + 1 }; continue }
+        i += 1
+        let e = BibEntry { kind: kind.clone(), id: "" }
+        if kind != "string" && kind != "preamble" {
+            let at = i
+            while i < d.len() && d[i] != ',' && d[i] != '}' && d[i] != '\n' && d[i] != '=' { i += 1 }
+            // Without a key the first thing is a field already.
+            if i < d.len() && d[i] == '=' { i = at } else { e.id = str_of(d[at..i]).trim().clone() }
+        }
+        while i < d.len() {
+            while i < d.len() && (d[i] <= 32 || d[i] == ',' || d[i] == '#') { i += 1 }
+            if i >= d.len() || d[i] == '}' || d[i] == ')' { i += 1; break }
+            // A new entry where a brace was forgotten.
+            if d[i] == '@' && (i == 0 || d[i - 1] == '\n') { break }
+            let at = i
+            while i < d.len() && d[i] != '=' && d[i] != ',' && d[i] != '}' && d[i] != '{' && d[i] != '"' && d[i] != '\n' { i += 1 }
+            let name = lower(str_of(d[at..i]).trim())
+            while i < d.len() && d[i] <= 32 { i += 1 }
+            if i >= d.len() { break }
+            if d[i] == '{' || d[i] == '"' { if kind == "preamble" || name.len() == 0 { i = if d[i] == '{' { brace_end(d, i) + 1 } else { i + 1 }; continue } }
+            if d[i] != '=' { if i == at { i += 1 }; continue }
+            i += 1
+            let value: str = ""
+            loop {
+                while i < d.len() && d[i] <= 32 { i += 1 }
+                if i >= d.len() { break }
+                if d[i] == '{' { let to = brace_end(d, i); value.push(str_of(d[i + 1..std.num.max<u64>(to, i + 1)])); i = to + 1 }
+                else if d[i] == '"' {
+                    let to = i + 1
+                    let depth: u64 = 0
+                    while to < d.len() && (d[to] != '"' || depth > 0) { if d[to] == '\\' { to += 2; continue }; if d[to] == '{' { depth += 1 }; if d[to] == '}' { depth -= std.num.min<u64>(depth, 1) }; to += 1 }
+                    to = std.num.min<u64>(to, d.len())
+                    value.push(str_of(d[i + 1..std.num.max<u64>(to, i + 1)]))
+                    i = to + 1
+                } else {
+                    let to = i
+                    while to < d.len() && d[to] > 32 && d[to] != ',' && d[to] != '}' && d[to] != '#' && d[to] != ')' { to += 1 }
+                    let word = str_of(d[i..to])
+                    let said = looked(words, lower(word))
+                    value.push(if said.len() > 0 { said } else { word })
+                    if to == i { to += 1 }
+                    i = to
+                }
+                while i < d.len() && d[i] <= 32 { i += 1 }
+                if i < d.len() && d[i] == '#' { i += 1; continue }
+                break
+            }
+            // Text may be long only once: words that hold words can grow without end.
+            if kind == "string" { if value.len() < 4000 { words.insert(name, value) } } else if name.len() > 0 && value.trim().len() > 0 && value.len() < 4000000 { e.fields.push((name, value.trim().clone())) }
+        }
+        if kind != "string" && kind != "preamble" && (e.id.len() > 0 || e.fields.len() > 0) { out.push(e) }
+    }
+    out
+}
+
+pub fn read_bib(text: str) -> Node fails { Error } {
+    let entries = bib_entries(text)
+    if entries.len() == 0 { fail Error { message: "There are no references in this BibTeX file." } }
+    let where_is: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { where_is.insert(lower(entries[i].id), i) }
+    let works: Vec<Work> = []
+    for e in entries {
+        // What isn't said here can stand with the book it refers to.
+        let own = BibEntry { kind: e.kind.clone(), id: e.id.clone(), fields: e.fields.clone() }
+        let next = "${e.of("crossref")},${e.of("xdata")}"
+        let tries: u64 = 0
+        while next.replace(",", "").len() > 0 && tries < 8 {
+            tries += 1
+            let more: str = ""
+            for n in next.split(",") {
+                let key = lower(n.trim())
+                if key.len() == 0 || !where_is.contains(key) { continue }
+                let far = entries[where_is.get(key) ?? 0].clone()
+                let part = own.kind.starts_with("in") || own.kind == "conference" || own.kind.starts_with("supp")
+                for f in far.fields {
+                    let name = f.0.clone()
+                    if name == "crossref" || name == "xdata" { more = "${more},${f.1}"; continue }
+                    if far.kind != "xdata" {
+                        if name == "label" || name.starts_with("short") || name.starts_with("sort") || name.starts_with("index") || name.starts_with("anno") || name == "abstract" || name == "keywords" { continue }
+                        if name == "title" && part { name = "booktitle" }
+                        if name == "subtitle" && part { name = "booksubtitle" }
+                        if name == "author" && part { if own.kind == "inbook" && own.of("author").len() == 0 { own.fields.push(("author", f.1.clone())) }; name = "bookauthor" }
+                    }
+                    if own.of(name).len() == 0 { own.fields.push((name, f.1.clone())) }
+                }
+            }
+            next = more
+        }
+        works.push(bib_work(own))
+    }
+    works_node(works)
+}
+
+priv fn verbatim(raw: str) -> str { let t = raw.replace("\\_", "_").replace("\\%", "%").replace("\\&", "&").replace("\\#", "#").replace("\\~{}", "~").replace("{", "").replace("}", "").trim(); if t.starts_with("\\url") { t[4..t.len()].trim() } else { t } }
+priv fn page_line(raw: str) -> str { tex_line(raw).replace("—", "-").replace("–", "-").replace(" - ", "-") }
+
+priv fn bib_work(e: BibEntry) -> Work {
+    let w = Work {}
+    w.set("id", e.id)
+    let kind: str = "document"
+    for k in BIB_KINDS { if k.0 == e.kind { kind = k.1.clone(); break } }
+    let sort = lower(e.of("entrysubtype"))
+    if e.kind == "misc" { kind = if e.of("url").len() > 0 || e.of("howpublished").contains("url") { "webpage" } else { "document" } }
+    if sort == "magazine" { kind = "article-magazine" }
+    if sort == "newspaper" { kind = "article-newspaper" }
+    w.at.push(Pair { key: "type", value: .Str(kind.clone()) })
+    w.set("title", titled(e, "title", "subtitle", "titleaddon"))
+    if e.of("shorttitle").len() > 0 { w.set("title-short", tex_line(e.of("shorttitle"))) }
+    for (from, to) in [("author", "author"), ("editor", "editor"), ("translator", "translator"), ("bookauthor", "container-author"), ("director", "director")] {
+        let raw = e.of(from)
+        if raw.len() > 0 { for one in outside(raw.replace("\n", " ").replace("\t", " "), " and ") { w.person(to, bib_person(one)) } }
+    }
+    if !w.has("author") && e.kind == "patent" && e.of("holder").len() > 0 { for one in outside(e.of("holder").replace("\n", " "), " and ") { w.person("author", bib_person(one)) } }
+    // When it came out.
+    let date = e.of("date")
+    if date.len() > 0 { w.put("issued", date_in(tex_line(date))) } else {
+        let year = tex_line(e.of("year"))
+        let month = tex_line(e.of("month"))
+        if year.len() > 0 {
+            let m = lower(month)
+            // A month can be a word, a number, or a day with it, such as 1~jan.
+            let days = day_parts(year)
+            if days.len() == 1 && m.len() > 0 {
+                let known = false
+                for i in 0..12u64 { if m.contains(MONTHS[i]) && days.len() == 1 { days.push(i.to_i64() + 1); known = true } }
+                let number: str = ""
+                for c in std.bytes.of_str(m) { if c >= '0' && c <= '9' { number.push_byte(c) } else if number.len() > 0 { break } }
+                let n = count_in(number, 0)
+                if known { if n > 0 && n < 32 { days.push(n.to_i64()) } } else if n > 0 && n < 13 { days.push(n.to_i64()) }
+                let day = count_in(tex_line(e.of("day")), 0)
+                if days.len() == 2 && day > 0 && day < 32 { days.push(day.to_i64()) }
+            }
+            w.put("issued", if days.len() > 0 { date_node(days, []) } else { date_in(year) })
+        }
+    }
+    let seen = e.of("urldate")
+    if seen.len() == 0 { seen = e.of("lastchecked") }
+    if seen.len() > 0 { w.put("accessed", date_in(tex_line(seen))) }
+    if e.of("eventdate").len() > 0 { w.put("event-date", date_in(tex_line(e.of("eventdate")))) }
+    if e.of("origyear").len() > 0 { w.put("original-date", date_in(tex_line(e.of("origyear")))) }
+    if e.of("origdate").len() > 0 { w.put("original-date", date_in(tex_line(e.of("origdate")))) }
+    if e.of("journaltitle").len() > 0 { w.set("container-title", titled(e, "journaltitle", "journalsubtitle", "")) }
+    if kind.starts_with("article") || !w.has("title") { w.set("container-title", tex_line(e.of("journal"))) }
+    if e.kind != "book" { w.set("container-title", titled(e, "booktitle", "booksubtitle", "booktitleaddon")) }
+    w.set("container-title", tex_line(e.of("journal")))
+    w.set("container-title", titled(e, "maintitle", "mainsubtitle", ""))
+    w.set("container-title-short", tex_line(e.of("shortjournal")))
+    w.set("volume", tex_line(e.of("volume")))
+    let number = tex_line(e.of("number"))
+    if kind.starts_with("article") || kind == "periodical" { w.set("issue", if number.len() > 0 { number } else { tex_line(e.of("issue")) }) }
+    else if e.of("series").len() > 0 && kind != "report" && kind != "patent" { w.set("collection-number", number) } else { w.set("number", number) }
+    let pages = page_line(e.of("pages"))
+    w.set(if kind == "book" && all_digits(pages) { "number-of-pages" } else { "page" }, pages)
+    for name in ["publisher", "institution", "school", "organization"] { w.set("publisher", tex_line(e.of(name))) }
+    for name in ["location", "address"] { w.set("publisher-place", localized(tex_line(e.of(name)).replace(" and ", "; "))) }
+    for (from, to) in [("edition", "edition"), ("series", "collection-title"), ("chapter", "chapter-number"), ("volumes", "number-of-volumes"), ("pagetotal", "number-of-pages"), ("version", "version"), ("language", "language"), ("eventtitle", "event-title"), ("venue", "event-place"), ("abstract", "abstract"), ("note", "note"), ("annotation", "annote"), ("annote", "annote"), ("keywords", "keyword"), ("keyword", "keyword"), ("origpublisher", "original-publisher"), ("origlocation", "original-publisher-place"), ("library", "archive_location"), ("status", "status")] { w.set(to, tex_line(e.of(from))) }
+    w.set("language", tongue(tex_line(e.of("langid"))))
+    let genre = tex_line(e.of("type"))
+    if genre.len() == 0 { genre = match e.kind { "phdthesis" => "PhD thesis", "mastersthesis" => "Master’s thesis", _ => "" } }
+    match genre { "phdthesis" => genre = "PhD thesis", "mathesis" => genre = "Master’s thesis", "techreport" => genre = "technical report", _ => genre = localized(genre) }
+    w.set("genre", genre)
+    let doi = verbatim(e.of("doi"))
+    for start in ["https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"] { if lower(doi).starts_with(start) { doi = doi[start.len()..doi.len()].trim().clone() } }
+    w.set("DOI", doi)
+    w.set("ISBN", tex_line(e.of("isbn")).replace("–", "-"))
+    w.set("ISSN", tex_line(e.of("issn")).replace("–", "-"))
+    w.set("PMID", tex_line(e.of("pmid")))
+    let url = verbatim(e.of("url"))
+    let paper = verbatim(e.of("eprint"))
+    if url.len() == 0 && paper.len() > 0 {
+        let store = lower(e.of("eprinttype"))
+        if store.len() == 0 { store = lower(e.of("archiveprefix")) }
+        if store == "arxiv" { url = "https://arxiv.org/abs/${paper}" } else if store == "jstor" { url = "https://www.jstor.org/stable/${paper}" } else if store == "googlebooks" || store == "google books" { url = "https://books.google.com?id=${paper}" } else if store == "pubmed" { url = "https://www.ncbi.nlm.nih.gov/pubmed/${paper}" }
+    }
+    let how = e.of("howpublished")
+    if url.len() == 0 && how.contains("\\url{") { let d = std.bytes.of_str(how); let at = sign_from(d, 0, b"\\url{") + 4; url = str_of(d[at + 1..std.num.max<u64>(at + 1, brace_end(d, at))]).trim().clone() } else { w.add("note", tex_line(how), ". ") }
+    w.set("URL", url)
+    w
+}
+/// The words for which biblatex has short names, as English.
+priv fn localized(text: str) -> str {
+    if !(text.contains("country") || text.starts_with("pat")) { return text.clone() }
+    let out = text.clone()
+    for (from, to) in [("patenteu", "European patent"), ("patentus", "U.S. patent"), ("patentuk", "British patent"), ("patentde", "German patent"), ("patentfr", "French patent"), ("patreqeu", "European patent request"), ("patrequs", "U.S. patent request"), ("patrequk", "British patent request"), ("patreqde", "German patent request"), ("patreqfr", "French patent request"), ("countryeu", "European Union"), ("countryep", "European Union"), ("countryus", "United States"), ("countryuk", "United Kingdom"), ("countryde", "Germany"), ("countryfr", "France")] { out = out.replace(from, to) }
+    out
+}
+/// LaTeX has names for languages where others have codes.
+priv fn tongue(text: str) -> str {
+    match lower(text) {
+        "english" | "american" | "usenglish" => "en-US", "british" | "ukenglish" => "en-GB", "australian" => "en-AU", "canadian" => "en-CA", "german" | "ngerman" => "de-DE", "austrian" | "naustrian" => "de-AT", "swissgerman" | "nswissgerman" => "de-CH"
+        "french" | "francais" => "fr-FR", "acadian" | "canadien" => "fr-CA", "spanish" => "es-ES", "italian" => "it-IT", "dutch" => "nl-NL", "portuguese" | "portuges" => "pt-PT", "brazilian" | "brazil" => "pt-BR", "polish" => "pl-PL", "russian" => "ru-RU", "swedish" => "sv-SE"
+        "danish" => "da-DK", "norsk" | "nynorsk" => "no-NO", "finnish" => "fi-FI", "czech" => "cs-CZ", "slovak" => "sk-SK", "slovene" | "slovenian" => "sl-SI", "hungarian" | "magyar" => "hu-HU", "turkish" => "tr-TR", "greek" => "el-GR", "latin" => "la", "catalan" => "ca-AD", "ukrainian" => "uk-UA", "japanese" => "ja-JP", "chinese" => "zh-CN"
+        _ => text.clone()
+    }
+}
+/// A title, a title under it and what is added.
+priv fn titled(e: BibEntry, main: str, under: str, more: str) -> str {
+    let out = tex_line(e.of(main))
+    let sub = if under.len() > 0 { tex_line(e.of(under)) } else { "" }
+    if out.len() > 0 && sub.len() > 0 { out = if out.ends_with("?") || out.ends_with("!") || out.ends_with(":") || out.ends_with(".") { "${out} ${sub}" } else { "${out}: ${sub}" } }
+    let last = if more.len() > 0 { tex_line(e.of(more)) } else { "" }
+    if out.len() > 0 && last.len() > 0 { "${out}. ${last}" } else { out }
+}
+
+/// Text for LaTeX. In titles words with capitals get braces, for most styles make the rest small.
+priv fn tex_safe(text: str, title: bool) -> str {
+    let t = text.replace("\\", "\u{1}").replace("{", "\\{").replace("}", "\\}").replace("\u{1}", "\\textbackslash{}").replace("&", "\\&").replace("%", "\\%").replace("$$", "\\$$").replace("#", "\\#").replace("_", "\\_").replace("~", "\\textasciitilde{}").replace("^", "\\textasciicircum{}")
+    let words: Vec<str> = []
+    let first = true
+    for w in t.split(" ") {
+        let small = false
+        let n: u64 = 0
+        let upper_at: u64 = 0
+        let any = false
+        for c in w.chars() { let k: u32 = c; if (k >= 65 && k <= 90) || (k >= 0xc0 && k <= 0xde) { if !any { upper_at = n }; any = true }; n += 1 }
+        small = !any || (first && upper_at == 0 && !later_capital(w))
+        if !title || small || w.contains("<") || w.contains("\\") { words.push(w.clone()) } else { words.push("{${w}}") }
+        first = w.ends_with(":") || w.ends_with("?") || w.ends_with(".")
+    }
+    let out = joined(words, " ")
+    for (from, to) in [("<i>", "\\emph{"), ("<b>", "\\textbf{"), ("<sup>", "\\textsuperscript{"), ("<sub>", "\\textsubscript{"), ("<span style=\"font-variant:small-caps;\">", "\\textsc{"), ("<span style=\"font-variant: small-caps;\">", "\\textsc{"), ("<span class=\"nocase\">", "{"), ("</i>", "}"), ("</b>", "}"), ("</sup>", "}"), ("</sub>", "}"), ("</span>", "}")] { out = out.replace(from, to) }
+    // Without its other half a brace would break the file.
+    let depth: i64 = 0
+    let d = std.bytes.of_str(out)
+    let i: u64 = 0
+    while i < d.len() { if d[i] == '\\' { i += 2; continue }; if d[i] == '{' { depth += 1 }; if d[i] == '}' { depth -= 1; if depth < 0 { break } }; i += 1 }
+    if depth != 0 { tex_safe(text.replace("<", "‹").replace(">", "›"), title) } else { out }
+}
+priv fn later_capital(word: str) -> bool { let n: u64 = 0; for c in word.chars() { let k: u32 = c; if n > 0 && k >= 65 && k <= 90 { return true }; n += 1 }; false }
+
+/// A key that BibTeX takes, and that no other reference has.
+priv fn fresh_key(w: Work, mut taken: Map<str, bool>) -> str {
+    let made: str = ""
+    let own_id = w.of("id")
+    for t in own_id.split_whitespace() { made.push(t) }
+    for t in [",", "{", "}", "\"", "#", "%", "~", "\\", "'", "=", "(", ")"] { made = made.replace(t, "") }
+    if made.len() == 0 {
+        let who = people_in(w.node("author"))
+        if who.len() == 0 { who = people_in(w.node("editor")) }
+        let name = if who.len() > 0 { let k = split_name(who[0]); if k.family.len() > 0 { k.family.clone() } else { k.whole.clone() } } else { without_tags(w.of("title")) }
+        for c in std.bytes.of_str(lower(name)) { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { made.push_byte(c) } else if c <= 32 && made.len() > 0 { break } }
+        if made.len() == 0 { made = "ref" }
+        let days = spans_of(w.node("issued"))
+        if days.len() > 0 { made = "${made}${days[0][0]}" }
+    }
+    let own = made.clone()
+    let n: u64 = 2
+    while taken.contains(lower(own)) { own = "${made}-${n}"; n += 1 }
+    taken.insert(lower(own), true)
+    own
+}
+
+pub fn write_bib(n: Node) -> Vec<u8> fails { Error } {
+    let works = works_in(n)?
+    let taken: Map<str, bool> = Map.new()
+    let out: str = ""
+    for w in works {
+        let kind = w.of("type")
+        let sort: str = "misc"
+        for k in BIB_KINDS { if k.1 == kind { sort = k.0.clone(); break } }
+        let genre = w.of("genre")
+        if kind == "thesis" { let g = lower(genre); if g.contains("master") || g.contains("diplom") || g.contains("bachelor") || g.contains("m.s") || g.contains("msc") { sort = "mastersthesis" } }
+        if kind == "book" && !w.has("author") && w.has("editor") && w.has("event-title") { sort = "proceedings" }
+        let lines: Vec<str> = []
+        let has_part = kind == "chapter" || kind == "paper-conference" || kind.starts_with("entry")
+        for (key, name) in [("author", "author"), ("editor", "editor"), ("translator", "translator"), ("container-author", "bookauthor")] {
+            let all: Vec<str> = []
+            for p in people_in(w.node(key)) { all.push(bib_name(p)) }
+            if all.len() > 0 { lines.push("  ${name} = {${joined(all, " and ")}}") }
+        }
+        put_bib(mut lines, "title", tex_safe(w.of("title"), true))
+        put_bib(mut lines, if has_part { "booktitle" } else if kind.starts_with("article") || kind == "review" || kind == "periodical" { "journal" } else if kind == "book" { "maintitle" } else { "howpublished" }, tex_safe(w.of("container-title"), false))
+        let days = spans_of(w.node("issued"))
+        if days.len() > 0 {
+            put_bib(mut lines, "year", "${days[0][0]}")
+            if days[0].len() > 1 { let m = days[0][1]; if m > 0 && m < 13 { lines.push("  month = ${MONTHS[(m - 1).to_u64()]}") } }
+            if days[0].len() > 2 { put_bib(mut lines, "day", "${days[0][2]}") }
+            if days.len() > 1 { put_bib(mut lines, "date", date_line(w.node("issued"))) }
+        } else { put_bib(mut lines, "year", tex_safe(date_line(w.node("issued")), false)) }
+        put_bib(mut lines, "volume", tex_safe(w.of("volume"), false))
+        put_bib(mut lines, "number", tex_safe(if w.has("issue") { w.of("issue") } else if w.has("number") { w.of("number") } else { w.of("collection-number") }, false))
+        put_bib(mut lines, "series", tex_safe(w.of("collection-title"), false))
+        put_bib(mut lines, "pages", tex_safe(w.of("page").replace("–", "-").replace("--", "-").replace("-", "--"), false))
+        put_bib(mut lines, if sort.ends_with("thesis") { "school" } else if sort == "techreport" { "institution" } else { "publisher" }, tex_safe(w.of("publisher"), false))
+        for (key, name) in [("publisher-place", "address"), ("edition", "edition"), ("chapter-number", "chapter"), ("number-of-volumes", "volumes"), ("number-of-pages", "pagetotal"), ("version", "version"), ("ISBN", "isbn"), ("ISSN", "issn"), ("language", "language"), ("event-title", "eventtitle"), ("event-place", "venue"), ("title-short", "shorttitle"), ("keyword", "keywords"), ("abstract", "abstract"), ("note", "note"), ("annote", "annote")] { put_bib(mut lines, name, tex_safe(w.of(key), false)) }
+        if !((sort == "phdthesis" && lower(genre) == "phd thesis") || (sort == "mastersthesis" && lower(genre).replace("’", "'") == "master's thesis")) { put_bib(mut lines, "type", tex_safe(genre, false)) }
+        // Addresses stay as they are, but for what would end them.
+        put_bib(mut lines, "doi", w.of("DOI").replace("{", "").replace("}", ""))
+        put_bib(mut lines, "url", w.of("URL").replace("{", "%7B").replace("}", "%7D"))
+        for (key, name) in [("original-date", "origdate"), ("event-date", "eventdate")] { put_bib(mut lines, name, date_line(w.node(key))) }
+        put_bib(mut lines, "origpublisher", tex_safe(w.of("original-publisher"), false))
+        put_bib(mut lines, "urldate", date_line(w.node("accessed")))
+        if out.len() > 0 { out.push("\n") }
+        out.push("@${sort}{${fresh_key(w, mut taken)}${if lines.len() > 0 { ",\n" } else { "" }}${joined(lines, ",\n")}\n}\n")
+    }
+    std.bytes.of_str(out)
+}
+priv fn put_bib(mut lines: Vec<str>, name: str, value: str) { let v = line_of(value); if v.len() > 0 { lines.push("  ${name} = {${v}}") } }
+priv fn bib_name(who: Node) -> str {
+    let k = split_name(who)
+    if k.whole.len() > 0 { return if k.whole == "others" || k.whole == "et al." { "others" } else { "{${tex_safe(k.whole, false)}}" } }
+    let family = tex_safe(k.family, false)
+    let given = tex_safe(k.given, false)
+    if family.contains(",") || family.contains(" and ") { family = "{${family}}" }
+    if given.contains(",") || given.contains(" and ") { given = "{${given}}" }
+    if k.after.len() > 0 { "${family}, ${tex_safe(k.after, false)}, ${given}" } else if given.len() > 0 { "${family}, ${given}" } else if family.contains(" ") && !family.starts_with("{") { "{${family}}" } else { family }
+}
+
+// --- RIS ---
+
+pub fn read_ris(text: str) -> Node fails { Error } {
+    let works: Vec<Work> = []
+    let lines: Vec<(str, str)> = []
+    let begun = false
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{feff}", "").split("\n") {
+        let l = raw.trim_start()
+        let tagged = l.len() >= 5 && l.is_char_boundary(2) && l.is_char_boundary(5) && l.byte(0) >= 'A' && l.byte(0) <= 'Z' && ((l.byte(1) >= 'A' && l.byte(1) <= 'Z') || (l.byte(1) >= '0' && l.byte(1) <= '9')) && l.byte(2) == ' ' && l[2..5].trim() == "-"
+        if !tagged { if lines.len() > 0 && raw.trim().len() > 0 { let k = lines.len() - 1; lines[k].1 = "${lines[k].1}\n${raw.trim()}" }; continue }
+        let (tag, value) = (l[0..2].clone(), l[5..l.len()].trim().clone())
+        if tag == "TY" {
+            begun = true
+            let full = false
+            for x in lines { if x.0 != "TY" { full = true } }
+            if full { works.push(ris_work(lines)) }
+            lines.clear()
+        }
+        if tag == "ER" { if lines.len() > 0 { works.push(ris_work(lines)) }; lines.clear(); continue }
+        lines.push((tag, value))
+    }
+    if lines.len() > 0 && begun { works.push(ris_work(lines)) }
+    if works.len() == 0 { fail Error { message: "There are no references in this RIS file." } }
+    works_node(works)
+}
+
+priv fn ris_work(lines: [(str, str)]) -> Work {
+    let w = Work {}
+    w.set("id", ris_at(lines, "ID"))
+    let kind: str = "document"
+    for k in RIS_KINDS { if k.0 == upper(ris_at(lines, "TY")) { kind = k.1.clone(); break } }
+    w.at.push(Pair { key: "type", value: .Str(kind.clone()) })
+    let part = kind.starts_with("article") || kind == "chapter" || kind == "paper-conference" || kind.starts_with("entry") || kind == "webpage" || kind == "post-weblog"
+    for l in lines {
+        let v = l.1.clone()
+        match l.0 {
+            "AU" | "A1" => w.person("author", person_in(v))
+            "A2" | "ED" => w.person("editor", person_in(v))
+            "A3" => w.person(if part { "collection-editor" } else { "editor" }, person_in(v))
+            "A4" | "TA" => w.person("translator", person_in(v))
+            "KW" => w.add("keyword", v.replace("\n", ", "), ", ")
+            _ => {}
+        }
+    }
+    for tag in ["TI", "T1", "CT"] { w.set("title", ris_at(lines, tag)) }
+    if part { for tag in ["T2", "JF", "BT", "JO", "J2", "JA"] { w.set("container-title", ris_at(lines, tag)) } } else { w.set("title", ris_at(lines, "BT")); for tag in ["JF", "JO"] { w.set("container-title", ris_at(lines, tag)) }; w.set("collection-title", ris_at(lines, "T2")) }
+    for (tag, key) in [("T3", "collection-title"), ("ST", "title-short"), ("VL", "volume"), ("ET", "edition"), ("PB", "publisher"), ("CY", "publisher-place"), ("PP", "publisher-place"), ("DO", "DOI"), ("UR", "URL"), ("AB", "abstract"), ("N2", "abstract"), ("LA", "language"), ("NV", "number-of-volumes"), ("DP", "source"), ("CN", "call-number"), ("AN", "archive_location")] { w.set(key, ris_at(lines, tag)) }
+    if w.has("container-title") { for tag in ["J2", "JA", "JO"] { let t = ris_at(lines, tag); if t != w.of("container-title") { w.set("container-title-short", t) } } }
+    let number = if ris_at(lines, "IS").len() > 0 { ris_at(lines, "IS") } else { ris_at(lines, "CP") }
+    w.set(if kind.starts_with("article") { "issue" } else { "number" }, number)
+    w.set("genre", ris_at(lines, "M3"))
+    let (from, to) = (ris_at(lines, "SP"), ris_at(lines, "EP"))
+    let pages = if from.len() > 0 && to.len() > 0 && !from.contains("-") && from != to { "${from}-${to}" } else if from.len() > 0 { from } else { to }
+    w.set(if kind == "book" { "number-of-pages" } else { "page" }, pages)
+    let sn = ris_at(lines, "SN")
+    w.set(if kind.starts_with("article") || kind == "periodical" { "ISSN" } else { "ISBN" }, sn)
+    // The full day, when a year is all that the first one has.
+    let best: Vec<i64> = []
+    let rest = ""
+    for tag in ["DA", "PY", "Y1"] { let t = ris_at(lines, tag); if t.len() > 0 { rest = t.clone(); let d = day_parts(t); if d.len() > best.len() { best = d } } }
+    if best.len() > 0 { w.put("issued", date_node(best, [])) } else if rest.trim_matches("/").len() > 0 { w.put("issued", date_in(rest)) }
+    if ris_at(lines, "Y2").len() > 0 { w.put("accessed", date_in(ris_at(lines, "Y2"))) }
+    for l in lines { if l.0 == "N1" { w.add("note", l.1, "\n") } }
+    w
+}
+/// The first line with a tag that says something.
+priv fn ris_at(lines: [(str, str)], tag: str) -> str { for l in lines { if l.0 == tag && l.1.trim().len() > 0 { return l.1.trim().clone() } }; "" }
+
+pub fn write_ris(n: Node) -> Vec<u8> fails { Error } {
+    let out: str = ""
+    for w in works_in(n)? {
+        let kind = w.of("type")
+        let sort: str = "GEN"
+        for k in RIS_KINDS { if k.1 == kind { sort = k.0.clone(); break } }
+        let part = kind.starts_with("article") || kind == "chapter" || kind == "paper-conference" || kind.starts_with("entry") || kind == "webpage" || kind == "post-weblog"
+        put_ris(mut out, "TY", sort)
+        put_ris(mut out, "ID", w.of("id"))
+        for (key, tag) in [("author", "AU"), ("editor", if part { "A2" } else { "ED" }), ("collection-editor", "A3"), ("translator", "A4")] { for p in people_in(w.node(key)) { put_ris(mut out, tag, person_line(p)) } }
+        put_ris(mut out, "TI", w.of("title"))
+        put_ris(mut out, "T2", w.of(if part { "container-title" } else { "collection-title" }))
+        put_ris(mut out, if part { "T3" } else { "JF" }, w.of(if part { "collection-title" } else { "container-title" }))
+        put_ris(mut out, "J2", w.of("container-title-short"))
+        put_ris(mut out, "ST", w.of("title-short"))
+        let days = spans_of(w.node("issued"))
+        if days.len() > 0 {
+            put_ris(mut out, "PY", four(days[0][0]))
+            if days[0].len() > 1 { let d = day_line(days[0], "/"); put_ris(mut out, "DA", if days[0].len() == 2 { "${d}//" } else { "${d}/" }) }
+        } else { put_ris(mut out, "PY", date_line(w.node("issued"))) }
+        put_ris(mut out, "VL", w.of("volume"))
+        put_ris(mut out, "IS", if w.has("issue") { w.of("issue") } else if w.has("number") { w.of("number") } else { w.of("collection-number") })
+        let pages = w.of("page").replace("–", "-")
+        if !w.has("page") { pages = w.of("number-of-pages") }
+        let at = pages.find("-") ?? 0
+        if at > 0 && !pages.contains(",") { put_ris(mut out, "SP", pages[0..at].clone()); put_ris(mut out, "EP", pages[at..pages.len()].clone().replace("-", "")) } else { put_ris(mut out, "SP", pages) }
+        for (key, tag) in [("edition", "ET"), ("number-of-volumes", "NV"), ("publisher", "PB"), ("publisher-place", "CY"), ("genre", "M3"), ("language", "LA"), ("DOI", "DO"), ("URL", "UR")] { put_ris(mut out, tag, w.of(key)) }
+        put_ris(mut out, "SN", if w.has("ISSN") { w.of("ISSN") } else { w.of("ISBN") })
+        let seen = spans_of(w.node("accessed"))
+        if seen.len() > 0 { put_ris(mut out, "Y2", if seen[0].len() == 3 { "${day_line(seen[0], "/")}/" } else { day_line(seen[0], "/") }) }
+        for k in w.of("keyword").replace(";", ",").split(",") { put_ris(mut out, "KW", k) }
+        put_ris(mut out, "AB", w.of("abstract"))
+        put_ris(mut out, "N1", w.of("note"))
+        put_ris(mut out, "N1", w.of("annote"))
+        out.push("ER  - \r\n\r\n")
+    }
+    std.bytes.of_str(out)
+}
+priv fn put_ris(mut out: str, tag: str, value: str) { let v = line_of(without_tags(value)); if v.len() > 0 { out.push("${tag}  - ${v}\r\n") } }
+
+// --- CSL JSON ---
+
+pub fn read_csl(text: str) -> Node fails { Error } {
+    let n = read_json(text)?
+    match n { .Map(pairs) => { for p in pairs { if p.key == "items" || p.key == "references" { return p.value.clone() } }; .List([n.clone()]) }, .List(_) => n, _ => fail Error { message: "There are no references in this file." } }
+}
+
+pub fn write_csl(n: Node) -> Vec<u8> fails { Error } {
+    let taken: Map<str, bool> = Map.new()
+    let all: Vec<Node> = []
+    for w in works_in(n)? {
+        // Every reference needs a key and a kind.
+        let at: Vec<Pair> = [Pair { key: "id", value: Node.Str(fresh_key(w, mut taken)) }, Pair { key: "type", value: .Str(if w.has("type") { w.of("type") } else { "document" }) }]
+        for p in w.at { if p.key != "id" && p.key != "type" { at.push(p.clone()) } }
+        all.push(.Map(at))
+    }
+    let out = std.bytes.Bytes.new()
+    put_json(mut out, .List(all), 0, true)
+    out.push_byte('\n')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- EndNote XML ---
+
+pub fn read_endnote(data: [u8]) -> Node fails { Error } {
+    let works: Vec<Work> = []
+    let path: Vec<str> = []
+    let words: str = ""
+    let w = Work {}
+    let kind: str = ""
+    let titles: Vec<(str, str)> = []
+    let inside = false
+    let s = xml_scan(data)
+    while xml_next(mut s) is .Some(t) {
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let name = str_of(t.local(s.buffer()))
+                if t.kind is .EmptyTag { continue }
+                if name == "record" { w = Work {}; kind = ""; titles.clear(); inside = true }
+                if name == "ref-type" { kind = xml_attr(t, s, "name") }
+                if name != "style" { words = ""; path.push(name) }
+            }
+            .EndTag => {
+                let name = str_of(t.local(s.buffer()))
+                if name == "style" || path.len() == 0 { continue }
+                let above = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
+                path.truncate(path.len() - 1)
+                let v = line_of(words)
+                words = ""
+                if name == "record" {
+                    if inside { works.push(endnote_work(w, kind, titles)) }
+                    inside = false
+                    continue
+                }
+                if !inside || v.len() == 0 { if name == "ref-type" && kind.len() == 0 { kind = v }; continue }
+                match (above, name) {
+                    ("authors", _) => w.person("author", person_in(v))
+                    ("secondary-authors", _) => w.person("editor", person_in(v))
+                    ("tertiary-authors", _) => w.person("collection-editor", person_in(v))
+                    ("subsidiary-authors", _) => w.person("translator", person_in(v))
+                    ("titles", _) => titles.push((name, v))
+                    ("periodical", "full-title") => titles.push(("full-title", v))
+                    ("periodical", "abbr-1") => titles.push(("abbr", v))
+                    ("keywords", _) => w.add("keyword", v, ", ")
+                    ("dates", "year") => titles.push(("year", v))
+                    ("pub-dates", "date") => titles.push(("day", v))
+                    ("related-urls", _) | ("text-urls", _) => if !v.starts_with("<Go to") { w.set("URL", v) }
+                    _ => match name {
+                        "ref-type" => if kind.len() == 0 { kind = v }
+                        "rec-number" => titles.push(("key", v))
+                        "label" => w.set("id", v)
+                        "pages" => titles.push(("pages", v))
+                        "volume" => w.set("volume", v)
+                        "number" => titles.push(("number", v))
+                        "edition" => w.set("edition", v)
+                        "publisher" => w.set("publisher", v)
+                        "pub-location" => w.set("publisher-place", v)
+                        "isbn" => titles.push(("isbn", v))
+                        "electronic-resource-num" => w.set("DOI", v)
+                        "abstract" => w.set("abstract", v)
+                        "notes" => w.set("note", v)
+                        "research-notes" => w.set("annote", v)
+                        "language" => w.set("language", v)
+                        "work-type" => w.set("genre", v)
+                        "num-vols" => w.set("number-of-volumes", v)
+                        "section" => w.set("section", v)
+                        "call-num" => w.set("call-number", v)
+                        "access-date" => w.put("accessed", date_in(v))
+                        "accession-num" => w.set("archive_location", v)
+                        _ => {}
+                    }
+                }
+            }
+            .Text => if inside && words.len() < 4000000 { let said = std.bytes.Bytes.new(); xml.decode_into(t.content(s.buffer()), mut said); words.push(str_of(std.bytes.Bytes.into_vec(move said))) }
+            _ => {}
+        }
+    }
+    if works.len() == 0 { fail Error { message: "There are no references in this EndNote file." } }
+    works_node(works)
+}
+
+priv fn endnote_work(w: Work, kind: str, said: [(str, str)]) -> Work {
+    let out = Work { at: [] }
+    let sort: str = "document"
+    for k in EN_KINDS { if k.1 == kind || k.0 == kind { sort = k.2.clone(); break } }
+    out.set("id", w.of("id"))
+    out.set("id", ris_at(said, "key"))
+    out.at.push(Pair { key: "type", value: .Str(sort.clone()) })
+    out.set("title", ris_at(said, "title"))
+    for p in w.at { if p.key != "id" { out.at.push(p.clone()) } }
+    let part = sort.starts_with("article") || sort == "chapter" || sort == "paper-conference" || sort.starts_with("entry") || sort == "webpage"
+    let second = ris_at(said, "secondary-title")
+    if part { out.set("container-title", second); out.set("container-title", ris_at(said, "full-title")); out.set("collection-title", ris_at(said, "tertiary-title")) }
+    else { out.set("collection-title", second); out.set("container-title", ris_at(said, "full-title")) }
+    out.set("title-short", ris_at(said, "short-title"))
+    let short = ris_at(said, "abbr")
+    if short != out.of("container-title") { out.set("container-title-short", short) }
+    out.set(if sort.starts_with("article") { "issue" } else { "number" }, ris_at(said, "number"))
+    out.set(if sort == "book" { "number-of-pages" } else { "page" }, ris_at(said, "pages").replace("–", "-"))
+    out.set(if sort.starts_with("article") { "ISSN" } else { "ISBN" }, ris_at(said, "isbn"))
+    let (year, day) = (ris_at(said, "year"), ris_at(said, "day"))
+    let days = day_parts(if day_parts(day).len() > 1 { day.clone() } else { "${year} ${day}" })
+    if days.len() == 0 { days = day_parts(year) }
+    if days.len() > 0 { out.put("issued", date_node(days, [])) } else if year.len() > 0 { out.put("issued", date_in(year)) }
+    out
+}
+
+pub fn write_endnote(n: Node) -> Vec<u8> fails { Error } {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xml><records>"
+    let count: u64 = 0
+    for w in works_in(n)? {
+        count += 1
+        let kind = w.of("type")
+        let (number, name) = ("13", "Generic")
+        for k in EN_KINDS { if k.2 == kind { number = k.0.clone(); name = k.1.clone(); break } }
+        let part = kind.starts_with("article") || kind == "chapter" || kind == "paper-conference" || kind.starts_with("entry") || kind == "webpage"
+        out.push("\n<record><source-app name=\"Transfuse\">Transfuse</source-app><rec-number>${count}</rec-number><ref-type name=\"${name}\">${number}</ref-type>")
+        let people: str = ""
+        for (key, tag) in [("author", "authors"), ("editor", "secondary-authors"), ("collection-editor", "tertiary-authors"), ("translator", "subsidiary-authors")] {
+            let all = people_in(w.node(key))
+            if all.len() == 0 { continue }
+            people.push("<${tag}>")
+            for p in all { put_en(mut people, "author", person_line(p)) }
+            people.push("</${tag}>")
+        }
+        if people.len() > 0 { out.push("<contributors>${people}</contributors>") }
+        let titles: str = ""
+        put_en(mut titles, "title", w.of("title"))
+        put_en(mut titles, "secondary-title", w.of(if part { "container-title" } else { "collection-title" }))
+        if part { put_en(mut titles, "tertiary-title", w.of("collection-title")) }
+        put_en(mut titles, "short-title", w.of("title-short"))
+        if titles.len() > 0 { out.push("<titles>${titles}</titles>") }
+        if kind.starts_with("article") && w.has("container-title") { out.push("<periodical>"); put_en(mut out, "full-title", w.of("container-title")); put_en(mut out, "abbr-1", w.of("container-title-short")); out.push("</periodical>") }
+        put_en(mut out, "pages", if w.has("page") { w.of("page") } else { w.of("number-of-pages") })
+        put_en(mut out, "volume", w.of("volume"))
+        put_en(mut out, "number", if w.has("issue") { w.of("issue") } else if w.has("number") { w.of("number") } else { w.of("collection-number") })
+        put_en(mut out, "num-vols", w.of("number-of-volumes"))
+        put_en(mut out, "edition", w.of("edition"))
+        if w.has("keyword") { out.push("<keywords>"); for k in w.of("keyword").replace(";", ",").split(",") { put_en(mut out, "keyword", k) }; out.push("</keywords>") }
+        let days = spans_of(w.node("issued"))
+        if days.len() > 0 {
+            out.push("<dates>")
+            put_en(mut out, "year", "${days[0][0]}")
+            if days[0].len() > 1 { let m = days[0][1]; if m > 0 && m < 13 { let short = MONTHS[(m - 1).to_u64()].clone(); out.push("<pub-dates>"); put_en(mut out, "date", "${upper(short[0..1])}${short[1..3]}${if days[0].len() > 2 { " ${days[0][2]}" } else { "" }}"); out.push("</pub-dates>") } }
+            out.push("</dates>")
+        }
+        put_en(mut out, "pub-location", w.of("publisher-place"))
+        put_en(mut out, "publisher", w.of("publisher"))
+        put_en(mut out, "isbn", if w.has("ISSN") { w.of("ISSN") } else { w.of("ISBN") })
+        put_en(mut out, "abstract", w.of("abstract"))
+        put_en(mut out, "notes", w.of("note"))
+        put_en(mut out, "research-notes", w.of("annote"))
+        put_en(mut out, "work-type", w.of("genre"))
+        put_en(mut out, "label", w.of("id"))
+        if w.has("URL") { out.push("<urls><related-urls>"); put_en(mut out, "url", w.of("URL")); out.push("</related-urls></urls>") }
+        put_en(mut out, "electronic-resource-num", w.of("DOI"))
+        put_en(mut out, "language", w.of("language"))
+        put_en(mut out, "access-date", date_line(w.node("accessed")))
+        out.push("</record>")
+    }
+    std.bytes.of_str("${out}\n</records></xml>\n")
+}
+priv fn put_en(mut out: str, tag: str, value: str) { let v = line_of(without_tags(value)); if v.len() > 0 { out.push("<${tag}>${xml_quiet(for_xml(v))}</${tag}>") } }
+
+pub fn is_endnote(data: [u8]) -> bool { let head = data[0..std.num.min<u64>(data.len(), 2000)]; sign_from(head, 0, b"<records>") < head.len() && sign_from(head, 0, b"<record>") < head.len() && (sign_from(head, 0, b"<ref-type") < head.len() || sign_from(head, 0, b"<rec-number") < head.len()) }
+
+/// Reference managers save these as plain .json: only their dates look like this.
+pub fn is_csl(data: [u8]) -> bool { let head = data[0..std.num.min<u64>(data.len(), 20000)]; let i: u64 = 0; while i < head.len() && head[i] <= 32 { i += 1 }; sign_at(head, i) == '[' && sign_from(head, 0, b"\"date-parts\"") < head.len() && sign_from(head, 0, b"\"type\"") < head.len() }

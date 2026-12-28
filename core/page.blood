@@ -1,0 +1,182 @@
+/// Web pages on their way to Markdown. Wikis and other markup with tags in it use the same.
+namespace transfuse
+
+@derive(Copy, Eq)
+enum Hold { None, Code, Block, Formula, Display }
+
+struct Page {
+    q: Inkwell
+    links: Vec<str> = []
+    /// Code and formulas are kept apart until they end.
+    hold: Hold = .None
+    held: std.bytes.Bytes
+    lang: str = ""
+    small: u64 = 0
+    high: u64 = 0
+    /// For the chapters of a book: links to each other lead nowhere outside it.
+    book: bool = false
+    quotes: u64 = 0
+    /// The numbers where lists that are open started, to find the sign of a term.
+    row: u64 = 0
+}
+
+fn Page.new() -> Page { Page { q: Inkwell.new(), held: std.bytes.Bytes.new() } }
+
+fn Page.words(mut p: Page, text: str) {
+    if p.hold != .None { p.held.push_str(text); return }
+    if p.small > 0 || p.high > 0 {
+        let t = raised(text, p.high > 0)
+        // What has no small letters stays as it was: it may be a whole note.
+        p.q.words(if t.starts_with("^(") || t.starts_with("_(") { text.clone() } else { t })
+        return
+    }
+    p.q.words(text)
+}
+
+/// Ends whatever was kept apart.
+fn Page.let_go(mut p: Page) {
+    let text = std.text.from_utf8_lossy(p.held.view_of())
+    let kind = p.hold
+    p.held.clear()
+    p.hold = .None
+    match kind {
+        .Code => p.q.mono(text)
+        .Block => p.q.block_of_code(p.lang.clone(), text)
+        .Formula => p.q.formula(text)
+        .Display => p.q.block_of_code("math", text)
+        .None => {}
+    }
+    p.lang = ""
+}
+
+/// The language of code, from the class or name that highlighters go by.
+priv fn code_language(tag: [u8]) -> str {
+    let l = html_attr(tag, "lang")
+    if l.len() == 0 { l = html_attr(tag, "language") }
+    if l.len() == 0 { l = html_attr(tag, "data-lang") }
+    if l.len() > 0 { return l }
+    for word in html_attr(tag, "class").split(" ") {
+        for start in ["language-", "lang-", "highlight-source-", "sourceCode"] { if word.starts_with(start) && word.len() > start.len() { return word[start.len()..word.len()].clone() } }
+    }
+    ""
+}
+
+priv fn count_in(text: str, other: u64) -> u64 { std.text.parse_u64(text.trim()) ?? other }
+
+/// What a tag does. `tag` holds its attributes. Unknown tags do nothing.
+fn Page.tag(mut p: Page, name: str, tag: [u8], close: bool) {
+    if p.hold != .None {
+        if p.hold == .Block {
+            if name == "code" && !close && p.held.len() == 0 && p.lang.len() == 0 { p.lang = code_language(tag) }
+            if name == "br" || (name == "div" && close) { p.held.push_byte('\n') }
+            if close && (name == "pre" || name == "syntaxhighlight" || name == "source") { p.let_go() }
+        } else if close && (name == "code" || name == "tt" || name == "samp" || name == "kbd" || name == "math" || name == "annotation" || name == "p") { p.let_go() }
+        return
+    }
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => if close { p.q.end() } else { p.q.heading((name.byte(1) - '0').to_u64()) }
+        "b" | "strong" => if close { if p.q.bold > 0 { p.q.bold -= std.num.min<u64>(p.q.bold, 1) } } else { p.q.bold += 1 }
+        "i" | "em" | "cite" | "dfn" | "var" => if close { if p.q.slant > 0 { p.q.slant -= std.num.min<u64>(p.q.slant, 1) } } else { p.q.slant += 1 }
+        "s" | "del" | "strike" => if close { if p.q.struck > 0 { p.q.struck -= std.num.min<u64>(p.q.struck, 1) } } else { p.q.struck += 1 }
+        "sup" => if close { if p.high > 0 { p.high -= std.num.min<u64>(p.high, 1) } } else { p.high += 1 }
+        "sub" => if close { if p.small > 0 { p.small -= std.num.min<u64>(p.small, 1) } } else { p.small += 1 }
+        "q" => p.q.words(if close { "”" } else { "“" })
+        "code" | "tt" | "samp" | "kbd" => if !close { p.hold = .Code; p.held.clear() }
+        "annotation" => if !close && html_attr(tag, "encoding").contains("tex") { p.hold = .Formula; p.held.clear() }
+        "pre" | "listing" => if !close { p.q.end(); p.hold = .Block; p.held.clear(); p.lang = code_language(tag) }
+        "br" => p.q.turn()
+        "hr" => p.q.rule()
+        "a" => {
+            if close { if p.links.len() > 0 { let to = p.links[p.links.len() - 1].clone(); p.links.truncate(p.links.len() - 1); if to.len() > 0 { p.q.link_close(to) } } }
+            else {
+                let to = html_attr(tag, "href").trim()
+                if (p.book && !to.contains(":")) || to.starts_with("javascript:") { to = "" }
+                // A link within a link, or one that never ended.
+                if p.links.len() > 0 && to.len() > 0 { let open = p.links[p.links.len() - 1].clone(); if open.len() > 0 { p.q.link_close(open) }; p.links.truncate(0) }
+                if to.len() > 0 { p.q.link_open() }
+                p.links.push(move to)
+            }
+        }
+        "img" => p.q.picture(html_attr(tag, "alt"), if p.book { "" } else { html_attr(tag, "src") })
+        "ul" | "menu" | "dir" => { p.unlink(); if close { p.q.list_close() } else { p.q.list_open(false, 1) } }
+        "ol" => { p.unlink(); if close { p.q.list_close() } else { p.q.list_open(true, count_in(html_attr(tag, "start"), 1)) } }
+        "li" => { p.unlink(); if close { p.q.end() } else { p.q.item() } }
+        "dl" => { p.unlink(); if close { p.q.list_close() } else { p.q.list_open(false, 1) } }
+        "dt" => { p.unlink(); if close { p.q.end(); p.q.bold = 0 } else { p.q.item(); p.q.bold = 1 } }
+        "dd" => { p.unlink(); p.q.bold = 0; p.q.end() }
+        "input" => if html_attr(tag, "type") == "checkbox" { p.q.task(std.text.from_utf8_lossy(tag).contains("checked")) }
+        "blockquote" => { p.unlink(); if close { p.q.quote_close() } else { p.q.quote_open() } }
+        "table" => { p.unlink(); if close { p.q.table_close() } else { p.q.table_open() } }
+        "tr" => { p.unlink(); if close { p.q.row_close() } else { p.q.row_open() } }
+        "td" | "th" => {
+            p.unlink()
+            if close { p.q.cell_close() }
+            else {
+                p.q.cell_open(count_in(html_attr(tag, "colspan"), 1), count_in(html_attr(tag, "rowspan"), 1))
+                let side = lower("${html_attr(tag, "align")} ${html_attr(tag, "style")}").replace(" ", "")
+                let to: md.Align = if side.starts_with("right") || side.contains("text-align:right") { .Right } else if side.starts_with("center") || side.contains("text-align:center") { .Center } else if side.starts_with("left") || side.contains("text-align:left") { .Left } else { .None }
+                if to != .None { let c = p.q.column(); p.q.aligned(c, to) }
+            }
+        }
+        "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "figure" | "figcaption" | "caption" | "address" | "details" | "summary" | "center" | "form" | "fieldset" | "legend" | "body" | "html" | "head" | "tbody" | "thead" | "tfoot" => { p.unlink(); p.q.end() }
+        _ => {}
+    }
+}
+
+/// A block ends any link that was left open.
+priv fn Page.unlink(mut p: Page) { for i in 0..p.links.len() { if p.links[i].len() > 0 { let to = p.links[i].clone(); p.q.link_close(to) } }; p.links.truncate(0) }
+
+/// Where a tag ends, just behind its `>`, skipping any `>` inside quotes.
+fn tag_end(d: [u8], at: u64) -> u64 {
+    let end = at + 1
+    let mark: u8 = 0
+    while end < d.len() && (mark != 0 || d[end] != '>') {
+        if mark != 0 { if d[end] == mark { mark = 0 } } else if (d[end] == '"' || d[end] == '\'') && d[end - 1] == '=' { mark = d[end] }
+        end += 1
+    }
+    std.num.min<u64>(end + 1, d.len())
+}
+
+/// The readable part of a page. Forgiving: whatever isn't understood is skipped.
+pub fn read_html(text: str) -> str { read_page(text, false) }
+
+/// `book` is for the chapters of an EPUB. Those are strict XML, where any tag may close itself.
+fn read_page(text: str, book: bool) -> str {
+    let d = std.bytes.of_str(text)
+    let p = Page.new()
+    p.book = book
+    let strict = book || starts(d, b"<?xml")
+    let i: u64 = 0
+    while i < d.len() { i = p.step(d, i, strict) }
+    if p.hold != .None { p.let_go() }
+    p.unlink()
+    p.q.finish()
+}
+
+/// Reads one tag or one run of text, and gives where the next starts.
+fn Page.step(mut p: Page, d: [u8], at: u64, strict: bool) -> u64 {
+    let i = at
+    if d[i] != '<' || i + 1 >= d.len() || !(d[i + 1] == '/' || d[i + 1] == '!' || d[i + 1] == '?' || letter(d[i + 1])) {
+        i += 1
+        while i < d.len() && d[i] != '<' { i += 1 }
+        p.words(entities(d[at..i]))
+        return i
+    }
+    if starts(d[i..d.len()], b"<!--") { return after(d, i, b"-->") }
+    if starts(d[i..d.len()], b"<![CDATA[") { let to = after(d, i, b"]]>"); p.words(std.text.from_utf8_lossy(d[i + 9..std.num.max<u64>(i + 9, std.num.max<u64>(to, 3) - 3)])); return to }
+    let end = tag_end(d, i)
+    let close = d[i + 1] == '/'
+    let from = i + (if close { 2 } else { 1 })
+    let to = from
+    while to < end && (letter(d[to]) || (d[to] >= '0' && d[to] <= '9')) { to += 1 }
+    let name = lower(std.text.from_utf8_slice(d[from..to]) ?? "")
+    let empty = strict && !close && end >= 2 && d[end - 2] == '/'
+    if !close && !empty && (name == "script" || name == "style" || name == "title" || name == "template" || name == "svg" || name == "noscript" || name == "textarea" || name == "select" || name == "button" || name == "iframe" || name == "object") {
+        return after_close(d, end, name)
+    }
+    if d[i + 1] == '!' || d[i + 1] == '?' { return end }
+    let tag = d[to..std.num.max<u64>(to, if d[end - 1] == '>' { end - 1 } else { end })]
+    if empty && name != "br" && name != "hr" && name != "img" && name != "input" { p.tag(name, tag, false); p.tag(name, tag, true); return end }
+    p.tag(name, tag, close)
+    end
+}

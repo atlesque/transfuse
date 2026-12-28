@@ -19,8 +19,9 @@ pub enum Format {
     Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg, Svgz,
     Pcx, Farbfeld, Xbm, Xpm, Wbmp, Sgi, Pfm, Hdr, Fits, Cur, Ani, Xcur, Dds, Dicom, Xcf, Kra, Ora, Aseprite, Piskel, Exr, Emf, Wmf, Eps,
     Csv, Tsv, Xlsx, Xls, Ods, Fods, Json, Jsonl, Json5, Yaml, Toml, Ini, Xml, Toon, Vcf, Ics,
-    Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
+    Bib, Ris, Csljson, EndnoteXml, Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
     Markdown, Html, Docx, Odt, Rtf, Epub, Pptx, Odp, Pdf, Text,
+    Latex, Typst, Rst, Org, Asciidoc, Ipynb, MediaWiki, Dokuwiki, Jira, Textile, Docbook, Opml, Man, Ms, Xhtml,
     Wav, Flac, Aiff, Au, Mp3, M4a, Ogg, Opus, Qoa, W64, Rf64, Caf, Voc, Svx, Gsm, Tta, Mp2, Ring, Midi, Med, Stm, Okt, Ult, Far, Mtm, Composer, It, Xm, S3m, Mod, Dff, Dsf, Wma, Dolby, Spx, Amr, Ape, Wavpack,
     Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc,
     Zip, SevenZip, Rar, Tar, Tgz, Tbz, Txz, Tzst, Gz, Bz2, Xz, Zst, Lha, Cbz, Cbr, Cb7, Cbt,
@@ -58,7 +59,7 @@ struct Kind {
     single: bool = false
 }
 
-const FORMATS: [Kind; 169] = [
+const FORMATS: [Kind; 188] = [
     Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model) }
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image), and_from: .Some(.Model) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
@@ -112,6 +113,10 @@ const FORMATS: [Kind; 169] = [
     Kind { format: .Toon, family: .Data, code: "TOON", ext: "toon", from: .Some(.Data), by_name: true }
     Kind { format: .Vcf, family: .Data, code: "VCF", ext: "vcf", also: "vcard", from: .Some(.Data), by_name: true }
     Kind { format: .Ics, family: .Data, code: "ICS", ext: "ics", also: "ical ifb", from: .Some(.Data), by_name: true }
+    Kind { format: .Bib, family: .Data, code: "BIB", ext: "bib", also: "bibtex biblatex", from: .Some(.Data), by_name: true }
+    Kind { format: .Ris, family: .Data, code: "RIS", ext: "ris", from: .Some(.Data), by_name: true }
+    Kind { format: .Csljson, family: .Data, code: "CSL", ext: "csljson", dot: "json", from: .Some(.Data), by_name: true }
+    Kind { format: .EndnoteXml, family: .Data, code: "ENX", ext: "endnotexml", dot: "xml", from: .Some(.Data), by_name: true }
     Kind { format: .Fods, family: .Data, code: "FODS", ext: "fods", from: .Some(.Data), by_name: true }
     Kind { format: .Sqlite, family: .Data, code: "DB", ext: "sqlite", also: "sqlite3 db db3", sign: "53514c69746520666f726d6174203300" }
     Kind { format: .Bson, family: .Data, code: "BSON", ext: "bson", from: .Some(.Data), by_name: true }
@@ -130,9 +135,24 @@ const FORMATS: [Kind; 169] = [
     Kind { format: .Epub, family: .Document, code: "EPUB", ext: "epub", from: .Some(.Document) }
     Kind { format: .Pptx, family: .Document, code: "PPTX", ext: "pptx", also: "ppsx pptm", from: .Some(.Document) }
     Kind { format: .Odp, family: .Document, code: "ODP", ext: "odp", from: .Some(.Document) }
-    Kind { format: .Html, family: .Document, code: "HTML", ext: "html", also: "htm xhtml", from: .Some(.Document), by_name: true }
+    Kind { format: .Html, family: .Document, code: "HTML", ext: "html", also: "htm", from: .Some(.Document), by_name: true }
     Kind { format: .Markdown, family: .Document, code: "MD", ext: "md", also: "markdown", from: .Some(.Document), and_from: .Some(.Data), by_name: true }
     Kind { format: .Text, family: .Document, code: "TXT", ext: "txt", also: "text", opens: false, from: .Some(.Document), and_from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Latex, family: .Document, code: "TEX", ext: "tex", also: "latex ltx", from: .Some(.Document), by_name: true }
+    Kind { format: .Typst, family: .Document, code: "TYP", ext: "typ", also: "typst", opens: false, from: .Some(.Document), by_name: true }
+    Kind { format: .Rst, family: .Document, code: "RST", ext: "rst", also: "rest", from: .Some(.Document), by_name: true }
+    Kind { format: .Org, family: .Document, code: "ORG", ext: "org", from: .Some(.Document), by_name: true }
+    Kind { format: .Asciidoc, family: .Document, code: "ADOC", ext: "adoc", also: "asciidoc asciidoctor asciidoc_legacy", from: .Some(.Document), by_name: true }
+    Kind { format: .Ipynb, family: .Document, code: "IPYNB", ext: "ipynb", from: .Some(.Document), by_name: true }
+    Kind { format: .MediaWiki, family: .Document, code: "WIKI", ext: "mediawiki", also: "wiki", from: .Some(.Document), by_name: true }
+    Kind { format: .Dokuwiki, family: .Document, code: "DOKU", ext: "dokuwiki", from: .Some(.Document), by_name: true }
+    Kind { format: .Jira, family: .Document, code: "JIRA", ext: "jira", from: .Some(.Document), by_name: true }
+    Kind { format: .Textile, family: .Document, code: "TEXTILE", ext: "textile", from: .Some(.Document), by_name: true }
+    Kind { format: .Docbook, family: .Document, code: "DBK", ext: "dbk", also: "docbook docbook4 docbook5", from: .Some(.Document), by_name: true }
+    Kind { format: .Opml, family: .Document, code: "OPML", ext: "opml", from: .Some(.Document), by_name: true }
+    Kind { format: .Man, family: .Document, code: "MAN", ext: "man", also: "roff", from: .Some(.Document), by_name: true }
+    Kind { format: .Ms, family: .Document, code: "MS", ext: "ms", from: .Some(.Document), by_name: true }
+    Kind { format: .Xhtml, family: .Document, code: "XHTML", ext: "xhtml", also: "xht", from: .Some(.Document), by_name: true }
     Kind { format: .Mp3, family: .Audio, code: "MP3", ext: "mp3", from: .Some(.Audio), graded: true, slow: true }
     Kind { format: .M4a, family: .Audio, code: "M4A", ext: "m4a", also: "m4b qta 3ga", from: .Some(.Audio), graded: true, slow: true }
     Kind { format: .Ogg, family: .Audio, code: "OGG", ext: "ogg", also: "oga", from: .Some(.Audio), graded: true, slow: true }

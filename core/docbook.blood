@@ -1,0 +1,281 @@
+/// DocBook, the XML of many manuals, and OPML, outlines, read as Markdown.
+namespace transfuse
+
+priv struct BookPage {
+    p: Page
+    /// How deep sections are, and which tags are open.
+    depth: u64 = 0
+    open: Vec<str> = []
+    /// Text that goes nowhere, such as who holds the rights.
+    mute: u64 = 0
+    /// What the title of a figure or table waits for.
+    links: Vec<str> = []
+    spans: Vec<str> = []
+    refs: Map<str, str>
+    entry: u64 = 0
+    keys: str = ""
+    space: bool = false
+}
+
+pub fn read_docbook(text: str) -> str {
+    let b = BookPage { p: Page.new(), refs: Map.new() }
+    let d = std.bytes.of_str(text)
+    // First the titles that references go by.
+    let at: u64 = 0
+    let ids: Vec<str> = []
+    while at < d.len() {
+        if d[at] != '<' { at += 1; continue }
+        let end = tag_end(d, at)
+        if starts(d[at..d.len()], b"<!--") { at = after(d, at, b"-->"); continue }
+        let tag = d[at..end]
+        if sign_at(d, at + 1) != '/' {
+            let id = html_attr(tag, "id")
+            if id.len() > 0 { ids.push(id.clone()); let label = html_attr(tag, "xreflabel"); if label.len() > 0 { b.refs.insert(id, label) } }
+            if starts(tag, b"<title") && ids.len() > 0 {
+                let shut = sign_from(d, end, b"</title>")
+                let words = book_plain(d[end..shut])
+                let id = ids[ids.len() - 1].clone()
+                if looked(b.refs, id).len() == 0 { b.refs.insert(id, words) }
+            }
+        }
+        at = std.num.max<u64>(end, at + 1)
+    }
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '<' {
+            let from = i
+            while i < d.len() && d[i] != '<' { i += 1 }
+            if b.mute == 0 { b.p.words(entities(d[from..i])) }
+            continue
+        }
+        if starts(d[i..d.len()], b"<!--") { i = after(d, i, b"-->"); continue }
+        if starts(d[i..d.len()], b"<![CDATA[") { let to = sign_from(d, i, b"]]>"); if b.mute == 0 { b.p.words(str_of(d[std.num.min<u64>(i + 9, to)..to])) }; i = std.num.min<u64>(to + 3, d.len()); continue }
+        if sign_at(d, i + 1) == '?' { let to = sign_from(d, i, b"?>"); if starts(d[i..d.len()], b"<?asciidoc-br") || starts(d[i..d.len()], b"<?linebreak") { b.p.q.turn() }; i = std.num.min<u64>(to + 2, d.len()); continue }
+        if sign_at(d, i + 1) == '!' { let to = i; let square = false; while to < d.len() && (d[to] != '>' || square) { if d[to] == '[' { square = true }; if d[to] == ']' { square = false }; to += 1 }; i = std.num.min<u64>(to + 1, d.len()); continue }
+        let end = tag_end(d, i)
+        let close = sign_at(d, i + 1) == '/'
+        let from = i + (if close { 2 } else { 1 })
+        let to = from
+        while to < end && d[to] > 32 && d[to] != '>' && d[to] != '/' { to += 1 }
+        let name = str_of(d[from..std.num.max<u64>(from, to)])
+        if name.contains(":") { name = name[(name.find(":") ?? 0) + 1..name.len()].clone() }
+        let tag = d[to..end]
+        let empty = !close && end >= 2 && d[end - 2] == '/'
+        i = std.num.max<u64>(end, i + 1)
+        if close { b.shut(name) } else { b.start(name, tag); if empty { b.shut(name) } }
+    }
+    if b.p.hold != .None { b.p.let_go() }
+    one_name(b.p.q.finish())
+}
+
+/// Many files name themselves and then open with a section of the same name; once is enough.
+pub fn one_name(text: str) -> str {
+    if text.starts_with("# ") {
+        let end = text.find("\n") ?? text.len()
+        let rest = text[end..text.len()].trim_start().clone()
+        let next = rest[0..rest.find("\n") ?? rest.len()].clone()
+        let name = plain_line(text[0..end].clone())
+        // A manual has its section behind its name.
+        if name.ends_with("(7)") { name = name[0..name.len() - 3].clone() }
+        if next.starts_with("#") && plain_line(next) == name { return rest }
+    }
+    text.clone()
+}
+
+/// Only the words between tags.
+priv fn book_plain(d: [u8]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < d.len() { if d[i] == '<' { i = std.num.max<u64>(tag_end(d, i), i + 1); continue }; let from = i; while i < d.len() && d[i] != '<' { i += 1 }; out.push(entities(d[from..i])) }
+    let words: Vec<str> = []
+    for w in out.split_whitespace() { words.push(w.clone()) }
+    joined(words, " ")
+}
+
+priv fn BookPage.within(b: BookPage) -> str { if b.open.len() > 0 { b.open[b.open.len() - 1].clone() } else { "" } }
+
+priv fn is_section(name: str) -> bool { match name { "section" | "sect1" | "sect2" | "sect3" | "sect4" | "sect5" | "chapter" | "part" | "appendix" | "preface" | "glossary" | "bibliography" | "refsect1" | "refsect2" | "refsect3" | "refsection" | "refsynopsisdiv" | "simplesect" | "dedication" | "acknowledgements" | "colophon" | "topic" | "partintro" | "reference" => true, _ => false } }
+priv fn is_mono(name: str) -> bool { match name { "literal" | "code" | "filename" | "command" | "option" | "function" | "varname" | "constant" | "parameter" | "classname" | "methodname" | "interfacename" | "type" | "envar" | "systemitem" | "userinput" | "computeroutput" | "prompt" | "property" | "sgmltag" | "tag" | "markup" | "symbol" | "keycode" | "uri" | "package" | "exceptionname" | "returnvalue" | "structname" | "structfield" | "token" | "buildtarget" => true, _ => false } }
+priv fn is_program(name: str) -> bool { name == "programlisting" || name == "screen" || name == "literallayout" || name == "synopsis" || name == "address" }
+
+priv fn BookPage.start(mut b: BookPage, name: str, tag: [u8]) {
+    let above = b.within()
+    b.open.push(name.clone())
+    if b.mute > 0 { b.mute += 1; return }
+    if b.p.hold != .None { return }
+    if is_section(name) { b.p.q.end(); b.depth += 1; return }
+    if is_mono(name) { b.p.hold = .Code; b.p.held.clear(); return }
+    if is_program(name) { b.p.q.end(); b.p.hold = .Block; b.p.held.clear(); b.p.lang = html_attr(tag, "language"); return }
+    match name {
+        "title" | "refname" => {
+            b.p.q.end()
+            let holder = if (above == "info" || above.ends_with("info")) && b.open.len() > 2 { b.open[b.open.len() - 3].clone() } else { above.clone() }
+            if holder == "article" || holder == "book" || holder == "set" || (holder == "refnamediv" && name == "refname") || (holder == "refentry") { b.p.q.heading(1) }
+            else if is_section(holder) { b.p.q.heading(b.depth + 1) }
+            else { b.p.q.bold += 1 }
+        }
+        "subtitle" => { b.p.q.end() }
+        "bridgehead" => { b.p.q.end(); b.p.q.heading(b.depth + 2) }
+        "para" | "simpara" | "formalpara" | "refpurpose" | "remark" | "caption" | "attribution" | "biblioentry" | "bibliomixed" | "blockinfo" | "revdescription" | "abstract" | "cmdsynopsis" | "funcsynopsis" | "mediaobject" | "figure" | "example" | "informalexample" | "informalfigure" | "bibliodiv" => { b.p.q.end(); if name == "attribution" { b.p.q.words("— ") } }
+        "info" | "articleinfo" | "bookinfo" | "chapterinfo" | "sectioninfo" | "sect1info" | "refentryinfo" | "refmeta" | "refmiscinfo" => {}
+        "author" | "authorgroup" | "copyright" | "legalnotice" | "pubdate" | "date" | "revhistory" | "revnumber" | "edition" | "releaseinfo" | "publisher" | "keywordset" | "subjectset" | "indexterm" | "index" | "toc" | "titleabbrev" | "authorinitials" | "manvolnum" | "refentrytitle" | "alt" | "textobject" | "volnum" | "isbn" | "collab" | "othercredit" | "bibliomisc" | "productname" | "corpauthor" | "abbrev" | "cover" => {
+            // Beside a document these say things about it; within its text they are words.
+            let beside = false
+            for o in b.open { if o == "info" || o == "articleinfo" || o == "bookinfo" || o == "refentryinfo" || o == "refmeta" || o == "chapterinfo" || o == "sectioninfo" { beside = true } }
+            if beside || name == "indexterm" || name == "toc" || name == "titleabbrev" || (name == "textobject" && above != "mediaobject" && above != "inlinemediaobject") || name == "alt" { b.mute = 1; return }
+            if name == "manvolnum" { b.p.q.words("(") }
+        }
+        "emphasis" => { let role = html_attr(tag, "role"); if role == "strong" || role == "bold" { b.p.q.bold += 1; b.spans.push("b") } else if role == "strikethrough" || role == "line-through" { b.p.q.struck += 1; b.spans.push("s") } else if role == "underline" { b.spans.push("") } else { b.p.q.slant += 1; b.spans.push("i") } }
+        "phrase" => { let role = html_attr(tag, "role"); if role == "strong" || role == "bold" { b.p.q.bold += 1; b.spans.push("b") } else if role == "line-through" || role == "strikethrough" { b.p.q.struck += 1; b.spans.push("s") } else { b.spans.push("") } }
+        "firstterm" | "citetitle" | "foreignphrase" | "replaceable" | "wordasword" | "glossterm" => if name == "glossterm" && above == "glossentry" { b.p.q.item(); b.p.q.bold += 1 } else { b.p.q.slant += 1 }
+        "quote" => b.p.q.words("“")
+        "superscript" => b.p.high += 1
+        "subscript" => b.p.small += 1
+        "ulink" | "link" => {
+            let to = html_attr(tag, "url")
+            if to.len() == 0 { to = html_attr(tag, "href") }
+            if to.starts_with("#") { to = "" }
+            if to.len() > 0 { b.p.q.link_open() }
+            b.links.push(move to)
+        }
+        "xref" => { let id = html_attr(tag, "linkend"); let said = looked(b.refs, id); b.p.q.words(if said.len() > 0 { said } else { id }) }
+        "itemizedlist" | "simplelist" | "variablelist" | "glosslist" | "orderedlist" | "procedure" | "substeps" | "stepalternatives" | "calloutlist" | "qandaset" | "segmentedlist" => { b.p.q.list_open(name == "orderedlist" || name == "procedure" || name == "substeps" || name == "calloutlist", count_in(html_attr(tag, "startingnumber"), 1)) }
+        "listitem" => if above != "varlistentry" { b.p.q.item() } else { b.p.q.end() }
+        "step" | "member" | "callout" | "qandaentry" => b.p.q.item()
+        "varlistentry" => { b.p.q.item(); b.entry = 0 }
+        "glossdef" | "answer" => b.p.q.end()
+        "term" => { if b.entry > 0 { b.p.q.tuck(", ") }; b.entry += 1; b.p.q.bold += 1 }
+        "blockquote" | "epigraph" => b.p.q.quote_open()
+        "note" | "warning" | "tip" | "important" | "caution" | "sidebar" => { b.p.q.quote_open(); if name != "sidebar" { b.p.q.bold += 1; b.p.q.words("${upper(name[0..1])}${name[1..name.len()]}"); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() } }
+        "imagedata" | "graphic" | "inlinegraphic" => { let at = html_attr(tag, "fileref"); if at.len() > 0 { b.p.q.picture(html_attr(tag, "alt"), at) } }
+        "table" | "informaltable" => { b.p.q.end(); b.keys = "" }
+        "tgroup" => b.p.q.table_open()
+        "colspec" => {
+            let side = html_attr(tag, "align")
+            let names = b.keys.split(" ").len() - 1
+            b.keys.push("${html_attr(tag, "colname").replace(" ", "_")} ")
+            if side == "right" { b.p.q.aligned(names, .Right) } else if side == "center" { b.p.q.aligned(names, .Center) }
+        }
+        "row" | "tr" => { if b.p.q.depth == 0 { b.p.q.table_open() }; b.p.q.row_open() }
+        "entry" | "td" | "th" => {
+            let wide = count_in(html_attr(tag, "colspan"), 1)
+            let (first, last) = (html_attr(tag, "namest"), html_attr(tag, "nameend"))
+            if first.len() > 0 && last.len() > 0 { let (f, l): (u64, u64) = (0, 0); let k: u64 = 0; for n in b.keys.split(" ") { if n == first { f = k }; if n == last { l = k }; k += 1 }; if l > f { wide = l - f + 1 } }
+            b.p.q.cell_open(wide, count_in(html_attr(tag, "morerows"), 0) + count_in(html_attr(tag, "rowspan"), 1))
+        }
+        "footnote" => b.p.q.words(" (")
+        "equation" | "informalequation" => b.p.q.end()
+        "mathphrase" => { b.p.hold = .Formula; b.p.held.clear() }
+        "keycap" | "guimenu" | "guimenuitem" | "guibutton" | "guilabel" | "guisubmenu" | "guiicon" => { b.p.q.bold += 1 }
+        "citation" => b.p.q.words("[")
+        "email" => { b.p.held.clear(); b.p.hold = .None }
+        "arg" | "group" => { b.p.q.words(" ["); }
+        "sbr" => b.p.q.turn()
+        "question" => { b.p.q.end(); b.p.q.bold += 1 }
+        _ => {}
+    }
+}
+
+priv fn BookPage.shut(mut b: BookPage, name: str) {
+    // Tags that were left open end with the one around them.
+    let at = b.open.len()
+    while at > 0 && b.open[at - 1] != name { at -= 1 }
+    if at == 0 { return }
+    while b.open.len() > at { let n = b.within(); b.open.truncate(b.open.len() - 1); b.ends(n) }
+    b.open.truncate(at - 1)
+    b.ends(name)
+}
+
+priv fn BookPage.ends(mut b: BookPage, name: str) {
+    if b.mute > 0 { b.mute -= 1; return }
+    if b.p.hold != .None {
+        if is_mono(name) && b.p.hold == .Code { for o in b.open { if is_mono(o) { return } }; b.p.let_go() } else if is_program(name) || name == "mathphrase" { b.p.let_go() }
+        return
+    }
+    if is_section(name) { b.p.q.end(); b.depth -= std.num.min<u64>(b.depth, 1); return }
+    match name {
+        "title" | "refname" => { b.p.q.end(); b.p.q.bold = 0 }
+        "bridgehead" | "para" | "simpara" | "refpurpose" | "remark" | "caption" | "attribution" | "biblioentry" | "bibliomixed" | "subtitle" | "listitem" | "step" | "member" | "callout" | "mediaobject" | "informalequation" | "equation" | "abstract" | "cmdsynopsis" | "glossdef" => b.p.q.end()
+        "emphasis" | "phrase" => if b.spans.len() > 0 { let k = b.spans[b.spans.len() - 1].clone(); b.spans.truncate(b.spans.len() - 1); if k == "b" { b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) } else if k == "i" { b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) } else if k == "s" { b.p.q.struck -= std.num.min<u64>(b.p.q.struck, 1) } }
+        "glossterm" => if b.within() == "glossentry" { b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end() } else { b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+        "firstterm" | "citetitle" | "foreignphrase" | "replaceable" | "wordasword" => b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1)
+        "quote" => b.p.q.words("”")
+        "superscript" => b.p.high -= std.num.min<u64>(b.p.high, 1)
+        "subscript" => b.p.small -= std.num.min<u64>(b.p.small, 1)
+        "ulink" | "link" => if b.links.len() > 0 { let to = b.links[b.links.len() - 1].clone(); b.links.truncate(b.links.len() - 1); if to.len() > 0 { b.p.q.link_close(to) } }
+        "itemizedlist" | "simplelist" | "variablelist" | "glosslist" | "orderedlist" | "procedure" | "substeps" | "stepalternatives" | "calloutlist" | "qandaset" | "segmentedlist" => b.p.q.list_close()
+        "term" => { b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+        "varlistentry" => b.p.q.end()
+        "question" => { b.p.q.bold = 0; b.p.q.end() }
+        "blockquote" | "epigraph" | "note" | "warning" | "tip" | "important" | "caution" | "sidebar" => b.p.q.quote_close()
+        "tgroup" => b.p.q.table_close()
+        "table" | "informaltable" => { b.p.q.table_close(); b.p.q.bold = 0 }
+        "row" | "tr" => b.p.q.row_close()
+        "entry" | "td" | "th" => b.p.q.cell_close()
+        "footnote" => b.p.q.words(")")
+        "manvolnum" => b.p.q.words(")")
+        "keycap" | "guimenu" | "guimenuitem" | "guibutton" | "guilabel" | "guisubmenu" | "guiicon" => { b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+        "citation" => b.p.q.words("]")
+        "arg" | "group" => b.p.q.words("]")
+        _ => {}
+    }
+}
+
+// --- OPML ---
+
+/// Headings when any line has a note, for that is how documents are kept; otherwise a list of lines.
+pub fn read_opml(text: str) -> str fails { Error } {
+    let d = std.bytes.of_str(text)
+    if sign_from(d, 0, b"<opml") == d.len() { fail Error { message: "This OPML file is damaged: it holds no outline." } }
+    let q = Inkwell.new()
+    let noted = sign_from(d, 0, b"_note=") < d.len()
+    let depth: u64 = 0
+    let title = sign_from(d, 0, b"<title>")
+    if title < d.len() { let said = book_plain(d[title + 7..std.num.max<u64>(sign_from(d, title, b"</title>"), title + 7)]); if said.len() > 0 && !noted { q.heading(1); q.words(said); q.end() } }
+    let out: str = ""
+    let open: Vec<bool> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '<' { i += 1; continue }
+        if starts(d[i..d.len()], b"<!--") { i = after(d, i, b"-->"); continue }
+        let end = std.num.max<u64>(tag_end(d, i), i + 1)
+        if starts(d[i..end], b"</outline") {
+            if open.len() > 0 { open.truncate(open.len() - 1); if !noted { q.list_close() } }
+            if depth > 0 { depth -= 1 }
+        } else if starts(d[i..end], b"<outline") {
+            let tag = d[i + 8..std.num.max<u64>(end - 1, i + 8)]
+            let words = html_attr(tag, "text")
+            if words.len() == 0 { words = html_attr(tag, "title") }
+            let note = html_attr(tag, "_note")
+            let to = html_attr(tag, "htmlUrl")
+            if to.len() == 0 { to = html_attr(tag, "url") }
+            if to.len() == 0 { to = html_attr(tag, "xmlUrl") }
+            let leaf = tag.len() > 0 && tag[tag.len() - 1] == '/'
+            if noted {
+                // Lines may hold Markdown, and so may notes.
+                words = outline_words(words)
+                if depth < 6 { out.push("${"#".repeat(depth + 1)} ${words.replace("\n", " ")}\n\n") } else { out.push("**${words.replace("\n", " ")}**\n\n") }
+                if note.trim().len() > 0 { out.push(note.trim_end()); out.push("\n\n") }
+            } else {
+                if open.len() == 0 && depth == 0 && q.shelves.len() == 0 { q.list_open(false, 1) }
+                q.item()
+                let kept = outline_words(words)
+                if to.len() > 0 { q.link_open(); q.raw(kept); q.link_close(to) } else { q.raw(kept) }
+                q.end()
+                if !leaf { q.list_open(false, 1) }
+            }
+            if !leaf { open.push(true); depth += 1 }
+        }
+        i = end
+    }
+    if noted { "${out.trim()}\n" } else { q.finish() }
+}
+
+/// Which kind of document an XML file is, if it says so at its start.
+pub fn book_kind(data: [u8]) -> Option<Format> {
+    let head = data[0..std.num.min<u64>(data.len(), 3000)]
+    if has_word(head, b"<opml") { return .Some(.Opml) }
+    if has_word(head, b"docbook.org/ns/docbook") || has_word(head, b"//DTD DocBook") { return .Some(.Docbook) }
+    if has_word(head, b"http://www.w3.org/1999/xhtml") && has_word(head, b"<html") { return .Some(.Xhtml) }
+    .None
+}
