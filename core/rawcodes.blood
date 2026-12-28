@@ -1,0 +1,655 @@
+/// The ways in which cameras pack what their sensor saw. Each gives one number for every dot of the sensor.
+namespace transfuse
+
+/// Takes bits from the front, highest bit first.
+struct Sips { at: u64, end: u64, hold: u64 = 0, have: u64 = 0, stuffed: bool = false }
+
+/// Has at least 32 bits at hand. After the end there are only zeros.
+@inline
+@overflow(wrap)
+priv fn Sips.fill(mut s: Sips, d: [u8]) {
+    while s.have <= 56 {
+        let b: u64 = 0
+        if s.at < s.end {
+            b = d[s.at].to_u64()
+            s.at += 1
+            // In a JPEG a zero follows every FF, and anything else is a mark: there the numbers end.
+            if s.stuffed && b == 255 { if s.at < s.end && d[s.at] == 0 { s.at += 1 } else { s.at -= 1; s.end = s.at; b = 0 } }
+        }
+        s.hold = s.hold << 8 | b
+        s.have += 8
+    }
+}
+
+@inline
+@overflow(wrap)
+fn Sips.take(mut s: Sips, d: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if s.have < n { s.fill(d) }
+    s.have -= n
+    s.hold >> s.have & ((1u64 << n) - 1)
+}
+
+/// The same, for files that keep their bits in words of four bytes with the lowest first.
+fn swapped_words(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 4)
+    let i: u64 = 0
+    while i + 4 <= d.len() { out.push(d[i + 3]); out.push(d[i + 2]); out.push(d[i + 1]); out.push(d[i]); i += 4 }
+    out
+}
+
+/// A list of codes, looked up by the next `wide` bits: the length above, the meaning in the lowest eight bits.
+struct Lookup { wide: u64 = 0, list: Vec<u16> = [] }
+
+/// Codes as JPEG writes them down: how many there are of each length, and what they mean.
+fn lookup_of(counts: [u8], means: [u8]) -> Lookup {
+    let wide: u64 = 0
+    for i in 0..std.num.min<u64>(counts.len(), 16) { if counts[i] > 0 { wide = i + 1 } }
+    let out = Lookup { wide }
+    let k: u64 = 0
+    for i in 0..wide { for _ in 0..counts[i] {
+        if k >= means.len() { break }
+        for _ in 0..1u64 << (wide - 1 - i) { out.list.push(((i + 1) << 8 | means[k].to_u64()).to_u16()) }
+        k += 1
+    } }
+    while out.list.len() < 1u64 << wide { out.list.push(0u16) }
+    out.list.truncate(1u64 << wide)
+    out
+}
+
+/// Codes given as their length above and their meaning below, shortest codes in front.
+fn lookup_pairs(wide: u64, pairs: [u16]) -> Lookup {
+    let out = Lookup { wide }
+    for p in pairs { for _ in 0..1u64 << (wide - (p >> 8).to_u64()) { out.list.push(p) } }
+    while out.list.len() < 1u64 << wide { out.list.push(0u16) }
+    out.list.truncate(1u64 << wide)
+    out
+}
+
+@inline
+@overflow(wrap)
+fn Sips.code(mut s: Sips, d: [u8], t: Lookup) -> u64 {
+    if s.have < 32 { s.fill(d) }
+    let v = t.list[s.hold >> (s.have - t.wide) & ((1u64 << t.wide) - 1)].to_u64()
+    s.have -= std.num.max<u64>(v >> 8, 1)
+    v & 255
+}
+
+/// A number of `n` bits, where a first bit of zero means below zero.
+@inline
+@overflow(wrap)
+fn Sips.lean(mut s: Sips, d: [u8], n: u64) -> i64 {
+    if n == 0 { return 0 }
+    if n >= 16 { return -32768 }
+    let v = s.take(d, n).to_i64()
+    if v >> (n - 1).to_i64() == 0 { v - (1i64 << n.to_i64()) + 1 } else { v }
+}
+
+struct Film { w: u64 = 0, h: u64 = 0, ways: u64 = 0, bits: u64 = 0, v: Vec<u16> = [] }
+
+/// A JPEG without loss, as cameras write it: much quicker than one that also takes the odd ones of scanners.
+@overflow(wrap)
+fn camera_jpeg(d: [u8]) -> Film fails { Error } {
+    let o = Film {}
+    let tables: Vec<Lookup> = [Lookup {}, Lookup {}, Lookup {}, Lookup {}]
+    let again: u64 = 0
+    let at: u64 = 2
+    while at + 4 <= d.len() {
+        if d[at] != 255 { at += 1; continue }
+        let mark = d[at + 1]
+        if mark == 255 { at += 1; continue }
+        let end = at + 2 + HIGH.u16(d, at + 2)
+        let i = at + 4
+        if end > d.len() || end < i { break }
+        match mark {
+            0xc3 => {
+                if end < i + 6 { break }
+                o.bits = d[i].to_u64(); o.h = HIGH.u16(d, i + 1); o.w = HIGH.u16(d, i + 3); o.ways = d[i + 5].to_u64()
+            }
+            0xc4 => {
+                while i + 17 <= end {
+                    let n: u64 = 0
+                    for k in 1..17u64 { n += d[i + k].to_u64() }
+                    if i + 17 + n > end { break }
+                    tables[(d[i] & 3).to_u64()] = lookup_of(d[i + 1..i + 17], d[i + 17..i + 17 + n])
+                    i += 17 + n
+                }
+            }
+            0xdd => again = HIGH.u16(d, i)
+            0xda => {
+                let n = d[i].to_u64()
+                if o.w == 0 || o.h == 0 || o.ways == 0 || o.ways > 4 || o.bits < 2 || o.bits > 16 || n != o.ways || end < i + n * 2 + 4 || o.w * o.h * o.ways > 2 * image.MAX_RASTER_PIXELS { break }
+                let used: Vec<u64> = []
+                for k in 0..n { let t = (d[i + 2 + k * 2] >> 4).to_u64() & 3; if tables[t].wide == 0 { t = 0 }; if tables[t].wide == 0 { fail raw_bad() }; used.push(t) }
+                let guess = d[i + 1 + n * 2].to_u64()
+                let half = 1i64 << (o.bits - 1 - std.num.min<u64>((d[i + 3 + n * 2] & 15).to_u64(), o.bits - 1)).to_i64()
+                if (d.len() - end) * 16 < o.w * o.h { fail raw_bad() }
+                camera_rows(d, end, mut o, tables, used, guess, half, again)
+                return o
+            }
+            _ => {}
+        }
+        at = end
+    }
+    fail raw_bad()
+}
+
+@overflow(wrap)
+priv fn camera_rows(d: [u8], from: u64, mut o: Film, tables: [Lookup], used: [u64], guess: u64, half: i64, again: u64) {
+    let (row, n) = (o.w * o.ways, o.ways)
+    let v: Vec<u16> = Vec.filled(row * o.h, 0u16)
+    let s = Sips { at: from, end: d.len(), stuffed: true }
+    let left = again
+    let fresh = true
+    for y in 0..o.h {
+        if again > 0 && y > 0 && left == 0 {
+            s.have = 0
+            // To just after the next mark.
+            let p = s.at
+            while p + 1 < d.len() && !(d[p] == 255 && d[p + 1] >= 0xd0 && d[p + 1] < 0xd8) { p += 1 }
+            s = Sips { at: std.num.min<u64>(p + 2, d.len()), end: d.len(), stuffed: true }
+            left = again
+            fresh = true
+        }
+        let b = y * row
+        for x in 0..row {
+            let c = x % n
+            let diff = s.lean(d, s.code(d, tables[used[c]]))
+            let p: i64 = if x < n { if fresh { half } else { v[b - row + x].to_i64() } } else {
+                let w = v[b + x - n].to_i64()
+                if fresh || guess == 1 { w } else {
+                    let (u, q) = (v[b - row + x].to_i64(), v[b - row + x - n].to_i64())
+                    match guess { 2 => u, 3 => q, 4 => w + u - q, 5 => w + (u - q >> 1), 6 => u + (w - q >> 1), 7 => w + u >> 1, _ => 0 }
+                }
+            }
+            v[b + x] = (p + diff & 0xffff).to_u16()
+        }
+        fresh = false
+        if again > 0 { left -= std.num.min<u64>(left, o.w) }
+    }
+    o.v = move v
+}
+
+/// Whole numbers of 8 or 16 bits.
+fn plain_dots(d: [u8], at: u64, e: Ends, n: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let (hi, lo): (u64, u64) = if e.big { (0, 1) } else { (1, 0) }
+    for i in 0..n { let p = at + i * 2; out.push(if p + 2 <= d.len() { d[p + hi].to_u16() << 8 | d[p + lo].to_u16() } else { 0u16 }) }
+    out
+}
+
+/// Numbers of `bits` bits one after the other, each row starting at a whole byte.
+fn packed_dots(d: [u8], at: u64, bits: u64, w: u64, h: u64, row: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let from = std.num.min<u64>(at + y * row, d.len())
+        let s = Sips { at: from, end: std.num.min<u64>(from + row, d.len()) }
+        for _ in 0..w { out.push(s.take(d, bits).to_u16()) }
+    }
+    out
+}
+
+/// Twelve bits with a byte of nothing after every ten numbers.
+fn packed_tens(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(w * h)
+    let row = (w + 9) / 10 * 16
+    for y in 0..h {
+        let from = std.num.min<u64>(at + y * row, d.len())
+        let s = Sips { at: from, end: std.num.min<u64>(from + row, d.len()) }
+        for x in 0..w { out.push(s.take(d, 12).to_u16()); if x % 10 == 9 { let _ = s.take(d, 8) } }
+    }
+    out
+}
+
+/// The same with the lowest bits first.
+@overflow(wrap)
+fn packed_low(d: [u8], at: u64, bits: u64, w: u64, h: u64, row: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(w * h)
+    let mask = (1u64 << bits) - 1
+    for y in 0..h {
+        let p = at + y * row
+        let (hold, have): (u64, u64) = (0, 0)
+        for _ in 0..w {
+            while have < bits { if p < d.len() { hold |= d[p].to_u64() << have }; p += 1; have += 8 }
+            out.push((hold & mask).to_u16())
+            hold >>= bits
+            have -= bits
+        }
+    }
+    out
+}
+
+/// Olympus: each dot follows from the ones to its left and above, with a length that follows from the ones before.
+@overflow(wrap)
+fn olympus_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.filled(w * h, 0u16)
+    let s = Sips { at: std.num.min<u64>(at + 7, d.len()), end: d.len() }
+    for y in 0..h {
+        let past: [i64; 6] = [0, 0, 0, 0, 0, 0]
+        for x in 0..w {
+            let c = (x & 1) * 3
+            let i: u64 = if past[c + 2] < 3 { 2 } else { 0 }
+            let n = 2 + i
+            while (past[c] & 0xffff) >> (n + i).to_i64() != 0 { n += 1 }
+            let sign = s.take(d, 3).to_i64()
+            let low = sign & 3
+            let high: i64 = 0
+            while high < 12 && s.take(d, 1) == 0 { high += 1 }
+            if high == 12 { high = (s.take(d, if n < 16 { 16 - n } else { 1 }) >> 1).to_i64() }
+            past[c] = high << n.to_i64() | s.take(d, n).to_i64()
+            let diff = (if sign & 4 != 0 { past[c] ^ -1 } else { past[c] }) + past[c + 1]
+            past[c + 1] = diff * 3 + past[c + 1] >> 5
+            past[c + 2] = if past[c] > 16 { 0 } else { past[c + 2] + 1 }
+            let o = y * w + x
+            let guess: i64 = if y < 2 { if x < 2 { 0 } else { v[o - 2].to_i64() } } else if x < 2 { v[o - 2 * w].to_i64() } else {
+                let (l, u, q) = (v[o - 2].to_i64(), v[o - 2 * w].to_i64(), v[o - 2 * w - 2].to_i64())
+                let (a, b) = (if l > q { l - q } else { q - l }, if u > q { u - q } else { q - u })
+                if (l < q && q < u) || (u < q && q < l) { if a > 32 || b > 32 { l + u - q } else { l + u >> 1 } } else if a > b { l } else { u }
+            }
+            v[o] = (guess + (diff << 2 | low) & 0xffff).to_u16()
+        }
+    }
+    v
+}
+
+/// Panasonic keeps its bits in blocks of 16 KB, of which two parts have changed places, and reads them from the back.
+priv struct Pana { block: Vec<u8> = [], left: u64 = 0, at: u64, split: u64 }
+
+@overflow(wrap)
+priv fn Pana.take(mut p: Pana, d: [u8], n: u64) -> u64 {
+    if p.left == 0 {
+        p.block = Vec.filled(0x4001, 0u8)
+        for i in 0..0x4000u64 { if p.at + i < d.len() { p.block[(i + p.split) % 0x4000] = d[p.at + i] } }
+        p.at += 0x4000
+    }
+    p.left = p.left - n & 0x1ffff
+    let b = p.left >> 3 ^ 0x3ff0
+    (p.block[b].to_u64() | p.block[b + 1].to_u64() << 8) >> (p.left & 7) & ((1u64 << n) - 1)
+}
+
+@overflow(wrap)
+fn pana_dots(d: [u8], at: u64, w: u64, h: u64, split: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    let p = Pana { at, split }
+    for _ in 0..h {
+        let (guess, some, sh): ([i64; 2], [u64; 2], u64) = ([0, 0], [0, 0], 0)
+        for x in 0..w {
+            let i = x % 14
+            if i == 0 { guess = [0, 0]; some = [0, 0] }
+            if i % 3 == 2 { sh = 4 >> (3 - p.take(d, 2)) }
+            let c = i & 1
+            if some[c] != 0 {
+                let j = p.take(d, 8)
+                if j != 0 {
+                    guess[c] -= 0x80i64 << sh.to_i64()
+                    if guess[c] < 0 || sh == 4 { guess[c] = guess[c] & ((1i64 << sh.to_i64()) - 1) }
+                    guess[c] += (j << sh).to_i64()
+                }
+            } else {
+                some[c] = p.take(d, 8)
+                if some[c] != 0 || i > 11 { guess[c] = (some[c] << 4 | p.take(d, 4)).to_i64() }
+            }
+            v.push((guess[x & 1] & 0xffff).to_u16())
+        }
+    }
+    v
+}
+
+/// Newer Panasonics: 16 bytes hold nine numbers of 14 bits or ten of 12.
+@overflow(wrap)
+fn pana_packs(d: [u8], at: u64, w: u64, h: u64, bits: u64, split: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    let each: u64 = if bits == 14 { 9 } else { 10 }
+    let mask = (1u64 << bits) - 1
+    let k: u64 = 0
+    while v.len() < w * h {
+        // Two parts of each block of 16 KB may have changed places.
+        let b = at + k / 1024 * 16384
+        let p = k % 1024 * 16 + 16384 - split
+        let (lo, hi): (u64, u64) = (0, 0)
+        for i in 0..8u64 {
+            let (g, q) = (b + (p + i) % 16384, b + (p + 8 + i) % 16384)
+            if g < d.len() { lo |= d[g].to_u64() << i * 8 }
+            if q < d.len() { hi |= d[q].to_u64() << i * 8 }
+        }
+        for i in 0..each {
+            if v.len() >= w * h { break }
+            let s = i * bits
+            let x = if s >= 64 { hi >> (s - 64) } else if s + bits > 64 { lo >> s | hi << (64 - s) } else { lo >> s }
+            v.push((x & mask).to_u16())
+        }
+        k += 1
+    }
+    v
+}
+
+/// Panasonic's way with a scale for every three dots: 11 numbers of 14 bits or 14 of 12 in 16 bytes, from the last byte to the first.
+@overflow(wrap)
+fn pana_scaled(d: [u8], at: u64, w: u64, h: u64, deep: bool) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    let (each, first, rest, zero, half): (u64, u64, u64, i64, i64) = if deep { (11, 14, 10, 0x200, 0x2000) } else { (14, 12, 8, 0x80, 0x800) }
+    let turned: Vec<u8> = Vec.filled(16, 0u8)
+    let p = at
+    for _ in 0..h {
+        for x in 0..w / each {
+            for i in 0..16u64 { turned[15 - i] = if p + i < d.len() { d[p + i] } else { 0u8 } }
+            p += 16
+            let s = Sips { at: 0, end: 16 }
+            let (odd, even): ([i64; 2], [i64; 2]) = ([0, 0], [0, 0])
+            let (scale, near): (i64, i64) = (0, 0)
+            for i in 0..each {
+                if i % 3 == 2 { let base = s.take(turned, 2).to_i64(); if base == 3 { base = 4 }; near = zero << base; scale = 1i64 << base }
+                let e = s.take(turned, if i < 2 { first } else { rest }).to_i64()
+                let c = i & 1
+                if odd[c] != 0 {
+                    e = e * scale
+                    if near < half && even[c] > near { e += even[c] - near }
+                    even[c] = e
+                } else { odd[c] = e; if e != 0 { even[c] = e } else { e = even[c] } }
+                v.push(std.num.clamp<i64>(e - 15, 0, 65535).to_u16())
+            }
+            let _ = x
+        }
+        for _ in 0..w % each { v.push(0u16) }
+    }
+    v
+}
+
+/// Kodak: rows in pieces of 256, first the length of every number and then the numbers, or plain ones of 12 bits.
+@overflow(wrap)
+fn kodak_dots(d: [u8], from: u64, w: u64, h: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    let at = from
+    for _ in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let n = std.num.min<u64>(256, w - x)
+            let size = (n + 3) / 4 * 4
+            let lens: Vec<u64> = []
+            let plain = false
+            for i in 0..size / 2 { let b = if at + i < d.len() { d[at + i].to_u64() } else { 0 }; lens.push(b & 15); lens.push(b >> 4); if b & 15 > 12 || b >> 4 > 12 { plain = true } }
+            let out: Vec<i64> = []
+            if plain {
+                for i in 0..(size + 7) / 8 {
+                    let r: Vec<u64> = []
+                    for k in 0..6u64 { r.push(LOW.u16(d, at + (i * 6 + k) * 2)) }
+                    out.push((r[0] >> 12 << 8 | r[2] >> 12 << 4 | r[4] >> 12).to_i64())
+                    out.push((r[1] >> 12 << 8 | r[3] >> 12 << 4 | r[5] >> 12).to_i64())
+                    for k in 0..6u64 { out.push((r[k] & 0xfff).to_i64()) }
+                }
+                at += (size + 7) / 8 * 12
+            } else {
+                at += size / 2
+                let (hold, have): (u64, u64) = (0, 0)
+                if size & 7 == 4 { hold = HIGH.u16(d, at); have = 16; at += 2 }
+                let past: [i64; 2] = [0, 0]
+                for i in 0..size {
+                    let l = lens[i]
+                    if have < l {
+                        for j in 0..4u64 { if at + j < d.len() { hold += d[at + j].to_u64() << (have + (j * 8 ^ 8)) } }
+                        at += 4
+                        have += 32
+                    }
+                    let e = (hold & ((1u64 << l) - 1)).to_i64()
+                    hold >>= l
+                    have -= l
+                    if l > 0 && e >> (l - 1).to_i64() == 0 { e -= (1i64 << l.to_i64()) - 1 }
+                    past[i & 1] += e
+                    out.push(past[i & 1])
+                }
+            }
+            for i in 0..n { v.push(std.num.clamp<i64>(out[i], 0, 65535).to_u16()) }
+            x += n
+        }
+    }
+    v
+}
+
+/// Nikon: steps from the dot two places back, with one of six lists, and a line of points between what is stored and what was seen.
+@overflow(wrap)
+fn nikon_dots(d: [u8], at: u64, notes: u64, e: Ends, w: u64, h: u64, bits: u64) -> Vec<u16> {
+    let p = notes
+    let (v0, v1) = (if p + 2 < d.len() { d[p] } else { 0u8 }, if p + 2 < d.len() { d[p + 1] } else { 0u8 })
+    p += 2
+    if v0 == 0x49 || v1 == 0x58 { p += 2110 }
+    let which: u64 = (if v0 == 0x46 { 2 } else { 0 }) + (if bits == 14 { 3 } else { 0 })
+    let past: [i64; 4] = [e.u16(d, p).to_i64(), e.u16(d, p + 2).to_i64(), e.u16(d, p + 4).to_i64(), e.u16(d, p + 6).to_i64()]
+    let many = e.u16(d, p + 8)
+    p += 10
+    let top = 1u64 << bits
+    let curve: Vec<u16> = []
+    for i in 0..0x4000u64 { curve.push(i.to_u16()) }
+    let split: u64 = 0
+    let step = if many > 1 { top / (many - 1) } else { 0 }
+    if v0 == 0x44 && v1 == 0x20 && step > 0 {
+        for i in 0..top { let k = i / step; if k + 1 >= many { curve[i] = e.u16(d, p + (many - 1) * 2).to_u16(); continue }; let part = i % step; curve[i] = ((e.u16(d, p + k * 2) * (step - part) + e.u16(d, p + k * 2 + 2) * part) / step).to_u16() }
+        split = e.u16(d, notes + 562)
+    } else if v0 != 0x46 && many <= 0x4001 { for i in 0..0x4000u64 { curve[i] = e.u16(d, p + std.num.min<u64>(i, std.num.max<u64>(many, 1) - 1) * 2).to_u16() } }
+    let t = nikon_list(which)
+    let s = Sips { at, end: d.len() }
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        if split > 0 && y == split { t = nikon_list(which + 1) }
+        let run: [i64; 2] = [0, 0]
+        for x in 0..w {
+            let c = s.code(d, t)
+            let (n, sh) = (c & 15, c >> 4)
+            let diff: i64 = 0
+            if n > 0 {
+                let r = if n > sh { s.take(d, n - sh) } else { 0 }
+                diff = (((r << 1) + 1) << sh >> 1).to_i64()
+                if diff >> (n - 1).to_i64() & 1 == 0 { diff -= (1i64 << n.to_i64()) - (if sh == 0 { 1 } else { 0 }) }
+            }
+            if x < 2 { past[(y & 1) * 2 + x] = past[(y & 1) * 2 + x] + diff; run[x] = past[(y & 1) * 2 + x] } else { run[x & 1] = run[x & 1] + diff }
+            v.push(curve[std.num.clamp<i64>(run[x & 1], 0, 0x3fff).to_u64()])
+        }
+    }
+    v
+}
+
+priv fn nikon_list(which: u64) -> Lookup {
+    match which {
+        0 => lookup_of([0, 1, 5, 1, 1, 1, 1, 1, 1, 2], [5, 4, 3, 6, 2, 7, 1, 0, 8, 9, 11, 10, 12, 12])
+        1 => lookup_of([0, 1, 5, 1, 1, 1, 1, 1, 1, 2], [0x39, 0x5a, 0x38, 0x27, 0x16, 5, 4, 3, 2, 1, 0, 11, 12, 12])
+        2 => lookup_of([0, 1, 4, 2, 3, 1, 2], [5, 4, 6, 3, 7, 2, 8, 1, 9, 0, 10, 11, 12])
+        3 => lookup_of([0, 1, 4, 3, 1, 1, 1, 1, 1, 2], [5, 6, 4, 7, 8, 3, 9, 2, 1, 0, 10, 11, 12, 13, 14])
+        4 => lookup_of([0, 1, 5, 1, 1, 1, 1, 1, 1, 1, 2], [8, 0x5c, 0x4b, 0x3a, 0x29, 7, 6, 5, 4, 3, 2, 1, 0, 13, 14])
+        _ => lookup_of([0, 1, 4, 2, 2, 3, 1, 2], [7, 6, 8, 5, 9, 4, 10, 3, 11, 12, 2, 0, 1, 13, 14])
+    }
+}
+
+/// Sony's first way: columns from right to left, the even rows of each before the odd ones.
+@overflow(wrap)
+fn sony_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
+    let t = lookup_pairs(15, [0xf11, 0xf10, 0xe0f, 0xd0e, 0xc0d, 0xb0c, 0xa0b, 0x90a, 0x809, 0x708, 0x607, 0x506, 0x405, 0x304, 0x303, 0x300, 0x202, 0x201])
+    let v: Vec<u16> = Vec.filled(w * h, 0u16)
+    let s = Sips { at, end: d.len() }
+    let sum: i64 = 0
+    for k in 0..w { let x = w - 1 - k; for odd in 0..2u64 { let y = odd; while y < h { sum += s.lean(d, s.code(d, t)); v[y * w + x] = (sum & 0xffff).to_u16(); y += 2 } } }
+    v
+}
+
+/// Sony's second way: 16 dots of a colour in 16 bytes, as steps between the darkest and the lightest of them.
+@overflow(wrap)
+fn sony_steps(d: [u8], at: u64, w: u64, h: u64, curve: [u16]) -> Vec<u16> {
+    let v: Vec<u16> = Vec.filled(w * h, 0u16)
+    for y in 0..h {
+        let p = at + y * w
+        let x: u64 = 0
+        while x + 30 < w {
+            if p + 17 > d.len() { return v }
+            let head = LOW.u32(d, p)
+            let (most, least, im, il) = (head & 0x7ff, head >> 11 & 0x7ff, head >> 22 & 15, head >> 26 & 15)
+            let sh: u64 = 0
+            while sh < 4 && 0x80u64 << sh <= (if most > least { most - least } else { 0 }) { sh += 1 }
+            let bit: u64 = 30
+            for i in 0..16u64 {
+                let e: u64 = 0
+                if i == im { e = most } else if i == il { e = least } else {
+                    let q = p + (bit >> 3)
+                    e = std.num.min<u64>(((d[q].to_u64() | d[q + 1].to_u64() << 8) >> (bit & 7) & 0x7f) * (1u64 << sh) + least, 0x7ff)
+                    bit += 7
+                }
+                let o = x + i * 2
+                if o < w { v[y * w + o] = curve[e] }
+            }
+            p += 16
+            x += if x & 1 == 1 { 31 } else { 1 }
+        }
+    }
+    v
+}
+
+/// Undoes the scrambling of Sony's oldest files.
+struct Unsony { pad: Vec<u32> = [], p: u64 = 0 }
+
+@overflow(wrap)
+fn unsony(key: u64) -> Unsony {
+    let u = Unsony {}
+    let k = key.to_u32()
+    for _ in 0..4u64 { k = k * 48828125u32 + 1; u.pad.push(k) }
+    u.pad[3] = u.pad[3] << 1 | (u.pad[0] ^ u.pad[2]) >> 31
+    for i in 4..127u64 { u.pad.push((u.pad[i - 4] ^ u.pad[i - 2]) << 1 | (u.pad[i - 3] ^ u.pad[i - 1]) >> 31) }
+    u.pad.push(0u32)
+    u.p = 127
+    u
+}
+
+@overflow(wrap)
+fn Unsony.next(mut u: Unsony) -> u32 {
+    u.p += 1
+    let k = u.pad[u.p & 127] ^ u.pad[u.p + 64 & 127]
+    u.pad[u.p - 1 & 127] = k
+    k
+}
+
+/// Phase One and Leaf: eight dots share two lengths. Its bits come in words with the lowest byte first.
+@overflow(wrap)
+fn phase_dots(d: [u8], base: u64, rows: u64, w: u64, h: u64, way: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    let steps: [u64; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13]
+    for y in 0..h {
+        let from = std.num.min<u64>(base + LOW.u32(d, rows + y * 4), d.len())
+        let words = swapped_words(d[from..std.num.min<u64>(from + w * 3 + 64, d.len())])
+        let s = Sips { at: 0, end: words.len() }
+        let (past, lens): ([i64; 2], [u64; 2]) = ([0, 0], [14, 14])
+        for x in 0..w {
+            if x >= w / 8 * 8 { lens = [14, 14] } else if x & 7 == 0 {
+                for i in 0..2u64 {
+                    let j: u64 = 0
+                    while j < 5 && s.take(words, 1) == 0 { j += 1 }
+                    if j > 0 { lens[i] = steps[(j - 1) * 2 + s.take(words, 1)] }
+                }
+            }
+            let c = x & 1
+            if lens[c] == 14 { past[c] = s.take(words, 16).to_i64() } else { past[c] += s.take(words, lens[c]).to_i64() + 1 - (1i64 << (lens[c] - 1).to_i64()) }
+            let e = past[c] & 0xffff
+            if way == 5 && e < 256 { e = (e.to_f64() * e.to_f64() / 3.969 + 0.5).to_i64() }
+            v.push(std.num.min<i64>(if way == 8 { e } else { e << 2 }, 65535).to_u16())
+        }
+    }
+    v
+}
+
+/// Hasselblad: a JPEG without loss that takes its dots by two, first both lengths and then both numbers.
+@overflow(wrap)
+fn hasselblad_dots(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> fails { Error } {
+    let (i, t, body) = (at + 2, Lookup {}, 0u64)
+    while i + 4 <= d.len() && d[i] == 255 {
+        if d[i + 1] == 255 { i += 1; continue }
+        let end = i + 2 + HIGH.u16(d, i + 2)
+        if end > d.len() { break }
+        if d[i + 1] == 0xc4 && end > i + 21 { t = lookup_of(d[i + 5..i + 21], d[i + 21..end]) }
+        if d[i + 1] == 0xda { body = end; break }
+        i = end
+    }
+    if body == 0 || t.wide == 0 { fail raw_bad() }
+    let words = swapped_words(d[body..d.len()])
+    let s = Sips { at: 0, end: words.len() }
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    for _ in 0..h {
+        let past: [i64; 2] = [0x8000, 0x8000]
+        for _ in 0..(w + 1) / 2 {
+            let (a, b) = (s.code(words, t), s.code(words, t))
+            // Sixteen bits are there too, unlike in other JPEGs.
+            past[0] += if a == 16 { let v = s.take(words, 16).to_i64(); if v == 65535 { -32768 } else if v >> 15 == 0 { v - 65535 } else { v } } else { s.lean(words, a) }
+            past[1] += if b == 16 { let v = s.take(words, 16).to_i64(); if v == 65535 { -32768 } else if v >> 15 == 0 { v - 65535 } else { v } } else { s.lean(words, b) }
+            v.push((past[0] & 0xffff).to_u16())
+            v.push((past[1] & 0xffff).to_u16())
+        }
+        if w & 1 == 1 { v.truncate(v.len() - 1) }
+    }
+    v
+}
+
+/// Canon's oldest way (CRW): blocks of 64 numbers, a list for the first of them and one for the others.
+@overflow(wrap)
+fn canon_dots(d: [u8], w: u64, h: u64, which: u64) -> (Vec<u16>, u64) {
+    // An FF in the packed part always has a zero behind it. Without that the two lowest bits come first, by themselves.
+    let low = true
+    for i in 540..std.num.min<u64>(0x3fff, std.num.max<u64>(d.len(), 541) - 1) { if d[i] == 255 { if d[i + 1] != 0 { low = true; break }; low = false } }
+    let (first, second) = canon_lists(std.num.min<u64>(which, 2))
+    let v: Vec<u16> = Vec.filled(w * h, 0u16)
+    let from = 540 + (if low { w * h / 4 } else { 0 })
+    let s = Sips { at: std.num.min<u64>(from, d.len()), end: d.len(), stuffed: true }
+    let (carry, count): (i64, u64) = (0, 0)
+    let base: [i64; 2] = [512, 512]
+    let y: u64 = 0
+    while y < h {
+        for b in 0..std.num.min<u64>(8, h - y) * w / 64 {
+            let diff: [i64; 64] = [0; 64]
+            let i: u64 = 0
+            while i < 64 {
+                let leaf: u64 = 0
+                if i > 0 { leaf = s.code(d, second) } else { leaf = s.code(d, first) }
+                if leaf == 0 && i > 0 { break }
+                if leaf == 255 { i += 1; continue }
+                i += leaf >> 4
+                let n = leaf & 15
+                if n > 0 { let e = s.lean(d, n); if i < 64 { diff[i] = e } }
+                i += 1
+            }
+            diff[0] += carry
+            carry = diff[0]
+            for i in 0..64u64 {
+                if count % w == 0 { base = [512, 512] }
+                count += 1
+                base[i & 1] += diff[i]
+                let o = y * w + b * 64 + i
+                if o < v.len() { v[o] = (base[i & 1] & 0x3ff).to_u16() }
+            }
+        }
+        y += 8
+    }
+    if low { for i in 0..w * h { let p = 26 + i / 4; if p < d.len() { v[i] = v[i] << 2 | (d[p] >> (i % 4 * 2).to_u8() & 3).to_u16() } } }
+    (move v, if low { 4095 } else { 1023 })
+}
+
+/// The six lists of Canon's oldest cameras: 16 counts, then what the codes mean.
+priv fn canon_lists(which: u64) -> (Lookup, Lookup) {
+    let (a, b): ([u8; 87], [u8; 540]) = (CANON_FIRST, CANON_SECOND)
+    let (i, k) = (which * 29, which * 180)
+    (lookup_of(a[i..i + 16], a[i + 16..i + 29]), lookup_of(b[k..k + 16], b[k + 16..k + 180]))
+}
+const CANON_FIRST: [u8; 87] = [
+    0, 1, 4, 2, 3, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 5, 6, 2, 7, 1, 8, 9, 0, 10, 11, 255, 0, 2, 2, 3, 1, 1, 1,
+    1, 2, 0, 0, 0, 0, 0, 0, 0, 3, 2, 4, 1, 5, 0, 6, 7, 9, 8, 10, 11, 255, 0, 0, 6, 3, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 6, 5, 7, 4, 8, 3, 9, 2, 0, 10, 1, 11, 255
+]
+const CANON_SECOND: [u8; 540] = [
+    0, 2, 2, 2, 1, 4, 2, 1, 2, 5, 1, 1, 0, 0, 0, 139, 3, 4, 2, 5, 1, 6, 7, 8, 18, 19, 17, 20, 9, 21, 34, 0, 33, 22, 10, 240,
+    35, 23, 36, 49, 50, 24, 25, 51, 37, 65, 52, 66, 53, 81, 54, 55, 56, 41, 121, 38, 26, 57, 86, 87, 40, 39, 82, 85, 88, 67, 118, 89, 119, 84, 97, 249,
+    113, 120, 117, 150, 151, 73, 183, 83, 215, 116, 182, 152, 71, 72, 149, 105, 153, 145, 250, 184, 104, 181, 185, 214, 247, 216, 103, 70, 69, 148, 137, 248, 129, 213, 246, 180,
+    136, 177, 42, 68, 114, 217, 135, 102, 212, 245, 58, 167, 115, 169, 168, 134, 98, 199, 101, 200, 201, 161, 244, 209, 233, 90, 146, 133, 166, 231, 147, 232, 193, 198, 122, 100,
+    225, 74, 106, 230, 179, 241, 211, 165, 138, 178, 154, 186, 132, 164, 99, 229, 197, 243, 210, 196, 130, 170, 218, 228, 242, 202, 131, 163, 162, 195, 234, 194, 226, 227, 255, 255,
+    0, 2, 2, 1, 4, 1, 4, 1, 3, 3, 1, 0, 0, 0, 0, 140, 2, 3, 1, 4, 5, 18, 17, 6, 19, 7, 8, 20, 34, 9, 33, 0, 35, 21, 49, 50,
+    10, 22, 240, 36, 51, 65, 66, 25, 23, 37, 24, 81, 52, 67, 82, 41, 53, 97, 57, 113, 98, 54, 83, 38, 56, 26, 55, 129, 39, 145, 121, 85, 69, 40, 114, 89,
+    161, 177, 68, 105, 84, 88, 209, 250, 87, 225, 241, 185, 73, 71, 99, 106, 249, 86, 70, 168, 42, 74, 120, 153, 58, 117, 116, 134, 101, 193, 118, 182, 150, 214, 137, 133,
+    201, 245, 149, 180, 199, 247, 138, 151, 184, 115, 183, 216, 217, 135, 167, 122, 72, 130, 132, 234, 244, 166, 197, 90, 148, 164, 198, 146, 195, 104, 181, 200, 228, 229, 230, 233,
+    162, 163, 227, 194, 102, 103, 147, 170, 212, 213, 231, 248, 136, 154, 215, 119, 196, 100, 226, 152, 165, 202, 218, 232, 243, 246, 169, 178, 179, 242, 210, 131, 186, 211, 255, 255,
+    0, 0, 6, 2, 1, 3, 3, 2, 5, 1, 2, 2, 8, 10, 0, 117, 4, 5, 3, 6, 2, 7, 1, 8, 9, 18, 19, 20, 17, 21, 10, 22, 23, 240, 0, 34,
+    33, 24, 35, 25, 36, 50, 49, 37, 51, 56, 55, 52, 53, 54, 57, 121, 87, 88, 89, 40, 86, 120, 39, 65, 41, 119, 38, 66, 118, 153, 26, 85, 152, 151, 249, 72,
+    84, 150, 137, 71, 183, 73, 250, 117, 104, 182, 103, 105, 185, 184, 216, 82, 215, 136, 181, 116, 81, 70, 217, 248, 58, 214, 135, 69, 122, 149, 213, 246, 134, 180, 169, 148,
+    83, 42, 168, 67, 245, 247, 212, 102, 167, 90, 68, 138, 201, 232, 200, 231, 154, 106, 115, 74, 97, 199, 244, 198, 101, 233, 114, 230, 113, 145, 147, 166, 218, 146, 133, 98,
+    243, 197, 178, 164, 132, 186, 100, 165, 179, 210, 129, 229, 211, 170, 196, 202, 242, 177, 228, 209, 131, 99, 234, 195, 226, 130, 241, 163, 194, 161, 193, 227, 162, 225, 255, 255
+]

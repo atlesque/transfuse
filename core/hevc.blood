@@ -37,13 +37,14 @@ const HEVC_COS: [i32; 33] = [64, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75,
 
 /// A decoded picture: a plane of light and, unless `chroma` is 0, two of colour.
 /// `chroma` is 1 for half-size colour, 2 for half-width and 3 for full size.
-struct Planes { w: u64, h: u64, chroma: u64, depth: u64, luma: Vec<u16>, cb: Vec<u16>, cr: Vec<u16>, full: bool, matrix: u64, primaries: u64 }
+/// `middle` says that half size colours lie in the middle of the dots they are for, and not on the first.
+struct Planes { w: u64, h: u64, chroma: u64, depth: u64, luma: Vec<u16>, cb: Vec<u16>, cr: Vec<u16>, full: bool, matrix: u64, primaries: u64, transfer: u64 = 2, middle: bool = false }
 
 // --- Plain bits, for the headers ---
 
 struct Plain { d: Vec<u8>, at: u64 = 0 }
 
-priv fn Plain.u(mut b: Plain, n: u64) -> u64 {
+fn Plain.u(mut b: Plain, n: u64) -> u64 {
     let v: u64 = 0
     for _ in 0..n {
         let p = b.at / 8
@@ -52,9 +53,9 @@ priv fn Plain.u(mut b: Plain, n: u64) -> u64 {
     }
     v
 }
-priv fn Plain.flag(mut b: Plain) -> bool { b.u(1) == 1 }
+fn Plain.flag(mut b: Plain) -> bool { b.u(1) == 1 }
 /// Numbers that are short when small.
-priv fn Plain.ue(mut b: Plain) -> u64 {
+fn Plain.ue(mut b: Plain) -> u64 {
     let zeros: u64 = 0
     while zeros < 32 && b.u(1) == 0 { zeros += 1 }
     if zeros >= 32 { return 0 }

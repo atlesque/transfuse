@@ -1,0 +1,165 @@
+namespace transfuse
+
+// Small samples of what cameras and archives write. Files of real cameras and against other programs: scripts/checks.
+
+/// 32 by 24 dots in JPEG 2000: red grows to the right by 8, green downwards by 10, blue by 4 both ways.
+const WAVES: str = "AAAADGpQICANCocKAAAAFGZ0eXBqcDIgAAAAAGpwMiAAAAAtanAyaAAAABZpaGRyAAAAGAAAACAAAwcHAAAAAAAPY29scgEAAAAAABAAAAFxanAyY/9P/1EALwAAAAAAIAAAABgAAAAAAAAAAAAAACAAAAAYAAAAAAAAAAAAAwcBAQcBAQcBAf9SAAwAAAABAQIEBAAB/1wACkBASEhQSEhQ/2QAJQABQ3JlYXRlZCBieSBPcGVuSlBFRyB2ZXJzaW9uIDIuNS4w/5AACgAAAAAA8wAB/5PfgSASJ1XZjrSP7peJw8/9BxDBWq0MX8iAMirXVo+9/fVPLqfrrZTPtJgBFYg5TXUDRHxUgmPXu+y2fZ1iVSEm9GluzTHhZCBt8AdIPuv/f9+BUCd9eOdXxrJqg8aftOgJXZyStndEOvUXkcsDg1CtEPsRAn4ek11fIUG3l8B8IcD5AwA2nPlAjcC4wH/A+QLA+QMANp0oHz9B5cdeB3/B84aD5ww2nSgfKH9B5gUNfADAOiQHwihfp8e/jKQpXZ/AfCLAfCKAX6fFRn+Mjqkdn8D5AsD5BABfp8VGv4yOqP94jMwf/9k="
+/// The same dots in JPEG XR, with nothing lost.
+const RIPPLES: str = "SUm8ASAAAAAkw91vA07+S7GFPXd2jckMAAAAAAAAAAAIAAG8AQAQAAAACAAAAAK8BAABAAAAAAAAAIC8BAABAAAAIAAAAIG8BAABAAAAGAAAAIK8CwABAAAAJQbAQoO8CwABAAAAJQbAQsC8BAABAAAAhgAAAMG8BAABAAAApQQAAAAAAABXTVBIT1RPABFFwHEAHwAXYADAAAAMAAAAwAAAAAABAAAAFgCxAz7/AAABAentSBzQsOtkjx5l8hM7WsKIaQAAAQL8GZgDXS08ZTpKMSDGHCCkDAOA08bGMIDEJBCHxSFBVyZwYAoBCkAAGaFlA/kAhijOQjCCBwgQSHEMSZzlghACFgQhh4hEaMAsQgBlzxPooggGYQziEUAxMyEFUBEMCiGAyCGAfwyB8xQABgAgAbgRgzOQ0MyOaCCUJSfhAhBEJjELB0RcsNRwzIcQQQUyEKCkihGkjABAAAABA/EGYUMo0eFDITHpceKNh3evIykX8NRxw5B2GPFsPENr4o2cpX+Oz975yDhN5+8jII20bYNh15Bwm8/aD5HmzY0cOXIOwx5bgV8g7DH8dilfL3k+YRBQ8RY4UQsWo27wFHh6G4LCReCZqCFIkW5Dh/YcgsNk4MeCo+f2CoKLbtwA0fPaNFoJFrHmFcsT5SmR6EYvFjWDj7DmFjSwO6EcXguOso4emOQV2ZmvlFfJuvkFhsnBH/De7vDmFjSwK/C8Gi40qLdfMNGjdk7LVBFLRXIacn4nuZN5ZvjbNhN2b42zYTf2KXCfiXbvNUEUskpsa/xVwlSCKWSU2Nfwnlsk+H4m45Jx9ufwP4q4Sr8TcWyccdzGo8No28Yrm6PX3leOvJbCXitedryut9+iqJFG4/ss+0paX90mF/ZZ95eXX43wrIO8b4VNJSm5s15PzP1lljLROYTC5WaVYomFyzSrFEw8DgZWaVYomHJCG7NlZhvgJPd/Ug+BwPA4HASa3+kg+xhme5vdiF94Ac+YdADfTTD6Y3VewAyqb7oNBoAN0ANJqvmg6BJWfUClpcqwN1xfyv/NaHg/5417/SHNoFTX2o4cOH0co8bzYUMjDEtGuyFDE9FS3gQahiEKhifFuVKhQFmopzI6HWXss2BAJjAOSUsd8pRZ4GZeWFB66kBLcgIOg6W5AQ34GL4BQz6LLf/AfEmEUIgAHzrCOV0J9SwBajVMjSmf6Co75qlMjyvWqdFiUAMDjsH7ElC8heTQbNgpf/gpSf4KDKyufwXXJiEDV1bOKQEAgHykLTa1kkJoaAtm6nyytNqtFlo58xQcB0NPG0NOJB6Rv7EhpYDlny2I6nWYgc42YgdZnWAAAAEEMOrfCBy64TABTNoL/1IHXCYL4g4hgAKY5QyosAMDwc8cOIYZ8M/aSvt1ExGbmkRqDyqH2IS5EagIE8jNzEZuYoNwIzc0iNRihARm5ogT4uSpjGPQMCQAZAAQAYIcbgk706oSEKErwA4iyp0CdH9zwcgwgCFGQocQy0l9Dw7RDEPLpCZ9XE4+BevZjN9JJpkMCsBfAJghJ5KJYHARADDpJXe/RnkkAOkldcIPySDz4idQ4wp8Z7IDB7EJADAgTPwKwLGywjmOgTv218Dlxk4xm9M53KJMWpxp2lgehpo/JYZg8qIQDqACIgO94i68oYsJB41Q+RABxDFD262kJr+Jp1wnnUE8WwBKBJ1wmtyEwoAtZ5ToFZQbhBEPhgTIzc0QJ5iGeERGJQKxKBWMYhnbICUCtfRKedsgs2mA"
+/// The same dots in JPEG XL, and 80 by 72 dots with a see-through right half as waves in steps, and as differences of halves.
+const SPARKS: str = "/wrFQEBxIQgCAQCMAUsoo9ymk4nJg+93paCgIKHgiEZQMDJSUGCOoqJwvhiDwRiDkSVgKsbGVm0EAAQIAQYA2gMAwF8sAPj//wcAAwAAAOA4MMUAQ1HFMMUAQ1HFMMUAQ1HFMMVmQ6cyKSilyoEJAA=="
+const GLEAMS: str = "/woREthQXAgKBAAAMAMAOABYAFhKoQNUt1RkPD2kD08/jAZoIU08bRgdQBf4OsHohkZXgAbeMMSejCJbQA0huoyxJzpnDgQOvZ9ECjxX57h2ed5S3z/9TPxXH137EDkkGpAmoxwTwqwW/9tTdtEZFMJDlaGn/OGcJHfO7Q2gdyNqRnNDiCAHQBeBWbEGlRFS5HgBD5NjtYbAWW2iQ1f8+/W5re5FFG9Dp1CqI5oUiWibxGpIeBrhzOZcTL8I4FlwwCGFR+aGv1Z+nFg5+NfwuwOnm0rfwA4BaAPgwwRIAKQDq3IJAIAKlVHGDV7O9Xz5ocNi2sZ1hrbatrAkkYbI2/3UJBlUS5CTu+U1ADLQUFDwhVHCVVJQUFBgg5gZGWPGmDHGi4oxY1DG4ExsQBhj8OIYo2NUVKzUutj0/+bJGW23o+//qlqk7xvuGYy1vPm+za78mO+bKe0M4/sKcCNFhbHbjkL9xnPTZDoGiWGp146ECeXOuqlVpNbNz93//7tRz0/9JrbnQ9VwGNTCAoBQmPAwonET0YJN45Un43dUSIEjYFWMkbExEjoOBMDro7qwn8MKkwBw3g5/eKmiSlOnYGZ2HsOs2vwXLBE="
+const GLIMMERS: str = "/woREthQXAgIBAgAFAgAOABYAFiaBxHoOYyIjY6IYXRsrGgAbeIWRAAoKUci2QiOTOQpWHkEbljIPLvmHfDTHAlOEdzwE1qFruS0s+fcsMdzgY1DE7Q+wyjtdv3ti5HA7Id/VxqdfVOekcMF/boCimwQZhg8Z8qAypmMI5EmUiJXuUS5unXbtm3bAiKRSATgFGMIKSrWYYgEV9ExxgjHCg2jcIUQIcSyUlncGhEjYhgbEY2za4oxxkZdZCTG7u4u7uBEi1XbBA5GQHJQZoz+WG3CzVHN9ZQUX9Gp/QVBAyVYwiLI0QxqVHzMAyVySRQilT/T5ESTrtyf1tM5o6xH3zQn07Aa2v9/YfZv3/iPDOP/39kI7Pb/PzWZ/v+yUik2KTIAEIAUgkL0yzzhEqQLylIij8Jw+VSlcI0RUURbZtajOCsBvsCZ+Rkzd54heUEr0r3rY3E3XzemzY0b3V1Fo+S/iYhX4vRQ5IWkWETk5UXWatHVOUBnQFzu09dqv0uGAFjeBjvT2lftlFk2k1k2I6NlEjFIDv+qDyzx2h8jRv1n+i+B087JsKRRWgk/m2F4GyDJVgYhN7iKwmoVslYA/6yZp3AEhonusNSpI3ZICVlbKtIRJ1M9UuGhDHYGyEwHcMXBlf9t9d9yf6ygx/aBRHAI4keQ639Ssd+D//+8/5rvl1sBAKD+elVVjf8qxVvMrBMB"
+/// The 32 by 24 dots in AVIF, 80 by 72 dots stored narrower and with film grain, and the same with a see-through right half that darkens them.
+const STILLS: str = "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUEAAADybWV0YQAAAAAAAAAoaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAGxpYmF2aWYAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAABGgAAASEAAAAoaWluZgAAAAAAAQAAABppbmZlAgAAAAABAABhdjAxQ29sb3IAAAAAamlwcnAAAABLaXBjbwAAABRpc3BlAAAAAAAAACAAAAAYAAAAEHBpeGkAAAAAAwgICAAAAAxhdjFDgSAAAAAAABNjb2xybmNseAABAA0AAIAAAAAXaXBtYQAAAAAAAAABAAEEAQKDBAAAASltZGF0EgAKCDgRP35QENACMpICEAAA1tPdNpu6fC8gpEPk5euIbZ//+V3BOO9NT1Asw9rXXuxknR+Bcp18dzAm1YhrZBCOnWd6Hbej3UZIf/+18kAHVc3w+Zyu6gYmc1Rp8XNSBwts0D6bNSAXNIV445gSjWDYBLaphxkGBP3IQD00c8Dck1f3tssu2dKJs6YfpC4zENpk/NIiHi027GOsG1K457JHs7SkQ+9mRJzqQ2avV956CCVvma5dfxlgqLjJ6T7YFytrrd3Qas85T2MT1/mCPSlnqwc/X01FlYi/XtBR2hElqlM8Pfpkr+hhtxeF35NYx3dit3RRYoj0GJODWzerSUUJpuOnepkje3pyt0Do0IF4BAsEcEgPwwKu6Gt8gz63wA=="
+const GRAINS: str = "AAAAGGZ0eXBhdmlmAAAAAGF2aWZtaWYxAAAAi21ldGEAAAAAAAAADnBpdG0AAAAAAAEAAAAeaWxvYwAAAABEAAABAAEAAAABAAAAqwAAAjoAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAADBpcHJwAAAAFGlwY28AAAAMYXYxQ4EAAAAAAAAUaXBtYQAAAAAAAAABAAEBgQAAAkJtZGF0EgAKCRgZp8f2gQEDBjKqBCl4F3agAQABQaCE5ACB/oCQBgIFpAU2BMgESfO78w3yL/AJAAAgIkAwYDuARJ9Mv1PfWv9g+EgYOAgX2IfYdpgWeAdoZvfLWkhXtviMJ+gnuHeoR+f4F+gH6CfXuNc4ZyiH+SXLqAfn99jnx/fYB/h2GHgoCBgHmyeH6CgoJ8gEgMCAQGBAMNPNoPV2pnHw1ANqP0Eu9253GMgBruD/v/93ty9YuGdjqqgYi0w4r21GxPj4MfAaoCFYSWnDNw+yBRlrRtBqLt/IkFhumSrj9J0HTuxbnuvXthyP/lszaGvrsZlvrr6ou1MUG7dDX+ZnPAdxIwLg+pR/6kLhqxhsRSSPJeAMqf7SwgQIXv7z1v+kXwhGrYJ9e7nV3Y+B/XbT0gXwcmIbjZCAyY4de3ZFv+wNeqQn5iSFhCwIXfPcnSn3rgK0pW3TyfF+UOqUcsgB6c1hwFEZ83rAPOnXN0Dt+ouKjvT7m+cmhYnQFSWZ9DN3MzQX4LI/uwcD/w0Lk5BtPgzghEPvCD84Ykz+e5IOywKh3PtAMsfR5mm1DrbkHFjSxINMVlvx/C9BXCAQpKGMngLfTz/iv+yEnlwqNdTPfIxzkIXA9JIeqDQ/ZmWAyllKOFOxpyAUDSHcqAv1VYogLe6ubqUw5CIIgvq/UBxcCY6hCSxZRV8mKdd1nKMBVCWA/qcuOCSwnQmSaDfG4In74+mgVi/bo0ip9f0CsKobXSKfJ4YBqfcnVxBA"
+const VEILS: str = "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUEAAAGbbWV0YQAAAAAAAAAoaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAGxpYmF2aWYAAAAADnBpdG0AAAAAAAEAAAAsaWxvYwAAAABEAAACAAEAAAABAAAB+gAAAO0AAgAAAAEAAAHDAAAANwAAAEJpaW5mAAAAAAACAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAAAaaW5mZQIAAAAAAgAAYXYwMUFscGhhAAAAAChpcmVmAAAAAAAAAA5wcmVtAAEAAQACAAAADmF1eGwAAgABAAEAAADDaXBycAAAAJ1pcGNvAAAAFGlzcGUAAAAAAAAAUAAAAEgAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBIAAAAAAAE2NvbHJuY2x4AAEADQAGgAAAAA5waXhpAAAAAAEIAAAADGF2MUOBABwAAAAAOGF1eEMAAAAAdXJuOm1wZWc6bXBlZ0I6Y2ljcDpzeXN0ZW1zOmF1eGlsaWFyeTphbHBoYQAAAAAeaXBtYQAAAAAAAAACAAEEAQKDBAACBAEFhgcAAAEsbWRhdBIACgYYGafH5VAyKxNAAEEQ9LnO3AS6RT1v1kx+ptl8wYeqze6IT6TPC/E38krncdiY7VfPr4ASAAoJOBmnx+UBDQaQMt0BFMAEEDDF/u9ltjDww2UEMqFGpEEatfZ3L+dgb3hIGlQlMb7/6LQf77ILU2PxSbYLHgvIXW3ttB+BlSLSP28HHfgMk5ZLtD5ju0tI6Xtp5iAsvhcgIpwozE8RCHKGqGOYCF2QU+CBQNUe6aw9yDpEBpeYqrhDOQAEYgbdMJOg41CG/lboaoRWNo/otiihZCJFaMSRuecYwXnli0nlluX556NSgCMdyaG67x9AyxVYFjo0TrycHvxwpZyJZ08UO5VfQxmkvtR/uZGrEzZlXJvwId9Su4XGdUuUcO7WSko="
+/// A raw photo of 32 by 24 dots with the JPEG without loss in it, squeezed.
+const SENSOR: str = "eNrz9NRi4GBgYBBj+MfAwsDIAAWMELYCiAllSwAxEyMzmC0AxMxQNjsQs0HZyg0MDPyMTAysIBOBAgJANhuQLQdkC0LNaWBiYBCCqgdhUSS2GJJd4lB2NwsDQ28TMwMTyH4g7GtiBLoU7DAmoWMQNlApg8gxJgZuIFsNqEnqGNQvQE2yUPZ/ewYGxWNcDJxAthFQQOMYKwMzkF0FZEcdg7hBFOr9kNTiEhDtm5idWgTlK0A5U+uA/lJnYPh6+P9/EN3+BkIr34LQHp4Q+QWMEFqHCUJz/IDI+2hC+LjwyAL/b/w/wqACZgoiizMyMbOwsrFzcHJx8/Dy8Qv8P8zAJwBMFwJMQHWMggz/bzFwMYESDTCUK35+b39syrbgilRzQBav4wr8TGmL1r/MRKgDMxeuKY/QHzV61OhRo4e30Yv/32QAAJmkwts="
+
+priv fn photo_sample(f: Format) -> Vec<u8> {
+    match f {
+        .Jp2 => unbase(WAVES)
+        .Jxr => unbase(RIPPLES)
+        .Jxl => unbase(SPARKS)
+        .Avif => unbase(STILLS)
+        .Raw => swell(SENSOR)
+        _ => []
+    }
+}
+
+test "jpeg 2000 gives back every dot" {
+    for d in [photo_sample(.Jp2), jp2_stream(photo_sample(.Jp2))?] {
+        assert detect("", d) == .Some(.Jp2)
+        let p = decode_image(d, .Jp2)?
+        assert p.w == 32 && p.h == 24
+        for y in 0..24u64 { for x in 0..32u64 {
+            let o = (y * 32 + x) * 4
+            assert p.pixels[o].to_u64() == x * 8 && p.pixels[o + 1].to_u64() == y * 10 && p.pixels[o + 2].to_u64() == (x + y) * 4 && p.pixels[o + 3] == 255
+        } }
+    }
+}
+
+test "jpeg xr gives back every dot" {
+    let d = photo_sample(.Jxr)
+    assert detect("", d) == .Some(.Jxr)
+    let p = decode_image(d, .Jxr)?
+    assert p.w == 32 && p.h == 24
+    for y in 0..24u64 { for x in 0..32u64 {
+        let o = (y * 32 + x) * 4
+        assert p.pixels[o].to_u64() == x * 8 && p.pixels[o + 1].to_u64() == y * 10 && p.pixels[o + 2].to_u64() == (x + y) * 4 && p.pixels[o + 3] == 255
+    } }
+}
+
+test "jpeg xl gives back every dot, or nearly every dot when it was packed with loss" {
+    let d = photo_sample(.Jxl)
+    assert detect("", d) == .Some(.Jxl)
+    let p = decode_image(d, .Jxl)?
+    assert p.w == 32 && p.h == 24
+    for y in 0..24u64 { for x in 0..32u64 {
+        let o = (y * 32 + x) * 4
+        assert p.pixels[o].to_u64() == x * 8 && p.pixels[o + 1].to_u64() == y * 10 && p.pixels[o + 2].to_u64() == (x + y) * 4 && p.pixels[o + 3] == 255
+    } }
+    for text in [GLEAMS, GLIMMERS] {
+        let p = decode_image(unbase(text), .Jxl)?
+        assert p.w == 80 && p.h == 72
+        for y in 0..72u64 { for x in 0..80u64 {
+            let o = (y * 80 + x) * 4
+            // Where one side meets the other, waves spill over.
+            if x > 28 && x < 52 { continue }
+            let cover = if x < 40 { 255 } else { y * 3 }
+            assert std.i64.abs(p.pixels[o + 3].to_i64() - cover.to_i64()) < 32
+            if cover < 60 { continue }
+            let want: [u64; 3] = [x * 3, y * 3, 255 - x - y]
+            for c in 0..3u64 { assert std.i64.abs(p.pixels[o + c].to_i64() - want[c].to_i64()) < 36 }
+        } }
+    }
+}
+
+test "avif gives back every dot, or nearly every dot when it was packed with loss" {
+    let d = photo_sample(.Avif)
+    assert detect("", d) == .Some(.Avif)
+    let p = decode_image(d, .Avif)?
+    assert p.w == 32 && p.h == 24
+    for y in 0..24u64 { for x in 0..32u64 {
+        let o = (y * 32 + x) * 4
+        assert p.pixels[o].to_u64() == x * 8 && p.pixels[o + 1].to_u64() == y * 10 && p.pixels[o + 2].to_u64() == (x + y) * 4 && p.pixels[o + 3] == 255
+    } }
+    for k in 0..2u64 {
+        let p = decode_image(unbase([GRAINS, VEILS][k]), .Avif)?
+        assert p.w == 80 && p.h == 72
+        let off: u64 = 0
+        for y in 0..72u64 { for x in 0..80u64 {
+            let o = (y * 80 + x) * 4
+            let cover = if k == 0 || x < 40 { 255 } else { y * 3 }
+            assert std.i64.abs(p.pixels[o + 3].to_i64() - cover.to_i64()) < 16
+            if cover < 60 { continue }
+            let want: [u64; 3] = [x * 3, y * 3, 255 - x - y]
+            for c in 0..3u64 { off += std.i64.abs(p.pixels[o + c].to_i64() - want[c].to_i64()).to_u64() }
+        } }
+        // Grain is noise on purpose, but not much of it.
+        assert off / (80 * 72 * 3) < [12u64, 4][k]
+    }
+}
+
+test "a raw photo of a sensor becomes a picture" {
+    let d = photo_sample(.Raw)
+    assert detect("", d) == .Some(.Raw)
+    let p = decode_image(d, .Raw)?
+    assert p.w == 32 && p.h == 24
+    // Brighter to the right, and little red in it.
+    let (a, b) = (p.pixels[(10 * 32 + 6) * 4], p.pixels[(10 * 32 + 26) * 4])
+    assert b >= a && a < p.pixels[(10 * 32 + 6) * 4 + 1]
+}
+
+test "the dots of a sensor, packed in ways of their own" {
+    // 12 bits: two dots in three bytes, the high half first, or the low half first.
+    assert packed_dots([0x12u8, 0x34, 0x56], 0, 12, 2, 1, 3) == [0x123u16, 0x456]
+    assert packed_low([0x23u8, 0x61, 0x45], 0, 12, 2, 1, 3) == [0x123u16, 0x456]
+    assert plain_dots([1u8, 2, 3, 4], 0, HIGH, 2) == [0x102u16, 0x304]
+    assert plain_dots([1u8, 2, 3, 4], 0, LOW, 2) == [0x201u16, 0x403]
+}
+
+test "noise instead of a sensor's dots doesn't trap" {
+    verify.property(seed: 91, trials: 400) { mut t =>
+        let d: Vec<u8> = []
+        for _ in 0..t.pick(700) { d.push(t.pick(256).to_u8()) }
+        let (w, h, at) = ((t.pick(20) + 1) * 2, (t.pick(8) + 1) * 2, t.pick(40))
+        let curve: Vec<u16> = Vec.filled(4096, 9u16)
+        let n = w * h
+        assert plain_dots(d, at, HIGH, n).len() == n
+        assert packed_dots(d, at, 12, w, h, w * 3 / 2).len() == n
+        assert packed_low(d, at, 14, w, h, w * 7 / 4).len() == n
+        assert packed_tens(d, at, w, h).len() == n
+        assert olympus_dots(d, at, w, h).len() == n
+        assert kodak_dots(d, at, w, h).len() == n
+        assert nikon_dots(d, at, t.pick(700), LOW, w, h, 12).len() == n
+        assert nikon_dots(d, at, t.pick(700), HIGH, w, h, 14).len() == n
+        assert sony_dots(d, at, w, h).len() == n
+        assert sony_steps(d, at, w, h, curve).len() == n
+        let _ = pana_dots(d, at, w, h, 0x2008)
+        let _ = pana_packs(d, at, w, h, 12, 0x1ff8)
+        let _ = pana_scaled(d, at, w, h, true)
+        let _ = phase_dots(d, at, t.pick(700), w, h, 2)
+        let _ = try hasselblad_dots(d, at, w, h)
+        let _ = canon_dots(d, w, h, t.pick(3))
+        let _ = try camera_jpeg(d)
+        true
+    }
+}
+
+test "damaged photos of cameras and scans fail instead of trapping" {
+    let kinds = [Format.Jp2, Format.Jxr, Format.Raw, Format.Jxl, Format.Jxl, Format.Jxl, Format.Avif, Format.Avif, Format.Avif]
+    let all: Vec<Vec<u8>> = []
+    for f in kinds { all.push(photo_sample(f)) }
+    all[4] = unbase(GLEAMS)
+    all[5] = unbase(GLIMMERS)
+    all[7] = unbase(GRAINS)
+    all[8] = unbase(VEILS)
+    verify.property(seed: 92, trials: 500) { mut t =>
+        let n = t.pick(kinds.len())
+        let d = harmed(mut t, all[n])
+        let _ = try decode_image(d, kinds[n])
+        true
+    }
+}

@@ -1,0 +1,849 @@
+/// Photos as the sensor of a camera saw them. When the camera has put its own photo of the full size inside, that is
+/// what comes out. Otherwise the dots of the sensor are developed here, with the small photo inside as the example.
+namespace transfuse
+
+fn raw_bad() -> Error { Error { message: "This camera raw photo is damaged, or of a camera that isn't known yet." } }
+
+/// What the sensor saw, and what is known about it.
+priv struct Negative {
+    w: u64 = 0, h: u64 = 0
+    /// One number for each dot, or `ways` of them.
+    ways: u64 = 1
+    v: Vec<u16> = []
+    /// The part that is the picture.
+    left: u64 = 0, top: u64 = 0, wide: u64 = 0, high: u64 = 0
+    /// Which colour each dot has: 0, 1 and 2 are red, green and blue. It repeats every `mw` by `mh` dots.
+    mask: Vec<u8> = [], mw: u64 = 2, mh: u64 = 2
+    /// Whether `mask` starts at the picture and not at the sensor.
+    inner: bool = false
+    /// What black is, for each of 2 by 2 dots, and what white is. Zero: not known.
+    black: Vec<f32> = [], white: f32 = 0.0
+    /// From the colours of the sensor to sRGB without its curve, and how the sensor sees white.
+    inks: Vec<f64> = [], calm: Vec<f64> = []
+    /// No colours at all.
+    mono: bool = false
+}
+
+/// A directory of a TIFF, which most cameras build on.
+priv struct Drawer { at: u64, sub: bool }
+priv struct Album { e: Ends, base: u64, list: Vec<Drawer> = [], exif: u64 = 0, notes: u64 = 0 }
+
+priv fn album(d: [u8], base: u64) -> Album {
+    let e = Ends { big: base + 1 < d.len() && d[base] == 77 }
+    let b = Album { e, base }
+    let next: Vec<Drawer> = [Drawer { at: e.u32(d, base + 4), sub: false }]
+    while next.len() > 0 && b.list.len() < 40 {
+        let f = next[0].clone()
+        let _ = try next.remove(0)
+        if f.at < 8 || base + f.at + 6 > d.len() { continue }
+        let known = false
+        for g in b.list { if g.at == f.at { known = true } }
+        let n = e.u16(d, base + f.at)
+        if known || n == 0 || n > 1000 { continue }
+        b.list.push(f.clone())
+        for s in b.of(d, f.at, 330) { next.push(Drawer { at: s, sub: true }) }
+        if b.exif == 0 { b.exif = b.one(d, f.at, 34665, 0) }
+        let after = f.at + 2 + n * 12
+        if !f.sub && base + after + 4 <= d.len() { next.push(Drawer { at: e.u32(d, base + after), sub: false }) }
+    }
+    if b.exif > 0 { b.notes = b.place(d, b.exif, 37500) }
+    b
+}
+
+/// The numbers of a tag, also those with a fraction.
+priv fn Album.of(b: Album, d: [u8], dir: u64, tag: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in b.real(d, dir, tag) { out.push(if v > 0.0 { std.num.min<f64>(v, 4294967295.0).to_u64() } else { 0 }) }
+    out
+}
+priv fn Album.one(b: Album, d: [u8], dir: u64, tag: u64, other: u64) -> u64 { let v = b.of(d, dir, tag); if v.len() > 0 { v[0] } else { other } }
+
+/// Where a tag stands in its directory.
+priv fn Album.entry(b: Album, d: [u8], dir: u64, tag: u64) -> Option<u64> {
+    let at = b.base + dir
+    for i in 0..std.num.min<u64>(b.e.u16(d, at), 1000) { let p = at + 2 + i * 12; if p + 12 > d.len() { break }; if b.e.u16(d, p) == tag { return .Some(p) } }
+    .None
+}
+priv fn Album.place(b: Album, d: [u8], dir: u64, tag: u64) -> u64 { if b.entry(d, dir, tag) is .Some(p) { b.e.u32(d, p + 8) } else { 0 } }
+
+priv fn Album.real(b: Album, d: [u8], dir: u64, tag: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(p) = b.entry(d, dir, tag) else { return out }
+    let kind = b.e.u16(d, p + 2)
+    let size: u64 = match kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 => 8, _ => return out }
+    let n = std.num.min<u64>(b.e.u32(d, p + 4), 70000)
+    let from = if n * size <= 4 { p + 8 } else { b.base + b.e.u32(d, p + 8) }
+    for i in 0..n {
+        let q = from + i * size
+        if q + size > d.len() { break }
+        out.push(match kind {
+            1 | 2 | 6 | 7 => d[q].to_f64()
+            3 => b.e.u16(d, q).to_f64()
+            8 => b.e.u16(d, q).to_u16().to_i16().to_f64()
+            4 | 13 => b.e.u32(d, q).to_f64()
+            9 => b.e.u32(d, q).to_u32().to_i32().to_f64()
+            11 => std.f32.from_bits(b.e.u32(d, q).to_u32()).to_f64()
+            5 => { let u = b.e.u32(d, q + 4); if u == 0 { 0.0 } else { b.e.u32(d, q).to_f64() / u.to_f64() } }
+            10 => { let u = b.e.u32(d, q + 4).to_u32().to_i32(); if u == 0i32 { 0.0 } else { b.e.u32(d, q).to_u32().to_i32().to_f64() / u.to_f64() } }
+            _ => 0.0
+        })
+    }
+    out
+}
+
+/// The photos inside, as JPEG: their size and where they start. Largest first.
+priv fn photos_inside(d: [u8]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i + 12 < d.len() {
+        if d[i] != 255 || d[i + 1] != 0xd8 || d[i + 2] != 255 { i += 1; continue }
+        let k = i + 2
+        for _ in 0..60u64 {
+            if k + 10 > d.len() || d[k] != 255 { break }
+            let m = d[k + 1]
+            if m == 0xc0 || m == 0xc1 || m == 0xc2 {
+                if d[k + 4] == 8 && d[k + 9] == 3 { out.push((HIGH.u16(d, k + 7), HIGH.u16(d, k + 5), i)) }
+                break
+            }
+            if m == 0xda || m == 0xc3 || m < 0xc0 { break }
+            k += 2 + HIGH.u16(d, k + 2)
+        }
+        i += 3
+    }
+    // The smaller of two goes after the larger.
+    for a in 1..out.len() { let b = a; while b > 0 && out[b].0 * out[b].1 > out[b - 1].0 * out[b - 1].1 { let t = out[b]; out[b] = out[b - 1]; out[b - 1] = t; b -= 1 } }
+    out
+}
+
+/// The JPEG that starts at a place, up to the mark that ends it.
+priv fn photo_at(d: [u8], at: u64) -> Option<image.Image> {
+    // A photo has a smaller one inside its notes, so the end is looked for after the notes.
+    let k = at + 2
+    while k + 4 < d.len() && d[k] == 255 && d[k + 1] != 0xda { k += 2 + HIGH.u16(d, k + 2) }
+    while k + 1 < d.len() && !(d[k] == 255 && d[k + 1] == 0xd9) { k += 1 }
+    let end = std.num.min<u64>(k + 2, d.len())
+    if at >= end { return .None }
+    if (try decode_image(d[at..end], .Jpeg)) is .Ok(p) { .Some(p.clone()) } else { .None }
+}
+
+/// Whether this is what a camera's sensor saw, by its first bytes or by what its TIFF says of its dots.
+fn is_raw(d: [u8]) -> bool {
+    if starts(d, b"FUJIFILMCCD-RAW") || starts(d, b"\0MRM") || starts(d, b"FOVb") || starts(d, b"IIU\0") || starts(d, b"IIRO") || starts(d, b"IIRS") || starts(d, b"MMOR") { return true }
+    if d.len() > 14 && starts(d[6..14], b"HEAPCCDR") || d.len() > 12 && starts(d[4..12], b"ftypcrx ") { return true }
+    if !starts(d, b"II*\0") && !starts(d, b"MM\0*") { return false }
+    if starts(d[std.num.min<u64>(8, d.len())..d.len()], b"IIII") || starts(d[std.num.min<u64>(8, d.len())..d.len()], b"CR\x02") { return true }
+    let b = album(d, 0)
+    // The first digital EOS-1 calls its raw photos TIFF, with a stamp sized picture in front.
+    if b.list.len() > 0 && b.one(d, b.list[0].at, 256, 0) == 288 && b.one(d, b.list[0].at, 257, 0) == 192 && d.len() > 2000000 {
+        for i in 0..1024u64 { if starts(d[i..i + 6], b"EOS-1D") { return true } }
+    }
+    for f in b.list {
+        let (look, pack) = (b.one(d, f.at, 262, 0), b.one(d, f.at, 259, 1))
+        if look == 32803 || look == 34892 || pack == 34713 || pack == 65000 { return true }
+    }
+    false
+}
+
+fn decode_raw(d: [u8]) -> image.Image fails { Error } {
+    let photos = photos_inside(d)
+    let turn: Option<u64> = .None
+    let n = try read_negative(d, mut turn)
+    let way = turn ?? 1
+    if n is .Err(_) {
+        // Nothing but the camera's own photo to go by.
+        for p in photos { if p.0 >= 600 { if photo_at(d, p.2) is .Some(m) { return as_taken(move m, way, turn is .None, d[p.2..d.len()]) } } }
+        let _ = n?
+        fail raw_bad()
+    }
+    let n = n?
+    let example: Option<image.Image> = .None
+    for p in photos {
+        if p.0 > n.wide * 5 / 4 && p.1 > n.high * 5 / 4 && n.wide * n.high < 4000000 { continue }
+        if p.0 < 100 { break }
+        if photo_at(d, p.2) is .Some(m) {
+            if p.0 * 100 >= n.wide * 92 && p.1 * 100 >= n.high * 92 { return as_taken(move m, way, turn is .None, d[p.2..d.len()]) }
+            example = .Some(move m)
+            break
+        }
+    }
+    // A DNG names its colours itself, and what is small in it is often no more than a hint.
+    if n.inks.len() == 9 { if example is .Some(m) { if m.w < 900 { example = .None } } } else if example is .None { example = plain_example(d) }
+    if n.v.len() == 0 { fail raw_bad() }
+    // The dots of one Nikon are twice as high as they are wide.
+    let tall = n.wide > n.high * 5 / 2
+    let made = develop(n, example, way)?
+    if tall {
+        let px: Vec<u8> = []
+        for i in 0..made.pixels.len() / 8 { for c in 0..4u64 { px.push(((made.pixels[i * 8 + c].to_u16() + made.pixels[i * 8 + 4 + c].to_u16()) / 2).to_u8()) } }
+        made = image.Image { w: made.w / 2, h: made.h, pixels: move px }
+    }
+    upright(move made, way)
+}
+
+/// The camera's own photo, the right way up. Some cameras have turned it already.
+priv fn as_taken(move m: image.Image, way: u64, own: bool, jpeg: [u8]) -> image.Image {
+    let _ = own
+    let _ = jpeg
+    if way >= 5 && m.h > m.w { return m }
+    upright(move m, way)
+}
+
+/// A small picture without any packing, as older cameras put it in their files.
+priv fn plain_example(d: [u8]) -> Option<image.Image> {
+    let base: u64 = 0
+    if starts(d, b"\0MRM") { base = 48 }
+    if !starts(d[std.num.min<u64>(base, d.len())..d.len()], b"II") && !starts(d[std.num.min<u64>(base, d.len())..d.len()], b"MM") { return .None }
+    let b = album(d, base)
+    let best: Option<image.Image> = .None
+    let size: u64 = 0
+    for f in b.list {
+        let (w, h) = (b.one(d, f.at, 256, 0), b.one(d, f.at, 257, 0))
+        let from = b.base + b.one(d, f.at, 273, 0)
+        let kinds = b.of(d, f.at, 258)
+        if b.one(d, f.at, 259, 1) != 1 || b.one(d, f.at, 262, 2) != 2 || b.one(d, f.at, 277, 3) != 3 || kinds.len() < 1 || kinds[0] != 8 { continue }
+        if w < 100 || h < 60 || w > 3000 || h > 3000 || from + w * h * 3 > d.len() || w * h <= size { continue }
+        size = w * h
+        let px: Vec<u8> = Vec.with_capacity(size * 4)
+        for i in 0..size { for c in 0..3u64 { px.push(d[from + i * 3 + c]) }; px.push(255u8) }
+        best = .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px })
+    }
+    best
+}
+
+/// Finds out what kind of file this is and takes the numbers of its sensor. Without numbers but with a size, only the camera's own photo can be used.
+priv fn read_negative(d: [u8], mut turn: Option<u64>) -> Negative fails { Error } {
+    if starts(d, b"FUJIFILMCCD-RAW") { return fuji_negative(d)? }
+    if starts(d, b"\0MRM") { return minolta_negative(d, mut turn)? }
+    if d.len() > 14 && starts(d[6..14], b"HEAPCCDR") { return ciff_negative(d, mut turn)? }
+    if d.len() > 12 && starts(d[4..12], b"ftypcrx ") { return canon_boxes(d, mut turn)? }
+    if d.len() > 16 && starts(d[8..12], b"IIII") { return phase_negative(d, 8, mut turn)? }
+    if starts(d, b"II") || starts(d, b"MM") { return folder_negative(d, mut turn)? }
+    fail raw_bad()
+}
+
+/// Canon's newer files. They always hold a photo of the full size, so only the way up is looked for.
+priv fn canon_boxes(d: [u8], mut turn: Option<u64>) -> Negative fails { Error } {
+    for i in 0..std.num.min<u64>(d.len(), 4096) { if starts(d[i..d.len()], b"CMT1") { turn = .Some(orientation_of(d[i + 4..d.len()])); break } }
+    fail raw_bad()
+}
+
+/// The part of the sensor that is the picture, when it is known. Otherwise everything.
+priv fn Negative.frame(mut n: Negative, left: u64, top: u64, wide: u64, high: u64) {
+    if wide > 0 && high > 0 && left + wide <= n.w && top + high <= n.h { n.left = left; n.top = top; n.wide = wide; n.high = high }
+    else if n.wide == 0 || n.left + n.wide > n.w || n.top + n.high > n.h { n.left = 0; n.top = 0; n.wide = n.w; n.high = n.h }
+}
+
+const BAYER: [u8; 4] = [0, 1, 1, 2]
+
+priv fn folder_negative(d: [u8], mut turn: Option<u64>) -> Negative fails { Error } {
+    let b = album(d, 0)
+    let e = b.e
+    if b.list.len() == 0 { fail raw_bad() }
+    let first = b.list[0].at
+    let way = b.one(d, first, 274, 0)
+    if way >= 1 && way <= 8 { turn = .Some(way) }
+    let maker: Vec<u8> = []
+    for v in b.of(d, first, 271) { maker.push(v.to_u8()) }
+    let model: Vec<u8> = []
+    for v in b.of(d, first, 272) { model.push(v.to_u8()) }
+    model.push(0u8)
+    if starts(d, b"IIU\0") { return pana_negative(d, b)? }
+    // The largest one with the dots of a sensor.
+    let (dir, most): (u64, u64) = (0, 0)
+    for f in b.list {
+        let (look, pack) = (b.one(d, f.at, 262, 0), b.one(d, f.at, 259, 1))
+        let odd = pack == 32767 || pack == 32769 || pack == 65000 || pack == 34713 || pack == 65535 || pack == 32770 || pack == 99
+        if look != 32803 && look != 34892 && !odd && b.entry(d, f.at, 34310) is .None { continue }
+        let size = b.one(d, f.at, 256, 1) * b.one(d, f.at, 257, 1)
+        if size > most { most = size; dir = f.at }
+    }
+    if starts(d, b"IIRO") || starts(d, b"IIRS") || starts(d, b"MMOR") { return olympus_negative(d, b, first)? }
+    if starts(maker, b"SONY") && most == 0 && !starts(model, b"DSLR-A100") && b.one(d, first, 256, 0) > 2000 { return old_sony(d, b, first)? }
+    if most == 0 && starts(model, b"DSLR-A100") {
+        let n = Negative { w: 3881, h: 2608, white: 4095.0 }
+        n.v = sony_dots(d, b.one(d, first, 330, 0), n.w, n.h)
+        n.frame(0, 0, 3872, 2592)
+        return n
+    }
+    // Phase One and Leaf hide their own directory in the notes.
+    if most == 0 || starts(maker, b"Phase One") || starts(maker, b"Leaf") {
+        for p in [b.place(d, first, 37500), b.notes, 8] { if p > 0 && p + 12 < d.len() && (starts(d[p..d.len()], b"IIII") || starts(d[p..d.len()], b"MMMM")) { return phase_negative(d, p, mut turn)? } }
+    }
+    if most == 0 {
+        // Canon's first digital ones: a JPEG without loss right after the notes.
+        if starts(maker, b"Canon") { let p = b.one(d, first, 0x111, 0); let _ = p; return canon_one(d, b)? }
+        fail raw_bad()
+    }
+    let n = Negative { w: b.one(d, dir, 256, 0), h: b.one(d, dir, 257, 0) }
+    let pack = b.one(d, dir, 259, 1)
+    let kinds = b.of(d, dir, 258)
+    let bits: u64 = if kinds.len() > 0 { kinds[0] } else { 16 }
+    let from = b.of(d, dir, 273)
+    let sizes = b.of(d, dir, 279)
+    if from.len() == 0 { from = b.of(d, dir, 324); sizes = b.of(d, dir, 325) }
+    n.ways = b.one(d, dir, 277, 1)
+    n.mono = b.one(d, dir, 262, 0) == 34892 && n.ways == 1
+    let leaf = pack == 99 || b.entry(d, dir, 34310) is .Some(_)
+    if leaf { n.ways = 1 }
+    if starts(maker, b"SONY") && pack == 32767 && n.w == 3881 { n.w = 3880 }
+    // How the dots are coloured.
+    let grid = b.of(d, dir, 33421)
+    let mask = b.of(d, dir, 33422)
+    if grid.len() == 2 && mask.len() == grid[0] * grid[1] && mask.len() > 0 && mask.len() <= 64 {
+        n.mw = grid[1]; n.mh = grid[0]
+        for m in mask { n.mask.push(match m { 0 => 0u8, 2 => 2u8, _ => 1u8 }) }
+    } else if mask.len() >= 4 { for i in 0..4u64 { n.mask.push(match mask[i] { 0 => 0u8, 2 => 2u8, _ => 1u8 }) } }
+    let area = b.of(d, dir, 50829)
+    let (ox, oy) = if area.len() == 4 { (area[1], area[0]) } else { (0u64, 0u64) }
+    n.inner = area.len() == 4
+    let (start, size) = (b.of(d, dir, 50719), b.of(d, dir, 50720))
+    n.frame(0, 0, 0, 0)
+    if area.len() == 4 && area[3] > ox && area[2] > oy { n.frame(ox, oy, area[3] - ox, area[2] - oy) }
+    // The mask starts at the sensor or at the active area: shift it to the sensor once and for all.
+    if n.inner && n.mask.len() == n.mw * n.mh {
+        let m: Vec<u8> = []
+        for y in 0..n.mh { for x in 0..n.mw { m.push(n.mask[(y + n.mh - oy % n.mh) % n.mh * n.mw + (x + n.mw - ox % n.mw) % n.mw]) } }
+        n.mask = move m
+    }
+    if start.len() == 2 && size.len() == 2 { n.frame(ox + start[0], oy + start[1], size[0], size[1]) }
+    else if starts(maker, b"SONY") && n.w == 3984 { n.frame(0, 0, 3924, n.h) }
+    else if b.exif > 0 { n.middle(b.one(d, b.exif, 40962, 0), b.one(d, b.exif, 40963, 0)) }
+    // Black and white.
+    for v in b.real(d, dir, 50714) { n.black.push(v.to_f32()) }
+    let span = b.of(d, dir, 50713)
+    if span.len() == 2 && !(span[0] == 2 && span[1] == 2) || n.black.len() != 4 {
+        let sum: f32 = 0.0
+        for v in n.black { sum += v }
+        if n.black.len() > 0 { let mid = sum / n.black.len().to_f32(); n.black = [mid, mid, mid, mid] }
+    }
+    let top = b.real(d, dir, 50717)
+    if top.len() > 0 { n.white = top[0].to_f32() }
+    raw_inks(d, b, first, mut n)
+    sized(n.w, n.h, "camera raw")?
+    if n.ways > 4 || n.ways == 0 || n.ways == 2 { fail raw_bad() }
+    let count = n.w * n.h * n.ways
+    let at = if from.len() > 0 { b.base + from[0] } else { 0 }
+    let all: u64 = 0
+    for s in sizes { all += s }
+    match pack {
+        1 | 32769 | 32773 | 32772 | 99 => {
+            if leaf { turn = .Some(match (leaf_word(d, "ImgProf_rotation_angle") + 360 - std.num.min<u64>(leaf_word(d, "CaptProf_raw_data_rotation"), 360)) % 360 { 90 => 6, 180 => 3, 270 => 8, _ => 1 }) }
+            if from.len() == 0 { fail raw_bad() }
+            if pack == 99 || b.one(d, dir, 322, 0) > 0 { n.v = tiled_dots(d, b, dir, n)?; return n }
+            if pack == 32773 { fail raw_bad() }
+            // Some say 12 bits and mean 16, or the other way round: the length tells.
+            let real = bits
+            if all >= count * 2 && all < count * 2 + n.h * 64 { real = 16 }
+            if pack == 32769 && real == 12 && all >= n.w * n.h * 8 / 5 { n.v = packed_tens(d, at, n.w, n.h); n.white = 4095.0; return n }
+            if starts(maker, b"NIKON") && real == 12 && all >= n.w * n.h * 2 { real = 16 }
+            if starts(maker, b"NIKON") && real == 12 && from.len() == 1 && b.one(d, first, 256, 0) == 160 && model[0] == 69 {
+                // Small Nikons: first the even rows, then the odd ones.
+                let row = n.w * 3 / 2
+                let a = packed_dots(d, at, 12, n.w, n.h, row)
+                for y in 0..n.h { let o = (if y & 1 == 0 { y / 2 } else { (n.h + 1) / 2 + y / 2 }) * n.w; for x in 0..n.w { n.v.push(a[o + x]) } }
+            } else if real == 16 { n.v = plain_dots(d, at, calmer(d, at, n.w, n.h, e), count) } else if real == 8 { for i in 0..count { n.v.push(if at + i < d.len() { d[at + i].to_u16() } else { 0u16 }) } } else if real > 8 && real < 16 {
+                let row = (n.w * n.ways * real + 7) / 8
+                if all / n.h > row && all / n.h < row + 64 { row = all / n.h }
+                if from.len() == 1 || !scattered(from, sizes) { n.v = packed_dots(d, at, real, n.w * n.ways, n.h, row) }
+                else { n.v = packed_dots(gathered(d, from, sizes), 0, real, n.w * n.ways, n.h, row) }
+            } else { fail raw_bad() }
+            // A list of steps can stand between what is stored and what was seen.
+            if n.white == 0.0 && real < 16 { n.white = ((1u64 << real) - 1).to_f32() }
+        }
+        7 => {
+            if starts(maker, b"Hasselblad") && at + 2 < d.len() && n.ways == 1 && b.one(d, dir, 322, 0) == 0 { n.v = hasselblad_dots(d, at, n.w, n.h)?; if n.white == 0.0 { n.white = 65535.0 } }
+            else { n.v = tiled_dots(d, b, dir, n)? }
+        }
+        8 | 32946 => n.v = tiled_dots(d, b, dir, n)?
+        32767 => {
+            if all == n.w * n.h { n.v = sony_steps(d, at, n.w, n.h, sony_curve(b.of(d, dir, 0x7010))); n.white = 16300.0; n.black = [512.0, 512.0, 512.0, 512.0] }
+            else if all * 8 != n.w * n.h * bits && all < n.w * n.h * 2 { n.h += 8; n.v = sony_dots(d, at, n.w, n.h); n.h -= 8; n.v.truncate(n.w * n.h); n.white = 4095.0 }
+            else if bits == 14 && all * 4 == n.w * n.h * 7 { n.v = packed_dots(d, at, 14, n.w, n.h, n.w * 7 / 4); n.white = 16383.0; n.black = [512.0, 512.0, 512.0, 512.0] }
+            else if bits == 12 { n.v = packed_low(d, at, 12, n.w, n.h, n.w * 3 / 2); n.white = 4095.0 }
+            else { n.v = plain_dots(d, at, e, count); n.white = 16383.0; n.black = [512.0, 512.0, 512.0, 512.0] }
+        }
+        34713 => {
+            if all >= (n.w + 9) / 10 * 16 * n.h { n.v = packed_tens(d, at, n.w, n.h) } else if all >= count * 3 / 2 && all < count * 3 / 2 + 64 { n.v = packed_dots(d, at, 12, n.w, n.h, n.w * 3 / 2) } else {
+                // The list of steps is in the notes, which are a TIFF of their own.
+                if b.notes == 0 { fail raw_bad() }
+                let own = starts(d[b.notes..d.len()], b"Nikon\0")
+                let a = if own { album(d, b.notes + 10) } else { b.clone() }
+                if a.list.len() == 0 { fail raw_bad() }
+                let k = if own { a.list[0].at } else { b.notes }
+                let p = a.place(d, k, 150)
+                if p == 0 { p = a.place(d, k, 140) }
+                if p == 0 { fail raw_bad() }
+                n.v = nikon_dots(d, at, a.base + p, a.e, n.w, n.h, if bits == 14 { 14 } else { 12 })
+            }
+            n.white = 0.0
+        }
+        65000 => {
+            n.v = kodak_dots(d, at, n.w, n.h)
+            kodak_curve(d, b, mut n)
+        }
+        _ => {}
+    }
+    // A list that says what the stored numbers mean.
+    let list = b.of(d, dir, 50712)
+    if list.len() > 1 { for i in 0..n.v.len() { n.v[i] = std.num.min<u64>(list[std.num.min<u64>(n.v[i].to_u64(), list.len() - 1)], 65535).to_u16() } }
+    n
+}
+
+/// The order of bytes in which neighbours are more alike. What a file says of its other numbers isn't always true for its dots.
+@overflow(wrap)
+priv fn calmer(d: [u8], at: u64, w: u64, h: u64, e: Ends) -> Ends {
+    let sum: [u64; 2] = [0, 0]
+    for k in 0..40u64 {
+        let p = at + h * (k + 1) / 42 * w * 2 + w / 4 * 2
+        for i in 0..300u64 { for t in 0..2u64 {
+            let o = if t == 1 { HIGH } else { LOW }
+            let (a, b) = (o.u16(d, p + i * 2), o.u16(d, p + i * 2 + 4))
+            sum[t] = sum[t] + (if a > b { a - b } else { b - a })
+        } }
+    }
+    if sum[0] * 2 < sum[1] { LOW } else if sum[1] * 2 < sum[0] { HIGH } else { e }
+}
+
+/// How much dots differ from the next one of their colour.
+priv fn roughness(v: [u16]) -> u64 {
+    let sum: u64 = 0
+    for i in 2..v.len() { sum += std.num.max<u16>(v[i], v[i - 2]).to_u64() - std.num.min<u16>(v[i], v[i - 2]).to_u64() }
+    sum
+}
+
+/// Whether pieces of a picture don't follow one another.
+priv fn scattered(from: [u64], sizes: [u64]) -> bool {
+    for i in 1..std.num.min<u64>(from.len(), sizes.len()) { if from[i] != from[i - 1] + sizes[i - 1] { return true } }
+    false
+}
+priv fn gathered(d: [u8], from: [u64], sizes: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..std.num.min<u64>(from.len(), sizes.len()) { if from[i] < d.len() && out.len() < d.len() { out.push_bytes(d[from[i]..std.num.min<u64>(from[i] + sizes[i], d.len())]) } }
+    out
+}
+
+/// The size that the camera gives its photos, in the middle of the sensor.
+priv fn Negative.middle(mut n: Negative, w: u64, h: u64) {
+    let (a, b) = if (w < h) != (n.w < n.h) { (h, w) } else { (w, h) }
+    if a <= n.w && b <= n.h && a * 100 >= n.w * 85 && b * 100 >= n.h * 85 { n.frame((n.w - a) / 4 * 2, (n.h - b) / 4 * 2, a, b) }
+}
+
+/// Pieces of a DNG: tiles or strips, each packed by itself.
+priv fn tiled_dots(d: [u8], b: Album, dir: u64, n: Negative) -> Vec<u16> fails { Error } {
+    let from = b.of(d, dir, 324)
+    let sizes = b.of(d, dir, 325)
+    let (tw, th) = (b.one(d, dir, 322, n.w), b.one(d, dir, 323, n.h))
+    if from.len() == 0 { from = b.of(d, dir, 273); sizes = b.of(d, dir, 279); tw = n.w; th = b.one(d, dir, 278, n.h) }
+    if tw == 0 || th == 0 || tw > 100000 || th > 100000 || from.len() == 0 { fail raw_bad() }
+    let kinds = b.of(d, dir, 258)
+    let bits: u64 = if kinds.len() > 0 { kinds[0] } else { 16 }
+    let pack = b.one(d, dir, 259, 1)
+    let v: Vec<u16> = Vec.filled(n.w * n.h * n.ways, 0u16)
+    let across = (n.w + tw - 1) / tw
+    let row = n.w * n.ways
+    let good: u64 = 0
+    for i in 0..from.len() {
+        let (x0, y0) = (i % across * tw * n.ways, i / across * th)
+        let at = b.base + from[i]
+        if at >= d.len() || y0 >= n.h { continue }
+        let end = if i < sizes.len() { std.num.min<u64>(at + sizes[i], d.len()) } else { d.len() }
+        let part: Vec<u16> = []
+        let wide = tw * n.ways
+        if starts(d[at..end], b"\xff\xd8\xff") {
+            let .Ok(s) = try camera_jpeg(d[at..end]) else { continue }
+            // Often two or four rows of the sensor are one in the JPEG, or the other way round: the numbers just follow one another.
+            wide = s.w * s.ways
+            if wide != tw * n.ways && s.v.len() >= tw * n.ways { wide = tw * n.ways }
+            part = move s.v
+        } else if pack == 1 || pack == 99 || pack == 8 || pack == 32946 {
+            let raw = if pack == 8 || pack == 32946 { std.compress.deflate.inflate_zlib(d[at..end], std.compress.deflate.Options { max_out: tw * th * n.ways * 4 + 64 }) ?? [] } else { d[at..end].to_vec() }
+            part = if bits == 16 || pack == 99 { plain_dots(raw, 0, b.e, wide * th) } else if bits > 7 && bits < 16 { packed_dots(raw, 0, bits, wide, th, (wide * bits + 7) / 8) } else { fail raw_bad() }
+        } else { fail raw_bad() }
+        good += 1
+        for y in 0..std.num.min<u64>(part.len() / wide, std.num.min<u64>(th, n.h - y0)) {
+            for x in 0..std.num.min<u64>(wide, row - std.num.min<u64>(x0, row)) { v[(y0 + y) * row + x0 + x] = part[y * wide + x] }
+        }
+    }
+    if good == 0 { fail raw_bad() }
+    v
+}
+
+/// What Sony's 11 bits stand for: straight lines that get steeper at four places.
+priv fn sony_curve(knees: [u64]) -> Vec<u16> {
+    let at: Vec<u64> = [0]
+    for k in knees { at.push(k >> 2 & 0xfff) }
+    if knees.len() != 4 { at = [0, 0x7ff, 0x7ff, 0x7ff, 0x7ff] }
+    at.push(4095)
+    let c: Vec<u16> = Vec.filled(4097, 0u16)
+    for i in 0..5u64 { let j = at[i] + 1; while j <= at[i + 1] { c[j] = std.num.min<u64>(c[j - 1].to_u64() + (1u64 << i), 65535).to_u16(); j += 1 } }
+    let out: Vec<u16> = []
+    for i in 0..2048u64 { out.push(c[i * 2]) }
+    out
+}
+
+/// Kodak's numbers stand for places in a list of the file.
+priv fn kodak_curve(d: [u8], b: Album, mut n: Negative) {
+    let list: Vec<u64> = []
+    for f in b.list { let l = b.of(d, f.at, 2317); if l.len() > list.len() { list = move l } }
+    let k = b.one(d, b.list[0].at, 33424, 0)
+    if k > 0 { let l = b.of(d, k, 2317); if l.len() > list.len() { list = move l } }
+    for f in b.list { let k = b.one(d, f.at, 33424, 0); if k > 0 { let l = b.of(d, k, 2317); if l.len() > list.len() { list = move l } } }
+    n.white = 4095.0
+    if list.len() < 256 { return }
+    for i in 0..n.v.len() { n.v[i] = std.num.min<u64>(list[std.num.min<u64>(n.v[i].to_u64(), list.len() - 1)], 65535).to_u16() }
+    n.white = std.num.min<u64>(list[list.len() - 1], 65535).to_f32()
+}
+
+/// The colours that a DNG names: how the sensor sees them, and how it saw white in this photo.
+priv fn raw_inks(d: [u8], b: Album, dir: u64, mut n: Negative) {
+    let m = b.real(d, dir, 50722)
+    // The second one is for daylight, unless the file says otherwise.
+    if m.len() != 9 || b.one(d, dir, 50778, 21) == 21 { let one = b.real(d, dir, 50721); if one.len() == 9 { m = move one } }
+    if m.len() != 9 { return }
+    // White, by the camera's own measure.
+    let calm = b.real(d, dir, 50728)
+    if calm.len() == 3 && calm[0] > 0.0 && calm[1] > 0.0 && calm[2] > 0.0 { n.calm = move calm }
+    let srgb: [f64; 9] = [0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522, 0.072175, 0.0193339, 0.119192, 0.9503041]
+    let sees: Vec<f64> = Vec.filled(9, 0.0f64)
+    for r in 0..3u64 {
+        let sum: f64 = 0.0
+        for c in 0..3u64 { for k in 0..3u64 { sees[r * 3 + c] = sees[r * 3 + c] + m[r * 3 + k] * srgb[k * 3 + c] }; sum += sees[r * 3 + c] }
+        if std.f64.abs(sum) < 0.0001 { return }
+        for c in 0..3u64 { sees[r * 3 + c] = sees[r * 3 + c] / sum }
+    }
+    if turned_over(sees) is .Some(back) { n.inks = move back }
+}
+
+/// The inverse of a table of three by three.
+priv fn turned_over(m: [f64]) -> Option<Vec<f64>> {
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+    if std.f64.abs(det) < 0.000000001 { return .None }
+    let out: Vec<f64> = []
+    for r in 0..3u64 { for c in 0..3u64 {
+        let (a, b, i, j) = ((c + 1) % 3, (c + 2) % 3, (r + 1) % 3, (r + 2) % 3)
+        out.push((m[a * 3 + i] * m[b * 3 + j] - m[a * 3 + j] * m[b * 3 + i]) / det)
+    } }
+    .Some(move out)
+}
+
+/// Olympus and OM System.
+priv fn olympus_negative(d: [u8], b: Album, dir: u64) -> Negative fails { Error } {
+    let n = Negative { w: b.one(d, dir, 256, 0), h: b.one(d, dir, 257, 0) }
+    sized(n.w, n.h, "camera raw")?
+    let from = b.of(d, dir, 273)
+    if from.len() == 0 { fail raw_bad() }
+    let all: u64 = 0
+    for s in b.of(d, dir, 279) { all += s }
+    let dots = n.w * n.h
+    n.h += n.h & 1
+    n.mask = BAYER.to_vec()
+    n.frame(0, 0, 0, 0)
+    if all >= dots * 2 { n.v = plain_dots(d, from[0], b.e, n.w * n.h); let top: u16 = 0; for v in n.v { top = std.num.max<u16>(top, v) }; n.white = if top > 4095 { 65535.0 } else { 4095.0 } }
+    else if all * 2 >= dots * 3 {
+        // 12 bits. Every ten dots may have a byte of nothing after them, and the odd rows may come after all the even ones.
+        n.white = 4095.0
+        if all * 5 >= dots * 8 { n.v = olympus_tens(d, from[0], n.w, n.h) }
+        else {
+            let half = (n.h + 1) / 2
+            let row = n.w * 3 / 2
+            if b.one(d, dir, 262, 0) == 2 {
+                // First the even rows and then the odd ones, from a place that is a multiple of 2 KB further on.
+                let (a, c) = (packed_dots(d, from[0], 12, n.w, half, row), packed_dots(d, from[0] + (half * row + 2047) / 2048 * 2048, 12, n.w, half, row))
+                for y in 0..n.h { let o = y / 2 * n.w; for x in 0..n.w { n.v.push(if y & 1 == 0 { a[o + x] } else { c[o + x] }) } }
+            } else { n.v = packed_dots(swapped_words(d[std.num.min<u64>(from[0], d.len())..d.len()]), 0, 12, n.w, n.h, row) }
+        }
+    } else { n.v = olympus_dots(d, from[0], n.w, n.h); n.white = 4095.0 }
+    // Its own notes say which part is the picture.
+    let p = b.notes
+    if p > 0 && p + 20 < d.len() && (starts(d[p..d.len()], b"OLYMPUS\0") || starts(d[p..d.len()], b"OM SYSTEM\0")) {
+        let q = p + (if starts(d[p..d.len()], b"OM SYSTEM\0") { 16u64 } else { 12 })
+        let a = Album { e: b.e, base: p }
+        let k = a.place(d, q - p, 0x2040)
+        if k > 0 {
+            let (x, y, w, h) = (a.one(d, k, 0x612, 0), a.one(d, k, 0x613, 0), a.one(d, k, 0x614, 0), a.one(d, k, 0x615, 0))
+            if w * 100 >= n.w * 80 && h * 100 >= n.h * 80 { n.frame(x, y, w, h) }
+        }
+    }
+    if n.wide == n.w && b.exif > 0 { n.middle(b.one(d, b.exif, 40962, 0), b.one(d, b.exif, 40963, 0)) }
+    n
+}
+
+/// Twelve bits with a spare byte after every ten dots, the lowest bits first.
+@overflow(wrap)
+priv fn olympus_tens(d: [u8], at: u64, w: u64, h: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let p = at + y * (w / 10 * 16)
+        for x in 0..w {
+            let q = p + x / 10 * 16 + x % 10 / 2 * 3
+            if q + 3 > d.len() { v.push(0u16); continue }
+            v.push(if x & 1 == 0 { d[q].to_u16() | (d[q + 1] & 15).to_u16() << 8 } else { (d[q + 1] >> 4).to_u16() | d[q + 2].to_u16() << 4 })
+        }
+    }
+    v
+}
+
+/// Panasonic and Leica: the directory has numbers of its own for everything.
+priv fn pana_negative(d: [u8], b: Album) -> Negative fails { Error } {
+    let dir = b.list[0].at
+    let n = Negative { w: b.one(d, dir, 2, 0), h: b.one(d, dir, 3, 0) }
+    sized(n.w, n.h, "camera raw")?
+    let at = b.one(d, dir, 0x118, 0)
+    let way = b.one(d, dir, 0x2d, 0)
+    let bits = b.one(d, dir, 10, 12)
+    if at == 0 { at = b.one(d, dir, 273, 0); way = 0 }
+    let left = if at < d.len() { d.len() - at } else { fail raw_bad() }
+    let (top, x0, y1, x1) = (b.one(d, dir, 4, 0), b.one(d, dir, 5, 0), b.one(d, dir, 6, 0), b.one(d, dir, 7, 0))
+    n.frame(0, 0, 0, 0)
+    if y1 > top && x1 > x0 { n.frame(x0, top, x1 - x0, y1 - top) }
+    let m = b.one(d, dir, 9, 0)
+    if m >= 1 && m <= 4 {
+        let sets: [[u8; 4]; 4] = [[0, 1, 1, 2], [1, 0, 2, 1], [1, 2, 0, 1], [2, 1, 1, 0]]
+        for v in sets[m - 1] { n.mask.push(v) }
+    }
+    n.white = ((1u64 << std.num.clamp<u64>(bits, 8, 16)) - 1).to_f32()
+    let dark = b.of(d, dir, 0x1c)
+    if dark.len() > 0 { let g = b.one(d, dir, 0x1d, dark[0]); let l = b.one(d, dir, 0x1e, dark[0]); n.black = [dark[0].to_f32(), g.to_f32(), g.to_f32(), l.to_f32()]; for i in 0..4u64 { n.black[i] = n.black[i] + 15.0 } }
+    match way {
+        5 => n.v = pana_packs(d, at, n.w, n.h, if bits == 14 { 14 } else { 12 }, 0x1ff8)
+        6 => n.v = pana_scaled(d, at, n.w, n.h, bits == 14)
+        7 => n.v = pana_packs(d, at, n.w, n.h, if bits == 14 { 14 } else { 12 }, 0)
+        8 => fail raw_bad()
+        _ => {
+            if left >= n.w * n.h * 2 { n.v = plain_dots(d, at, b.e, n.w * n.h); let top: u16 = 0; for v in n.v { top = std.num.max<u16>(top, v) }; if top > 4095 { for i in 0..n.v.len() { n.v[i] = n.v[i] >> 4 } } }
+            else if left >= n.w * n.h * 3 / 2 && way < 3 && b.one(d, dir, 259, 0) == 34828 { n.v = packed_low(d, at, 12, n.w, n.h, n.w * 3 / 2) }
+            else if left * 5 / 8 >= n.w * n.h && left * 5 / 8 < n.w * n.h * 21 / 20 { n.v = olympus_tens(d, at, n.w, n.h) }
+            else { n.v = pana_dots(d, at, n.w, n.h, if b.one(d, dir, 0x118, 0) > 0 { 0x2008 } else { 0 }) }
+        }
+    }
+    n
+}
+
+/// Minolta: a small head of its own with a TIFF inside, then 12 bits for each dot.
+priv fn minolta_negative(d: [u8], mut turn: Option<u64>) -> Negative fails { Error } {
+    let end = 8 + HIGH.u32(d, 4)
+    let n = Negative { white: 4095.0 }
+    let (i, sw, sh): (u64, u64, u64) = (8, 0, 0)
+    let bits: u64 = 12
+    while i + 8 <= end && i + 8 <= d.len() {
+        let size = HIGH.u32(d, i + 4)
+        if starts(d[i..d.len()], b"\0PRD") { n.h = HIGH.u16(d, i + 16); n.w = HIGH.u16(d, i + 18); sh = HIGH.u16(d, i + 20); sw = HIGH.u16(d, i + 22); if i + 25 < d.len() { bits = d[i + 24].to_u64() } }
+        if starts(d[i..d.len()], b"\0TTW") && i + 16 < d.len() { turn = .Some(orientation_of(d[i + 8..d.len()])) }
+        i += 8 + size
+    }
+    sized(n.w, n.h, "camera raw")?
+    n.v = if bits == 16 { plain_dots(d, end, HIGH, n.w * n.h) } else { packed_dots(d, end, 12, n.w, n.h, n.w * 3 / 2) }
+    n.frame(0, 0, 0, 0)
+    n.middle(sw, sh)
+    n
+}
+
+/// Canon's oldest files: boxes in boxes, each with its list at the end.
+priv fn ciff_negative(d: [u8], mut turn: Option<u64>) -> Negative fails { Error } {
+    let n = Negative {}
+    let which: u64 = 0
+    ciff_box(d, LOW.u32(d, 2), d.len(), mut n, mut turn, mut which, 0)
+    sized(n.w, n.h, "camera raw")?
+    let (v, top) = canon_dots(d, n.w, n.h, which)
+    n.v = move v
+    n.white = top.to_f32()
+    n.mask = BAYER.to_vec()
+    if n.wide > 0 { let (w, h) = (n.wide, n.high); n.wide = 0; n.frame(0, 0, 0, 0); if w <= n.w && h <= n.h { n.frame((n.w - w) / 2 * 2, (n.h - h) / 2 * 2, w, h) } } else { n.frame(0, 0, 0, 0) }
+    n
+}
+
+priv fn ciff_box(d: [u8], from: u64, size: u64, mut n: Negative, mut turn: Option<u64>, mut which: u64, deep: u64) {
+    if size < 6 || from + size > d.len() && deep > 0 { return }
+    let end = std.num.min<u64>(from + size, d.len())
+    let list = from + LOW.u32(d, end - 4)
+    let many = LOW.u16(d, list)
+    if many > 127 || deep > 8 { return }
+    for i in 0..many {
+        let p = list + 2 + i * 10
+        if p + 10 > d.len() { break }
+        let (kind, long, at) = (LOW.u16(d, p), LOW.u32(d, p + 2), from + LOW.u32(d, p + 6))
+        if (kind >> 8) + 8 | 8 == 0x38 && at < d.len() { ciff_box(d, at, long, mut n, mut turn, mut which, deep + 1) }
+        if kind == 0x1810 && at + 16 <= d.len() { n.wide = LOW.u32(d, at); n.high = LOW.u32(d, at + 4); turn = .Some(match LOW.u32(d, at + 12) { 90 => 6, 180 => 3, 270 => 8, _ => 1 }) }
+        if kind == 0x1835 { which = LOW.u32(d, at) }
+        if kind == 0x1031 { n.w = LOW.u16(d, at + 2); n.h = LOW.u16(d, at + 4) }
+    }
+}
+
+/// Canon's files with a JPEG without loss: the ones on TIFF without a word on the sensor in it.
+priv fn canon_one(d: [u8], b: Album) -> Negative fails { Error } {
+    let n = Negative {}
+    // The last directory, or the largest JPEG without loss in the file.
+    let (at, best): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i + 40 < d.len() {
+        if d[i] == 255 && d[i + 1] == 0xd8 && d[i + 2] == 255 && (d[i + 3] == 0xc4 || d[i + 3] == 0xc3) {
+            let k = i + 2
+            for _ in 0..12u64 {
+                if k + 10 > d.len() || d[k] != 255 || d[k + 1] == 0xda { break }
+                if d[k + 1] == 0xc3 { let size = HIGH.u16(d, k + 5) * HIGH.u16(d, k + 7) * d[k + 9].to_u64(); if size > best { best = size; at = i }; break }
+                k += 2 + HIGH.u16(d, k + 2)
+            }
+            i += 64
+        } else { i += 1 }
+    }
+    if best < 100000 { fail raw_bad() }
+    let s = camera_jpeg(d[at..d.len()])?
+    // Three ways are brightness and colours of a photo that the camera made smaller: its own photo is larger.
+    if s.ways == 3 { fail raw_bad() }
+    n.w = s.w * s.ways
+    n.h = s.h
+    // The first EOS-1 wrote two rows of the sensor as one.
+    if n.w > n.h * 5 / 2 && n.w % 2 == 0 { n.w /= 2; n.h *= 2 }
+    n.white = ((1u64 << s.bits) - 1).to_f32()
+    // Newer ones cut the sensor in upright strips.
+    let cuts: Vec<u64> = []
+    for f in b.list { let c = b.of(d, f.at, 0xc640); if c.len() == 3 { cuts = move c } }
+    n.v = move s.v
+    if cuts.len() == 3 && cuts[0] > 0 && cuts[1] > 0 && cuts[0] * cuts[1] + cuts[2] == n.w {
+        let v: Vec<u16> = Vec.filled(n.v.len(), 0u16)
+        let k: u64 = 0
+        for i in 0..cuts[0] + 1 { let wide = if i < cuts[0] { cuts[1] } else { cuts[2] }; for y in 0..n.h { for x in 0..wide { v[y * n.w + i * cuts[1] + x] = n.v[k]; k += 1 } } }
+        n.v = move v
+    }
+    n.frame(0, 0, 0, 0)
+    // The notes of the camera say where the picture is.
+    if b.notes > 0 {
+        let s = b.of(d, b.notes, 0xe0)
+        if s.len() > 8 && s[7] > s[5] && s[8] > s[6] && s[1] == n.w && s[2] == n.h { n.frame(s[5], s[6], s[7] - s[5] + 1, s[8] - s[6] + 1) }
+        else if b.exif > 0 { n.middle(b.one(d, b.exif, 40962, 0), b.one(d, b.exif, 40963, 0)) }
+    }
+    n
+}
+
+/// Sony's R1 has its own directory, and the F828 scrambles everything.
+priv fn old_sony(d: [u8], b: Album, dir: u64) -> Negative fails { Error } {
+    let n = Negative { w: b.one(d, dir, 256, 0), h: b.one(d, dir, 257, 0), white: 16368.0 }
+    sized(n.w, n.h, "camera raw")?
+    if d.len() < 210000 { fail raw_bad() }
+    let key = HIGH.u32(d, 200896 + d[200896].to_u64() * 4)
+    let u = unsony(key)
+    let head: Vec<u8> = []
+    for i in 0..10u64 { let v = HIGH.u32(d, 164600 + i * 4).to_u32() ^ u.next(); for k in [24u32, 16, 8, 0] { head.push((v >> k & 255u32).to_u8()) } }
+    let real: u64 = 0
+    for i in [25u64, 24, 23, 22] { real = real << 8 | head[i].to_u64() }
+    let at = b.one(d, dir, 273, 0)
+    let _ = at
+    at = d.len() - std.num.min<u64>(n.w * n.h * 2, d.len())
+    let u = unsony(real)
+    for i in 0..n.w * n.h / 2 { let v = HIGH.u32(d, at + i * 4).to_u32() ^ u.next(); n.v.push((v >> 16).to_u16()); n.v.push((v & 0xffff).to_u16()) }
+    n.frame(0, 0, 0, 0)
+    if n.w == 3360 { n.frame(6, 0, 3280, n.h) }
+    n
+}
+
+/// A number that Leaf writes as text, 44 bytes after the start of its name.
+priv fn leaf_word(d: [u8], name: str) -> u64 {
+    let (n, i) = (std.bytes.of_str(name), 0u64)
+    while i + 60 < d.len() {
+        if d[i] == n[0] && starts(d[i..d.len()], n) {
+            let v: u64 = 0
+            for k in 44..48u64 { let c = d[i + k]; if c < 48 || c > 57 { break }; v = v * 10 + (c - 48).to_u64() }
+            return v
+        }
+        i += 1
+    }
+    0
+}
+
+/// Phase One, and Leaf after it.
+priv fn phase_negative(d: [u8], base: u64, mut turn: Option<u64>) -> Negative fails { Error } {
+    let e = Ends { big: d[base] == 77 }
+    let list = base + e.u32(d, base + 8)
+    let many = e.u32(d, list)
+    if many > 1000 || many == 0 { fail raw_bad() }
+    let n = Negative { white: 65532.0 }
+    let (left, top, wide, high, way, at, rows, key, dark): (u64, u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for i in 0..many {
+        let p = list + 8 + i * 16
+        let v = e.u32(d, p + 12)
+        match e.u32(d, p) {
+            0x100 => turn = .Some([1u64, 6, 8, 3][v & 3])
+            0x108 => n.w = v, 0x109 => n.h = v, 0x10a => left = v, 0x10b => top = v, 0x10c => wide = v, 0x10d => high = v
+            0x10e => way = v, 0x10f => at = base + v, 0x112 => key = v, 0x21c => rows = base + v, 0x21d => dark = v
+            _ => {}
+        }
+    }
+    sized(n.w, n.h, "camera raw")?
+    if at == 0 { fail raw_bad() }
+    n.frame(left, top, wide, high)
+    if way < 3 {
+        n.v = plain_dots(d, at, e, n.w * n.h)
+        let mask: u16 = if way == 1 { 0x5555 } else { 0x1354 }
+        let (ka, kb) = ((key & 0xffff).to_u16(), (key >> 16).to_u16())
+        if e.big { let t = ka; ka = kb; kb = t }
+        if way > 0 { for i in 0..n.v.len() / 2 { let (a, b) = (n.v[i * 2] ^ ka, n.v[i * 2 + 1] ^ kb); n.v[i * 2] = a & mask | b & (mask ^ 0xffff); n.v[i * 2 + 1] = b & mask | a & (mask ^ 0xffff) } }
+    } else {
+        if rows == 0 { fail raw_bad() }
+        n.v = phase_dots(d, at, rows, n.w, n.h, way)
+    }
+    let b = dark.to_f32()
+    n.black = [b, b, b, b]
+    n
+}
+
+/// Fujifilm: a head with three places in it, a photo, notes and the dots.
+priv fn fuji_negative(d: [u8]) -> Negative fails { Error } {
+    let (notes, at) = (HIGH.u32(d, 92), HIGH.u32(d, 100))
+    let long = HIGH.u32(d, 104)
+    let n = Negative {}
+    let (left, top, wide, high): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let slanted = false
+    let i = notes + 4
+    for _ in 0..std.num.min<u64>(HIGH.u32(d, notes), 255) {
+        let (tag, size) = (HIGH.u16(d, i), HIGH.u16(d, i + 2))
+        let p = i + 4
+        if p + size > d.len() { break }
+        match tag {
+            0x100 => { n.h = HIGH.u16(d, p); n.w = HIGH.u16(d, p + 2) }
+            0x110 => { top = HIGH.u16(d, p); left = HIGH.u16(d, p + 2) }
+            0x111 => { high = HIGH.u16(d, p); wide = HIGH.u16(d, p + 2) }
+            0x130 => if size >= 2 { slanted = d[p] >> 7 == 1 || d[p + 1] & 8 == 0 }
+            0x131 => if size >= 36 { n.mw = 6; n.mh = 6; for k in 0..36u64 { n.mask.push(d[p + 35 - k] & 3) } }
+            _ => {}
+        }
+        i = p + size
+    }
+    // In newer files a small TIFF says how the dots are kept.
+    let (from, bits, size): (u64, u64, u64) = (at, 0, long)
+    if at + 8 < d.len() && (starts(d[at..d.len()], b"II") || starts(d[at..d.len()], b"MM")) {
+        let b = album(d, at)
+        if b.list.len() == 0 { fail raw_bad() }
+        let f = b.one(d, b.list[0].at, 0xf000, 0)
+        let (w, h) = (b.one(d, f, 0xf001, 0), b.one(d, f, 0xf002, 0))
+        if w > 0 && h > 0 { n.w = w; n.h = h }
+        bits = b.one(d, f, 0xf003, 0)
+        from = at + b.one(d, f, 0xf007, 0)
+        size = b.one(d, f, 0xf008, 0)
+        let dark = b.of(d, f, 0xf00a)
+        if dark.len() > 0 { let s: f32 = 0.0; for v in dark { s += v.to_f32() }; let m = s / dark.len().to_f32(); n.black = [m, m, m, m] }
+        sized(n.w, n.h, "camera raw")?
+        if size * 8 < n.w * n.h * std.num.max<u64>(bits, 8) { fail raw_bad() }
+        if size >= n.w * n.h * 2 { n.v = plain_dots(d, from, LOW, n.w * n.h) } else if bits > 8 && bits < 16 {
+            // The lowest bits first, the highest, or the highest of words of four bytes: the smoothest is right.
+            let row = n.w * bits / 8
+            let mid = std.num.min<u64>(from + n.h / 8 * row * 4, d.len())
+            let some = d[mid..std.num.min<u64>(mid + 16 * row, d.len())]
+            let words = swapped_words(some)
+            let (a, b, c) = (roughness(packed_low(some, 0, bits, n.w, 16, row)), roughness(packed_dots(some, 0, bits, n.w, 16, row)), roughness(packed_dots(words, 0, bits, n.w, 16, row)))
+            n.v = if a <= b && a <= c { packed_low(d, from, bits, n.w, n.h, row) } else if b <= c { packed_dots(d, from, bits, n.w, n.h, row) } else { packed_dots(swapped_words(d[std.num.min<u64>(from, d.len())..d.len()]), 0, bits, n.w, n.h, row) }
+        } else { fail raw_bad() }
+        n.white = ((1u64 << bits) - 1).to_f32()
+    } else {
+        sized(n.w, n.h, "camera raw")?
+        if size < n.w * n.h * 3 / 2 { fail raw_bad() }
+        // Older ones have a head in front of the dots.
+        n.v = plain_dots(d, d.len() - std.num.min<u64>(n.w * n.h * 2, d.len()), HIGH, n.w * n.h)
+        let (a, b): (u64, u64) = (0, 0)
+        for i in 0..std.num.min<u64>(n.v.len(), 100000) { if n.v[i] >> 14 != 0 { a += 1 }; if (n.v[i] >> 8 | n.v[i] << 8) >> 14 != 0 { b += 1 } }
+        if a > b { for i in 0..n.v.len() { n.v[i] = n.v[i] >> 8 | n.v[i] << 8 } }
+        n.white = 16383.0
+    }
+    if slanted { fail raw_bad() }
+    n.frame(left, top, wide, high)
+    n
+}

@@ -87,11 +87,8 @@ pub fn saves(family: Family) -> Vec<Format> {
 /// The name of a well-known kind of file that can't be read yet, so the refusal can say which.
 pub fn stranger(name: str, data: [u8]) -> str {
     if data.len() >= 12 && starts(data[4..data.len()], b"ftyp") {
-        let brand = data[8..12]
-        if starts(brand, b"avi") { return "AVIF pictures" }
         return "MP4 videos"
     }
-    if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
     let ext = lower(extension_of(name) ?? "")
     if ext.len() > 0 && ext.len() < 8 { "${ext.clone()} files" } else { "" }
 }
@@ -125,6 +122,7 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if press_of(data) is .Some(how) { return .Some(if named == .Some(.Nbt) && how == .Gzip { .Nbt } else { pressed_kind(data, how) }) }
     if starts(data, COMPOUND) { return if is_xls(data) { .Some(.Xls) } else if is_doc(data) { .Some(.Doc) } else if is_deck(data) { .Some(.Ppt) } else if is_msg(data) { .Some(.Msg) } else if is_hwp(data) { .Some(.Hwp) } else { .None } }
     if font_kind(data) is .Some(f) { return .Some(f) }
+    if is_avif(data) { return .Some(.Avif) }
     if is_heic(data) { return .Some(.Heic) }
     if is_m4a(data) { return .Some(.M4a) }
     if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else if data.len() > 36 && starts(data[28..36], b"Speex   ") { .Spx } else { .Ogg }) }
@@ -137,6 +135,10 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if is_ppm(data) { return .Some(.Ppm) }
     // Scans can begin with a TIFF, and are more than that.
     if is_dicom(data) { return .Some(.Dicom) }
+    if is_raw(data) || named == .Some(.Raw) && (starts(data, b"II*\0") || starts(data, b"MM\0*")) { return .Some(.Raw) }
+    if is_jp2(data) { return .Some(.Jp2) }
+    if is_jxr(data) { return .Some(.Jxr) }
+    if is_jxl(data) { return .Some(.Jxl) }
     if is_ani(data) { return .Some(.Ani) }
     if is_emf(data) { return .Some(.Emf) }
     if is_wmf(data) { return .Some(.Wmf) }

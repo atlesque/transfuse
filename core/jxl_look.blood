@@ -1,0 +1,499 @@
+namespace transfuse
+
+// JPEG XL: what is done to a frame after it is unpacked: softening block edges, making it larger, patches, curves and grain.
+
+/// A picture in parts: colours first, then what else the file holds for every dot, such as how much it covers.
+struct Pane { w: u64 = 0, h: u64 = 0, v: Vec<Vec<f32>> = [] }
+
+/// The place mirrored back into a line of `n`.
+fn bounced(v0: i64, n: u64) -> u64 {
+    let v = v0
+    let m = n.to_i64()
+    while v < 0 || v >= m { v = if v < 0 { -v - 1 } else { m * 2 - 1 - v } }
+    v.to_u64()
+}
+/// A part with an edge of `e` mirrored dots all around.
+fn edged(a: [f32], w: u64, h: u64, e: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity((w + e * 2) * (h + e * 2))
+    for y in 0..h + e * 2 {
+        let row = bounced(y.to_i64() - e.to_i64(), h) * w
+        for x in 0..e { out.push(a[row + bounced(x.to_i64() - e.to_i64(), w)]) }
+        for v in a[row..row + w] { out.push(v) }
+        for x in 0..e { out.push(a[row + bounced((w + x).to_i64(), w)]) }
+    }
+    out
+}
+
+/// A light blur that takes back the sharpening from before packing.
+fn eased_edges(a: [f32], w: u64, h: u64, near: f32, far: f32) -> Vec<f32> {
+    let p = edged(a, w, h, 1)
+    let s = w + 2
+    let whole = 1.0 / (1.0 + (near + far) * 4.0)
+    let (k0, k1, k2) = (whole, near * whole, far * whole)
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 1..h + 1 {
+        let (t, c, b) = (p[(y - 1) * s..y * s], p[y * s..(y + 1) * s], p[(y + 1) * s..(y + 2) * s])
+        for x in 1..w + 1 { out.push(c[x] * k0 + (t[x] + b[x] + c[x - 1] + c[x + 1]) * k1 + (t[x - 1] + t[x + 1] + b[x - 1] + b[x + 1]) * k2) }
+    }
+    out
+}
+
+/// How the smoothing that spares edges works.
+struct Balm { rounds: u64 = 2, sharp: [f32; 8] = [0.0, 0.14285715, 0.2857143, 0.42857143, 0.5714286, 0.71428573, 0.85714287, 1.0], scale: [f32; 3] = [40.0, 5.0, 3.5], blur: f32 = 0.46, first: f32 = 0.9, last: f32 = 6.5, edge: f32 = 0.6666667, flat: f32 = 1.0 }
+
+const FAR_WAYS: [(i64, i64); 6] = [(1, 0), (0, 1), (1, 1), (-1, 1), (2, 0), (0, 2)]
+
+/// One round: each dot moves towards its neighbours, more so when their surroundings are alike. `calm` tells how much for each block of eight.
+fn Pane.balm(mut p: Pane, b: Balm, round: u64, calm: [f32]) {
+    let (w, h) = (p.w, p.h)
+    let e: u64 = 3
+    let s = w + e * 2
+    let v = [edged(p.v[0], w, h, e), edged(p.v[1], w, h, e), edged(p.v[2], w, h, e)]
+    let ways: u64 = if round == 0 { 6 } else { 2 }
+    let wide = (w + 7) / 8
+    let times = (if round == 0 { b.first } else if round == 2 { b.last } else { 1.0 }) * -1.9330952
+    // How far each dot is from the one a step on, for each way to step, in rows that are kept as long as they are needed.
+    let far: Vec<Vec<f32>> = []
+    for k in 0..ways {
+        let (dx, dy) = FAR_WAYS[k]
+        let step = (dy * s.to_i64() + dx)
+        let d: Vec<f32> = Vec.filled(s * (h + e * 2), 0.0f32)
+        // From the row above the highest that is looked at down to the last whose other end is inside.
+        for y in 0..h + e * 2 - dy.to_u64() {
+            let from: u64 = if dx < 0 { 1 } else { 0 }
+            let to = s - (if dx > 0 { dx.to_u64() } else { 0u64 })
+            for x in from..to {
+                let i = y * s + x
+                let j = (i.to_i64() + step).to_u64()
+                let (a0, a1, a2) = (v[0][i] - v[0][j], v[1][i] - v[1][j], v[2][i] - v[2][j])
+                d[i] = (if a0 < 0.0 { -a0 } else { a0 }) * b.scale[0] + (if a1 < 0.0 { -a1 } else { a1 }) * b.scale[1] + (if a2 < 0.0 { -a2 } else { a2 }) * b.scale[2]
+            }
+        }
+        far.push(move d)
+    }
+    for y in 0..h {
+        let rim = y % 8 == 0 || y % 8 == 7
+        for bx in 0..wide {
+            let own = if calm.len() > 0 { calm[y / 8 * wide + bx] } else { b.flat }
+            if own < 0.3 { continue }
+            let slope = times / own
+            let edge_slope = slope * b.edge
+            for x in bx * 8..std.num.min<u64>(bx * 8 + 8, w) {
+                let i = (y + e) * s + x + e
+                let k = if rim || x % 8 == 0 || x % 8 == 7 { edge_slope } else { slope }
+                let sum: f32 = 1.0
+                let (c0, c1, c2) = (v[0][i], v[1][i], v[2][i])
+                for n in 0..ways {
+                    let (dx, dy) = FAR_WAYS[n]
+                    let step = (dy * s.to_i64() + dx)
+                    let d = far[n]
+                    let ahead = (i.to_i64() + step).to_u64()
+                    let back = (i.to_i64() - step).to_u64()
+                    let a = if round == 2 { d[i] } else { d[i] + d[i - 1] + d[i + 1] + d[i - s] + d[i + s] }
+                    let g = 1.0 + a * k
+                    if g > 0.0 { sum += g; c0 += v[0][ahead] * g; c1 += v[1][ahead] * g; c2 += v[2][ahead] * g }
+                    let a2 = if round == 2 { d[back] } else { d[back] + d[back - 1] + d[back + 1] + d[back - s] + d[back + s] }
+                    let g2 = 1.0 + a2 * k
+                    if g2 > 0.0 { sum += g2; c0 += v[0][back] * g2; c1 += v[1][back] * g2; c2 += v[2][back] * g2 }
+                }
+                let o = y * w + x
+                p.v[0][o] = c0 / sum
+                p.v[1][o] = c1 / sum
+                p.v[2][o] = c2 / sum
+            }
+        }
+    }
+}
+
+/// Colours that were kept at half size, back to `w` by `h`.
+fn refill(a: [f32], aw: u64, ah: u64, across: bool, down: bool, w: u64, h: u64) -> Vec<f32> {
+    let wide: Vec<f32> = Vec.with_capacity(w * ah)
+    for y in 0..ah {
+        let r = a[y * aw..(y + 1) * aw]
+        if !across { for v in r[0..w] { wide.push(v) }; continue }
+        for x in 0..w { let i = x / 2; wide.push(r[i] * 0.75 + 0.25 * r[if x % 2 == 0 { if i == 0 { 0 } else { i - 1 } } else { std.num.min<u64>(i + 1, aw - 1) }]) }
+    }
+    if !down { wide.truncate(w * h); return wide }
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let i = y / 2
+        let j = if y % 2 == 0 { if i == 0 { 0 } else { i - 1 } } else { std.num.min<u64>(i + 1, ah - 1) }
+        for x in 0..w { out.push(wide[i * w + x] * 0.75 + wide[j * w + x] * 0.25) }
+    }
+    out
+}
+
+const TWICE: [f32; 15] = [
+    -0.017162, -0.03452303, -0.04022174, -0.02921014, -0.00624645, 0.14111091, 0.28896755, 0.00278718, -0.01610267, 0.5666155,
+    0.03777607, -0.01986694, -0.03144731, -0.01185068, -0.00213539,
+]
+const FOURFOLD: [f32; 55] = [
+    -0.02419067, -0.03491987, -0.03693351, -0.03094285, -0.00529785, -0.01663432, -0.03556863, -0.03888905, -0.0351685, -0.00989469,
+    0.23651958, 0.33392945, -0.01073543, -0.01313181, -0.03556694, 0.13048175, 0.40103025, 0.0395115, -0.02077584, 0.46914198,
+    -0.0020927, -0.01484589, -0.04064806, 0.1894253, 0.56279892, 0.066744, -0.02335494, -0.03551682, -0.0075483, -0.02267919,
+    -0.02363578, 0.00315804, -0.03399098, -0.01359519, -0.00091653, -0.00335467, -0.01163294, -0.01610294, -0.00974088, -0.00191622,
+    -0.01095446, -0.03198464, -0.04455121, -0.0279979, -0.00645912, 0.06390599, 0.22963888, 0.00630981, -0.01897349, 0.67537268,
+    0.08483369, -0.02534994, -0.02205197, -0.01667999, -0.00384443,
+]
+const EIGHTFOLD: [f32; 210] = [
+    -0.02928613, -0.03706353, -0.03783812, -0.03324558, -0.00447632, -0.02519406, -0.03752601, -0.03901508, -0.03663285, -0.00646649,
+    -0.02066407, -0.03838633, -0.04002101, -0.03900035, -0.00901973, -0.01626393, -0.03954148, -0.0404662, -0.03979621, -0.01224485,
+    0.29895328, 0.35757708, -0.02447552, -0.01081748, -0.04314594, 0.23903219, 0.41119301, -0.00573046, -0.01450239, -0.04246845,
+    0.17567618, 0.45220643, 0.02287757, -0.01936783, -0.03583255, 0.11572472, 0.47416733, 0.0628444, -0.02685066, 0.4272005,
+    -0.02248939, -0.01155273, -0.04562755, 0.28689496, 0.49093869, -0.00007891, -0.01545926, -0.04562659, 0.2123892, 0.53980934,
+    0.03369474, -0.02070211, -0.03866988, 0.1422955, 0.56593398, 0.08045181, -0.02888298, -0.03680918, -0.00542229, -0.02920477,
+    -0.02788574, -0.0211818, -0.03942402, -0.00775547, -0.02433614, -0.03193943, -0.02030828, -0.04044014, -0.01074016, -0.01930822,
+    -0.03620399, -0.01974125, -0.03919545, -0.01456093, -0.00045072, -0.0036011, -0.01020207, -0.01231907, -0.00638988, -0.00071592,
+    -0.00279122, -0.00957115, -0.01288327, -0.00730937, -0.00107783, -0.00210156, -0.00890705, -0.01317668, -0.00813895, -0.00153491,
+    -0.02128481, -0.04173044, -0.04831487, -0.0329319, -0.0052526, -0.01720322, -0.04052736, -0.05045706, -0.03607317, -0.0073803,
+    -0.01341764, -0.03965629, -0.05151616, -0.03814886, -0.01005819, 0.18968273, 0.33063684, -0.01300105, -0.0137295, -0.04017465,
+    0.13727832, 0.36402234, 0.0102789, -0.01832107, -0.03365072, 0.08734506, 0.38194295, 0.04338228, -0.02525993, 0.56408126,
+    0.00458352, -0.01648227, -0.04887868, 0.24585519, 0.62026135, 0.04314807, -0.02213737, -0.04158014, 0.16637289, 0.65027023,
+    0.09621636, -0.03101388, -0.04082742, -0.00904519, -0.02790922, -0.02117818, 0.00798662, -0.03995711, -0.01243427, -0.02231705,
+    -0.02946266, 0.00992055, -0.03600283, -0.0168492, -0.00111684, -0.00411204, -0.0129713, -0.01723725, -0.01022545, -0.00165306,
+    -0.0031311, -0.01218016, -0.01763266, -0.0112562, -0.00231663, -0.01374149, -0.0379762, -0.05142937, -0.03117307, -0.00581914,
+    -0.01064003, -0.03608089, -0.05272168, -0.0337567, -0.00795586, 0.09628104, 0.27129991, -0.00353779, -0.01734151, -0.03153981,
+    0.0568623, 0.28500998, 0.02230594, -0.02374955, 0.68214326, 0.05018048, -0.02320852, -0.04383616, 0.18459474, 0.71517975,
+    0.10805613, -0.03263677, -0.03637639, -0.01394373, -0.02511203, -0.01728636, 0.05407331, -0.02867568, -0.01893131, -0.00240854,
+    -0.00446511, -0.01636187, -0.02377053, -0.01522848, -0.00333334, -0.00819975, -0.02964169, -0.04499287, -0.0274535, -0.00612408,
+    0.02727416, 0.194466, 0.00159832, -0.02232473, 0.74982506, 0.1145262, -0.03348048, -0.01605681, -0.02070339, -0.00458223,
+]
+/// The numbers for making a picture 2, 4 or 8 times as large.
+fn usual_growth(k: u64) -> Vec<f32> { if k == 2 { TWICE.to_vec() } else if k == 4 { FOURFOLD.to_vec() } else { EIGHTFOLD.to_vec() } }
+
+/// Makes a part `k` times as large, 2, 4 or 8, from the 25 dots around each.
+fn grown(a: [f32], w: u64, h: u64, k: u64, by: [f32]) -> Vec<f32> {
+    let n = k / 2
+    let cores: Vec<f32> = Vec.filled(n * n * 25, 0.0f32)
+    let at: u64 = 0
+    for y in 0..n * 5 { for x in y..n * 5 {
+        cores[(y / 5 * n + x / 5) * 25 + y % 5 * 5 + x % 5] = by[at]
+        cores[(x / 5 * n + y / 5) * 25 + x % 5 * 5 + y % 5] = by[at]
+        at += 1
+    } }
+    let p = edged(a, w, h, 2)
+    let s = w + 4
+    let out: Vec<f32> = Vec.with_capacity(w * h * k * k)
+    for y in 0..h * k {
+        let my = std.num.min<u64>(y % k, k - 1 - y % k)
+        for x in 0..w * k {
+            let core = (my * n + std.num.min<u64>(x % k, k - 1 - x % k)) * 25
+            let from = y / k * s + x / k
+            let sum: f32 = 0.0
+            let (low, high) = (p[from], p[from])
+            for i in 0..5u64 {
+                let ky = if y % k >= n { 4 - i } else { i }
+                for j in 0..5u64 {
+                    let v = p[from + i * s + j]
+                    sum += v * cores[core + ky * 5 + (if x % k >= n { 4 - j } else { j })]
+                    if v < low { low = v }
+                    if v > high { high = v }
+                }
+            }
+            out.push(if sum < low { low } else if sum > high { high } else { sum })
+        }
+    }
+    out
+}
+/// Makes a part `k` times as large and cuts it to `w` by `h`.
+fn grown_to(a: Vec<f32>, w0: u64, h0: u64, k0: u64, by: Vec<Vec<f32>>, w: u64, h: u64) -> Vec<f32> {
+    let (v, pw, ph, k) = (a.clone(), w0, h0, k0)
+    while k > 1 {
+        let now = std.num.min<u64>(k, 8)
+        let own = by[if now == 2 { 0 } else if now == 4 { 1 } else { 2 }]
+        v = grown(v, pw, ph, now, own)
+        pw *= now; ph *= now; k = k / now
+    }
+    if pw == w && ph == h { return v }
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h { for k in v[y * pw..y * pw + w] { out.push(k) } }
+    out
+}
+
+/// How one part goes over another. Ways: 0 leave, 1 replace, 2 add, 3 times, 4 over, 5 under, 6 add what is covered, 7 the other way around.
+struct Meld { way: u64 = 1, cover: u64 = 0, clamp: bool = false, source: u64 = 0 }
+
+/// Puts a piece of `new`, from `nx`, `ny`, of `w` by `h`, on `base` at `x`, `y`. `cover` is the part that tells how much covers; `soaked` when the colours were already made less by it.
+fn meld(mut base: Vec<f32>, bw: u64, base_cover: [f32], new: [f32], nw: u64, new_cover: [f32], m: Meld, itself: bool, soaked: bool, x: u64, y: u64, nx: u64, ny: u64, w: u64, h: u64) {
+    let lean = new_cover.len() > 0
+    for dy in 0..h { for dx in 0..w {
+        let (i, j) = ((y + dy) * bw + x + dx, (ny + dy) * nw + nx + dx)
+        let (a, b) = (base[i], new[j])
+        base[i] = match m.way {
+            0 => a
+            1 => b
+            2 => a + b
+            3 => a * (if m.clamp { std.num.clamp<f32>(b, 0.0, 1.0) } else { b })
+            _ => {
+                if itself {
+                    if m.way == 6 { a } else if m.way == 7 { b } else {
+                        let (lo, hi) = if m.way == 5 { (b, a) } else { (a, b) }
+                        lo + (if m.clamp { std.num.clamp<f32>(hi, 0.0, 1.0) } else { hi }) * (1.0 - lo)
+                    }
+                } else if !lean { if m.way < 6 { b } else { a + b } } else {
+                    let own = if base_cover.len() > 0 { base_cover[i] } else { 0.0 }
+                    let (lo, hi, low_cover, high) = if m.way % 2 == 1 { (b, a, new_cover[j], own) } else { (a, b, own, new_cover[j]) }
+                    // Adding what is covered never takes more than all of it: the reference pictures were made that way.
+                    if m.clamp || m.way >= 6 { high = std.num.clamp<f32>(high, 0.0, 1.0) }
+                    if m.way >= 6 { lo + hi * high } else if soaked { hi + lo * (1.0 - high) } else {
+                        let all = 1.0 - (1.0 - high) * (1.0 - low_cover)
+                        if all > 0.0 { (high * hi + low_cover * lo * (1.0 - high)) / all } else { 0.0 }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+/// A piece of an earlier frame and where it goes.
+struct Pasted { from: u64 = 0, x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0, to: Vec<(i64, i64)> = [], ways: Vec<Meld> = [] }
+
+fn read_stamps(mut q: Reed, w: u64, h: u64, extras: u64, covers: Vec<u64>) -> Vec<Pasted> fails { Error } {
+    let s = read_cipher(mut q, 10)?
+    let p = s.begin(mut q)
+    let n = s.at(mut q, mut p, 0)
+    if n > w * h / 16 || n > 1 << 24 { fail jxl_bad() }
+    let out: Vec<Pasted> = []
+    let all: u64 = 0
+    for _ in 0..n {
+        let t = Pasted { from: s.at(mut q, mut p, 1), x: s.at(mut q, mut p, 3), y: s.at(mut q, mut p, 3) }
+        t.w = s.at(mut q, mut p, 2) + 1
+        t.h = s.at(mut q, mut p, 2) + 1
+        let count = s.at(mut q, mut p, 7) + 1
+        all += count
+        if t.from > 3 || all > w * h / 4 || q.past() { fail jxl_bad() }
+        let (x, y): (i64, i64) = (0, 0)
+        for i in 0..count {
+            let (a, b) = if i == 0 { (s.at(mut q, mut p, 4).to_i64(), s.at(mut q, mut p, 4).to_i64()) } else { (x + folded(s.at(mut q, mut p, 6)), y + folded(s.at(mut q, mut p, 6))) }
+            x = a; y = b
+            if x < -(1i64 << 40) || x > 1i64 << 40 || y < -(1i64 << 40) || y > 1i64 << 40 { fail jxl_bad() }
+            t.to.push((x, y))
+            for _ in 0..extras + 1 {
+                let m = Meld { way: s.at(mut q, mut p, 5), cover: if covers.len() > 0 { covers[0] } else { 0u64 } }
+                if m.way > 7 { fail jxl_bad() }
+                if m.way >= 4 && covers.len() >= 2 { m.cover = s.at(mut q, mut p, 8) }
+                if m.way >= 3 { m.clamp = s.at(mut q, mut p, 9) != 0 }
+                if m.way >= 4 && m.cover >= extras { fail jxl_bad() }
+                t.ways.push(move m)
+            }
+            if q.past() { fail jxl_bad() }
+        }
+        out.push(move t)
+    }
+    s.finish(q, p)?
+    out
+}
+
+/// Puts the patches on. The colours are three parts.
+fn Pane.stamp(mut p: Pane, list: Vec<Pasted>, kept: Vec<Pane>, soaked: [bool]) fails { Error } {
+    let parts = p.v.len()
+    for t in list {
+        let from = kept[t.from]
+        if from.v.len() != parts || t.x + t.w > from.w || t.y + t.h > from.h { fail jxl_bad() }
+        for i in 0..t.to.len() {
+            let (tx, ty) = t.to[i]
+            let (x0, y0) = (std.num.max<i64>(tx, 0), std.num.max<i64>(ty, 0))
+            let (x1, y1) = (std.num.min<i64>(tx + t.w.to_i64(), p.w.to_i64()), std.num.min<i64>(ty + t.h.to_i64(), p.h.to_i64()))
+            if x1 <= x0 || y1 <= y0 { continue }
+            for c in 0..parts {
+                let m = t.ways[i * (parts - 2) + (if c < 3 { 0u64 } else { c - 2 })]
+                if m.way == 0 { continue }
+                let k = m.cover + 3
+                let covers = m.way >= 4 && k < parts && k != c
+                let own = std.mem.replace(mut p.v[c], [])
+                let at = if covers { k } else { 0u64 }
+                let under = p.v[at][0..if covers { p.v[at].len() } else { 0u64 }]
+                let over = from.v[at][0..if covers { from.v[at].len() } else { 0u64 }]
+                meld(mut own, p.w, under, from.v[c], from.w, over, m, k == c, covers && soaked[m.cover], x0.to_u64(), y0.to_u64(), t.x + (x0 - tx).to_u64(), t.y + (y0 - ty).to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64())
+                p.v[c] = move own
+            }
+        }
+    }
+}
+
+/// A curve drawn through points, with a colour and a width that change along it: 32 waves for X, Y, B and the width.
+struct Curl { x: Vec<f64> = [], y: Vec<f64> = [], waves: Vec<f64> = [] }
+
+fn read_curls(mut q: Reed, w: u64, h: u64) -> Vec<Curl> fails { Error } {
+    let s = read_cipher(mut q, 6)?
+    let p = s.begin(mut q)
+    let n = s.at(mut q, mut p, 2) + 1
+    if n > w * h / 4 || n > 1 << 24 { fail jxl_bad() }
+    let begins: Vec<(i64, i64)> = []
+    let (x, y): (i64, i64) = (s.at(mut q, mut p, 1).to_i64(), s.at(mut q, mut p, 1).to_i64())
+    for i in 0..n {
+        if i > 0 { x += folded(s.at(mut q, mut p, 1)); y += folded(s.at(mut q, mut p, 1)) }
+        if q.past() { fail jxl_bad() }
+        begins.push((x, y))
+    }
+    let fine = folded(s.at(mut q, mut p, 0)).to_f64()
+    let part = if fine >= 0.0 { 1.0 / (1.0 + fine / 8.0) } else { 1.0 - fine / 8.0 }
+    let out: Vec<Curl> = []
+    let points: u64 = 0
+    let far = 1i64 << 23
+    for b in begins {
+        let c = Curl { x: [b.0.to_f64()], y: [b.1.to_f64()] }
+        let count = s.at(mut q, mut p, 3)
+        points += count
+        if points > w * h / 2 || points > 1 << 20 { fail jxl_bad() }
+        let (px, py, dx, dy): (i64, i64, i64, i64) = (b.0, b.1, 0, 0)
+        for _ in 0..count {
+            dx += folded(s.at(mut q, mut p, 4)); dy += folded(s.at(mut q, mut p, 4))
+            px += dx; py += dy
+            if dx == 0 && dy == 0 || px > far || px < -far || py > far || py < -far || q.past() { fail jxl_bad() }
+            c.x.push(px.to_f64()); c.y.push(py.to_f64())
+        }
+        for k in 0..128u64 { let times: f64 = [0.0042f64, 0.075, 0.07, 0.3333][k / 32]; c.waves.push(folded(s.at(mut q, mut p, 5)).to_f64() * times * part) }
+        if q.past() { fail jxl_bad() }
+        out.push(move c)
+    }
+    s.finish(q, p)?
+    out
+}
+/// The sum of 32 waves at `t`, from 0 to 31.
+fn waves_at(v: [f64], t: f64) -> f64 {
+    let sum = v[0]
+    for i in 1..32u64 { sum += 1.4142135623730951 * v[i] * std.f64.cos(i.to_f64() * std.f64.PI / 32.0 * (t + 0.5)) }
+    sum
+}
+/// The share of a bell below `x`, nearly.
+fn bell(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    let d = (((a * 0.0777394369 + 0.000205260015) * a + 0.232120216) * a + 0.277820801) * a + 1.0
+    let v = 1.0 - 1.0 / (d * d * d * d)
+    if x < 0.0 { -v } else { v }
+}
+
+fn on_edge(a: f64, n: u64) -> u64 { std.num.clamp<f64>(std.f64.floor(a), 0.0, n.to_f64()).to_u64() }
+
+/// Draws the curves. `kx`, `kb`: how X and B follow Y.
+fn Pane.curl(mut p: Pane, list: Vec<Curl>, kx: f64, kb: f64) fails { Error } {
+    let (w, h) = (p.w, p.h)
+    let work: u64 = 0
+    for c in list {
+        let waves = c.waves.clone()
+        for i in 0..32u64 { waves[i] = waves[i] + kx * waves[32 + i]; waves[64 + i] = waves[64 + i] + kb * waves[32 + i] }
+        // A smooth line through the points, sixteen steps between two.
+        let n = c.x.len()
+        let line: Vec<(f64, f64)> = []
+        if n > 1 {
+            let (xs, ys): (Vec<f64>, Vec<f64>) = ([c.x[0] * 2.0 - c.x[1]], [c.y[0] * 2.0 - c.y[1]])
+            for v in c.x { xs.push(v) }
+            for v in c.y { ys.push(v) }
+            xs.push(c.x[n - 1] * 2.0 - c.x[n - 2]); ys.push(c.y[n - 1] * 2.0 - c.y[n - 2])
+            for i in 0..n - 1 {
+                line.push((xs[i + 1], ys[i + 1]))
+                let t: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                for k in 1..4u64 { let (dx, dy) = (xs[i + k] - xs[i + k - 1], ys[i + k] - ys[i + k - 1]); t[k] = t[k - 1] + std.f64.pow(dx * dx + dy * dy, 0.25) }
+                for step in 1..16u64 {
+                    let at = t[1] + step.to_f64() / 16.0 * (t[2] - t[1])
+                    let (a, b): ([(f64, f64); 3], [(f64, f64); 2]) = ([(0.0, 0.0); 3], [(0.0, 0.0); 2])
+                    for k in 0..3u64 { let g = (at - t[k]) / (t[k + 1] - t[k]); a[k] = (xs[i + k] + (xs[i + k + 1] - xs[i + k]) * g, ys[i + k] + (ys[i + k + 1] - ys[i + k]) * g) }
+                    for k in 0..2u64 { let g = (at - t[k]) / (t[k + 2] - t[k]); b[k] = (a[k].0 + (a[k + 1].0 - a[k].0) * g, a[k].1 + (a[k + 1].1 - a[k].1) * g) }
+                    let g = (at - t[1]) / (t[2] - t[1])
+                    line.push((b[0].0 + (b[1].0 - b[0].0) * g, b[0].1 + (b[1].1 - b[0].1) * g))
+                }
+            }
+        }
+        line.push((c.x[n - 1], c.y[n - 1]))
+        // Dots one apart along the line, and how long the last piece is.
+        let dots: Vec<(f64, f64, f64)> = [(line[0].0, line[0].1, 1.0)]
+        let (now, i) = (line[0], 0u64)
+        while i < line.len() {
+            let (before, long) = (now, 0.0f64)
+            while true {
+                if i >= line.len() { dots.push((before.0, before.1, long)); break }
+                let next = line[i]
+                let (dx, dy) = (next.0 - before.0, next.1 - before.1)
+                let on = std.f64.sqrt(dx * dx + dy * dy)
+                if long + on >= 1.0 { let g = (1.0 - long) / on; now = (before.0 + dx * g, before.1 + dy * g); dots.push((now.0, now.1, 1.0)); break }
+                long += on
+                before = next
+                i += 1
+            }
+            if dots.len() > 1 << 24 { fail jxl_bad() }
+        }
+        let whole = dots.len().to_f64() - 2.0 + dots[dots.len() - 1].2
+        for k in 0..dots.len() {
+            let (x, y, long) = dots[k]
+            let t = 31.0 * std.f64.min(1.0, k.to_f64() / whole)
+            let wide = waves_at(waves[96..128], t)
+            if wide == 0.0 { continue }
+            let v: [f64; 3] = [waves_at(waves[0..32], t) * long, waves_at(waves[32..64], t) * long, waves_at(waves[64..96], t) * long]
+            let most = std.f64.max(0.01, std.f64.max(v[0], std.f64.max(v[1], v[2])))
+            let reach = std.f64.sqrt(2.0 * (6.907755278982137 + most)) * std.f64.abs(wide)
+            let (x0, x1, y0, y1) = (on_edge(x - reach + 0.5, w), on_edge(x + reach + 1.5, w), on_edge(y - reach + 0.5, h), on_edge(y + reach + 1.5, h))
+            if x1 <= x0 || y1 <= y0 { continue }
+            work += (x1 - x0) * (y1 - y0)
+            if work > 1 << 32 { fail Error { message: "This JPEG XL picture has curves that take too long to draw." } }
+            for yy in y0..y1 { for xx in x0..x1 {
+                let (dx, dy) = (xx.to_f64() - x, yy.to_f64() - y)
+                let d = std.f64.sqrt(dx * dx + dy * dy)
+                let f = bell((0.5 * d + 0.35355338) / wide) - bell((0.5 * d - 0.35355338) / wide)
+                let times = 0.25 * wide * f * f
+                for part in 0..3u64 { let i = yy * w + xx; p.v[part][i] = p.v[part][i] + (v[part] * times).to_f32() }
+            } }
+        }
+    }
+}
+
+/// How much grain there is where `v` is the brightness.
+fn grain_at(much: [f32; 8], v: f32) -> f32 {
+    let a = std.num.max<f32>(v * 3.0, 0.0)
+    let i = std.num.min<f32>(a, 7.0).to_u64()
+    (much[std.num.min<u64>(i + 1, 7)] - much[i]) * (a - i.to_f32()) + much[i]
+}
+@overflow(wrap)
+fn shuffled_bits(v0: u64) -> u64 {
+    let v = (v0 ^ (v0 >> 30)) * 0xbf58476d1ce4e5b9u64
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebu64
+    v ^ (v >> 31)
+}
+/// Grain, made again from the number of the frame, `shown` and `hidden`, in tiles of `tile` dots.
+@overflow(wrap)
+fn Pane.grain(mut p: Pane, much: [f32; 8], shown: u64, hidden: u64, tile: u64, kx: f32, kb: f32) {
+    let (w, h) = (p.w, p.h)
+    let v: Vec<Vec<f32>> = []
+    for _ in 0..3u64 { v.push(Vec.filled(w * h, 0.0f32)) }
+    for ty in 0..(h + tile - 1) / tile { for tx in 0..(w + tile - 1) / tile {
+        let (x0, y0) = (tx * tile, ty * tile)
+        let (tw, th) = (std.num.min<u64>(tile, w - x0), std.num.min<u64>(tile, h - y0))
+        let (a, b): ([u64; 8], [u64; 8]) = ([0u64; 8], [0u64; 8])
+        a[0] = shuffled_bits((shown << 32) + hidden + 0x9e3779b97f4a7c15u64)
+        b[0] = shuffled_bits((x0 << 32) + y0 + 0x9e3779b97f4a7c15u64)
+        for i in 1..8u64 { a[i] = shuffled_bits(a[i - 1]); b[i] = shuffled_bits(b[i - 1]) }
+        for c in 0..3u64 { for y in 0..th {
+            let x: u64 = 0
+            while x < tw {
+                for i in 0..8u64 {
+                    let (s1, s0) = (a[i], b[i])
+                    let r = s1 + s0
+                    a[i] = s0
+                    s1 = s1 ^ (s1 << 23)
+                    b[i] = s1 ^ (s0 ^ (s1 >> 18) ^ (s0 >> 5))
+                    for k in 0..2u64 {
+                        let at = x + i * 2 + k
+                        if at < tw { v[c][(y0 + y) * w + x0 + at] = ((r >> (k * 32) & 0xffffffff) >> 9).to_f32() / 8388608.0 + 1.0 }
+                    }
+                }
+                x += 16
+            }
+        } }
+    } }
+    // What a dot has more than the 25 around it.
+    for c in 0..3u64 {
+        let e = edged(v[c], w, h, 2)
+        let s = w + 4
+        let sums: Vec<f32> = Vec.filled(s * (h + 4), 0.0f32)
+        for y in 0..h + 4 { for x in 2..w + 2 { let i = y * s + x; sums[i] = e[i - 2] + e[i - 1] + e[i] + e[i + 1] + e[i + 2] } }
+        for y in 0..h { for x in 0..w { let i = (y + 2) * s + x + 2; v[c][y * w + x] = (sums[i - s * 2] + sums[i - s] + sums[i] + sums[i + s] + sums[i + s * 2]) * 0.16 - e[i] * 4.0 } }
+    }
+    for i in 0..w * h {
+        let (x, y) = (p.v[0][i], p.v[1][i])
+        let nx = 0.22 * grain_at(much, x + y) * (0.0078125 * v[0][i] + 0.9921875 * v[2][i])
+        let ny = 0.22 * grain_at(much, y - x) * (0.0078125 * v[1][i] + 0.9921875 * v[2][i])
+        p.v[0][i] = x + kx * (nx + ny) + nx - ny
+        p.v[1][i] = y + nx + ny
+        p.v[2][i] = p.v[2][i] + kb * (nx + ny)
+    }
+}

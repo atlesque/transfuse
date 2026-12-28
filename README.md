@@ -15,6 +15,7 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
 | CUR, ANI and XCUR (mouse pointers), HDR (Radiance), PFM (float maps), FITS (astronomy), DDS (game textures), SGI, PCX, FF (Farbfeld), XPM, XBM, WBMP | any of the pictures above and each other, or PDF |
 | EPS, EMF and WMF (drawings), EXR (OpenEXR), DCM (medical scans), XCF (GIMP), KRA (Krita), ORA (OpenRaster), ASEPRITE and PISKEL (pixel art) | any of the pictures above, or PDF |
+| AVIF, JXL (JPEG XL), JXR (JPEG XR), JP2 (JPEG 2000), and the raw photos of cameras: DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF and about 20 more | any of the pictures above, or PDF |
 | SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
 | XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, a PDF, or a Markdown table |
 | BIB (BibTeX and BibLaTeX), RIS, CSL JSON, EndNote XML (references) | any of the others, or any of the tables above. A table with titles or authors also becomes references |
@@ -44,6 +45,9 @@ Sizes are shown before you convert. Small files are simply converted, so those s
 Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 
 - **Reading** ([`hevc.blood`](core/hevc.blood), [`heic.blood`](core/heic.blood), [`mp3.blood`](core/mp3.blood)): pictures from 60 different x265 settings decode to exactly the pixels they should, and MP3 sound is at most 1 step in 32,768 away from ffmpeg's.
+- **Reading AVIF** ([`av1.blood`](core/av1.blood), [`av1_block.blood`](core/av1_block.blood), [`av1_guess.blood`](core/av1_guess.blood), [`av1_finish.blood`](core/av1_finish.blood)): about 1,300 pictures from four encoders, in every depth, with film grain and with parts copied from elsewhere, decode to exactly the pixels that dav1d gives.
+- **Reading JPEG XL, JPEG XR and JPEG 2000** ([`jxl.blood`](core/jxl.blood), [`jxr.blood`](core/jxr.blood), [`jp2.blood`](core/jp2.blood)): the official test files of all three match the reference programs, except the colours of a JPEG XL for printing.
+- **Developing raw photos** ([`rawphoto.blood`](core/rawphoto.blood), [`rawcodes.blood`](core/rawcodes.blood), [`develop.blood`](core/develop.blood)): of 238 photos, each from another camera, 204 open at full size, 16 as the smaller photo that the camera made, and 18 are refused. How they look was compared with dcraw and LibRaw.
 - **Writing HEIC** ([`hevc_write.blood`](core/hevc_write.blood), [`heic_write.blood`](core/heic_write.blood)): on seven test pictures the files were 28 to 87% smaller than JPGs with the same measured error, and close to those of Apple's own encoder. x265 still makes them up to about 18% smaller. Apple's software, libheif and ffmpeg all open them.
 - **Writing MP3** ([`mp3_write.blood`](core/mp3_write.blood)): on 16 test clips the average noise compared with what the ear can hear was a little lower than LAME's at the same size. That is a calculation, not a listening test. ffmpeg, Apple's software and LAME all play the files, without a gap at the start or end.
 - **Reading M4A and OGG** ([`aac.blood`](core/aac.blood), [`alac.blood`](core/alac.blood), [`m4a.blood`](core/m4a.blood), [`ogg.blood`](core/ogg.blood)): 213 test files from ffmpeg's and Apple's encoders, of which 211 match ffmpeg: Apple Lossless exactly, AAC and Vorbis to within about 1 step in 32,768. Of the other two, one has a speaker layout that is refused and one only has its surround speakers in another order.
@@ -137,7 +141,7 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
-- AVIF and copy-protected songs and books can't be read. Transfuse says so when you open one.
+- Copy-protected songs and books can't be read. Transfuse says so when you open one.
 - Documents keep their words, headings, lists, tables, links, bold and italics. Pictures and page layout are left out. Notes appear in brackets where they are mentioned, and speaker notes as quotes.
 - Of PowerPoint files from before 1997 only the words come out. A Word or PowerPoint file with a password is refused, and so is a Hangul document from before version 5.
 - Templates of office programs, and files with macros, open as ordinary documents. The macros are left out.
@@ -169,7 +173,11 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Of a PDF only the text is read, in the order in which the file has it. A locked PDF, a scan, and one that doesn't say which letters its numbers stand for are refused.
 - HEIC files that use tiles inside one picture, or uncompressed blocks, should work but are untested: no encoder here makes them. Pictures over 67 megapixels are refused, and a GIF stops at 32.
 - Pictures with more light than a screen can show (HDR, PFM, EXR, FITS and some DDS) are turned into ordinary ones, and saving as HDR or PFM doesn't bring that light back. EXR with DWA packing or with only separate depth samples is refused.
-- Of a moving pointer, a scan with several slices and pixel art with several frames, the first picture is taken. Scans packed with JPEG 2000 are refused, and a scan is shown with the brightness its file asks for. Don't use the result to judge a scan.
+- Of a moving pointer, a scan with several slices and pixel art with several frames, the first picture is taken. A scan is shown with the brightness its file asks for. Don't use the result to judge a scan.
+- Of an animated AVIF or JPEG XL, the first picture is taken. An AVIF or JPEG XL that comes in steps from rough to fine opens: of an AVIF you get the first, roughest step. Pictures for very bright screens are brought to a normal one, and what is brighter than white paper becomes white.
+- JPEG XL files made for printing (CMYK) come out in slightly other colours, and a few that mix sizes of extra layers are refused. Noise that a JPEG XL asks for is drawn, but was only checked without enlarging.
+- JPEG XR in 5 or 6 bits per colour, with shared exponents, or from the earliest version of the format should work but are untested: no program here makes them.
+- A raw photo is developed with the camera's own white balance and colours, close to dcraw's. Where Transfuse doesn't know how a camera packs its photos, you get the smaller finished photo that the camera put in the file. That goes for sRAW and mRAW from Canon, compressed and Super CCD files from Fujifilm, the newest Panasonics, and Sigma. Files without such a photo are refused: Kodak and Canon models from around 1999, GoPro's GPR, and DNG packed with loss in 12 bits.
 - An EPS is run as the little program it is, and only its first page is drawn. CMYK colours follow PostScript's own simple rule, not a printer's profile. Letters whose font isn't in the file are drawn with a plain font of ours, at the widths of Times when they ask for that. Fonts in the CFF form and Asian fonts named by an outside table are refused or left out.
 - 3D models keep their shape, names, colours and plain finishes. Pictures on them are kept between GLB, GLTF, USDZ and FBX when they are inside the file, and saved only in GLB and GLTF. Movement, bones, cameras and lamps are left out. Of something that moves you get one moment.
 - STL, 3MF and AMF count in millimetres and GLB, GLTF, X3D and WRL in metres, and Transfuse converts between those. OBJ, PLY, OFF and the loose points don't say what they count in, or which way is up, so their numbers stay as they are.

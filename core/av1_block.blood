@@ -1,0 +1,742 @@
+/// The blocks of an AV1 picture: how each one is guessed, and the waves that are left over.
+namespace transfuse
+
+/// Reads a block of `4 << wl` by `4 << hl` dots and draws it.
+fn Av1.block(mut a: Av1, row: u64, col: u64, wl: u64, hl: u64) fails { Error } {
+    let (sx, sy) = (a.r.sx, a.r.sy)
+    let (bw, bh) = (1u64 << wl, 1u64 << hl)
+    if !a.r.mono && sx > sy && hl > wl { fail av1_damaged() }
+    let p = Tuft { row, col, size: AV_SIZE[wl * 6 + hl].to_u64(), bw, bh, up: row > a.r0, left: col > a.c0 }
+    p.uv = !a.r.mono && !(bh == 1 && sy == 1 && row % 2 == 0) && !(bw == 1 && sx == 1 && col % 2 == 0)
+    p.up_uv = if sy == 1 && bh == 1 { row > a.r0 + 1 } else { p.up }
+    p.left_uv = if sx == 1 && bw == 1 { col > a.c0 + 1 } else { p.left }
+    a.p = p
+    if a.f.early { a.read_segment() }
+    a.read_skip()
+    if !a.f.early { a.read_segment() }
+    a.read_cdef()
+    a.read_deltas(wl, hl)
+    a.fresh = false
+    a.p.copy = a.f.copy && a.b.yes(AV_COPY)
+    if a.p.copy { a.find_source()? } else { a.read_modes(wl, hl) }
+    a.read_map()
+    a.read_tx(wl, hl)
+    let (x1, y1) = (std.num.min<u64>(col + bw, a.f.cols), std.num.min<u64>(row + bh, a.f.rows))
+    if a.p.skip {
+        for c in 0..(if a.p.uv { 3 } else { 1u64 }) {
+            let (sx, sy): (u64, u64) = if c > 0 { (sx, sy) } else { (0, 0) }
+            for i in col >> sx..((col + bw + sx) >> sx) { a.above[c][i] = 0; a.above_dc[c][i] = 0 }
+            for i in row >> sy..((row + bh + sy) >> sy) { a.beside[c][i] = 0; a.beside_dc[c][i] = 0 }
+        }
+    }
+    let now = Crumb { size: a.p.size.to_u8(), mode: a.p.mode.to_u8(), uv: a.p.uv_mode.to_u8(), skip: a.p.skip, copy: a.p.copy, seg: a.p.seg.to_u8(), pal: a.p.pal.to_u8(), pal_uv: a.p.pal_uv.to_u8() }
+    for y in row..y1 {
+        for i in y * a.f.cols + col..y * a.f.cols + x1 {
+            // Blocks without colour keep what was there.
+            if !a.p.uv { now.uv = a.cells[i].uv }
+            a.cells[i] = now
+        }
+    }
+    if a.f.copy { for y in row..y1 { for i in y * a.f.cols + col..y * a.f.cols + x1 { a.mvs[i] = a.p.mv } } }
+    if a.f.delta_lf { for y in row..y1 { for x in col..x1 { for k in 0..4u64 { a.lfs[(y * a.f.cols + x) * 4 + k] = a.lf[k].to_i8() } } } }
+    if a.f.screen {
+        for x in col..x1 { for k in 0..16u64 { a.pal_above[x * 16 + k] = a.pal[k] } }
+        for y in row..y1 { for k in 0..16u64 { a.pal_beside[y * 16 + k] = a.pal[k] } }
+    }
+    if a.p.copy { a.copy_block() }
+    a.fill(wl, hl)?
+}
+
+priv fn Av1.read_skip(mut a: Av1) {
+    if a.f.early && a.f.segments && a.f.on[a.p.seg * 8 + 6] { a.p.skip = true; return }
+    let at = a.p.row * a.f.cols + a.p.col
+    let ctx: u64 = (if a.p.up && a.cells[at - a.f.cols].skip { 1 } else { 0 }) + (if a.p.left && a.cells[at - 1].skip { 1 } else { 0 })
+    a.p.skip = a.b.yes(AV_SKIP + ctx * 2)
+}
+
+priv fn Av1.read_segment(mut a: Av1) {
+    if a.f.segments {
+        let at = a.p.row * a.f.cols + a.p.col
+        let up: i64 = if a.p.up { a.cells[at - a.f.cols].seg.to_i64() } else { -1 }
+        let left: i64 = if a.p.left { a.cells[at - 1].seg.to_i64() } else { -1 }
+        let both: i64 = if a.p.up && a.p.left { a.cells[at - a.f.cols - 1].seg.to_i64() } else { -1 }
+        let want = (if up < 0 { std.num.max<i64>(left, 0) } else if left < 0 { up } else if both == up { up } else { left }).to_u64()
+        if a.p.skip { a.p.seg = want }
+        else {
+            let ctx: u64 = if both < 0 { 0 } else if both == up && both == left { 2 } else if both == up || both == left || up == left { 1 } else { 0 }
+            let v = a.b.pick(AV_SEGMENT + ctx * 8, 8)
+            let most = a.f.last_segment + 1
+            let got = if want == 0 { v }
+                else if want + 1 >= most { if v < most { most - v - 1 } else { 0 } }
+                else if v <= 2 * std.num.min<u64>(want, most - want - 1) { if v % 2 == 1 { want + (v + 1) / 2 } else { want - v / 2 } }
+                else if 2 * want < most { v }
+                else if v < most { most - v - 1 } else { 0 }
+            a.p.seg = std.num.min<u64>(got, a.f.last_segment)
+        }
+    }
+    a.p.exact = a.f.exact[a.p.seg]
+}
+
+/// Which ringing filter each square of 64 dots gets.
+priv fn Av1.read_cdef(mut a: Av1) {
+    if a.p.skip || !a.f.cdef { return }
+    let wide = (a.f.cols + 15) >> 4
+    let (r, c) = (a.p.row >> 4, a.p.col >> 4)
+    if a.cdefs[r * wide + c] >= 0 { return }
+    let v = a.b.even(a.f.cdef_bits).to_i8()
+    let y = r
+    while y == r || y * 16 < (r * 16 + a.p.bh) {
+        let x = c
+        while x == c || x * 16 < (c * 16 + a.p.bw) { if x < wide && y * wide + x < a.cdefs.len() { a.cdefs[y * wide + x] = v } ; x += 1 }
+        y += 1
+    }
+}
+
+/// A small step up or down, from chances and then plain bits.
+priv fn Dice.step(mut b: Dice, at: u64) -> i64 {
+    let v = b.pick(at, 4)
+    if v == 3 { let n = b.even(3) + 1; v = b.even(n) + (1u64 << n) + 1 }
+    if v > 0 && b.even(1) == 1 { -v.to_i64() } else { v.to_i64() }
+}
+
+priv fn Av1.read_deltas(mut a: Av1, wl: u64, hl: u64) {
+    let all: u64 = if a.r.big { 5 } else { 4 }
+    if !a.fresh || wl == all && hl == all && a.p.skip { return }
+    let v = a.b.step(AV_DELTA_Q)
+    if v != 0 { a.q = std.num.min<i64>(std.num.max<i64>(a.q + v * (1i64 << a.f.delta_q_step), 1), 255) }
+    if !a.f.delta_lf { return }
+    for i in 0..(if !a.f.delta_lf_many { 1 } else if a.r.mono { 2 } else { 4u64 }) {
+        let v = a.b.step(if a.f.delta_lf_many { AV_DELTA_LFS + i * 4 } else { AV_DELTA_LF })
+        a.lf[i] = std.num.min<i64>(std.num.max<i64>(a.lf[i] + v * (1i64 << a.f.delta_lf_step), -63), 63)
+    }
+}
+
+/// How the block is guessed from its neighbours.
+priv fn Av1.read_modes(mut a: Av1, wl: u64, hl: u64) {
+    let at = a.p.row * a.f.cols + a.p.col
+    let up = if a.p.up { AV_NEAR_MODE[a.cells[at - a.f.cols].mode].to_u64() } else { 0 }
+    let left = if a.p.left { AV_NEAR_MODE[a.cells[at - 1].mode].to_u64() } else { 0 }
+    a.p.mode = a.b.pick(AV_KEY_MODE + (up * 5 + left) * 13, 13)
+    let some = wl + hl >= 2
+    if some && a.p.mode >= 1 && a.p.mode <= 8 { a.p.angle = a.b.pick(AV_ANGLE + (a.p.mode - 1) * 7, 7).to_i64() - 3 }
+    if a.p.uv {
+        let small = if a.p.exact { (wl <= a.r.sx) && (hl <= a.r.sy) } else { wl <= 3 && hl <= 3 }
+        a.p.uv_mode = if small { a.b.pick(AV_UV_CFL + a.p.mode * 14, 14) } else { a.b.pick(AV_UV_PLAIN + a.p.mode * 13, 13) }
+        if a.p.uv_mode == 13 {
+            let signs = a.b.pick(AV_CFL_SIGN, 8) + 1
+            let (u, v) = (signs / 3, signs % 3)
+            if u > 0 { let n = 1i32 + a.b.pick(AV_CFL_ALPHA + ((u - 1) * 3 + v) * 16, 16).to_i32(); a.p.cfl_u = if u == 1 { -n } else { n } }
+            if v > 0 { let n = 1i32 + a.b.pick(AV_CFL_ALPHA + ((v - 1) * 3 + u) * 16, 16).to_i32(); a.p.cfl_v = if v == 1 { -n } else { n } }
+        }
+        if some && a.p.uv_mode >= 1 && a.p.uv_mode <= 8 { a.p.uv_angle = a.b.pick(AV_ANGLE + (a.p.uv_mode - 1) * 7, 7).to_i64() - 3 }
+    }
+    if a.f.screen && some && wl <= 4 && hl <= 4 { a.read_palettes(wl + hl - 2) }
+    if a.r.filter_intra && a.p.mode == 0 && a.p.pal == 0 && wl <= 3 && hl <= 3 && a.b.yes(AV_FILTER + a.p.size * 2) { a.p.filter = a.b.pick(AV_FILTER_MODE, 5) }
+}
+
+/// The colours of the blocks above and to the left, in order and each only once.
+priv fn Av1.known_colours(a: Av1, colour: u64) -> Vec<u16> {
+    let at = a.p.row * a.f.cols + a.p.col
+    let out: Vec<u16> = []
+    let (n, m): (u64, u64) = (0, 0)
+    if a.p.up && a.p.row % 16 != 0 { let c = a.cells[at - a.f.cols]; n = (if colour == 0 { c.pal } else { c.pal_uv }).to_u64() }
+    if a.p.left { let c = a.cells[at - 1]; m = (if colour == 0 { c.pal } else { c.pal_uv }).to_u64() }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < n || j < m {
+        let up = if i < n { a.pal_above[a.p.col * 16 + colour * 8 + i].to_u64() } else { 65536 }
+        let left = if j < m { a.pal_beside[a.p.row * 16 + colour * 8 + j].to_u64() } else { 65536 }
+        let v = std.num.min<u64>(up, left).to_u16()
+        if left < up { j += 1 } else { i += 1; if left == up { j += 1 } }
+        if out.len() == 0 || out[out.len() - 1] != v { out.push(v) }
+    }
+    out
+}
+
+priv fn Av1.read_palettes(mut a: Av1, kind: u64) {
+    let at = a.p.row * a.f.cols + a.p.col
+    a.pal = [0u16; 24]
+    if a.p.mode == 0 {
+        let ctx: u64 = (if a.p.up && a.cells[at - a.f.cols].pal > 0 { 1 } else { 0 }) + (if a.p.left && a.cells[at - 1].pal > 0 { 1 } else { 0 })
+        if a.b.yes(AV_PAL_ON + (kind * 3 + ctx) * 2) { a.p.pal = a.b.pick(AV_PAL_SIZE + kind * 7, 7) + 2; a.read_colours(0, a.p.pal) }
+    }
+    if a.p.uv && a.p.uv_mode == 0 && a.b.yes(AV_PAL_ON_UV + (if a.p.pal > 0 { 2 } else { 0u64 })) {
+        a.p.pal_uv = a.b.pick(AV_PAL_SIZE_UV + kind * 7, 7) + 2
+        a.read_colours(1, a.p.pal_uv)
+        let depth = a.r.depth
+        if a.b.even(1) == 1 {
+            let bits = depth - 4 + a.b.even(2)
+            let most = 1i64 << depth.to_i64()
+            let v = a.b.even(depth).to_i64()
+            a.pal[16] = v.to_u16()
+            for i in 1..a.p.pal_uv {
+                let d = a.b.even(bits).to_i64()
+                if d > 0 && a.b.even(1) == 1 { d = -d }
+                v += d
+                if v < 0 { v += most }
+                if v >= most { v -= most }
+                a.pal[16 + i] = v.to_u16()
+            }
+        } else { for i in 0..a.p.pal_uv { a.pal[16 + i] = a.b.even(depth).to_u16() } }
+    }
+}
+
+/// `n` colours: some known ones, and new ones as steps up.
+priv fn Av1.read_colours(mut a: Av1, colour: u64, n: u64) {
+    let depth = a.r.depth
+    let got: Vec<u16> = []
+    for v in a.known_colours(colour) { if got.len() < n && a.b.even(1) == 1 { got.push(v) } }
+    if got.len() < n {
+        let v = a.b.even(depth)
+        got.push(v.to_u16())
+        if got.len() < n {
+            let bits = depth - 3 + a.b.even(2)
+            let up: u64 = if colour == 0 { 1 } else { 0 }
+            while got.len() < n {
+                v = std.num.min<u64>(v + a.b.even(bits) + up, (1u64 << depth) - 1)
+                got.push(v.to_u16())
+                let left = (1u64 << depth) - v - up
+                bits = std.num.min<u64>(bits, if left < 2 { 0 } else { av1_high(left - 1) + 1 })
+            }
+        }
+    }
+    for i in 1..n { let k = i; while k > 0 && got[k] < got[k - 1] { let v = got[k]; got[k] = got[k - 1]; got[k - 1] = v; k -= 1 } }
+    for i in 0..n { a.pal[colour * 8 + i] = got[i] }
+}
+
+@inline
+fn av1_high(v: u64) -> u64 { 63 - (v | 1).leading_zeros() }
+
+priv fn Av1.read_map(mut a: Av1) {
+    if a.p.pal == 0 && a.p.pal_uv == 0 { return }
+    let (w, h) = (a.p.bw * 4, a.p.bh * 4)
+    let (sw, sh) = (std.num.min<u64>(w, (a.f.cols - a.p.col) * 4), std.num.min<u64>(h, (a.f.rows - a.p.row) * 4))
+    if a.p.pal > 0 { av1_map(mut a.b, mut a.map, a.p.pal, [AV_PAL2, AV_PAL3, AV_PAL4, AV_PAL5, AV_PAL6, AV_PAL7, AV_PAL8][a.p.pal - 2], w, h, sw, sh) }
+    if a.p.pal_uv > 0 {
+        let (sx, sy) = (a.r.sx, a.r.sy)
+        // Narrow blocks share their colour with the block before.
+        let (more_x, more_y): (u64, u64) = (if w >> sx < 4 { 2 } else { 0 }, if h >> sy < 4 { 2 } else { 0 })
+        av1_map(mut a.b, mut a.map_uv, a.p.pal_uv, [AV_PAL2_UV, AV_PAL3_UV, AV_PAL4_UV, AV_PAL5_UV, AV_PAL6_UV, AV_PAL7_UV, AV_PAL8_UV][a.p.pal_uv - 2], (w >> sx) + more_x, (h >> sy) + more_y, (sw >> sx) + more_x, (sh >> sy) + more_y)
+    }
+}
+
+/// Which colour each dot has, in slanted lines. The dots to the left and above say which colours are likely.
+priv fn av1_map(mut b: Dice, mut map: Vec<u8>, n: u64, odds: u64, w: u64, h: u64, sw: u64, sh: u64) {
+    map[0] = b.below(n).to_u8()
+    for i in 1..sw + sh - 1 {
+        let j = std.num.min<u64>(i, sw - 1) + 1
+        let stop = if i + 1 > sh { i + 1 - sh } else { 0 }
+        while j > stop {
+            j -= 1
+            let at = (i - j) * 64 + j
+            let score: [u8; 8] = [0u8; 8]
+            let order: [u8; 8] = [0u8, 1, 2, 3, 4, 5, 6, 7]
+            if j > 0 { score[map[at - 1]] += 2 }
+            if j > 0 && i > j { score[map[at - 65]] += 1 }
+            if i > j { score[map[at - 64]] += 2 }
+            for k in 0..3u64 {
+                let best = k
+                for m in k + 1..n { if score[m] > score[best] { best = m } }
+                let (s, o) = (score[best], order[best])
+                while best > k { score[best] = score[best - 1]; order[best] = order[best - 1]; best -= 1 }
+                score[k] = s
+                order[k] = o
+            }
+            let ctx: u64 = [0u64, 0, 0, 0, 0, 4, 3, 2, 1][(score[0] + score[1] * 2 + score[2] * 2).to_u64()]
+            map[at] = order[b.pick(odds + ctx * n, n)]
+        }
+    }
+    for y in 0..sh { for x in sw..w { map[y * 64 + x] = map[y * 64 + sw - 1] } }
+    for y in sh..h { for x in 0..w { map[y * 64 + x] = map[(sh - 1) * 64 + x] } }
+}
+
+/// The size of the waves next to the block, as wide or as high as they are.
+priv fn Av1.near_tx(a: Av1, row: u64, col: u64, up: bool) -> u64 {
+    if up {
+        if row == a.p.row {
+            if !a.p.up { return 64 }
+            let c = a.cells[(row - 1) * a.f.cols + col]
+            if c.skip && c.copy { return 4u64 << AV_W[c.size] }
+        }
+        return 1u64 << AV_TW[a.txs[(row - 1) * a.f.cols + col]]
+    }
+    if col == a.p.col {
+        if !a.p.left { return 64 }
+        let c = a.cells[row * a.f.cols + col - 1]
+        if c.skip && c.copy { return 4u64 << AV_H[c.size] }
+    }
+    1u64 << AV_TH[a.txs[row * a.f.cols + col - 1]]
+}
+
+/// Half the longest side, or half of both.
+priv fn av1_split(tx: u64) -> u64 {
+    let (w, h) = (AV_TW[tx].to_u64() - 2, AV_TH[tx].to_u64() - 2)
+    let (w2, h2) = (if w >= h && w > 0 { w - 1 } else { w }, if h >= w && h > 0 { h - 1 } else { h })
+    AV_TX[w2 * 5 + h2].to_u64()
+}
+
+priv fn Av1.read_tx(mut a: Av1, wl: u64, hl: u64) {
+    let (row, col) = (a.p.row, a.p.col)
+    let most = AV_TX[std.num.min<u64>(wl, 4) * 5 + std.num.min<u64>(hl, 4)].to_u64()
+    if a.f.pick_tx && a.p.size > 0 && a.p.copy && !a.p.skip && !a.p.exact {
+        let (w, h) = (1u64 << (AV_TW[most] - 2), 1u64 << (AV_TH[most] - 2))
+        let y = row
+        while y < row + a.p.bh { let x = col; while x < col + a.p.bw { a.read_tx_tree(y, x, most, 0); x += w }; y += h }
+        return
+    }
+    a.p.tx = if a.p.exact { 0 } else { most }
+    if !a.p.exact && a.p.size > 0 && a.f.pick_tx && (!a.p.skip || !a.p.copy) {
+        let (w, h) = (1u64 << AV_TW[most], 1u64 << AV_TH[most])
+        let (up, left): (u64, u64) = (0, 0)
+        if a.p.up { let c = a.cells[(row - 1) * a.f.cols + col]; up = if c.copy { 4u64 << AV_W[c.size] } else { a.near_tx(row, col, true) } }
+        if a.p.left { let c = a.cells[row * a.f.cols + col - 1]; left = if c.copy { 4u64 << AV_H[c.size] } else { a.near_tx(row, col, false) } }
+        let ctx: u64 = (if up >= w { 1 } else { 0 }) + (if left >= h { 1 } else { 0 })
+        let depth = AV_DEPTH[a.p.size]
+        let n = if depth == 4 { a.b.pick(AV_TX64 + ctx * 3, 3) } else if depth == 3 { a.b.pick(AV_TX32 + ctx * 3, 3) } else if depth == 2 { a.b.pick(AV_TX16 + ctx * 3, 3) } else { a.b.pick(AV_TX8 + ctx * 2, 2) }
+        for _ in 0..n { a.p.tx = av1_split(a.p.tx) }
+    }
+    a.mark_tx(row, col, a.p.bw, a.p.bh, a.p.tx)
+}
+
+priv fn Av1.mark_tx(mut a: Av1, row: u64, col: u64, w: u64, h: u64, tx: u64) {
+    for y in row..std.num.min<u64>(row + h, a.f.rows) { for x in col..std.num.min<u64>(col + w, a.f.cols) { a.txs[y * a.f.cols + x] = tx.to_u8() } }
+}
+
+priv fn Av1.read_tx_tree(mut a: Av1, row: u64, col: u64, tx: u64, depth: u64) {
+    if row >= a.f.rows || col >= a.f.cols { return }
+    let (w, h) = (1u64 << AV_TW[tx], 1u64 << AV_TH[tx])
+    if tx > 0 && depth < 2 {
+        let near: u64 = (if a.near_tx(row, col, true) < w { 1 } else { 0 }) + (if a.near_tx(row, col, false) < h { 1 } else { 0 })
+        let most = std.num.min<u64>(4, std.num.max<u64>(AV_W[a.p.size].to_u64(), AV_H[a.p.size].to_u64()))
+        let up = std.num.max<u64>(AV_TW[tx].to_u64(), AV_TH[tx].to_u64()) - 2
+        if a.b.yes(AV_TX_SPLIT + ((if up != most { 3 } else { 0 }) + (4 - most) * 6 + near) * 2) {
+            let less = av1_split(tx)
+            let (w2, h2) = (1u64 << (AV_TW[less] - 2), 1u64 << (AV_TH[less] - 2))
+            let y: u64 = 0
+            while y < h / 4 { let x: u64 = 0; while x < w / 4 { a.read_tx_tree(row + y, col + x, less, depth + 1); x += w2 }; y += h2 }
+            return
+        }
+    }
+    a.mark_tx(row, col, w / 4, h / 4, tx)
+    a.p.tx = tx
+}
+
+// --- Copies from elsewhere in the picture ---
+
+priv fn av1_near_whole(v: i64) -> i64 { let n = ((std.i64.abs(v) + 3) >> 3) << 3; if v > 0 { n } else { -n } }
+
+/// Adds where a neighbour was copied from, or how much it counts.
+priv fn Av1.vote(a: Av1, row: u64, col: u64, weight: u64, mut found: Vec<(i64, i64, u64)>) -> bool {
+    let at = row * a.f.cols + col
+    if !a.cells[at].copy { return false }
+    let v = (av1_near_whole(a.mvs[at][0]), av1_near_whole(a.mvs[at][1]))
+    for i in 0..found.len() { if found[i].0 == v.0 && found[i].1 == v.1 { found[i].2 += weight; return true } }
+    if found.len() < 8 { found.push((v.0, v.1, weight)) }
+    true
+}
+
+/// Looks along the row above, or the column to the left, `away` fours from the block.
+priv fn Av1.votes(a: Av1, away: u64, up: bool, mut found: Vec<(i64, i64, u64)>) {
+    let p = a.p
+    let (long, edge) = if up { (p.bw, a.f.cols - p.col) } else { (p.bh, a.f.rows - p.row) }
+    let end = std.num.min<u64>(std.num.min<u64>(long, edge), 16)
+    let (row, col) = (p.row, p.col)
+    if away > 1 { if up { row += row % 2; col += 1 - col % 2 } else { col += col % 2; row += 1 - row % 2 } }
+    if up { if row < a.r0 + away { return }; row -= away } else { if col < a.c0 + away { return }; col -= away }
+    let i: u64 = 0
+    while i < end {
+        let (y, x) = if up { (row, col + i) } else { (row + i, col) }
+        if y >= a.r1 || x >= a.c1 { break }
+        let c = a.cells[y * a.f.cols + x]
+        let n = std.num.min<u64>(long, if c.size > 21 { 1 } else if up { 1u64 << AV_W[c.size] } else { 1u64 << AV_H[c.size] })
+        if away > 1 { n = std.num.max<u64>(n, 2) }
+        if long >= 16 { n = std.num.max<u64>(n, 4) }
+        let _ = a.vote(y, x, n * 2, mut found)
+        i += n
+    }
+}
+
+priv fn av1_rank(mut v: Vec<(i64, i64, u64)>, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let next = from
+        for i in from + 1..end { if v[i - 1].2 < v[i].2 { let t = v[i - 1]; v[i - 1] = v[i]; v[i] = t; next = i } }
+        end = next
+    }
+}
+
+/// Where a block is copied from: near where its neighbours came from.
+priv fn Av1.find_source(mut a: Av1) fails { Error } {
+    let p = a.p
+    let found: Vec<(i64, i64, u64)> = []
+    a.votes(1, true, mut found)
+    a.votes(1, false, mut found)
+    if std.num.max<u64>(p.bw, p.bh) <= 16 && p.up && p.col + p.bw < a.c1 && a.cells[(p.row - 1) * a.f.cols + p.col + p.bw].size < 255 { let _ = a.vote(p.row - 1, p.col + p.bw, 4, mut found) }
+    let near = found.len()
+    for i in 0..near { found[i].2 += 640 }
+    if p.up && p.left { let _ = a.vote(p.row - 1, p.col - 1, 4, mut found) }
+    a.votes(3, true, mut found)
+    a.votes(3, false, mut found)
+    if p.bh > 1 { a.votes(5, true, mut found) }
+    if p.bw > 1 { a.votes(5, false, mut found) }
+    av1_rank(mut found, 0, near)
+    av1_rank(mut found, near, found.len())
+    let v: (i64, i64) = (0, 0)
+    for i in 0..std.num.min<u64>(found.len(), 2) {
+        if v.0 != 0 || v.1 != 0 { break }
+        let (up, left) = (-((p.row * 32).to_i64()) - 128 - (p.bh * 32).to_i64(), -((p.col * 32).to_i64()) - 128 - (p.bw * 32).to_i64())
+        let (down, right) = ((a.f.rows.to_i64() - p.bh.to_i64() - p.row.to_i64()) * 32 + 128 + (p.bh * 32).to_i64(), (a.f.cols.to_i64() - p.bw.to_i64() - p.col.to_i64()) * 32 + 128 + (p.bw * 32).to_i64())
+        v = (std.num.min<i64>(std.num.max<i64>(found[i].0, up), down), std.num.min<i64>(std.num.max<i64>(found[i].1, left), right))
+    }
+    if v.0 == 0 && v.1 == 0 {
+        let step: u64 = if a.r.big { 32 } else { 16 }
+        v = if p.row < a.r0 + step { (0, -((step * 4 + 256) * 8).to_i64()) } else { (-(step * 32).to_i64(), 0) }
+    }
+    let joint = a.b.pick(AV_MV_JOINT, 4)
+    if joint >= 2 { v.0 += a.read_far(0) }
+    if joint % 2 == 1 { v.1 += a.read_far(1) }
+    a.p.mv = [v.0, v.1]
+    // The source must be finished: at least four squares of 64 dots back.
+    let (w, h) = (p.bw * 4, p.bh * 4)
+    let (top, left) = ((p.row * 4).to_i64() + (v.0 >> 3), (p.col * 4).to_i64() + (v.1 >> 3))
+    let (bottom, right) = (top + h.to_i64(), left + w.to_i64())
+    if p.uv && w < 8 && a.r.sx == 1 { left -= 4 }
+    if p.uv && h < 8 && a.r.sy == 1 { top -= 4 }
+    if (v.0 & 7) != 0 || (v.1 & 7) != 0 || top < (a.r0 * 4).to_i64() || left < (a.c0 * 4).to_i64() || bottom > (a.r1 * 4).to_i64() || right > (a.c1 * 4).to_i64() { fail av1_damaged() }
+    let log: i64 = if a.r.big { 7 } else { 6 }
+    let (row, col) = ((p.row * 4).to_i64() >> log, (p.col * 4).to_i64() >> 6)
+    let (from_row, from_col) = ((bottom - 1) >> log, (right - 1) >> 6)
+    let across = ((a.c1 - a.c0 - 1) >> 4).to_i64() + 1
+    if from_row > row || from_row * across + from_col >= row * across + col - 4 || from_col >= col - 4 + (if a.r.big { 6 } else { 5 }) * (row - from_row) { fail av1_damaged() }
+}
+
+priv fn Av1.read_far(mut a: Av1, way: u64) -> i64 {
+    let back = a.b.yes(AV_MV_SIGN + way * 2)
+    let kind = a.b.pick(AV_MV_CLASS + way * 11, 11)
+    let n: u64 = 0
+    if kind == 0 { n = a.b.pick(AV_MV_FIRST + way * 2, 2) * 8 + 8 }
+    else {
+        for i in 0..kind { n |= a.b.pick(AV_MV_BIT + (way * 10 + i) * 2, 2) << i }
+        n = (2u64 << (kind + 2)) + n * 8 + 8
+    }
+    if back { -n.to_i64() } else { n.to_i64() }
+}
+
+priv fn Av1.copy_block(mut a: Av1) {
+    for c in 0..(if a.p.uv { 3 } else { 1u64 }) {
+        let (sx, sy): (u64, u64) = if c > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
+        let (w, h) = (std.num.max<u64>((a.p.bw * 4) >> sx, 4), std.num.max<u64>((a.p.bh * 4) >> sy, 4))
+        let t = Plot { x: (a.p.col >> sx) * 4, y: (a.p.row >> sy) * 4, w, h, wide: a.wide[c], most_x: ((a.f.cols * 4) >> sx) - 1, most_y: ((a.f.rows * 4) >> sy) - 1 }
+        let (dy, dx) = (a.p.mv[0] >> 3, a.p.mv[1] >> 3)
+        // Whole dots of brightness can be half dots of colour.
+        let (half_y, half_x) = (sy == 1 && (dy & 1) == 1, sx == 1 && (dx & 1) == 1)
+        let from = ((t.y.to_i64() + (dy >> sy.to_i64())).to_u64(), (t.x.to_i64() + (dx >> sx.to_i64())).to_u64())
+        if c == 0 { av1_copy(mut a.y, t, from, half_y, half_x) } else if c == 1 { av1_copy(mut a.u, t, from, half_y, half_x) } else { av1_copy(mut a.v, t, from, half_y, half_x) }
+    }
+}
+
+@overflow(wrap)
+priv fn av1_copy(mut d: Vec<u16>, t: Plot, from: (u64, u64), half_y: bool, half_x: bool) {
+    for y in 0..t.h {
+        let (y0, y1) = (std.num.min<u64>(from.0 + y, t.most_y) * t.wide, std.num.min<u64>(from.0 + y + (if half_y { 1 } else { 0 }), t.most_y) * t.wide)
+        let to = (t.y + y) * t.wide + t.x
+        for x in 0..t.w {
+            let (x0, x1) = (std.num.min<u64>(from.1 + x, t.most_x), std.num.min<u64>(from.1 + x + (if half_x { 1 } else { 0 }), t.most_x))
+            d[to + x] = ((d[y0 + x0].to_u32() + d[y0 + x1].to_u32() + d[y1 + x0].to_u32() + d[y1 + x1].to_u32() + 2) >> 2).to_u16()
+        }
+    }
+}
+
+// --- Guesses and waves ---
+
+/// Draws the block, wave by wave: each guess uses the finished dots of the one before.
+priv fn Av1.fill(mut a: Av1, wl: u64, hl: u64) fails { Error } {
+    let (big_x, big_y) = (std.num.max<u64>(a.p.bw >> 4, 1), std.num.max<u64>(a.p.bh >> 4, 1))
+    for ky in 0..big_y { for kx in 0..big_x {
+        for c in 0..(if a.p.uv { 3 } else { 1u64 }) {
+            let (sx, sy): (u64, u64) = if c > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
+            let (w, h) = (std.num.max<u64>(std.num.min<u64>(a.p.bw, 16) >> sx, 1), std.num.max<u64>(std.num.min<u64>(a.p.bh, 16) >> sy, 1))
+            let (x0, y0) = ((kx * 16) >> sx, (ky * 16) >> sy)
+            if a.p.copy && !a.p.exact && c == 0 { a.tree(a.p.col + x0, a.p.row + y0, w, h)?; continue }
+            let tx = if a.p.exact { 0 } else if c == 0 { a.p.tx } else {
+                let (w, h) = (if wl > sx { wl - sx } else { 0 }, if hl > sy { hl - sy } else { 0 })
+                AV_TX[std.num.min<u64>(w, 3) * 5 + std.num.min<u64>(h, 3)].to_u64()
+            }
+            let (step_x, step_y) = (1u64 << (AV_TW[tx] - 2), 1u64 << (AV_TH[tx] - 2))
+            let y: u64 = 0
+            while y < h { let x: u64 = 0; while x < w { a.wave_block(c, tx, x + x0, y + y0)?; x += step_x }; y += step_y }
+        }
+    } }
+}
+
+/// The brightness of a copied block, whose waves are cut up as a tree.
+priv fn Av1.tree(mut a: Av1, x: u64, y: u64, w: u64, h: u64) fails { Error } {
+    if x >= a.f.cols || y >= a.f.rows { return }
+    let tx = a.txs[y * a.f.cols + x].to_u64()
+    if w * 4 <= 1u64 << AV_TW[tx] && h * 4 <= 1u64 << AV_TH[tx] {
+        return a.wave_block(0, AV_TX[av1_high(w) * 5 + av1_high(h)].to_u64(), x - a.p.col, y - a.p.row)?
+    }
+    if w > h { a.tree(x, y, w / 2, h)?; a.tree(x + w / 2, y, w / 2, h)? }
+    else if w < h { a.tree(x, y, w, h / 2)?; a.tree(x, y + h / 2, w, h / 2)? }
+    else { for k in 0..4u64 { a.tree(x + k % 2 * (w / 2), y + k / 2 * (h / 2), w / 2, h / 2)? } }
+}
+
+/// One wave of plane `c`, at `x`, `y` fours from the block's corner.
+priv fn Av1.wave_block(mut a: Av1, c: u64, tx: u64, x: u64, y: u64) fails { Error } {
+    let (sx, sy): (u64, u64) = if c > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
+    let (x4, y4) = ((a.p.col >> sx) + x, (a.p.row >> sy) + y)
+    let (cols, rows) = (a.f.cols >> sx, a.f.rows >> sy)
+    if x4 >= cols || y4 >= rows { return }
+    let (w4, h4) = (1u64 << (AV_TW[tx] - 2), 1u64 << (AV_TH[tx] - 2))
+    let mask: u64 = if a.r.big { 31 } else { 15 }
+    let at = c * 1156 + (((y4 << sy) & mask) >> sy) * 34 + (((x4 << sx) & mask) >> sx)
+    if !a.p.copy {
+        let t = Plot { x: x4 * 4, y: y4 * 4, w: w4 * 4, h: h4 * 4, wide: a.wide[c], most_x: cols * 4 - 1, most_y: rows * 4 - 1, depth: a.r.depth }
+        if (if c == 0 { a.p.pal } else { a.p.pal_uv }) > 0 {
+            if c == 0 { av1_dots(mut a.y, a.pal, 0, a.map, t, x * 4, y * 4) }
+            else if c == 1 { av1_dots(mut a.u, a.pal, 8, a.map_uv, t, x * 4, y * 4) }
+            else { av1_dots(mut a.v, a.pal, 16, a.map_uv, t, x * 4, y * 4) }
+        } else {
+            t.left = x > 0 || (if c == 0 { a.p.left } else { a.p.left_uv })
+            t.up = y > 0 || (if c == 0 { a.p.up } else { a.p.up_uv })
+            t.up_right = a.done[at + w4 + 1]
+            t.down_left = a.done[at + (h4 + 1) * 34]
+            t.mode = if c == 0 { a.p.mode } else if a.p.uv_mode == 13 { 0 } else { a.p.uv_mode }
+            t.filter = if c == 0 { a.p.filter } else { 5 }
+            t.angle = if c == 0 { a.p.angle } else { a.p.uv_angle }
+            t.edges = a.r.edges
+            if t.edges && t.mode >= 1 && t.mode <= 8 { t.smooth = a.near_smooth(c) }
+            if c == 0 { av1_guess(mut a.y, mut a.line_up, mut a.line_side, mut a.spare, t) }
+            else if c == 1 { av1_guess(mut a.u, mut a.line_up, mut a.line_side, mut a.spare, t) }
+            else { av1_guess(mut a.v, mut a.line_up, mut a.line_side, mut a.spare, t) }
+            if c > 0 && a.p.uv_mode == 13 {
+                let k = if c == 1 { a.p.cfl_u } else { a.p.cfl_v }
+                if c == 1 { av1_from_luma(mut a.u, a.y, a.wide[0], mut a.tmp, t, k, sx, sy, a.p.seen_w, a.p.seen_h) } else { av1_from_luma(mut a.v, a.y, a.wide[0], mut a.tmp, t, k, sx, sy, a.p.seen_w, a.p.seen_h) }
+            }
+        }
+        if c == 0 { a.p.seen_w = (x4 + w4) * 4; a.p.seen_h = (y4 + h4) * 4 }
+    }
+    if !a.p.skip { a.read_wave(c, tx, x4, y4)? }
+    for j in 0..h4 { for i in 0..w4 { a.done[at + (j + 1) * 34 + i + 1] = true } }
+    if c == 2 { return }
+    for j in y4..std.num.min<u64>(y4 + h4, rows) { for i in x4..std.num.min<u64>(x4 + w4, cols) {
+        if c == 0 { a.seam_y[j * cols + i] = tx.to_u8() } else { a.seam_uv[j * cols + i] = tx.to_u8() }
+    } }
+}
+
+/// Whether a neighbour was guessed as a smooth surface.
+priv fn Av1.near_smooth(a: Av1, c: u64) -> bool {
+    let (row, col) = (a.p.row, a.p.col)
+    if c == 0 {
+        let at = row * a.f.cols + col
+        return a.p.up && av1_is_smooth(a.cells[at - a.f.cols].mode) || a.p.left && av1_is_smooth(a.cells[at - 1].mode)
+    }
+    let (sx, sy) = (a.r.sx, a.r.sy)
+    if a.p.up_uv {
+        let y = row - 1 - (if sy == 1 && row % 2 == 1 { 1 } else { 0 })
+        let x = col + (if sx == 1 && col % 2 == 0 { 1 } else { 0 })
+        if av1_is_smooth(a.cells[y * a.f.cols + x].uv) { return true }
+    }
+    if !a.p.left_uv { return false }
+    let x = col - 1 - (if sx == 1 && col % 2 == 1 { 1 } else { 0 })
+    let y = row + (if sy == 1 && row % 2 == 0 { 1 } else { 0 })
+    av1_is_smooth(a.cells[y * a.f.cols + x].uv)
+}
+priv fn av1_is_smooth(mode: u8) -> bool { mode >= 9 && mode <= 11 }
+
+/// Which kinds of waves a block of this size can have.
+priv fn Av1.wave_set(a: Av1, tx: u64) -> u64 {
+    let (lo, hi) = (std.num.min<u8>(AV_TW[tx], AV_TH[tx]), std.num.max<u8>(AV_TW[tx], AV_TH[tx]))
+    if hi > 5 { 0 }
+    else if a.p.copy { if a.f.few_tx || hi == 5 { 3 } else if lo == 4 { 2 } else { 1 } }
+    else if hi == 5 { 0 } else if a.f.few_tx || lo == 4 { 2 } else { 1 }
+}
+
+priv fn Av1.wave_kind(mut a: Av1, c: u64, tx: u64, x4: u64, y4: u64) -> u64 {
+    let set = a.wave_set(tx)
+    let q = if a.f.segments && a.f.on[a.p.seg * 8] { a.f.q + a.f.data[a.p.seg * 8] } else { a.f.q }
+    if c == 0 {
+        let kind: u64 = 0
+        let least = std.num.min<u8>(AV_TW[tx], AV_TH[tx]).to_u64() - 2
+        if set > 0 && q > 0 {
+            if a.p.copy {
+                kind = if set == 1 { AV_INTER1[a.b.pick(AV_INTER_TX1 + least * 16, 16)].to_u64() } else if set == 2 { AV_INTER2[a.b.pick(AV_INTER_TX2, 12)].to_u64() } else { (1 - a.b.pick(AV_INTER_TX3 + least * 2, 2)) * 9 }
+            } else {
+                let mode = if a.p.filter < 5 { [0u64, 1, 2, 6, 0][a.p.filter] } else { a.p.mode }
+                kind = if set == 1 { AV_INTRA1[a.b.pick(AV_INTRA_TX1 + (least * 13 + mode) * 7, 7)].to_u64() } else { AV_INTRA2[a.b.pick(AV_INTRA_TX2 + (least * 13 + mode) * 5, 5)].to_u64() }
+            }
+        }
+        return if a.p.exact { 0 } else { kind }
+    }
+    if a.p.exact || set == 0 { return 0 }
+    if !a.p.copy { return AV_MODE_WAVE[a.p.uv_mode].to_u64() }
+    let (x, y) = (std.num.max<u64>(a.p.col, x4 << a.r.sx), std.num.max<u64>(a.p.row, y4 << a.r.sy))
+    let kind = a.waves[y * a.f.cols + x].to_u64()
+    if set == 1 || set == 2 && kind < 12 || kind == 0 || kind == 9 { kind } else { 0 }
+}
+
+/// Reads the strengths of the waves in a block and adds them to the picture.
+@overflow(wrap)
+priv fn Av1.read_wave(mut a: Av1, c: u64, tx: u64, x4: u64, y4: u64) fails { Error } {
+    let (sx, sy): (u64, u64) = if c > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
+    let (tw, th) = (AV_TW[tx].to_u64(), AV_TH[tx].to_u64())
+    let (w4, h4) = (1u64 << (tw - 2), 1u64 << (th - 2))
+    let size = (std.num.min<u64>(tw, th) + std.num.max<u64>(tw, th) - 3) >> 1
+    let colour: u64 = if c > 0 { 1 } else { 0 }
+    let (up, left, up_dc, left_dc, sign): (u64, u64, u64, u64, i64) = (0, 0, 0, 0, 0)
+    for i in x4..x4 + w4 {
+        let (v, d) = (a.above[c][i].to_u64(), a.above_dc[c][i])
+        if c == 0 { up = std.num.max<u64>(up, v) } else { up |= v | d.to_u64() }
+        sign += [0i64, -1, 1][d]
+    }
+    for i in y4..y4 + h4 {
+        let (v, d) = (a.beside[c][i].to_u64(), a.beside_dc[c][i])
+        if c == 0 { left = std.num.max<u64>(left, v) } else { left |= v | d.to_u64() }
+        sign += [0i64, -1, 1][d]
+    }
+    let ctx: u64 = 0
+    if c == 0 {
+        if !(a.p.bw == w4 && a.p.bh == h4) {
+            let (lo, hi) = (std.num.min<u64>(up, left), std.num.max<u64>(up, left))
+            ctx = if hi == 0 { 1 } else if lo == 0 { if hi > 3 { 3 } else { 2 } } else if hi <= 3 { 4 } else if lo <= 3 { 5 } else { 6 }
+        }
+    } else {
+        let all = std.num.max<u64>(a.p.bw >> sx, 1) * std.num.max<u64>(a.p.bh >> sy, 1)
+        ctx = 7 + (if up > 0 { 1 } else { 0 }) + (if left > 0 { 1 } else { 0 }) + (if all > w4 * h4 { 3 } else { 0 })
+    }
+    let (sum, dc): (u64, u8) = (0, 0)
+    let nothing = a.b.yes(AV_NOTHING + (size * 13 + ctx) * 2)
+    let kind: u64 = 0
+    if !nothing || c == 0 {
+        if !nothing { kind = a.wave_kind(c, tx, x4, y4) }
+        if c == 0 && a.f.copy {
+            for y in y4..std.num.min<u64>(y4 + h4, a.f.rows) { for x in x4..std.num.min<u64>(x4 + w4, a.f.cols) { a.waves[y * a.f.cols + x] = kind.to_u8() } }
+        }
+    }
+    if !nothing {
+        let ctx = if sign < 0 { 1 } else if sign > 0 { 2 } else { 0u64 }
+        let q = if a.f.delta_q { a.q } else { a.f.q }
+        if a.f.segments && a.f.on[a.p.seg * 8] { q = std.num.min<i64>(std.num.max<i64>(q + a.f.data[a.p.seg * 8], 0), 255) }
+        let level = [a.f.dq[0], a.f.dq[1], a.f.dq[3]][c]
+        let rest = [0i64, a.f.dq[2], a.f.dq[4]][c]
+        let deep = (a.r.depth - 8) / 2 * 256
+        let first = a.steps[deep + std.num.min<i64>(std.num.max<i64>(q + level, 0), 255).to_u64()].to_u64()
+        let other = a.steps[768 + deep + std.num.min<i64>(std.num.max<i64>(q + rest, 0), 255).to_u64()].to_u64()
+        let w = Swell { tx, kind, size, colour, ctx, first, other, depth: a.r.depth, exact: a.p.exact }
+        w.weighed = !a.p.exact && kind < 9 && a.weights[c].len() > 0
+        let got = av1_strengths(mut a.b, mut a.coded, mut a.c, a.scans[tx], a.weights[c], mut w)?
+        sum = got.0
+        dc = got.1
+        let (x, y) = (x4 * 4, y4 * 4)
+        if c == 0 { av1_add(mut a.y, a.wide[c], x, y, mut a.c, mut a.tmp, mut a.spare, w) }
+        else if c == 1 { av1_add(mut a.u, a.wide[c], x, y, mut a.c, mut a.tmp, mut a.spare, w) }
+        else { av1_add(mut a.v, a.wide[c], x, y, mut a.c, mut a.tmp, mut a.spare, w) }
+    }
+    // Outside the picture counts as empty.
+    let (cols, rows) = (a.f.cols >> sx, a.f.rows >> sy)
+    for i in x4..x4 + w4 { a.above[c][i] = if i < cols { sum.to_u8() } else { 0 }; a.above_dc[c][i] = if i < cols { dc } else { 0 } }
+    for i in y4..y4 + h4 { a.beside[c][i] = if i < rows { sum.to_u8() } else { 0 }; a.beside_dc[c][i] = if i < rows { dc } else { 0 } }
+}
+
+/// The waves of one block.
+@derive(Copy)
+struct Swell {
+    tx: u64, kind: u64, size: u64, colour: u64, ctx: u64, first: u64, other: u64, depth: u64, exact: bool, weighed: bool = false,
+    /// How many waves, and the last row and column that has any.
+    count: u64 = 0, last_row: u64 = 0, last_col: u64 = 0
+}
+
+/// Reads how strong each wave is, from fine to coarse. Returns their sum, and the sign of the first.
+@overflow(wrap)
+priv fn av1_strengths(mut b: Dice, mut near: Vec<u8>, mut out: Vec<i32>, scan: [u16], weights: [u8], mut w: Swell) -> (u64, u8) fails { Error } {
+    let (tw, th) = (std.num.min<u64>(AV_TW[w.tx].to_u64(), 5), std.num.min<u64>(AV_TH[w.tx].to_u64(), 5))
+    let (wide, high) = (1u64 << tw, 1u64 << th)
+    let class: u64 = if w.kind < 10 { 0 } else if w.kind % 2 == 1 { 1 } else { 2 }
+    let base = w.size * 2 + w.colour
+    // How many there are.
+    let k = tw + th - 4
+    let n = k + 5
+    let at = [AV_EOB16, AV_EOB32, AV_EOB64, AV_EOB128, AV_EOB256, AV_EOB512, AV_EOB1024][k] + (if k < 5 { w.colour * 2 + (if class == 0 { 0 } else { 1 }) } else { w.colour }) * n
+    let group = b.pick(at, n) + 1
+    let count = if group < 2 { group } else { (1u64 << (group - 2)) + 1 }
+    if group >= 3 {
+        if b.yes(AV_EOB_EXTRA + (base * 9 + group - 3) * 2) { count += 1u64 << (group - 3) }
+        for i in 1..group - 2 { if b.even(1) == 1 { count += 1u64 << (group - 3 - i) } }
+    }
+    w.count = count
+    // `near` has a border of four, so that looking ahead needs no checks.
+    let row = wide + 4
+    for i in 0..row * (high + 4) { near[i] = 0 }
+    let shape: u64 = if AV_TW[w.tx] == AV_TH[w.tx] { 0 } else if AV_TW[w.tx] > AV_TH[w.tx] { 1 } else { 2 }
+    let more = AV_MORE + (std.num.min<u64>(w.size, 3) * 2 + w.colour) * 84
+    let odds = AV_BASE + base * 168
+    let i = count
+    while i > 0 {
+        i -= 1
+        let (y, x) = av1_spot(scan, i, class, tw, th)
+        let o = y * row + x
+        let level: u64 = 0
+        if i + 1 == count {
+            let ctx: u64 = if i == 0 { 0 } else if i <= wide * high / 8 { 1 } else if i <= wide * high / 4 { 2 } else { 3 }
+            level = b.pick(AV_LAST + (base * 4 + ctx) * 3, 3) + 1
+        } else {
+            let mag = av1_three(near[o + 1]) + av1_three(near[o + row])
+            let ctx: u64 = 0
+            if class == 0 {
+                mag += av1_three(near[o + row + 1]) + av1_three(near[o + 2]) + av1_three(near[o + 2 * row])
+                if y + x > 0 { ctx = std.num.min<u64>((mag + 1) >> 1, 4) + AV_NEAR[shape][std.num.min<u64>(y, 4) * 5 + std.num.min<u64>(x, 4)].to_u64() }
+            } else {
+                let step = if class == 1 { 1 } else { row }
+                mag += av1_three(near[o + 2 * step]) + av1_three(near[o + 3 * step]) + av1_three(near[o + 4 * step])
+                ctx = std.num.min<u64>((mag + 1) >> 1, 4) + 26 + std.num.min<u64>(if class == 1 { x } else { y }, 2) * 5
+            }
+            level = b.pick(odds + ctx * 4, 4)
+        }
+        if level > 2 {
+            let third = if class == 0 { near[o + row + 1] } else if class == 1 { near[o + 2] } else { near[o + 2 * row] }
+            let mag = std.num.min<u64>((near[o + 1].to_u64() + near[o + row].to_u64() + third.to_u64() + 1) >> 1, 6)
+            if y + x > 0 { mag += if (if class == 0 { y < 2 && x < 2 } else if class == 1 { x == 0 } else { y == 0 }) { 7 } else { 14 } }
+            for _ in 0..4u64 {
+                let v = b.pick(more + mag * 4, 4)
+                level += v
+                if v < 3 { break }
+            }
+        }
+        near[o] = level.to_u8()
+    }
+    // Signs, and the rest of the strong ones.
+    let (sum, dc): (u64, u8) = (0, 0)
+    let shift: i64 = if AV_TW[w.tx] + AV_TH[w.tx] > 10 { 2 } else if AV_TW[w.tx] + AV_TH[w.tx] > 8 { 1 } else { 0 }
+    let most = 1i64 << (7 + w.depth).to_i64()
+    for i in 0..count {
+        let (y, x) = av1_spot(scan, i, class, tw, th)
+        let level = near[y * row + x].to_u64()
+        if level == 0 { continue }
+        let minus = if i == 0 { b.yes(AV_DC_SIGN + (w.colour * 3 + w.ctx) * 2) } else { b.even(1) == 1 }
+        if level > 14 {
+            let n: u64 = 1
+            while b.even(1) == 0 { n += 1; if n > 20 { fail av1_damaged() } }
+            level = ((1u64 << (n - 1)) | b.even(n - 1)) + 14
+        }
+        if i == 0 { dc = if minus { 1 } else { 2 } }
+        level &= 0xFFFFF
+        sum += level
+        let step = if y + x == 0 { w.first } else { w.other }
+        if w.weighed { step = (step * weights[AV_WEIGHT_AT[w.tx].to_u64() + y * wide + x].to_u64() + 16) >> 5 }
+        let v = ((level * step) & 0xFFFFFF).to_i64() >> shift
+        out[y * wide + x] = std.num.max<i64>(std.num.min<i64>(if minus { -v } else { v }, most - 1), -most).to_i32()
+        w.last_row = std.num.max<u64>(w.last_row, y)
+        w.last_col = std.num.max<u64>(w.last_col, x)
+    }
+    (std.num.min<u64>(sum, 63), dc)
+}
+
+@inline
+priv fn av1_three(v: u8) -> u64 { std.num.min<u8>(v, 3).to_u64() }
+
+/// Where the wave with number `i` is: slanted, or along rows or columns for waves that go one way.
+@inline @overflow(wrap)
+priv fn av1_spot(scan: [u16], i: u64, class: u64, tw: u64, th: u64) -> (u64, u64) {
+    if class == 1 { return (i & ((1u64 << th) - 1), i >> th) }
+    let at = if class == 0 { scan[i].to_u64() } else { i }
+    (at >> tw, at & ((1u64 << tw) - 1))
+}

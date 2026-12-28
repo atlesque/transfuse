@@ -1,0 +1,466 @@
+namespace transfuse
+
+// JPEG XL: bits, and numbers packed with prefix codes or with ANS. The order of work follows jxl-oxide (see THIRD-PARTY.md).
+
+fn jxl_bad() -> Error { Error { message: "This JPEG XL picture is damaged." } }
+
+/// Reads bits, lowest first. Behind the end there are only zeros.
+struct Reed { d: Vec<u8> = [], next: u64 = 0, hold: u64 = 0, have: u64 = 0, end: u64 = 0 }
+
+/// Starts at a byte. `end` is where this part stops.
+fn Reed.jump(mut q: Reed, at: u64, end: u64) { q.next = at; q.hold = 0; q.have = 0; q.end = std.num.min<u64>(end, q.d.len()) }
+fn Reed.place(q: Reed) -> u64 { q.next * 8 - q.have }
+fn Reed.past(q: Reed) -> bool { q.next * 8 - q.have > q.end * 8 }
+@inline @overflow(wrap)
+fn Reed.fill(mut q: Reed) {
+    let (n, h, k) = (q.next, q.hold, q.have)
+    let m = q.d.len()
+    while k <= 48 { if n < m { h |= q.d[n].to_u64() << k }; n += 1; k += 8 }
+    q.next = n; q.hold = h; q.have = k
+}
+/// Up to 32 bits.
+@inline
+fn Reed.take(mut q: Reed, n: u64) -> u64 {
+    if q.have < n { q.fill() }
+    let v = q.hold & ((1u64 << n) - 1)
+    q.hold = q.hold >> n
+    q.have = q.have - n
+    v
+}
+@inline
+fn Reed.flag(mut q: Reed) -> bool { q.take(1) == 1 }
+/// One of four ways: so many bits, and what to add to them.
+fn Reed.pick(mut q: Reed, ways: [(u64, u64); 4]) -> u64 { let w = ways[q.take(2)]; w.0 + q.take(w.1) }
+fn Reed.choice(mut q: Reed) -> u64 { q.pick([(0, 0), (1, 0), (2, 4), (18, 6)]) }
+fn Reed.long(mut q: Reed) -> u64 {
+    match q.take(2) {
+        0 => 0
+        1 => q.take(4) + 1
+        2 => q.take(8) + 17
+        _ => {
+            let v = q.take(12)
+            let shift: u64 = 12
+            while q.flag() {
+                if shift == 60 { v |= q.take(4) << 60; break }
+                v |= q.take(8) << shift
+                shift += 8
+            }
+            v
+        }
+    }
+}
+fn Reed.half(mut q: Reed) -> f32 fails { Error } {
+    let v = q.take(16)
+    if v >> 10 & 31 == 31 { fail jxl_bad() }
+    let m = (v & 1023).to_f32()
+    let e = v >> 10 & 31
+    let a = if e == 0 { m / 16777216.0 } else { (m + 1024.0) / 1024.0 * std.f64.pow(2.0, e.to_f64() - 15.0).to_f32() }
+    if v >> 15 == 1 { -a } else { a }
+}
+fn Reed.even(mut q: Reed) fails { Error } { let n = (8 - q.place() % 8) % 8; if q.take(n) != 0 { fail jxl_bad() } }
+
+/// The sign sits in the lowest bit.
+@inline @overflow(wrap)
+fn folded(v: u64) -> i64 { (v >> 1).to_i64() ^ -(v & 1).to_i64() }
+/// The bits that a number up to and including `x` takes.
+fn bits_to(x: u64) -> u64 { let n: u64 = 0; while 1u64 << n < x + 1 { n += 1 }; n }
+
+/// How a large number is split over a letter and bits behind it.
+struct Cut { split: u64 = 0, edge: u64 = 0, high: u64 = 0, low: u64 = 0 }
+
+fn read_cut(mut q: Reed, letters: u64) -> Cut fails { Error } {
+    let c = Cut { split: q.take(bits_to(letters)) }
+    if c.split > letters { fail jxl_bad() }
+    if c.split != letters {
+        c.high = q.take(bits_to(c.split))
+        if c.high > c.split { fail jxl_bad() }
+        c.low = q.take(bits_to(c.split - c.high))
+        if c.low + c.high > c.split { fail jxl_bad() }
+    }
+    c.edge = 1u64 << c.split
+    c
+}
+
+/// The codes of a part: which of them a place uses, and their tables.
+struct Lingo {
+    maps: Vec<u8> = [], cuts: Vec<Cut> = []
+    /// With prefix codes: letter times 16 plus length, by the next bits; `bits` says how many of those.
+    prefix: bool = false, tables: Vec<Vec<u32>> = [], bits: Vec<u64> = []
+    /// With ANS: a list of buckets for each code.
+    log: u64 = 0, urns: Vec<u64> = []
+    /// Codes with one letter, or none (-1).
+    only: Vec<i64> = []
+    again: bool = false, least: u64 = 0, short: u64 = 0, reach: Cut = Cut {}
+}
+
+/// What reading with a script needs to remember.
+struct Trail { state: u64 = 0, seen: Vec<u32> = [], copy: u64 = 0, from: u64 = 0, count: u64 = 0 }
+
+const NEAR_BY: [(i64, i64); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1),
+    (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3),
+    (3, 2), (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3),
+    (2, 4), (-2, 4), (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2), (4, 4), (-4, 4),
+    (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0), (1, 6), (-1, 6), (6, 1), (-6, 1),
+    (2, 6), (-2, 6), (6, 2), (-6, 2), (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6),
+    (6, 3), (-6, 3), (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2), (3, 7), (-3, 7),
+    (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5), (8, 0), (4, 7), (-4, 7), (7, 4),
+    (-7, 4), (8, 1), (8, 2), (6, 6), (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5),
+    (8, 4), (6, 7), (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+]
+
+@inline @overflow(wrap)
+fn Lingo.symbol(s: Lingo, mut q: Reed, mut p: Trail, code: u64) -> u64 {
+    if q.have < 16 { q.fill() }
+    if s.prefix {
+        let c = s.tables[code][q.hold & ((1u64 << s.bits[code]) - 1)].to_u64()
+        let n = c & 15
+        q.hold = q.hold >> n
+        q.have = q.have - n
+        return c >> 4
+    }
+    // A bucket: its share, the letter that it shares with, where that begins, its place and its share.
+    let rest = 12 - s.log
+    let i = (p.state & 4095) >> rest
+    let at = p.state & ((1u64 << rest) - 1)
+    let b = s.urns[(code << s.log) + i]
+    let other = at >= (b >> 8 & 255)
+    let (letter, part, plus) = if other { (b & 255, b >> 48, b >> 32 & 0xffff) } else { (i, b >> 16 & 0xffff, 0u64) }
+    let next = ((p.state >> 12) * part + (plus + at & 0xffff)) & 0xffffffff
+    if next < 65536 {
+        next = next << 16 | (q.hold & 65535)
+        q.hold = q.hold >> 16
+        q.have = q.have - 16
+    }
+    p.state = next
+    letter
+}
+
+@inline @overflow(wrap)
+fn Cut.whole(c: Cut, mut q: Reed, letter: u64) -> u64 {
+    if letter < c.edge { return letter }
+    let known = c.high + c.low
+    let n = (c.split - known + (letter - c.edge >> known)) & 31
+    let bits = q.take(n)
+    let top = (letter >> c.low & ((1u64 << c.high) - 1)) | (1u64 << c.high)
+    ((top << n | bits) << c.low | (letter & ((1u64 << c.low) - 1))) & 0xffffffff
+}
+
+/// The next number, by the number of its code. `wide` is how wide the picture is, for numbers that repeat what is above.
+@inline @overflow(wrap)
+fn Lingo.number(s: Lingo, mut q: Reed, mut p: Trail, code: u64, wide: u64) -> u64 {
+    if !s.again { let t = s.symbol(mut q, mut p, code); return s.cuts[code].whole(mut q, t) }
+    s.repeated(mut q, mut p, code, wide)
+}
+@overflow(wrap)
+fn Lingo.repeated(s: Lingo, mut q: Reed, mut p: Trail, code: u64, wide: u64) -> u64 {
+    let r: u64 = 0
+    if p.copy == 0 {
+        let t = s.symbol(mut q, mut p, code)
+        if t >= s.least && p.count > 0 {
+            p.copy = s.reach.whole(mut q, t - s.least) + s.short
+            let own = s.maps[s.maps.len() - 1].to_u64()
+            let u = s.symbol(mut q, mut p, own)
+            let far = s.cuts[own].whole(mut q, u)
+            if wide > 0 {
+                if far < 120 { let near = NEAR_BY[far]; far = std.num.max<i64>(near.0 + wide.to_i64() * near.1 - 1, 0).to_u64() } else { far -= 120 }
+            }
+            p.from = p.count - std.num.min<u64>(std.num.min<u64>(far, 1048575) + 1, p.count)
+        } else { r = s.cuts[code].whole(mut q, t) }
+    }
+    if p.copy > 0 {
+        r = p.seen[p.from & 1048575].to_u64()
+        p.from = p.from + 1
+        p.copy = p.copy - 1
+    }
+    let at = p.count & 1048575
+    if at >= p.seen.len() { p.seen.push(r.to_u32()) } else { p.seen[at] = r.to_u32() }
+    p.count = p.count + 1
+    r
+}
+/// The next number, by its place.
+fn Lingo.at(s: Lingo, mut q: Reed, mut p: Trail, place: u64) -> u64 { s.number(mut q, mut p, s.maps[place].to_u64(), 0) }
+
+fn Lingo.begin(s: Lingo, mut q: Reed) -> Trail { let p = Trail {}; if !s.prefix { p.state = q.take(32) }; p }
+/// All is well when ANS ends with the number that it began with.
+fn Lingo.finish(s: Lingo, q: Reed, p: Trail) fails { Error } { if q.past() || !s.prefix && p.state != 0x130000 { fail jxl_bad() } }
+
+fn read_cipher(mut q: Reed, places: u64) -> Lingo fails { Error } {
+    let s = Lingo {}
+    let n = places
+    if q.flag() {
+        s.again = true
+        s.least = q.pick([(224, 0), (512, 0), (4096, 0), (8, 15)])
+        s.short = q.pick([(3, 0), (4, 0), (5, 2), (9, 8)])
+        s.reach = read_cut(mut q, 8)?
+        n += 1
+    }
+    let (maps, codes) = read_maps(mut q, n)?
+    s.maps = maps
+    s.prefix = q.flag()
+    s.log = if s.prefix { 15 } else { q.take(2) + 5 }
+    for _ in 0..codes { s.cuts.push(read_cut(mut q, s.log)?) }
+    if s.prefix {
+        let sizes: Vec<u64> = []
+        for _ in 0..codes {
+            let size: u64 = 1
+            if q.flag() { let k = q.take(4); size = 1 + (1u64 << k) + q.take(k) }
+            if size > 32768 { fail jxl_bad() }
+            sizes.push(size)
+        }
+        for size in sizes {
+            let lens = prefix_lengths(mut q, size)?
+            if q.past() { fail jxl_bad() }
+            let (t, bits, only) = prefix_table(lens)?
+            s.tables.push(t); s.bits.push(bits); s.only.push(only)
+        }
+    } else {
+        for _ in 0..codes { let only = read_urn(mut q, s.log, mut s.urns)?; s.only.push(only) }
+    }
+    if q.past() { fail jxl_bad() }
+    s
+}
+
+/// Which code every place uses.
+fn read_maps(mut q: Reed, n: u64) -> (Vec<u8>, u64) fails { Error } {
+    if n == 1 { return ([0u8], 1) }
+    let maps: Vec<u8> = Vec.with_capacity(n)
+    if q.flag() {
+        let bits = q.take(2)
+        for _ in 0..n { maps.push(q.take(bits).to_u8()) }
+    } else {
+        let moved = q.flag()
+        let s = read_cipher(mut q, 1)?
+        if n <= 2 && s.again { fail jxl_bad() }
+        let p = s.begin(mut q)
+        for i in 0..n {
+            let v = s.at(mut q, mut p, 0)
+            if v > 255 || i % 1024 == 0 && q.past() { fail jxl_bad() }
+            maps.push(v.to_u8())
+        }
+        s.finish(q, p)?
+        if moved {
+            let order: Vec<u8> = []
+            for i in 0..256u64 { order.push(i.to_u8()) }
+            for i in 0..n {
+                let at = maps[i].to_u64()
+                let v = order[at]
+                maps[i] = v
+                for k in 0..at { order[at - k] = order[at - k - 1] }
+                order[0] = v
+            }
+        }
+    }
+    let used: Vec<bool> = Vec.filled(256, false)
+    let most: u64 = 0
+    for m in maps { used[m.to_u64()] = true; most = std.num.max<u64>(most, m.to_u64()) }
+    for i in 0..most { if !used[i] { fail jxl_bad() } }
+    (move maps, most + 1)
+}
+
+/// The length of the code of every letter, as Brotli writes them.
+fn prefix_lengths(mut q: Reed, letters: u64) -> Vec<u8> fails { Error } {
+    let lens: Vec<u8> = Vec.filled(letters, 0u8)
+    if letters == 1 { return lens }
+    let skip = q.take(2)
+    if skip == 1 {
+        let bits: u64 = 0
+        while 1u64 << bits < letters { bits += 1 }
+        let n = q.take(2) + 1
+        let own: Vec<u64> = []
+        for _ in 0..n { let v = q.take(bits); if v >= letters { fail jxl_bad() }; own.push(v) }
+        let sizes: [u8; 4] = match n { 1 => [16, 0, 0, 0], 2 => [1, 1, 0, 0], 3 => [1, 2, 2, 0], _ => { if q.flag() { [1, 2, 3, 3] } else { [2, 2, 2, 2] } } }
+        for i in 0..n { lens[own[i]] = sizes[i] }
+        return lens
+    }
+    let order: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let first: Vec<u8> = Vec.filled(18, 0u8)
+    let (room, some): (i64, u64) = (32, 0)
+    for i in skip..18 {
+        if room <= 0 { break }
+        let v = if q.have < 8 { q.fill(); q.hold & 15 } else { q.hold & 15 }
+        let (l, n): (u8, u64) = match v & 3 { 0 => (0, 2), 1 => (4, 2), 2 => (3, 2), _ => { if v & 4 == 0 { (2, 3) } else if v & 8 == 0 { (1, 4) } else { (5, 4) } } }
+        let _ = q.take(n)
+        first[order[i]] = l
+        if l > 0 { room -= 32 >> l.to_i64(); some += 1 }
+    }
+    if some == 1 { for l in 0..18u64 { if first[l] > 0 { first[l] = 16u8 } } } else if room != 0 { fail jxl_bad() }
+    let (table, bits, _) = prefix_table(first)?
+    let (at, left): (u64, i64) = (0, 32768)
+    let (last, again, before): (u8, u64, u64) = (8, 0, 0)
+    while at < letters && left > 0 {
+        if q.have < 16 { q.fill() }
+        let c = table[q.hold & ((1u64 << bits) - 1)].to_u64()
+        let _ = q.take(c & 15)
+        let v = c >> 4
+        if v < 16 {
+            lens[at] = v.to_u8()
+            at += 1
+            again = 0
+            if v > 0 { last = v.to_u8(); left -= 32768 >> v.to_i64() }
+        } else {
+            let more: u64 = if v == 16 { 2 } else { 3 }
+            let old = if before == v { again } else { 0 }
+            let n = q.take(more) + 3
+            if old > 0 { again = ((old - 2) << more) + n } else { again = n }
+            let add = again - old
+            if at + add > letters { fail jxl_bad() }
+            if v == 16 { for _ in 0..add { lens[at] = last; at += 1; left -= 32768 >> last.to_i64() } } else { at += add }
+        }
+        before = v
+        if q.past() { fail jxl_bad() }
+    }
+    if left != 0 { fail jxl_bad() }
+    lens
+}
+
+/// A table by the next bits, from the lengths of the codes. A length of 16 means that this is the only letter.
+fn prefix_table(lens: [u8]) -> (Vec<u32>, u64, i64) fails { Error } {
+    let (most, some, one): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..lens.len() { if lens[i] > 0 { some += 1; one = i; most = std.num.max<u64>(most, lens[i].to_u64()) } }
+    if some <= 1 { return ([(one << 4).to_u32()], 0, one.to_i64()) }
+    if most > 15 { fail jxl_bad() }
+    let t: Vec<u32> = Vec.filled(1u64 << most, 0u32)
+    let code: u64 = 0
+    for l in 1..most + 1 {
+        for i in 0..lens.len() {
+            if lens[i].to_u64() != l { continue }
+            if code >= 1u64 << most { fail jxl_bad() }
+            // The code turned around, for the lowest bit comes first.
+            let (c, r): (u64, u64) = (code >> (most - l), 0)
+            for k in 0..l { r = r << 1 | (c >> k & 1) }
+            let v = (i << 4 | l).to_u32()
+            while r < t.len() { t[r] = v; r += 1u64 << l }
+            code += 1u64 << (most - l)
+        }
+    }
+    if code != 1u64 << most { fail jxl_bad() }
+    (move t, most, -1)
+}
+
+fn small_count(mut q: Reed) -> u64 { if !q.flag() { return 0 }; let n = q.take(3); (1u64 << n) + q.take(n) }
+
+/// The shares of the letters of one code, out of 4096, and the buckets that they make. Gives back the only letter, or -1.
+@overflow(wrap)
+fn read_urn(mut q: Reed, log: u64, mut urns: Vec<u64>) -> i64 fails { Error } {
+    let size = 1u64 << log
+    let share: Vec<u64> = Vec.filled(size, 0u64)
+    let letters: u64 = 0
+    if q.flag() {
+        if q.flag() {
+            let (a, b) = (small_count(mut q), small_count(mut q))
+            letters = std.num.max<u64>(a, b) + 1
+            if a == b || letters > size { fail jxl_bad() }
+            share[a] = q.take(12)
+            share[b] = 4096 - share[a]
+        } else {
+            let a = small_count(mut q)
+            letters = a + 1
+            if letters > size { fail jxl_bad() }
+            share[a] = 4096
+        }
+    } else if q.flag() {
+        letters = small_count(mut q) + 1
+        if letters > size { fail jxl_bad() }
+        for i in 0..letters { share[i] = 4096 / letters + (if i < 4096 % letters { 1u64 } else { 0 }) }
+    } else {
+        let n: u64 = 0
+        while n < 3 && q.flag() { n += 1 }
+        let shift = (q.take(n) + (1u64 << n) - 1).to_i64()
+        letters = small_count(mut q) + 3
+        if shift > 13 || letters > size { fail jxl_bad() }
+        // A size for every letter first; 13 repeats the share before.
+        let same: Vec<u64> = Vec.filled(size, 0u64)
+        let (most, left_out, i): (u64, u64, u64) = (0, size, 0)
+        while i < letters {
+            let v: u64 = match q.take(3) {
+                0 => 10
+                1 => { if q.flag() { 4 } else if q.flag() { 0 } else if q.flag() { 11 } else if q.flag() { 13 } else { 12 } }
+                2 => 7
+                3 => { if q.flag() { 1 } else { 3 } }
+                4 => 6
+                5 => 8
+                6 => 9
+                _ => { if q.flag() { 2 } else { 5 } }
+            }
+            share[i] = v
+            if v == 13 {
+                let k = small_count(mut q) + 4
+                if i + k > letters { fail jxl_bad() }
+                for j in 0..k { same[i + j] = 1; share[i + j] = 13 }
+                i += k
+                continue
+            }
+            if left_out == size || v > most { most = v; left_out = i }
+            i += 1
+        }
+        if left_out == size || left_out + 1 < size && share[left_out + 1] == 13 { fail jxl_bad() }
+        let (total, before): (u64, u64) = (0, 0)
+        for k in 0..letters {
+            if same[k] == 1 { share[k] = before; total += before; if total > 4096 { fail jxl_bad() }; continue }
+            before = 0
+            if share[k] == 0 || k == left_out { continue }
+            if share[k] > 1 {
+                let zeros = (share[k] - 1).to_i64()
+                let bits = std.num.clamp<i64>(shift - (12 - zeros >> 1), 0, zeros)
+                share[k] = (1u64 << zeros.to_u64()) + (q.take(bits.to_u64()) << (zeros - bits).to_u64())
+            }
+            before = share[k]
+            total += before
+            if total > 4096 { fail jxl_bad() }
+        }
+        share[left_out] = 4096 - total
+    }
+    let bucket = 4096u64 >> log
+    for i in 0..size { if share[i] == 4096 {
+        for k in 0..size { urns.push(i | (share[k] << 16) | (bucket * k << 32) | 4096u64 << 48) }
+        return i.to_i64()
+    } }
+    // Buckets that are too full lend to those with room.
+    let with: Vec<u64> = []
+    let start: Vec<u64> = Vec.filled(size, 0u64)
+    let edge: Vec<u64> = share.clone()
+    let (under, over): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..size { with.push(if i < letters { i } else { 0 }); if share[i] < bucket { under.push(i) } else if share[i] > bucket { over.push(i) } }
+    while under.len() > 0 && over.len() > 0 {
+        let (o, u) = (over[over.len() - 1], under[under.len() - 1])
+        let _ = try over.pop()
+        let _ = try under.pop()
+        edge[o] = edge[o] - (bucket - edge[u])
+        with[u] = o
+        start[u] = edge[o]
+        if edge[o] < bucket { under.push(o) } else if edge[o] > bucket { over.push(o) }
+    }
+    for i in 0..size {
+        urns.push(if edge[i] >= bucket { i | (share[i] << 16) | (share[i] << 48) } else { with[i] | (edge[i] << 8) | (share[i] << 16) | ((start[i] - edge[i] & 0xffff) << 32) | (share[with[i]] << 48) })
+    }
+    -1
+}
+
+/// An order of `size` things, of which the first `skip` stay where they are.
+fn read_order(mut q: Reed, s: Lingo, mut p: Trail, size: u64, skip: u64) -> Vec<u32> fails { Error } {
+    let n = s.at(mut q, mut p, std.num.min<u64>(bits_to(size), 7))
+    if n > size - skip { fail jxl_bad() }
+    let (rest, out): (Vec<u32>, Vec<u32>) = ([], [])
+    for i in 0..size { if i < skip { out.push(i.to_u32()) } else { rest.push(i.to_u32()) } }
+    let before: u64 = 0
+    // Things that are taken leave a hole, so those in between are counted: a tree of counts finds the k-th that is left.
+    let wide: u64 = 1
+    while wide < rest.len() { wide *= 2 }
+    let tree: Vec<u32> = Vec.filled(wide * 2, 0u32)
+    for i in 0..rest.len() { tree[wide + i] = 1u32 }
+    for k in 0..wide { let i = wide - k; if i > 0 && i < wide { tree[i] = tree[i * 2] + tree[i * 2 + 1] } }
+    for i in 0..n {
+        let v = s.at(mut q, mut p, std.num.min<u64>(bits_to(before), 7))
+        if v >= size - skip - i || q.past() { fail jxl_bad() }
+        before = v
+        let (at, k): (u64, u64) = (1, v)
+        while at < wide { tree[at] = tree[at] - 1; at = at * 2; if k >= tree[at].to_u64() { k -= tree[at].to_u64(); at += 1 } }
+        tree[at] = 0
+        out.push(rest[at - wide])
+    }
+    for i in 0..rest.len() { if tree[wide + i] == 1 { out.push(rest[i]) } }
+    out
+}

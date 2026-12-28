@@ -103,6 +103,7 @@ priv fn specimen(f: Format) -> Vec<u8> {
         .Wavpack | .Ape | .Amr | .Spx | .Dolby | .Wma | .Dsf | .Dff | .Mod | .S3m | .Xm | .It | .Composer | .Mtm | .Far | .Ult | .Okt | .Stm | .Med | .Midi | .Ring | .Mp2 => sound_sample(f)
         .Usdz | .Usd | .Fbx | .Step | .Ifc | .ThreeDs | .Kmz | .Vox | .Md2 | .Xyz | .Pcd => model_sample(f)
         .Doc | .Ppt | .Abw | .Hwp | .Hwpx | .Pages | .Mobi | .Chm | .Eml | .Msg | .Djvu => office_samples(f)[0].clone()
+        .Jp2 | .Jxr | .Jxl | .Avif | .Raw => photo_sample(f)
         .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
         _ => []
     }

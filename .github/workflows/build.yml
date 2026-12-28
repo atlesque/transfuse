@@ -18,7 +18,7 @@ jobs:
             libreoffice-calc libreoffice-writer libreoffice-impress libreoffice-draw pandoc poppler-utils poppler-data \
             asciidoctor groff mandoc libxml2-utils texlive-latex-recommended texlive-plain-generic \
             abiword calibre djvulibre-bin fp-utils-3.2.2 \
-            ghostscript gimp openexr assimp-utils \
+            ghostscript gimp openexr assimp-utils libopenjp2-tools libjxl-tools libavif-bin aom-tools libjxr-tools libraw-bin dcraw \
             sox twolame wavpack speex openmpt123 fluidsynth timgm6mb-soundfont libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0 \
             7zip rar jlha-utils zstd zip unzip bzip2 xz-utils libarchive-tools \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev

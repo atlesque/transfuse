@@ -130,6 +130,14 @@ pub fn decode_dicom(d0: [u8]) -> image.Image fails { Error } {
             ybr = false
         }
         else if name == "1.2.840.10008.1.2.4.51" && s.ways == 1 { vals = deep_jpeg(whole)? }
+        else if name.starts_with("1.2.840.10008.1.2.4.9") {
+            // Every part of it is as large as the scan. Its colours come out as red, green and blue.
+            let q = read_j2k(jp2_stream(whole)?, s.w * s.h)?
+            if q.parts.len() < s.ways { fail spoiled("DICOM") }
+            for c in 0..s.ways { if q.parts[c].v.len() != s.w * s.h { fail spoiled("DICOM") } }
+            for i in 0..s.w * s.h { for c in 0..s.ways { vals.push(q.parts[c].v[i].to_i64()) } }
+            ybr = s.look == "YBR_FULL"
+        }
         else { fail Error { message: "${SCAN_SHUT} (${name.clone()})." } }
     } else if s.look == "YBR_FULL_422" && s.bits == 8 {
         // Two dots share a colour.
