@@ -11,14 +11,21 @@ fn Av1.block(mut a: Av1, row: u64, col: u64, wl: u64, hl: u64) fails { Error } {
     p.up_uv = if sy == 1 && bh == 1 { row > a.r0 + 1 } else { p.up }
     p.left_uv = if sx == 1 && bw == 1 { col > a.c0 + 1 } else { p.left }
     a.p = p
-    if a.f.early { a.read_segment() }
-    a.read_skip()
-    if !a.f.early { a.read_segment() }
+    let films = a.f.borrows()
+    if films { a.start_film_block() }
+    else {
+        if a.f.early { a.read_segment() }
+        a.read_skip()
+        if !a.f.early { a.read_segment() }
+    }
     a.read_cdef()
     a.read_deltas(wl, hl)
     a.fresh = false
-    a.p.copy = a.f.copy && a.b.yes(AV_COPY)
-    if a.p.copy { a.find_source()? } else { a.read_modes(wl, hl) }
+    if films { a.read_moves(wl, hl) }
+    else {
+        a.p.copy = a.f.copy && a.b.yes(AV_COPY)
+        if a.p.copy { a.find_source()? } else { a.read_modes(wl, hl) }
+    }
     a.read_map()
     a.read_tx(wl, hl)
     let (x1, y1) = (std.num.min<u64>(col + bw, a.f.cols), std.num.min<u64>(row + bh, a.f.rows))
@@ -29,7 +36,7 @@ fn Av1.block(mut a: Av1, row: u64, col: u64, wl: u64, hl: u64) fails { Error } {
             for i in row >> sy..((row + bh + sy) >> sy) { a.beside[c][i] = 0; a.beside_dc[c][i] = 0 }
         }
     }
-    let now = Crumb { size: a.p.size.to_u8(), mode: a.p.mode.to_u8(), uv: a.p.uv_mode.to_u8(), skip: a.p.skip, copy: a.p.copy, seg: a.p.seg.to_u8(), pal: a.p.pal.to_u8(), pal_uv: a.p.pal_uv.to_u8() }
+    let now = Crumb { size: a.p.size.to_u8(), mode: a.p.mode.to_u8(), uv: a.p.uv_mode.to_u8(), skip: a.p.skip, copy: a.p.copy, seg: a.p.seg.to_u8(), pal: a.p.pal.to_u8(), pal_uv: a.p.pal_uv.to_u8(), a: a.p.a, b: a.p.b, easy: a.p.easy, group: a.p.group, even: a.p.even, down: a.p.down, across: a.p.across, seg_same: a.p.seg_same }
     for y in row..y1 {
         for i in y * a.f.cols + col..y * a.f.cols + x1 {
             // Blocks without colour keep what was there.
@@ -37,24 +44,24 @@ fn Av1.block(mut a: Av1, row: u64, col: u64, wl: u64, hl: u64) fails { Error } {
             a.cells[i] = now
         }
     }
-    if a.f.copy { for y in row..y1 { for i in y * a.f.cols + col..y * a.f.cols + x1 { a.mvs[i] = a.p.mv } } }
+    if a.f.copy || films { for y in row..y1 { for i in y * a.f.cols + col..y * a.f.cols + x1 { a.mvs[i] = a.p.mv } } }
     if a.f.delta_lf { for y in row..y1 { for x in col..x1 { for k in 0..4u64 { a.lfs[(y * a.f.cols + x) * 4 + k] = a.lf[k].to_i8() } } } }
     if a.f.screen {
         for x in col..x1 { for k in 0..16u64 { a.pal_above[x * 16 + k] = a.pal[k] } }
         for y in row..y1 { for k in 0..16u64 { a.pal_beside[y * 16 + k] = a.pal[k] } }
     }
-    if a.p.copy { a.copy_block() }
+    if a.p.moves { a.move_block(wl, hl)? } else if a.p.copy { a.copy_block() }
     a.fill(wl, hl)?
 }
 
-priv fn Av1.read_skip(mut a: Av1) {
+fn Av1.read_skip(mut a: Av1) {
     if a.f.early && a.f.segments && a.f.on[a.p.seg * 8 + 6] { a.p.skip = true; return }
     let at = a.p.row * a.f.cols + a.p.col
     let ctx: u64 = (if a.p.up && a.cells[at - a.f.cols].skip { 1 } else { 0 }) + (if a.p.left && a.cells[at - 1].skip { 1 } else { 0 })
     a.p.skip = a.b.yes(AV_SKIP + ctx * 2)
 }
 
-priv fn Av1.read_segment(mut a: Av1) {
+fn Av1.read_segment(mut a: Av1) {
     if a.f.segments {
         let at = a.p.row * a.f.cols + a.p.col
         let up: i64 = if a.p.up { a.cells[at - a.f.cols].seg.to_i64() } else { -1 }
@@ -112,11 +119,11 @@ priv fn Av1.read_deltas(mut a: Av1, wl: u64, hl: u64) {
 }
 
 /// How the block is guessed from its neighbours.
-priv fn Av1.read_modes(mut a: Av1, wl: u64, hl: u64) {
+fn Av1.read_modes(mut a: Av1, wl: u64, hl: u64) {
     let at = a.p.row * a.f.cols + a.p.col
-    let up = if a.p.up { AV_NEAR_MODE[a.cells[at - a.f.cols].mode].to_u64() } else { 0 }
-    let left = if a.p.left { AV_NEAR_MODE[a.cells[at - 1].mode].to_u64() } else { 0 }
-    a.p.mode = a.b.pick(AV_KEY_MODE + (up * 5 + left) * 13, 13)
+    let up = if a.p.up && !a.f.borrows() { AV_NEAR_MODE[a.cells[at - a.f.cols].mode].to_u64() } else { 0 }
+    let left = if a.p.left && !a.f.borrows() { AV_NEAR_MODE[a.cells[at - 1].mode].to_u64() } else { 0 }
+    a.p.mode = if a.f.borrows() { a.b.pick(AV_Y_MODE + AV_GROUP[a.p.size].to_u64() * 13, 13) } else { a.b.pick(AV_KEY_MODE + (up * 5 + left) * 13, 13) }
     let some = wl + hl >= 2
     if some && a.p.mode >= 1 && a.p.mode <= 8 { a.p.angle = a.b.pick(AV_ANGLE + (a.p.mode - 1) * 7, 7).to_i64() - 3 }
     if a.p.uv {
@@ -322,7 +329,7 @@ priv fn Av1.read_tx_tree(mut a: Av1, row: u64, col: u64, tx: u64, depth: u64) {
 
 // --- Copies from elsewhere in the picture ---
 
-priv fn av1_near_whole(v: i64) -> i64 { let n = ((std.i64.abs(v) + 3) >> 3) << 3; if v > 0 { n } else { -n } }
+fn av1_near_whole(v32: i32) -> i64 { let v = v32.to_i64(); let n = ((std.i64.abs(v) + 3) >> 3) << 3; if v > 0 { n } else { -n } }
 
 /// Adds where a neighbour was copied from, or how much it counts.
 priv fn Av1.vote(a: Av1, row: u64, col: u64, weight: u64, mut found: Vec<(i64, i64, u64)>) -> bool {
@@ -394,7 +401,7 @@ priv fn Av1.find_source(mut a: Av1) fails { Error } {
     let joint = a.b.pick(AV_MV_JOINT, 4)
     if joint >= 2 { v.0 += a.read_far(0) }
     if joint % 2 == 1 { v.1 += a.read_far(1) }
-    a.p.mv = [v.0, v.1]
+    a.p.mv = [v.0.to_i32(), v.1.to_i32(), 0, 0]
     // The source must be finished: at least four squares of 64 dots back.
     let (w, h) = (p.bw * 4, p.bh * 4)
     let (top, left) = ((p.row * 4).to_i64() + (v.0 >> 3), (p.col * 4).to_i64() + (v.1 >> 3))
@@ -426,7 +433,7 @@ priv fn Av1.copy_block(mut a: Av1) {
         let (sx, sy): (u64, u64) = if c > 0 { (a.r.sx, a.r.sy) } else { (0, 0) }
         let (w, h) = (std.num.max<u64>((a.p.bw * 4) >> sx, 4), std.num.max<u64>((a.p.bh * 4) >> sy, 4))
         let t = Plot { x: (a.p.col >> sx) * 4, y: (a.p.row >> sy) * 4, w, h, wide: a.wide[c], most_x: ((a.f.cols * 4) >> sx) - 1, most_y: ((a.f.rows * 4) >> sy) - 1 }
-        let (dy, dx) = (a.p.mv[0] >> 3, a.p.mv[1] >> 3)
+        let (dy, dx) = (a.p.mv[0].to_i64() >> 3, a.p.mv[1].to_i64() >> 3)
         // Whole dots of brightness can be half dots of colour.
         let (half_y, half_x) = (sy == 1 && (dy & 1) == 1, sx == 1 && (dx & 1) == 1)
         let from = ((t.y.to_i64() + (dy >> sy.to_i64())).to_u64(), (t.x.to_i64() + (dx >> sx.to_i64())).to_u64())
@@ -608,7 +615,7 @@ priv fn Av1.read_wave(mut a: Av1, c: u64, tx: u64, x4: u64, y4: u64) fails { Err
     let kind: u64 = 0
     if !nothing || c == 0 {
         if !nothing { kind = a.wave_kind(c, tx, x4, y4) }
-        if c == 0 && a.f.copy {
+        if c == 0 && a.waves.len() > 0 {
             for y in y4..std.num.min<u64>(y4 + h4, a.f.rows) { for x in x4..std.num.min<u64>(x4 + w4, a.f.cols) { a.waves[y * a.f.cols + x] = kind.to_u8() } }
         }
     }

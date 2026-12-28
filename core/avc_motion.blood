@@ -1,0 +1,482 @@
+/// Where the blocks of H.264 come from in earlier pictures (ITU-T H.264, clause 8.4), and the blocks next to a block.
+namespace transfuse
+
+const AVC_NONE: u64 = 0xffffffff
+
+/// Finds the blocks to the left, above and above to both sides. Where rows of fields and whole rows meet it isn't simple.
+fn Avc.around(mut h: Avc) {
+    let (x, y, cols) = (h.x, h.y, h.cols)
+    h.skew = false
+    h.drow = 3
+    h.na = AVC_NONE; h.nb = AVC_NONE; h.nc = AVC_NONE; h.nd = AVC_NONE
+    let here = h.id
+    let s = h.spot
+    if !h.mixed {
+        let up: u64 = if h.s.field { 2 } else { 1 }
+        if x > 0 && h.of_slice[s - 1] == here { h.na = s - 1 }
+        if y >= up {
+            let b = s - up * cols
+            if h.of_slice[b] == here { h.nb = b }
+            if x + 1 < cols && h.of_slice[b + 1] == here { h.nc = b + 1 }
+            if x > 0 && h.of_slice[b - 1] == here { h.nd = b - 1 }
+        }
+        return
+    }
+    let (low, field) = (y & 1, h.field)
+    let top = s - low * cols
+    if x > 0 && h.of_slice[top - 1] == here {
+        let a = top - 1
+        let other = h.is_field(a)
+        if other == field { h.na = a + low * cols } else {
+            h.skew = true
+            for k in 0..16u64 {
+                if field { let r = k * 2 + low; h.lspot[k] = a + (r >> 4) * cols; h.lrow[k] = r & 15 }
+                else { h.lspot[k] = a + (k & 1) * cols; h.lrow[k] = (k + low * 16) >> 1 }
+            }
+            h.na = h.lspot[0]
+        }
+        if !field && low == 1 { if other { h.nd = a + cols; h.drow = 1 } else { h.nd = a } }
+    }
+    if !field && low == 1 { h.nb = top }
+    if y < 2 || !field && low == 1 { return }
+    let above = top - cols
+    // A row of fields looks at the same rows of the pair above.
+    if h.of_slice[above] == here { h.nb = if field && low == 0 && h.is_field(above) { above - cols } else { above } }
+    if x + 1 < cols && h.of_slice[above + 1] == here { h.nc = if field && low == 0 && h.is_field(above + 1) { above + 1 - cols } else { above + 1 } }
+    if x > 0 && h.of_slice[above - 1] == here { h.nd = if field && low == 0 && h.is_field(above - 1) { above - 1 - cols } else { above - 1 } }
+}
+
+@inline
+fn Avc.is_field(h: Avc, spot: u64) -> bool { h.now.kind[spot] & AVC_FIELD != 0 }
+
+/// The block at the left of row `y`, and its row.
+@inline
+fn Avc.left_at(h: Avc, y: u64) -> (u64, u64) { if h.skew { (h.lspot[y], h.lrow[y]) } else { (h.na, y) } }
+
+@derive(Copy)
+struct AvcMove { r: i32 = -2, x: i32 = 0, y: i32 = 0 }
+
+/// The motion of the small block that holds a place next to or in this one. -2 is no block, -1 one that doesn't use this list.
+fn Avc.near(h: Avc, list: u64, x: i32, y: i32) -> AvcMove {
+    let spot = h.spot
+    let blk: u64 = 0
+    if y < 0i32 {
+        if x < 0i32 { spot = h.nd; blk = h.drow * 4 + 3 } else if x > 15i32 { spot = h.nc; blk = 12 } else { spot = h.nb; blk = 12 + (x >> 2).to_u64() }
+    } else if x < 0i32 {
+        let (a, r) = h.left_at(y.to_u64())
+        spot = a; blk = (r >> 2) * 4 + 3
+    } else if x > 15i32 { return AvcMove {} } else { blk = (y >> 2).to_u64() * 4 + (x >> 2).to_u64() }
+    if spot == AVC_NONE { return AvcMove {} }
+    let r = h.now.refs[spot * 8 + list * 4 + (blk >> 3) * 2 + ((blk >> 1) & 1)].to_i32()
+    if r < 0i32 { return AvcMove { r: -1 } }
+    let at = (spot * 32 + list * 16 + blk) * 2
+    let m = AvcMove { r, x: h.now.mv[at].to_i32(), y: h.now.mv[at + 1].to_i32() }
+    if h.mixed && spot != h.spot {
+        let other = h.is_field(spot)
+        if h.field && !other { m.r = m.r * 2; m.y = m.y / 2 }
+        if !h.field && other { m.r = m.r >> 1; m.y = m.y * 2 }
+    }
+    m
+}
+
+/// The order in which small blocks are stored, by row and column.
+const AVC_TURN: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+@inline
+fn avc_middle(a: i32, b: i32, c: i32) -> i32 {
+    if a > b { if b > c { b } else if a > c { c } else { a } } else { if a > c { a } else if b > c { c } else { b } }
+}
+
+/// The motion to expect for a part at `x`, `y` with a width of `w`. `shape` is 1 for two parts above each other, 2 for side by side.
+fn Avc.expect(h: Avc, list: u64, r: i32, x: u64, y: u64, w: u64, shape: u64) -> (i32, i32) {
+    let (px, py) = (x.to_i32(), y.to_i32())
+    let a = h.near(list, px - 1i32, py)
+    if shape == 2 && x == 0 && a.r == r { return (a.x, a.y) }
+    if shape == 1 && y == 8 && a.r == r { return (a.x, a.y) }
+    let b = h.near(list, px, py - 1i32)
+    if shape == 1 && y == 0 && b.r == r { return (b.x, b.y) }
+    // Above to the right, if that was decoded before this.
+    let right = x + w
+    let known = if y == 0 { true } else if right > 15 { false } else { AVC_TURN[(y - 1) / 4 * 4 + right / 4] < AVC_TURN[y / 4 * 4 + x / 4] }
+    let c = if known { h.near(list, right.to_i32(), py - 1i32) } else { AvcMove {} }
+    if c.r == -2i32 { c = h.near(list, px - 1i32, py - 1i32) }
+    if shape == 2 && x == 8 && c.r == r { return (c.x, c.y) }
+    if b.r == -2i32 && c.r == -2i32 && a.r != -2i32 { return (a.x, a.y) }
+    let (ea, eb, ec) = (a.r == r, b.r == r, c.r == r)
+    if ea && !eb && !ec { return (a.x, a.y) }
+    if eb && !ea && !ec { return (b.x, b.y) }
+    if ec && !ea && !eb { return (c.x, c.y) }
+    (avc_middle(a.x, b.x, c.x), avc_middle(a.y, b.y, c.y))
+}
+
+/// Stores the motion of a part, all in small blocks.
+fn Avc.settle(mut h: Avc, list: u64, bx: u64, by: u64, bw: u64, bh: u64, mx: i32, my: i32) {
+    let base = (h.spot * 32 + list * 16) * 2
+    let (a, b) = (avc_wrap(mx), avc_wrap(my))
+    for r in by..by + bh { for k in bx..bx + bw { let at = base + (r * 4 + k) * 2; h.now.mv[at] = a; h.now.mv[at + 1] = b } }
+}
+@inline @overflow(wrap)
+fn avc_wrap(v: i32) -> i16 { ((v << 16) >> 16).to_i16() }
+
+/// Notes which picture a quarter comes from. -1 for none.
+fn Avc.name(mut h: Avc, list: u64, quarter: u64, r: i32) {
+    let at = h.spot * 8 + list * 4 + quarter
+    h.now.refs[at] = r.to_i8()
+    h.now.who[at] = if r < 0i32 { 0 } else { h.lists[list * 96 + h.set * 32 + r.to_u64()].id }
+}
+
+/// No motion at all, for blocks that come from the picture itself.
+fn Avc.still(mut h: Avc) {
+    let s = h.spot
+    for i in s * 8..s * 8 + 8 { h.now.refs[i] = -1; h.now.who[i] = 0 }
+    for i in s * 64..s * 64 + 64 { h.now.mv[i] = 0 }
+}
+
+fn Avc.still_steps(mut h: Avc) { if h.r.cabac { let s = h.spot * 64; for i in s..s + 64 { h.steps[i] = 0 } } }
+
+/// A block of a P slice that just follows its neighbours.
+fn Avc.follow(mut h: Avc) {
+    h.still()
+    for q in 0..4u64 { h.name(0, q, 0) }
+    let (a, b) = (h.near(0, -1, 0), h.near(0, 0, -1))
+    if a.r == -2i32 || b.r == -2i32 || a.r == 0i32 && a.x == 0i32 && a.y == 0i32 || b.r == 0i32 && b.x == 0i32 && b.y == 0i32 { return }
+    let (x, y) = h.expect(0, 0, 0, 0, 16, 0)
+    h.settle(0, 0, 0, 4, 4, x, y)
+}
+
+@derive(Copy)
+struct AvcPast { r: i32, who: u32, x: i32, y: i32, field: bool }
+
+/// The motion of the block at the same place in the first picture of the second list.
+fn Avc.past(h: Avc, to: AvcRef, bx: u64, by: u64) -> AvcPast {
+    if to.at < 0 { avc_past(h.now, h, to, bx, by) } else { avc_past(h.pool[to.at.to_u64()], h, to, bx, by) }
+}
+fn avc_past(p: AvcPic, h: Avc, to: AvcRef, bx: u64, by: u64) -> AvcPast {
+    let y = h.y
+    let pair = (y & 0xfffffffe) * h.cols + h.x
+    let field = h.s.field || h.field
+    let other = p.fields || p.kind[pair] & AVC_FIELD != 0 && (field || h.mixed)
+    let (spot, row) = (h.spot, by)
+    if field {
+        if p.fields { spot = pair + (if to.part == 2 { h.cols } else { 0 }) }
+        else if !other { spot = pair + by / 2 * h.cols; row = by * 2 % 4 }
+    } else if other {
+        let lower = std.i64.abs(p.order[0] - h.orders[0]) >= std.i64.abs(p.order[1] - h.orders[0])
+        spot = pair + (if lower { h.cols } else { 0 })
+        row = (y & 1) * 2 + by / 2
+    }
+    if p.kind[spot] & AVC_IN != 0 { return AvcPast { r: -1, who: 0, x: 0, y: 0, field: other } }
+    let blk = row * 4 + bx
+    let q = row / 2 * 2 + bx / 2
+    let list: u64 = if p.refs[spot * 8 + q] >= 0i8 { 0 } else { 1 }
+    let r = p.refs[spot * 8 + list * 4 + q]
+    let at = (spot * 32 + list * 16 + blk) * 2
+    AvcPast { r: r.to_i32(), who: p.who[spot * 8 + list * 4 + q], x: p.mv[at].to_i32(), y: p.mv[at + 1].to_i32(), field: other }
+}
+
+/// Blocks of B slices whose motion follows from others. `which` has a bit for every quarter.
+fn Avc.derive(mut h: Avc, which: u64) {
+    let first = h.lists[96 + h.set * 32]
+    let field = h.s.field || h.field
+    let corner = h.f.eight
+    if first.at < -1 { for q in 0..4u64 { if (which >> q.to_u32()) & 1 == 1 { h.name(0, q, 0); h.name(1, q, 0); h.settle(0, q % 2 * 2, q / 2 * 2, 2, 2, 0, 0); h.settle(1, q % 2 * 2, q / 2 * 2, 2, 2, 0, 0) } }; return }
+    if h.s.spatial {
+        let refs: [i32; 2] = [-1, -1]
+        let mv: [i32; 4] = [0, 0, 0, 0]
+        for list in 0..2u64 {
+            let a = h.near(list, -1, 0)
+            let b = h.near(list, 0, -1)
+            let c = h.near(list, 16, -1)
+            if c.r == -2i32 { c = h.near(list, -1, -1) }
+            let best: i32 = -1
+            for v in [a.r, b.r, c.r] { if v >= 0i32 && (best < 0i32 || v < best) { best = v } }
+            refs[list] = best
+            if best >= 0i32 {
+                let (ea, eb, ec) = (a.r == best, b.r == best, c.r == best)
+                let m = if b.r == -2i32 && c.r == -2i32 && a.r != -2i32 { (a.x, a.y) } else if ea && !eb && !ec { (a.x, a.y) } else if eb && !ea && !ec { (b.x, b.y) } else if ec && !ea && !eb { (c.x, c.y) } else { (avc_middle(a.x, b.x, c.x), avc_middle(a.y, b.y, c.y)) }
+                mv[list * 2] = m.0; mv[list * 2 + 1] = m.1
+            }
+        }
+        let none = refs[0] < 0i32 && refs[1] < 0i32
+        if none { refs = [0, 0] }
+        for q in 0..4u64 {
+            if (which >> q.to_u32()) & 1 == 0 { continue }
+            let (qx, qy) = (q % 2, q / 2)
+            for list in 0..2u64 { h.name(list, q, refs[list]); h.settle(list, qx * 2, qy * 2, 2, 2, mv[list * 2], mv[list * 2 + 1]) }
+            if none || first.long || refs[0] != 0i32 && refs[1] != 0i32 || mv[0] == 0i32 && mv[1] == 0i32 && mv[2] == 0i32 && mv[3] == 0i32 { continue }
+            // Where the later picture stands still, so does this.
+            for k in 0..4u64 {
+                if corner && k > 0 { break }
+                let (bx, by) = (qx * 2 + k % 2, qy * 2 + k / 2)
+                let p = if corner { h.past(first, qx * 3, qy * 3) } else { h.past(first, bx, by) }
+                if p.r != 0i32 || p.x > 1i32 || p.x < -1i32 || p.y > 1i32 || p.y < -1i32 { continue }
+                for list in 0..2u64 { if refs[list] == 0i32 { if corner { h.settle(list, qx * 2, qy * 2, 2, 2, 0, 0) } else { h.settle(list, bx, by, 1, 1, 0, 0) } } }
+            }
+        }
+        return
+    }
+    for q in 0..4u64 {
+        if (which >> q.to_u32()) & 1 == 0 { continue }
+        let (qx, qy) = (q % 2, q / 2)
+        for k in 0..4u64 {
+            if corner && k > 0 { break }
+            let (bx, by) = (qx * 2 + k % 2, qy * 2 + k / 2)
+            let p = if corner { h.past(first, qx * 3, qy * 3) } else { h.past(first, bx, by) }
+            let r: u64 = 0
+            if p.r >= 0i32 {
+                let want = if !field { p.who & 0xfffffffc } else if p.field { p.who } else { (p.who & 0xfffffffc) + (h.y & 1).to_u32() + 1 }
+                for i in 0..h.count_of(0) { if h.lists[h.set * 32 + i].id == want { r = i; break } }
+            }
+            if k == 0 { h.name(0, q, r.to_i32()); h.name(1, q, 0) }
+            if field && !p.field { p.y = p.y / 2 }
+            if !field && p.field { p.y = p.y * 2 }
+            let pull = h.pull[h.set * 32 + r].to_i32()
+            let (ax, ay, cx, cy) = if pull == 9999i32 { (p.x, p.y, 0i32, 0i32) } else {
+                let (ax, ay) = ((pull * p.x + 128i32) >> 8, (pull * p.y + 128i32) >> 8)
+                (ax, ay, ax - p.x, ay - p.y)
+            }
+            let (ox, oy, n) = if corner { (qx * 2, qy * 2, 2u64) } else { (bx, by, 1u64) }
+            h.settle(0, ox, oy, n, n, ax, ay)
+            h.settle(1, ox, oy, n, n, cx, cy)
+        }
+    }
+}
+
+/// How many pictures a list has for this block: twice as many when it is made of fields.
+@inline
+fn Avc.count_of(h: Avc, list: u64) -> u64 { if h.set > 0 { h.s.count[list] * 2 } else { h.s.count[list] } }
+
+// --- Fetching dots from another picture ---
+
+/// Brightness between the dots: a filter over six of them, in quarters.
+@overflow(wrap)
+fn avc_between(s: [u16], at: u64, stride: u64, w: u64, h: u64, fx: u64, fy: u64, mut out: Vec<u16>, mut aux: Vec<u16>, mut mid: Vec<i32>, max: i32) {
+    if fx == 0 && fy == 0 {
+        for y in 0..h { avc_same_row(s[at + y * stride..at + y * stride + w], mut out[y * 16..y * 16 + w]) }
+        return
+    }
+    if fy == 0 || fy != 2 && fx != 0 {
+        avc_across(s, at + (if fy == 3 { stride } else { 0 }), stride, w, h, mut out, max)
+        if fy == 0 && fx != 2 { avc_mean(mut out, s, at + fx / 2, stride, w, h) }
+        if fy == 0 { return }
+    }
+    if fx == 0 || fx != 2 {
+        if fx == 0 || fy == 2 {
+            avc_down(s, at + (if fx == 3 { 1 } else { 0 }), stride, w, h, mut out, max)
+            if fx == 0 { if fy != 2 { avc_mean(mut out, s, at + fy / 2 * stride, stride, w, h) }; return }
+        } else {
+            avc_down(s, at + (if fx == 3 { 1 } else { 0 }), stride, w, h, mut aux, max)
+            avc_mean(mut out, aux, 0, 16, w, h)
+            return
+        }
+    }
+    // The very middle: first down without rounding, then across.
+    if fx == 2 && fy == 2 { avc_centre(s, at, stride, w, h, mut out, mut mid, max); return }
+    avc_centre(s, at, stride, w, h, mut aux, mut mid, max)
+    avc_mean(mut out, aux, 0, 16, w, h)
+}
+
+@inline
+fn avc_same_row(r: [u16], mut o: [u16]) { let n = o.len(); if r.len() != n { return }; for x in 0..n { o[x] = r[x] } }
+@overflow(wrap)
+fn avc_mean_row(r: [u16], mut o: [u16]) { let n = o.len(); if r.len() != n { return }; for x in 0..n { o[x] = ((o[x].to_u32() + r[x].to_u32() + 1u32) >> 1).to_u16() } }
+@overflow(wrap)
+fn avc_tint_row(a: [u16], b: [u16], c: [u16], d: [u16], w: (u32, u32, u32, u32), mut o: [u16]) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n { return }
+    for x in 0..n { o[x] = ((w.0 * a[x].to_u32() + w.1 * b[x].to_u32() + w.2 * c[x].to_u32() + w.3 * d[x].to_u32() + 32u32) >> 6).to_u16() }
+}
+@overflow(wrap)
+fn avc_six(a: [u16], b: [u16], c: [u16], d: [u16], e: [u16], f: [u16], mut o: [u16], max: i32) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n { return }
+    for x in 0..n { o[x] = avc_dot((a[x].to_i32() + f[x].to_i32() - 5i32 * (b[x].to_i32() + e[x].to_i32()) + 20i32 * (c[x].to_i32() + d[x].to_i32()) + 16i32) >> 5, max) }
+}
+@overflow(wrap)
+fn avc_six_raw(a: [u16], b: [u16], c: [u16], d: [u16], e: [u16], f: [u16], mut o: [i32]) {
+    let n = o.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n { return }
+    for x in 0..n { o[x] = a[x].to_i32() + f[x].to_i32() - 5i32 * (b[x].to_i32() + e[x].to_i32()) + 20i32 * (c[x].to_i32() + d[x].to_i32()) }
+}
+@overflow(wrap)
+fn avc_six_wide(m: [i32], mut o: [u16], max: i32) {
+    let n = o.len()
+    if m.len() != n + 5 { return }
+    for x in 0..n { o[x] = avc_dot((m[x] + m[x + 5] - 5i32 * (m[x + 1] + m[x + 4]) + 20i32 * (m[x + 2] + m[x + 3]) + 512i32) >> 10, max) }
+}
+@inline @overflow(wrap)
+fn avc_dot(v: i32, max: i32) -> u16 { (if v < 0i32 { 0i32 } else if v > max { max } else { v }).to_u16() }
+
+@overflow(wrap)
+fn avc_across(s: [u16], at: u64, stride: u64, w: u64, h: u64, mut out: Vec<u16>, max: i32) {
+    for y in 0..h {
+        let t = at + y * stride
+        avc_six(s[t - 2..t - 2 + w], s[t - 1..t - 1 + w], s[t..t + w], s[t + 1..t + 1 + w], s[t + 2..t + 2 + w], s[t + 3..t + 3 + w], mut out[y * 16..y * 16 + w], max)
+    }
+}
+@overflow(wrap)
+fn avc_down(s: [u16], at: u64, stride: u64, w: u64, h: u64, mut out: Vec<u16>, max: i32) {
+    for y in 0..h {
+        let t = at + y * stride
+        let u = t - 2 * stride
+        avc_six(s[u..u + w], s[u + stride..u + stride + w], s[t..t + w], s[t + stride..t + stride + w], s[t + 2 * stride..t + 2 * stride + w], s[t + 3 * stride..t + 3 * stride + w], mut out[y * 16..y * 16 + w], max)
+    }
+}
+@overflow(wrap)
+fn avc_centre(s: [u16], at: u64, stride: u64, w: u64, h: u64, mut out: Vec<u16>, mut mid: Vec<i32>, max: i32) {
+    let n = w + 5
+    for y in 0..h {
+        let t = at + y * stride - 2
+        let u = t - 2 * stride
+        avc_six_raw(s[u..u + n], s[u + stride..u + stride + n], s[t..t + n], s[t + stride..t + stride + n], s[t + 2 * stride..t + 2 * stride + n], s[t + 3 * stride..t + 3 * stride + n], mut mid[0..n])
+        avc_six_wide(mid[0..n], mut out[y * 16..y * 16 + w], max)
+    }
+}
+@overflow(wrap)
+fn avc_mean(mut out: Vec<u16>, s: [u16], at: u64, stride: u64, w: u64, h: u64) {
+    for y in 0..h {
+        avc_mean_row(s[at + y * stride..at + y * stride + w], mut out[y * 16..y * 16 + w])
+    }
+}
+
+/// Colour between the dots, in eighths.
+@overflow(wrap)
+fn avc_tint(s: [u16], at: u64, stride: u64, w: u64, h: u64, fx: u32, fy: u32, mut out: Vec<u16>) {
+    let (a, b, c, d) = ((8u32 - fx) * (8u32 - fy), fx * (8u32 - fy), (8u32 - fx) * fy, fx * fy)
+    for y in 0..h {
+        let t = at + y * stride
+        avc_tint_row(s[t..t + w], s[t + 1..t + 1 + w], s[t + stride..t + stride + w], s[t + stride + 1..t + stride + 1 + w], (a, b, c, d), mut out[y * 16..y * 16 + w])
+    }
+}
+
+/// What a fetch works with: a plane, its size in rows of one kind, and a corner of it.
+@derive(Copy)
+struct AvcFetch { base: u64, stride: u64, w: u64, h: u64, x: i64, y: i64, fx: u64, fy: u64, bw: u64, bh: u64, light: bool, max: i32 }
+
+/// Fetches a part. Near the edge the last dots repeat.
+fn avc_fetch(s: Vec<u16>, f: AvcFetch, mut out: Vec<u16>, mut aux: Vec<u16>, mut mid: Vec<i32>, mut pad: Vec<u16>) {
+    let (before, after): (i64, i64) = if f.light { (2, 3) } else { (0, 1) }
+    let (w, h, bw, bh) = (f.w.to_i64(), f.h.to_i64(), f.bw.to_i64(), f.bh.to_i64())
+    if f.x >= before && f.y >= before && f.x + bw + after <= w && f.y + bh + after <= h {
+        let at = f.base + f.y.to_u64() * f.stride + f.x.to_u64()
+        if f.light { avc_between(s, at, f.stride, f.bw, f.bh, f.fx, f.fy, mut out, mut aux, mut mid, f.max) } else { avc_tint(s, at, f.stride, f.bw, f.bh, f.fx.to_u32(), f.fy.to_u32(), mut out) }
+        return
+    }
+    let n = (bw + before + after).to_u64()
+    for r in 0..(bh + before + after).to_u64() {
+        let y = std.num.clamp<i64>(f.y - before + r.to_i64(), 0, h - 1).to_u64()
+        let row = f.base + y * f.stride
+        for k in 0..n { pad[r * 24 + k] = s[row + std.num.clamp<i64>(f.x - before + k.to_i64(), 0, w - 1).to_u64()] }
+    }
+    let at = before.to_u64() * 25
+    if f.light { avc_between(pad, at, 24, f.bw, f.bh, f.fx, f.fy, mut out, mut aux, mut mid, f.max) } else { avc_tint(pad, at, 24, f.bw, f.bh, f.fx.to_u32(), f.fy.to_u32(), mut out) }
+}
+
+/// Brings in the part of one plane from one picture.
+fn Avc.bring(mut h: Avc, r: AvcRef, c: u64, x: u64, y: u64, w: u64, t: u64, mx: i32, my: i32, second: bool) {
+    let field = r.part > 0
+    let row = if field { h.y >> 1 } else { h.y }
+    let light = c == 0 || h.f.chroma == 3
+    let (sx, sy): (u32, u32) = if light { (0, 0) } else { (1, if h.f.chroma == 1 { 1 } else { 0 }) }
+    let wide = (h.cols * 16) >> sx
+    let (px, py) = ((h.x * 16 + x).to_i64() * 4 + mx.to_i64(), (row * 16 + y).to_i64() * 4 + my.to_i64())
+    if field && !light && sy == 1 { py += 2 * ((h.y & 1).to_i64() - (r.part.to_i64() - 1)) }
+    let f = AvcFetch {
+        base: if r.part == 2 { wide } else { 0 }, stride: if field { wide * 2 } else { wide }, w: wide, h: ((h.rows * 16) >> sy) >> (if field { 1 } else { 0 }),
+        x: if light { px >> 2 } else { px >> 3 }, y: if light || sy == 0 { py >> 2 } else { py >> 3 },
+        fx: if light { (px & 3).to_u64() } else { (px & 7).to_u64() }, fy: if light { (py & 3).to_u64() } else if sy == 0 { (py & 3).to_u64() * 2 } else { (py & 7).to_u64() },
+        bw: w >> sx, bh: t >> sy, light, max: if c == 0 { h.max } else { h.colour_max }
+    }
+    if second {
+        if r.at < 0 { avc_fetch(h.now.dots[c], f, mut h.two, mut h.aux, mut h.mid, mut h.pad) } else { avc_fetch(h.pool[r.at.to_u64()].dots[c], f, mut h.two, mut h.aux, mut h.mid, mut h.pad) }
+    } else {
+        if r.at < 0 { avc_fetch(h.now.dots[c], f, mut h.one, mut h.aux, mut h.mid, mut h.pad) } else { avc_fetch(h.pool[r.at.to_u64()].dots[c], f, mut h.one, mut h.aux, mut h.mid, mut h.pad) }
+    }
+}
+
+@derive(Copy)
+struct AvcMix { at: u64, step: u64, w: u64, h: u64, max: i32, shift: i32, wa: i32, wb: i32, oa: i32, ob: i32 }
+
+@overflow(wrap)
+fn avc_lay(mut to: Vec<u16>, a: [u16], b: [u16], m: AvcMix, way: u64) {
+    for y in 0..m.h {
+        let k = m.at + y * m.step
+        avc_lay_row(mut to[k..k + m.w], a[y * 16..y * 16 + m.w], b[y * 16..y * 16 + m.w], m, way)
+    }
+}
+@overflow(wrap)
+fn avc_lay_row(mut o: [u16], p: [u16], q: [u16], m: AvcMix, way: u64) {
+    let n = o.len()
+    if p.len() != n || q.len() != n { return }
+    if way == 0 { for x in 0..n { o[x] = p[x] }; return }
+    if way == 1 { for x in 0..n { o[x] = ((p[x].to_u32() + q[x].to_u32() + 1u32) >> 1).to_u16() }; return }
+    if way == 2 {
+        let round = if m.shift > 0i32 { 1i32 << (m.shift - 1i32) } else { 0i32 }
+        for x in 0..n { o[x] = avc_dot(((p[x].to_i32() * m.wa + round) >> m.shift) + m.oa, m.max) }
+        return
+    }
+    let (round, add) = (1i32 << m.shift, (m.oa + m.ob + 1i32) >> 1)
+    for x in 0..n { o[x] = avc_dot(((p[x].to_i32() * m.wa + q[x].to_i32() * m.wb + round) >> (m.shift + 1i32)) + add, m.max) }
+}
+
+/// Fills a part of the block, at `x` and `y`, from one or two pictures.
+fn Avc.carry(mut h: Avc, x: u64, y: u64, w: u64, t: u64) fails { Error } {
+    let blk = y / 4 * 4 + x / 4
+    let q = y / 8 * 2 + x / 8
+    let refs: [i32; 2] = [0, 0]
+    for list in 0..2u64 { refs[list] = h.now.refs[h.spot * 8 + list * 4 + q].to_i32() }
+    let both = refs[0] >= 0i32 && refs[1] >= 0i32
+    if refs[0] < 0i32 && refs[1] < 0i32 { fail avc_damaged() }
+    let field = h.s.field || h.field
+    let line = if field { (h.y & 0xfffffffe) * 16 + (h.y & 1) } else { h.y * 16 }
+    let first: u64 = if refs[0] >= 0i32 { 0 } else { 1 }
+    for c in 0..(if h.f.chroma == 0 { 1u64 } else { 3u64 }) {
+        for list in 0..2u64 {
+            if refs[list] < 0i32 { continue }
+            let r = h.lists[list * 96 + h.set * 32 + refs[list].to_u64()]
+            if r.at < -1 { fail avc_damaged() }
+            let at = (h.spot * 32 + list * 16 + blk) * 2
+            let (mx, my) = (h.now.mv[at].to_i32(), h.now.mv[at + 1].to_i32())
+            h.bring(r, c, x, y, w, t, mx, my, both && list == 1)
+        }
+        let (sx, sy): (u32, u32) = if c == 0 || h.f.chroma == 3 { (0, 0) } else { (1, if h.f.chroma == 1 { 1 } else { 0 }) }
+        let wide = (h.cols * 16) >> sx
+        let head = if field { (line & 1) + ((line >> 1) >> sy) * 2 } else { line >> sy }
+        let step = if field { wide * 2 } else { wide }
+        let (depth, max) = if c == 0 { (h.f.depth, h.max) } else { (h.f.colour_depth, h.colour_max) }
+        let m = AvcMix { at: head * wide + (y >> sy) * step + ((h.x * 16 + x) >> sx), step, w: w >> sx, h: t >> sy, max, shift: 0, wa: 0, wb: 0, oa: 0, ob: 0 }
+        let way: u64 = if both { 1 } else { 0 }
+        if h.s.weights.len() > 0 {
+            m.shift = h.s.denom[if c == 0 { 0u64 } else { 1u64 }].to_i32()
+            let up = (depth - 8).to_i32()
+            let half: u32 = if h.set > 0 { 1 } else { 0 }
+            let a = (first * 32 + (refs[first].to_u64() >> half)) * 6 + c * 2
+            m.wa = h.s.weights[a]; m.oa = h.s.weights[a + 1] << up
+            way = 2
+            if both {
+                let b = (32 + (refs[1].to_u64() >> half)) * 6 + c * 2
+                m.wb = h.s.weights[b]; m.ob = h.s.weights[b + 1] << up
+                way = 3
+            }
+        } else if both && h.s.kind == 1 && h.r.both == 2 {
+            let share = h.shares[h.set * 1024 + refs[0].to_u64() * 32 + refs[1].to_u64()].to_i32()
+            if share != 32i32 { m.shift = 5; m.wa = 64i32 - share; m.wb = share; way = 3 }
+        }
+        avc_lay(mut h.now.dots[c], h.one, h.two, m, way)
+    }
+}
+
+/// Fills the whole block, in pieces as large as possible.
+fn Avc.carry_all(mut h: Avc, whole: bool) fails { Error } {
+    if whole { h.carry(0, 0, 16, 16)?; return }
+    for q in 0..4u64 {
+        let (x, y) = (q % 2, q / 2)
+        let base = h.spot * 32 + y * 8 + x * 2
+        let same = true
+        for list in 0..2u64 {
+            let a = (base + list * 16) * 2
+            for k in [2u64, 8, 10] { if h.now.mv[a + k] != h.now.mv[a] || h.now.mv[a + k + 1] != h.now.mv[a + 1] { same = false } }
+        }
+        if same { h.carry(x * 8, y * 8, 8, 8)? } else { for k in 0..4u64 { h.carry(x * 8 + k % 2 * 4, y * 8 + k / 2 * 4, 4, 4)? } }
+    }
+}

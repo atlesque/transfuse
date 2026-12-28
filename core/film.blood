@@ -1,0 +1,239 @@
+/// Films. A film is a few strands beside each other, of pictures, sound or words, each cut into beats with a time.
+/// The files that hold them (MP4, MKV, AVI and so on) only differ in how they lay out those beats.
+namespace transfuse
+
+/// How a strand is packed.
+@derive(Copy, Eq, Show)
+enum Pack {
+    Other
+    Avc, Hevc, Vp8, Vp9, Av1, Mpeg2, Mpeg4, H263, Spark, Mjpeg, Theora, Dots, Gif, Apng
+    Aac, Adts, Mp3, Mp2, Ac3, Opus, Vorbis, Flac, Alac, Pcm, Amr, Speex, Wma
+    Srt, Ssa, Vtt, Box
+}
+
+@derive(Copy, Eq)
+enum Thread { Sight, Sound, Words }
+
+/// One picture or piece of sound: where it is, when it shows and whether it stands on its own.
+@derive(Copy)
+struct Beat { at: u64, size: u64, show: i64, key: bool = false }
+
+struct Strand {
+    kind: Thread
+    pack: Pack = .Other
+    /// What the file calls the way it is packed, for who can't read it.
+    called: str = ""
+    /// What a reader has to know before the first beat, in the form that MP4 uses, or MKV where MP4 has none.
+    setup: Vec<u8> = []
+    /// Ticks in a second.
+    scale: u64 = 1000
+    beats: Vec<Beat> = []
+    /// How many ticks a picture takes when no times are given, or 0.
+    every: u64 = 0
+    /// Bytes that belong in front of every beat.
+    front: Vec<u8> = []
+    /// The size to show, which can differ from the size of the dots, and quarter turns to the right.
+    w: u64 = 0
+    h: u64 = 0
+    turn: u64 = 0
+    /// For sound: samples a second, channels, and for plain samples the head that a WAV would have.
+    rate: u64 = 0
+    ways: u64 = 0
+    wave: Vec<u8> = []
+    /// Plain samples with the high byte first.
+    big: bool = false
+    /// Samples at the start that only warm up the reader, and how long the strand is in ticks if the file says so.
+    skip: u64 = 0
+    long: i64 = 0
+    /// The language, three letters.
+    tongue: str = ""
+}
+
+/// `own` holds the beats when the file had them in pieces.
+struct Movie { strands: Vec<Strand> = [], own: Vec<u8> = [], loose: bool = false, called: str = "film" }
+
+/// The bytes that the beats point into.
+fn Movie.bytes(r: Movie, file: [u8]) -> [u8] { if r.loose { r.own[0..r.own.len()] } else { file } }
+
+fn Movie.first(r: Movie, kind: Thread) -> Option<u64> {
+    let some: Option<u64> = .None
+    for i in 0..r.strands.len() {
+        if r.strands[i].kind != kind || r.strands[i].beats.len() == 0 { continue }
+        if r.strands[i].pack != .Other { return .Some(i) }
+        if some is .None { some = .Some(i) }
+    }
+    some
+}
+
+/// One beat, whole.
+fn Strand.beat(s: Strand, d: [u8], i: u64) -> Vec<u8> {
+    let b = s.beats[i]
+    let from = std.num.min<u64>(b.at, d.len())
+    let to = std.num.min<u64>(b.at + b.size, d.len())
+    if s.front.len() == 0 { return d[from..to].to_vec() }
+    let out = s.front.clone()
+    out.push_bytes(d[from..to])
+    out
+}
+
+fn film_bad(what: str) -> Error { Error { message: "This ${what} is damaged and can't be read." } }
+
+/// Lays out the strands of any film.
+fn read_reel(d: [u8], f: Format) -> Movie fails { Error } {
+    let r = match f {
+        .Mkv | .Webm => read_mkv(d)?
+        .Avi => read_avi(d)?
+        .Flv => read_flv(d)?
+        .Mpg => read_mpg(d)?
+        .Ts => read_ts(d)?
+        .Ivf => read_ivf(d)?
+        .H264 => bare_reel(d, .Avc)?
+        .H265 => bare_reel(d, .Hevc)?
+        .Obu => bare_reel(d, .Av1)?
+        .Y4m => read_y4m(d)?
+        .Yuv => read_yuv(d)?
+        .Ogv => read_ogv(d)?
+        .Gif => read_turns(d)?
+        .Apng => read_apng(d)?
+        .Wmv => fail Error { message: "The pictures in a WMV can't be read yet. Its sound can." }
+        _ => read_mov(d)?
+    }
+    r.called = f.code()
+    r
+}
+
+// --- The sound of a film ---
+
+/// The sound of a film as samples.
+fn film_sound(d: [u8], f: Format) -> flac.Audio fails { Error } {
+    if f == .Wmv { return read_wma(d)? }
+    if f == .Ogv { return read_ogg(d)? }
+    let r = read_reel(d, f)?
+    reel_sound(r, d)?
+}
+
+fn reel_sound(r: Movie, d: [u8]) -> flac.Audio fails { Error } {
+    let .Some(i) = r.first(.Sound) else { fail Error { message: "This ${r.called} has no sound." } }
+    let s = r.strands[i]
+    let (made, kind) = sound_file(s, r.bytes(d))?
+    match kind {
+        .M4a => read_m4a(made)?
+        .Mp3 => read_mp3(made)?
+        .Mp2 => read_layers(made)?
+        .Dolby => read_dolby(made)?
+        .Opus => read_opus(made)?
+        .Ogg => read_ogg(made)?
+        .Amr => read_amr(made)?
+        .Flac => read_audio(made, .Flac)?
+        _ => {
+            let h = wav_head(s.wave)
+            // Samples that MP4 keeps with the high byte first.
+            if s.big && h.tag == 1 || s.big && h.tag == 3 { return plain_sound(made, Rough { ways: h.ways, rate: h.rate, size: h.block / std.num.max<u64>(h.ways, 1), bits: h.bits, real: h.tag == 3, big: true })? }
+            wav_sound(made, h, 0)?
+        }
+    }
+}
+
+/// The strand as a sound file of its own, not one sample changed. As `Wav` it is only what stands behind the head.
+fn sound_file(s: Strand, d: [u8]) -> (Vec<u8>, Format) fails { Error } {
+    let to: Format = match s.pack {
+        .Aac | .Alac => return (mp4_sound(s, d)?, .M4a)
+        .Mp3 => .Mp3
+        .Mp2 => .Mp2
+        .Ac3 => .Dolby
+        .Adts => return (mp4_sound(adts_strand(s, d)?, d)?, .M4a)
+        .Pcm => .Wav
+        .Flac => .Flac
+        .Amr => .Amr
+        .Opus | .Vorbis => return (ogg_strand(s, d)?, if s.pack == .Opus { .Opus } else { .Ogg })
+        _ => fail Error { message: "The sound in this file, ${if s.called.len() > 0 { s.called.clone() } else { "of an unknown kind" }}, can't be read yet." }
+    }
+    let out: Vec<u8> = []
+    if s.pack == .Flac || s.pack == .Amr { out.push_bytes(s.setup) }
+    for b in s.beats {
+        out.push_bytes(s.front)
+        if b.at + b.size <= d.len() { out.push_bytes(d[b.at..b.at + b.size]) }
+        if out.len() > MAX_PCM { fail Error { message: "The sound of this film is too long to convert here." } }
+    }
+    (move out, to)
+}
+
+/// AAC as it travels in streams, where every frame has a head, brought to the form without.
+fn adts_strand(s: Strand, d: [u8]) -> Strand fails { Error } {
+    let out = Strand { kind: .Sound, pack: .Aac, called: "AAC", tongue: s.tongue.clone() }
+    for b in s.beats {
+        let (at, end) = (b.at, std.num.min<u64>(b.at + b.size, d.len()))
+        let n: i64 = 0
+        while at + 7 <= end {
+            if d[at] != 255u8 || (d[at + 1] & 0xf6) != 0xf0 { at += 1; continue }
+            let size = (BIG.u32(d, at + 2) >> 5) & 0x1fff
+            let head: u64 = if (d[at + 1] & 1) == 1 { 7 } else { 9 }
+            if size <= head || at + size > end { break }
+            if out.setup.len() == 0 {
+                let kind = (d[at + 2] >> 6).to_u64() + 1
+                let index = ((d[at + 2] >> 2) & 15).to_u64()
+                let ways = (((d[at + 2] & 1) << 2) | (d[at + 3] >> 6)).to_u64()
+                if index > 12 { break }
+                out.rate = AAC_RATES[index]; out.scale = out.rate; out.ways = ways
+                let v = (kind << 11) | (index << 7) | (ways << 3)
+                out.setup.push((v >> 8).to_u8()); out.setup.push((v & 255).to_u8())
+            }
+            let show = b.show * out.scale.to_i64() / std.num.max<u64>(s.scale, 1).to_i64() + n * 1024
+            out.beats.push(Beat { at: at + head, size: size - head, show, key: true })
+            n += 1
+            at += size
+        }
+    }
+    if out.beats.len() == 0 { fail Error { message: "The sound of this film is damaged and can't be read." } }
+    out
+}
+
+/// Opus and Vorbis need the pages of an OGG around them.
+fn ogg_strand(s: Strand, d: [u8]) -> Vec<u8> fails { Error } {
+    let p = OggPages.open()
+    let bad = Error { message: "The sound of this film is damaged and can't be read." }
+    if s.pack == .Opus {
+        if s.setup.len() < 19 { fail bad }
+        p.add(s.setup, 0); p.turn(false)
+        p.add(opus_words([]), 0); p.turn(false)
+        let clock: u64 = 0
+        for i in 0..s.beats.len() {
+            let b = s.beat(d, i)
+            if b.len() == 0 { continue }
+            clock += op_length(b[0]) * (if (b[0] & 3) == 0 { 1 } else if (b[0] & 3) < 3 { 2 } else if b.len() > 1 { (b[1] & 63).to_u64() } else { 0 })
+            // How much of the last one to play, when the file says how long it is.
+            let end = if s.long > 0 { std.num.min<u64>(clock, (s.long.to_f64() * 48000.0 / s.scale.to_f64()).to_u64() + s.skip + 1) } else { clock }
+            p.add(b, if i + 1 == s.beats.len() { end } else { clock })
+            if p.laces.len() > 100 || i + 1 == s.beats.len() { p.turn(i + 1 == s.beats.len()) }
+        }
+        return p.out
+    }
+    // Three heads, their lengths in front.
+    let h = s.setup
+    if h.len() < 3 || h[0] != 2 { fail bad }
+    let at: u64 = 1
+    let sizes: [u64; 2] = [0, 0]
+    for k in 0..2u64 { loop { if at >= h.len() { fail bad }; let v = h[at].to_u64(); at += 1; sizes[k] += v; if v < 255 { break } } }
+    if at + sizes[0] + sizes[1] >= h.len() || sizes[0] < 30 { fail bad }
+    p.add(h[at..at + sizes[0]], 0); p.turn(false)
+    p.add(h[at + sizes[0]..at + sizes[0] + sizes[1]], 0)
+    p.add(h[at + sizes[0] + sizes[1]..h.len()], 0); p.turn(false)
+    let first = h[at..at + sizes[0]]
+    let v = Vorbis.open(first, h[at + sizes[0] + sizes[1]..h.len()])?
+    let (clock, was): (u64, u64) = (0, 0)
+    for i in 0..s.beats.len() {
+        let b = s.beat(d, i)
+        if b.len() == 0 { continue }
+        let n = v.span(b)
+        if was > 0 { clock += (was + n) / 4 }
+        was = n
+        let last = i + 1 == s.beats.len()
+        // The end can only be told as finely as the file counts.
+        p.add(b, clock)
+        if p.laces.len() > 100 || last || p.page.len() > 30000 { p.turn(last) }
+    }
+    p.out
+}
+
+/// A byte, or 0 past the end.
+fn byte_at(d: [u8], at: u64) -> u8 { if at < d.len() { d[at] } else { 0 } }

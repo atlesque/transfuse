@@ -212,6 +212,14 @@ BSD 2-Clause License. Copyright © 2018-2019, VideoLAN and dav1d authors. Copyri
 
 The same conditions and disclaimer as above, for JPEG XR, apply.
 
+## Films in VP8 and VP9: libvpx
+
+[`vp8.blood`](core/vp8.blood) was written from RFC 6386 and [`vp9.blood`](core/vp9.blood) and its parts from Google's description of VP9. The tables of numbers in [`vp8_tables.blood`](core/vp8_tables.blood) and [`vp9_tables.blood`](core/vp9_tables.blood) come from [libvpx](https://chromium.googlesource.com/webm/libvpx).
+
+Copyright (c) 2010, The WebM Project authors. All rights reserved.
+
+The BSD licence with three conditions applies, as above for WavPack and the others, with "Google, nor the WebM Project" in place of the copyright holder.
+
 ## Camera raw: dcraw
 
 [`rawphoto.blood`](core/rawphoto.blood), [`rawcodes.blood`](core/rawcodes.blood) and [`develop.blood`](core/develop.blood) were written anew, with [dcraw](https://www.dechifro.org/dcraw/) by Dave Coffin (copyright 1997-2018) as the description of how each camera packs its photos. Tables of numbers were taken over from it. None of its restricted functions for Foveon sensors were used; all its other code is free for all uses.

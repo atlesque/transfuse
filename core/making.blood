@@ -1,0 +1,439 @@
+/// Turns a film into something else, picture by picture, so that whoever waits can see how far it is.
+namespace transfuse
+
+pub struct Making {
+    movie: Movie
+    from: Format
+    to: Format
+    quality: Quality
+    /// The strand of pictures, if they are needed.
+    sight: Option<u64> = .None
+    watch: Vec<Watcher> = []
+    pace: [u64; 2] = [25, 1]
+    gifs: Vec<GifMaker> = []
+    apngs: Vec<ApngMaker> = []
+    avis: Vec<AviMaker> = []
+    /// Pictures that go over as they are, or else who packs them anew and what came of that so far.
+    laid: Vec<Laid> = []
+    packers: Vec<AvcMaker> = []
+    film: Vec<u8> = []
+    beats: Vec<Beat> = []
+    out: Vec<u8> = []
+    /// Pictures written so far, the time of the first, and the size they are brought to.
+    count: u64 = 0
+    zero: i64 = NOWHEN
+    size: [u64; 2] = [0, 0]
+    last: Vec<Shown> = []
+    finished: bool = false
+}
+
+/// The longest side and the most pictures a second for a moving GIF or PNG. A whole film in them would be huge.
+priv fn small_film(q: Quality) -> (u64, f64) { match q { .Small => (320, 10.0), .Good => (480, 12.5), .Best => (800, 25.0) } }
+
+pub fn Making.open(file: [u8], from: Format, to: Format, quality: Quality) -> Making fails { Error } {
+    let m = Making { movie: Movie {}, from, to, quality }
+    if to.family() == .Audio { return m }
+    m.movie = read_reel(file, from)?
+    let .Some(i) = m.movie.first(.Sight) else { fail Error { message: "This ${from.code()} has no pictures." } }
+    m.sight = .Some(i)
+    let pace = pace_of(m.movie.strands[i])
+    m.pace = [pace.0, pace.1]
+    if to == .Mp4 || to == .Mov || to == .Mkv { if lay_sight(m.movie, i, file, to) is .Some(l) { m.laid.push(move l); return m } }
+    m.watch.push(Watcher.open(m.movie, i)?)
+    m
+}
+
+/// How far it is, from 0 to 1.
+pub fn Making.part(m: Making) -> f64 {
+    if m.finished { return 1.0 }
+    if m.watch.len() == 0 { return 0.0 }
+    m.watch[0].next.to_f64() / std.num.max<u64>(m.movie.strands[m.watch[0].strand].beats.len(), 1).to_f64()
+}
+
+/// Does a short piece of the work. False when there is nothing left but to `take` the result.
+pub fn Making.step(mut m: Making, file: [u8]) -> bool fails { Error } {
+    if m.finished { return false }
+    if m.to.family() == .Audio {
+        m.out = write_audio(film_sound(file, m.from)?, m.to, m.quality)?
+        m.finished = true
+        return false
+    }
+    let next: Option<Shown> = if m.watch.len() == 0 { .None } else { m.watch[0].look(m.movie, file)? }
+    if next is .Some(p) {
+        if m.zero == NOWHEN { m.zero = p.show }
+        m.put(move p)?
+        if m.finished { return false }
+        return true
+    }
+    m.close(file)?
+    m.finished = true
+    false
+}
+
+/// Takes in one picture without ending anything, to see how large things get.
+fn Making.taste(mut m: Making, file: [u8]) -> bool fails { Error } {
+    let next = m.watch[0].look(m.movie, file)?
+    let .Some(p) = next else { return false }
+    if m.zero == NOWHEN { m.zero = p.show }
+    m.put(move p)?
+    true
+}
+
+pub fn Making.take(mut m: Making) -> Vec<u8> { std.mem.replace(mut m.out, []) }
+
+/// Ticks since the first picture, in seconds.
+fn Making.time(m: Making, show: i64) -> f64 { (show - m.zero).to_f64() / m.strand().scale.to_f64() }
+priv fn Making.strand(m: Making) -> Strand { m.movie.strands[m.sight ?? 0].bare() }
+/// Only what is said about a strand, without its beats.
+priv fn Strand.bare(s: Strand) -> Strand { Strand { kind: s.kind, pack: s.pack, scale: s.scale, w: s.w, h: s.h, turn: s.turn, long: s.long } }
+
+priv fn Making.put(mut m: Making, move p: Shown) fails { Error } {
+    let s = m.strand()
+    let at = m.time(p.show)
+    match m.to {
+        .Gif | .Apng => {
+            let (long, most) = small_film(m.quality)
+            // What moves already keeps its size and pace.
+            let own = m.from == .Gif || m.from == .Apng
+            if !own {
+                // Whole slots of time, so that the pace stays even.
+                let slot = (at * most + 0.01).to_u64()
+                if m.count > 0 && slot < m.count { return }
+                m.count = slot + 1
+            }
+            let img = p.as_dots(s)?
+            if m.size[0] == 0 {
+                let (w, h) = (img.w.to_u64(), img.h.to_u64())
+                let side = std.num.max<u64>(w, h)
+                m.size = if own || side <= long { [w, h] } else { [std.num.max<u64>(w * long / side, 1), std.num.max<u64>(h * long / side, 1)] }
+                if m.to == .Gif { m.gifs.push(GifMaker.open(m.size[0], m.size[1])) } else { m.apngs.push(ApngMaker.open(m.size[0], m.size[1])) }
+            }
+            let small = brought_to(move img, m.size)?
+            if m.to == .Gif { m.gifs[0].add(small.pixels, (at * 100.0 + 0.5).to_i64()) } else { m.apngs[0].add(small.pixels, (at * 1000.0 + 0.5).to_i64())? }
+        }
+        .Mp4 | .Mov | .Mkv => {
+            let shot = plain_planes(if p.planes is .Some(q) { q } else { p.as_planes(Strand { kind: .Sight, pack: .Gif })? })?
+            if m.packers.len() == 0 {
+                m.packers.push(avc_maker(shot, shape_of(Strand { kind: .Sight, w: s.w, h: s.h }, shot.w, shot.h), m.pace[0].to_f64() / m.pace[1].to_f64(), m.quality)?)
+                m.size = [shot.w, shot.h]
+            }
+            if shot.w != m.size[0] || shot.h != m.size[1] { shot = shot.brought_to(m.size[0], m.size[1]) }
+            let (d, key) = m.packers[0].add(shot)?
+            let show = p.show
+            if m.beats.len() > 0 { show = std.num.max<i64>(show, m.beats[m.beats.len() - 1].show + 1) }
+            m.beats.push(Beat { at: m.film.len(), size: d.len(), show, key })
+            m.film.push_bytes(d)
+            if m.film.len() > 4000000000 { fail Error { message: "This film is too long to convert here." } }
+        }
+        .Y4m | .Yuv | .Avi => {
+            // These have one pace: a picture shows again, or is left out.
+            let slot = (at * m.pace[0].to_f64() / m.pace[1].to_f64() + 0.5).to_u64()
+            if slot + 1 < m.count { return }
+            if m.last.len() > 0 { while m.count < slot && m.count < 10000000 { m.write_last()? } }
+            m.last.clear()
+            m.last.push(move p)
+            if slot + 1 == m.count { return }
+            m.write_last()?
+        }
+        _ => {
+            // One picture: the first that shows something.
+            let img = p.as_dots(s)?
+            let dull = is_dull(img)
+            if m.last.len() == 0 || !dull { m.last.clear(); m.last.push(Shown { dots: .Some(move img) }) }
+            if !dull || at > 10.0 { m.still()? }
+        }
+    }
+}
+
+priv fn Making.still(mut m: Making) fails { Error } {
+    if m.last.len() == 0 { fail film_bad("film") }
+    let .Ok(p) = try m.last.remove(0) else { fail film_bad("film") }
+    if p.dots is .Some(d) { m.out = encode_image(d, m.to, m.quality)? }
+    m.finished = true
+}
+
+/// The same picture at another size, for films whose pictures change size on the way.
+fn Planes.brought_to(p: Planes, w: u64, h: u64) -> Planes {
+    let (sx, sy): (u64, u64) = (if p.chroma == 1 || p.chroma == 2 { 1 } else { 0 }, if p.chroma == 1 { 1 } else { 0 })
+    let (fw, fh, tw, th) = ((p.w + sx) >> sx, (p.h + sy) >> sy, (w + sx) >> sx, (h + sy) >> sy)
+    let (cb, cr): (Vec<u16>, Vec<u16>) = if p.chroma == 0 { ([], []) } else { (dots_brought_to(p.cb, fw, fh, tw, th), dots_brought_to(p.cr, fw, fh, tw, th)) }
+    Planes { w, h, chroma: p.chroma, depth: p.depth, luma: dots_brought_to(p.luma, p.w, p.h, w, h), cb, cr, full: p.full, matrix: p.matrix, primaries: p.primaries, transfer: p.transfer, middle: p.middle }
+}
+priv fn dots_brought_to(d: [u16], w: u64, h: u64, tw: u64, th: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(tw * th)
+    let (dx, dy) = ((w << 16) / tw, (h << 16) / th)
+    for y in 0..th {
+        let v = std.num.max<u64>(y * dy + dy / 2, 32768) - 32768
+        let (y0, fy) = (std.num.min<u64>(v >> 16, h - 1), (v >> 8) & 255)
+        let (a, b) = (y0 * w, std.num.min<u64>(y0 + 1, h - 1) * w)
+        for x in 0..tw {
+            let u = std.num.max<u64>(x * dx + dx / 2, 32768) - 32768
+            let (x0, fx) = (std.num.min<u64>(u >> 16, w - 1), (u >> 8) & 255)
+            let x1 = std.num.min<u64>(x0 + 1, w - 1)
+            let top = d[a + x0].to_u64() * (256 - fx) + d[a + x1].to_u64() * fx
+            let low = d[b + x0].to_u64() * (256 - fx) + d[b + x1].to_u64() * fx
+            out.push(((top * (256 - fy) + low * fy + 32768) >> 16).to_u16())
+        }
+    }
+    out
+}
+
+/// Writes the picture that was put last, once more if need be.
+priv fn Making.write_last(mut m: Making) fails { Error } {
+    let s = m.strand()
+    if m.to == .Avi {
+        let img = m.last[0].twin().as_dots(s)?
+        if m.size[0] == 0 { m.size = [img.w.to_u64(), img.h.to_u64()]; m.avis.push(AviMaker.open(m.size[0], m.size[1], (m.pace[0], m.pace[1]))) }
+        let own = brought_to(move img, m.size)?
+        m.avis[0].add(own, m.quality)?
+        m.count += 1
+        return
+    }
+    let p = m.last[0].as_planes(s)?
+    if m.size[0] == 0 {
+        m.size = [p.w, p.h]
+        if m.to == .Y4m { m.out = y4m_head(p, s, (m.pace[0], m.pace[1])) }
+    }
+    if p.w != m.size[0] || p.h != m.size[1] { p = p.brought_to(m.size[0], m.size[1]) }
+    if m.out.len() + p.luma.len() * 4 > 4000000000u64 { fail Error { message: "This film is too long for ${m.to.code()}: its pictures aren't packed there." } }
+    if m.to == .Y4m { m.out.push_bytes(b"FRAME\n") }
+    for plane in 0..3u64 {
+        let d: [u16] = if plane == 0 { p.luma } else if plane == 1 { p.cb } else { p.cr }
+        if p.depth > 8 { for v in d { m.out.push((v & 255).to_u8()); m.out.push((v >> 8).to_u8()) } } else { for v in d { m.out.push(v.to_u8()) } }
+    }
+    m.count += 1
+}
+
+priv fn Making.close(mut m: Making, file: [u8]) fails { Error } {
+    if m.to == .Mp4 || m.to == .Mov || m.to == .Mkv { m.bind(file)?; return }
+    if m.size[0] == 0 && m.last.len() == 0 { fail film_bad(m.from.code()) }
+    let s = m.strand()
+    // How long the last picture shows.
+    let ends = if s.long > 0 && (m.from == .Gif || m.from == .Apng) { s.long.to_f64() / s.scale.to_f64() } else { m.time(m.watch[0].last + m.watch[0].step) }
+    match m.to {
+        .Gif => m.out = m.gifs[0].finish((ends * 100.0 + 0.5).to_i64())
+        .Apng => m.out = m.apngs[0].finish((ends * 1000.0 + 0.5).to_i64())
+        .Y4m | .Yuv => {}
+        .Avi => m.out = m.avis[0].finish(if m.movie.first(.Sound) is .Some(_) { film_sound_or_none(m.movie, file) } else { .None })
+        _ => m.still()?
+    }
+}
+
+/// Pictures and sound together in a new film.
+priv fn Making.bind(mut m: Making, file: [u8]) fails { Error } {
+    let strands: Vec<Strand> = []
+    let shots: Vec<u8> = []
+    let own = true
+    if m.laid.len() > 0 {
+        shots = std.mem.replace(mut m.laid[0].own, [])
+        own = shots.len() > 0
+        strands.push(m.laid[0].s.twin())
+    } else {
+        if m.beats.len() == 0 { fail film_bad(m.from.code()) }
+        let s = m.strand()
+        let (w, h) = (m.packers[0].w, m.packers[0].h)
+        // How long the last picture shows.
+        let long = if (m.from == .Gif || m.from == .Apng) && s.long > 0 { s.long } else { m.watch[0].last + m.watch[0].step - m.beats[0].show }
+        strands.push(Strand { kind: .Sight, pack: .Avc, setup: m.packers[0].setup(), scale: s.scale, beats: std.mem.replace(mut m.beats, []), rate: w, ways: h, w: if s.w > 0 { s.w } else { w }, h: if s.h > 0 { s.h } else { h }, turn: s.turn, long })
+        shots = std.mem.replace(mut m.film, [])
+    }
+    // Every sound that fits goes along; if none does, the first is packed anew.
+    let sounds: Vec<Laid> = []
+    for s in m.movie.strands { if s.kind == .Sound { if lay_sound(s, m.movie.bytes(file), m.to) is .Some(l) { sounds.push(move l) } } }
+    if sounds.len() == 0 { if packed_sound(m.movie, file, m.quality) is .Some(l) { sounds.push(move l) } }
+    let apart = false
+    for l in sounds { if l.own.len() > 0 { apart = true } }
+    let heard: Vec<u8> = []
+    for l in sounds {
+        let s = l.s.twin()
+        s.long = l.s.long
+        if apart {
+            // All in one place, wherever they came from.
+            let d: [u8] = if l.own.len() > 0 { l.own } else { m.movie.bytes(file) }
+            for i in 0..s.beats.len() { let b = s.beats[i]; if b.at + b.size > d.len() { fail film_bad("film") }; s.beats[i].at = heard.len(); heard.push_bytes(d[b.at..b.at + b.size]) }
+        }
+        strands.push(move s)
+    }
+    let a: [u8] = if own { shots } else { m.movie.bytes(file) }
+    let b: [u8] = if apart { heard } else { m.movie.bytes(file) }
+    m.out = if m.to == .Mkv { write_mkv(strands, a, b, m.to)? } else { write_mov(strands, a, b, m.to)? }
+}
+
+/// The sound for a new film. One that can't be read leaves the film silent.
+fn film_sound_or_none(m: Movie, file: [u8]) -> Option<flac.Audio> { try { .Some(reel_sound(m, file)?) } catch { _ => .None } }
+
+fn Shown.twin(p: Shown) -> Shown {
+    let q = Shown { show: p.show }
+    if p.planes is .Some(a) { q.planes = .Some(a.twin()) }
+    if p.dots is .Some(d) { q.dots = .Some(image.Image { w: d.w, h: d.h, pixels: d.pixels.clone() }) }
+    q
+}
+fn Planes.twin(a: Planes) -> Planes { Planes { w: a.w, h: a.h, chroma: a.chroma, depth: a.depth, luma: a.luma.clone(), cb: a.cb.clone(), cr: a.cr.clone(), full: a.full, matrix: a.matrix, primaries: a.primaries, transfer: a.transfer, middle: a.middle } }
+
+/// The picture as brightness and colour at half size, turned upright. Planes stay as they are when they can.
+fn Shown.as_planes(p: Shown, s: Strand) -> Planes fails { Error } {
+    if p.planes is .Some(q) { if s.turn == 0 { return q.twin() } }
+    dots_planes(p.twin().as_dots(Strand { kind: .Sight, turn: s.turn, pack: .Gif })?)
+}
+
+/// Dots to brightness and colour by the rule that films use: that of HD from 720 rows on, the older one below.
+@overflow(wrap)
+fn dots_planes(src: image.Image) -> Planes {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let hd = h >= 720
+    let (kr, kb): (f64, f64) = if hd { (0.2126, 0.0722) } else { (0.299, 0.114) }
+    let kg = 1.0 - kr - kb
+    let one = 65536.0
+    let (yr, yg, yb) = ((kr * 219.0 / 255.0 * one + 0.5).to_i32(), (kg * 219.0 / 255.0 * one + 0.5).to_i32(), (kb * 219.0 / 255.0 * one + 0.5).to_i32())
+    let (c1, c2) = (224.0 / 255.0 * one / (2.0 * (1.0 - kb)), 224.0 / 255.0 * one / (2.0 * (1.0 - kr)))
+    let (ur, ug, ub) = ((-kr * c1).to_i32(), (-kg * c1).to_i32(), ((1.0 - kb) * c1).to_i32())
+    let (vr, vg, vb) = (((1.0 - kr) * c2).to_i32(), (-kg * c2).to_i32(), (-kb * c2).to_i32())
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+    let p = Planes { w, h, chroma: 1, depth: 8, luma: Vec.with_capacity<u16>(w * h), cb: Vec.with_capacity<u16>(cw * ch), cr: Vec.with_capacity<u16>(cw * ch), full: false, matrix: if hd { 1 } else { 6 }, primaries: 2 }
+    let px = src.pixels.view_of()
+    for i in 0..w * h {
+        let o = i * 4
+        let a = px[o + 3].to_i32()
+        // What is see-through becomes white, as in every format without transparency here.
+        let (r, g, b) = if a == 255 { (px[o].to_i32(), px[o + 1].to_i32(), px[o + 2].to_i32()) } else { ((px[o].to_i32() * a + 255i32 * (255i32 - a)) / 255i32, (px[o + 1].to_i32() * a + 255i32 * (255i32 - a)) / 255i32, (px[o + 2].to_i32() * a + 255i32 * (255i32 - a)) / 255i32) }
+        p.luma.push(((r * yr + g * yg + b * yb + 0x108000i32) >> 16).to_u16())
+    }
+    for y in 0..ch {
+        for x in 0..cw {
+            let (r, g, b): (i32, i32, i32) = (0, 0, 0)
+            for j in 0..2u64 { for i in 0..2u64 {
+                let o = (std.num.min<u64>(y * 2 + j, h - 1) * w + std.num.min<u64>(x * 2 + i, w - 1)) * 4
+                let a = px[o + 3].to_i32()
+                if a == 255 { r += px[o].to_i32(); g += px[o + 1].to_i32(); b += px[o + 2].to_i32() } else { r += (px[o].to_i32() * a) / 255i32 + 255i32 - a; g += (px[o + 1].to_i32() * a) / 255i32 + 255i32 - a; b += (px[o + 2].to_i32() * a) / 255i32 + 255i32 - a }
+            } }
+            p.cb.push(((r * ur + g * ug + b * ub + 0x2020000i32) >> 18).to_u16())
+            p.cr.push(((r * vr + g * vg + b * vb + 0x2020000i32) >> 18).to_u16())
+        }
+    }
+    p
+}
+
+priv fn brought_to(move img: image.Image, size: [u64; 2]) -> image.Image fails { Error } {
+    if img.w.to_u64() == size[0] && img.h.to_u64() == size[1] { return img }
+    let how: image.Filter = if img.w.to_u64() > size[0] { .Box } else { .Bilinear }
+    try { smaller(img, size[0].to_u32(), size[1].to_u32(), how)? } catch { _ => fail film_bad("film") }
+}
+
+/// Whether a picture is nearly one colour, as films often begin.
+priv fn is_dull(p: image.Image) -> bool {
+    let (least, most): (u8, u8) = (255, 0)
+    let i: u64 = 1
+    let step = p.pixels.len() / 4 / 4000 * 4 + 4
+    while i < p.pixels.len() { least = std.num.min<u8>(least, p.pixels[i]); most = std.num.max<u8>(most, p.pixels[i]); i += step }
+    most - least < 40
+}
+
+priv fn y4m_head(p: Planes, s: Strand, pace: (u64, u64)) -> Vec<u8> {
+    let c = match p.chroma { 0 => "mono", 1 => "420", 2 => "422", _ => "444" }
+    let kind = if p.depth == 8 { if p.chroma == 1 { "420mpeg2" } else { c } } else if p.chroma == 0 { "mono${p.depth}" } else { "${c}p${p.depth}" }
+    let (a, b) = shape_of(s, p.w, p.h)
+    let more = if p.depth > 8 && p.chroma > 0 { " XYSCSS=${c}P${p.depth}" } else if p.chroma == 1 { " XYSCSS=420MPEG2" } else { "" }
+    std.bytes.of_str("YUV4MPEG2 W${p.w} H${p.h} F${pace.0}:${pace.1} Ip A${a}:${b} C${kind}${more}\n")
+}
+
+/// The shape of one dot, as the smallest fraction.
+fn shape_of(s: Strand, w: u64, h: u64) -> (u64, u64) {
+    if s.w == 0 || s.h == 0 || s.w == w && s.h == h || s.turn != 0 || s.w > 1000000000 || s.h > 1000000000 { return (1, 1) }
+    let (a, b) = (s.w * h, s.h * w)
+    if std.f64.abs(a.to_f64() / b.to_f64() - 1.0) < 0.01 { return (1, 1) }
+    let (x, y) = (a, b)
+    while y > 0 { let r = x % y; x = y; y = r }
+    a = a / x; b = b / x
+    // Large numbers come from rounding.
+    if a > 1000 || b > 1000 {
+        let best = (1u64, 1u64)
+        let off: f64 = 1.0e9
+        for q in 1..100u64 { let n = (a.to_f64() / b.to_f64() * q.to_f64() + 0.5).to_u64(); let e = std.f64.abs(n.to_f64() / q.to_f64() - a.to_f64() / b.to_f64()); if e < off - 1.0e-9 && n > 0 { off = e; best = (n, q) } }
+        return best
+    }
+    (a, b)
+}
+
+// --- AVI ---
+
+/// JPEGs in a row, and plain sound between them.
+struct AviMaker { w: u64, h: u64, pace: (u64, u64), shots: Vec<Vec<u8>> = [], total: u64 = 0 }
+
+fn AviMaker.open(w: u64, h: u64, pace: (u64, u64)) -> AviMaker { AviMaker { w, h, pace } }
+
+fn AviMaker.add(mut a: AviMaker, p: image.Image, q: Quality) fails { Error } {
+    let level: u32 = match q { .Small => 70, .Good => 85, .Best => 95 }
+    let made = try { image.jpeg_encode_420(image.flatten_rgba(p, 0xffffffu32)?, level)? } catch { _ => fail Error { message: "This picture doesn't fit in an AVI file." } }
+    a.total += made.len()
+    if a.total > 1900000000 { fail Error { message: "This film is too long for an AVI file." } }
+    a.shots.push(move made)
+}
+
+fn AviMaker.finish(a: AviMaker, sound: Option<flac.Audio>) -> Vec<u8> {
+    let n = a.shots.len()
+    let (pcm, wave, rate, step): (Vec<u8>, Vec<u8>, u64, u64) = ([], [], 0, 1)
+    if sound is .Some(s) {
+        let size = (s.format.bits_per_sample.to_u64() + 7) / 8
+        rate = s.format.sample_rate.to_u64(); step = size * s.format.channels.to_u64()
+        wave = wave_head(1, s.format.channels.to_u64(), rate, step, size * 8)
+        pcm = s.pcm_le.clone()
+    }
+    let voice = pcm.len() > 0
+    let most: u64 = 0
+    for s in a.shots { most = std.num.max<u64>(most, s.len()) }
+    let (unit, rate_v) = (a.pace.1, a.pace.0)
+    let head = low_words([1000000 * unit / rate_v, 0, 0, 0x110, n, 0, if voice { 2 } else { 1 }, most, a.w, a.h, 0, 0, 0, 0])
+    let sight = b"vidsMJPG".to_vec()
+    sight.push_bytes(low_words([0, 0, 0, unit, rate_v, 0, n, most, 0xffffffff, 0]))
+    push_low(mut sight, 0, 4); push_low(mut sight, a.w, 2); push_low(mut sight, a.h, 2)
+    let look = low_words([40, a.w, a.h, 1 | (24 << 16), 0x47504a4d, a.w * a.h * 3, 0, 0, 0, 0])
+    let list = riff_list("strl", [riff_part("strh", sight), riff_part("strf", look)])
+    let heads: Vec<Vec<u8>> = [riff_part("avih", head), move list]
+    if voice {
+        let ears = b"auds\0\0\0\0".to_vec()
+        ears.push_bytes(low_words([0, 0, 0, 1, rate, 0, pcm.len() / step, rate * step, 0xffffffff, step, 0, 0]))
+        heads.push(riff_list("strl", [riff_part("strh", ears), riff_part("strf", wave)]))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.total + pcm.len() + n * 32 + 4096)
+    out.push_bytes(b"RIFF\0\0\0\0AVI ")
+    out.push_bytes(riff_list("hdrl", heads))
+    let movi = out.len() + 8
+    out.push_bytes(b"LIST\0\0\0\0movi")
+    let index: Vec<u8> = []
+    let done: u64 = 0
+    for i in 0..n {
+        avi_piece(mut out, mut index, "00dc", a.shots[i], movi)
+        if voice {
+            // The sound that belongs to this picture comes with it, the rest with the last.
+            let to = if i + 1 == n { pcm.len() } else { std.num.min<u64>((i + 1) * rate * unit / rate_v * step, pcm.len()) }
+            if to > done { avi_piece(mut out, mut index, "01wb", pcm[done..to], movi); done = to }
+        }
+    }
+    let size = out.len() - movi
+    for k in 0..4u64 { out[movi - 4 + k] = ((size >> (k * 8).to_u32()) & 255).to_u8() }
+    out.push_bytes(riff_part("idx1", index))
+    let all = out.len() - 8
+    for k in 0..4u64 { out[4 + k] = ((all >> (k * 8).to_u32()) & 255).to_u8() }
+    out
+}
+
+/// Adds a piece to the film and a line about it to the index.
+priv fn avi_piece(mut o: Vec<u8>, mut ix: Vec<u8>, name: str, d: [u8], from: u64) {
+    ix.push_bytes(std.bytes.of_str(name)); push_low(mut ix, 16, 4); push_low(mut ix, o.len() - from, 4); push_low(mut ix, d.len(), 4)
+    o.push_bytes(std.bytes.of_str(name)); push_low(mut o, d.len(), 4); o.push_bytes(d)
+    if d.len() % 2 == 1 { o.push(0) }
+}
+priv fn low_words(v: [u64]) -> Vec<u8> { let o: Vec<u8> = []; for x in v { push_low(mut o, x & 0xffffffff, 4) }; o }
+
+priv fn riff_part(name: str, d: [u8]) -> Vec<u8> {
+    let o = std.bytes.of_str(name)
+    push_low(mut o, d.len(), 4)
+    o.push_bytes(d)
+    if d.len() % 2 == 1 { o.push(0) }
+    o
+}
+priv fn riff_list(name: str, parts: [Vec<u8>]) -> Vec<u8> {
+    let d = std.bytes.of_str(name)
+    for p in parts { d.push_bytes(p) }
+    riff_part("LIST", d)
+}

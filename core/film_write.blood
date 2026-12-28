@@ -1,0 +1,453 @@
+/// Puts strands into MP4, MOV and MKV files as they are, nothing packed anew.
+namespace transfuse
+
+/// Every frame of sound as a beat of its own, timed by its samples. What a file says is often rounded.
+fn sound_frames(s: Strand, d: [u8]) -> Strand fails { Error } {
+    let bad = Error { message: "The sound of this film is damaged and can't be read." }
+    let out = Strand { kind: .Sound, pack: s.pack, called: s.called.clone(), setup: s.setup.clone(), front: s.front.clone(), rate: s.rate, ways: s.ways, wave: s.wave.clone(), big: s.big, skip: s.skip, tongue: s.tongue.clone() }
+    if s.beats.len() == 0 { fail bad }
+    let zero = if s.beats[0].show == NOWHEN { 0.0 } else { s.beats[0].show.to_f64() / s.scale.to_f64() }
+    let clock: i64 = 0
+    match s.pack {
+        .Aac => {
+            let a = aac_setup(s.setup)?
+            out.rate = a.rate; out.ways = a.channels
+            for b in s.beats { out.beats.push(Beat { at: b.at, size: b.size, show: clock, key: true }); clock += 1024 }
+        }
+        .Adts => { out = adts_strand(s, d)?; for i in 0..out.beats.len() { out.beats[i].show = clock; clock += 1024 } }
+        .Alac => {
+            let a = alac_setup(s.setup)?
+            out.rate = a.rate; out.ways = a.channels
+            for b in s.beats { out.beats.push(Beat { at: b.at, size: b.size, show: clock, key: true }); clock += a.frame.to_i64() }
+        }
+        .Mp3 => {
+            // Frames can lie across the packets of a stream, but not across the beats of a film.
+            for r in runs_of(s) {
+                let (at, end) = r
+                while at + 4 <= end {
+                    let .Some(h) = mp3_head(d, at) else { at += 1; continue }
+                    if at + h.size > end { break }
+                    out.rate = RATES[h.rate]; out.ways = if h.mono { 1 } else { 2 }
+                    out.beats.push(Beat { at, size: h.size, show: clock, key: true })
+                    clock += if h.old { 576 } else { 1152 }
+                    at += h.size
+                }
+            }
+        }
+        .Ac3 => {
+            for r in runs_of(s) {
+                let (at, end) = r
+                while at + 8 <= end {
+                    let .Some(h) = dolby_head(d[at..end]) else { at += 1; continue }
+                    if h.size < 8 || at + h.size > end { break }
+                    // Parts that belong together share a beat.
+                    if h.plus && (h.kind == 1 || h.sub > 0) && out.beats.len() > 0 { let k = out.beats.len() - 1; out.beats[k].size += h.size } else {
+                        out.rate = h.rate; out.ways = [2u64, 1, 2, 3, 3, 4, 4, 5][h.mode] + (if h.low { 1 } else { 0 })
+                        out.beats.push(Beat { at, size: h.size, show: clock, key: true })
+                        clock += (if h.plus { h.blocks * 256 } else { 1536 }).to_i64()
+                    }
+                    at += h.size
+                }
+            }
+        }
+        .Opus => {
+            out.rate = 48000
+            for i in 0..s.beats.len() {
+                let b = s.beats[i]
+                if b.at + 2 > d.len() { break }
+                out.beats.push(Beat { at: b.at, size: b.size, show: clock, key: true })
+                clock += (op_length(d[b.at]) * (if (d[b.at] & 3) == 0 { 1 } else if (d[b.at] & 3) < 3 { 2 } else { (d[b.at + 1] & 63).to_u64() })).to_i64()
+            }
+        }
+        .Flac => {
+            if s.setup.len() < 26 { fail bad }
+            out.rate = BIG.u32(s.setup, 18) >> 12
+            // The length of a block stands in its head, as a code.
+            for b in s.beats {
+                out.beats.push(Beat { at: b.at, size: b.size, show: clock, key: true })
+                let c = byte_at(d, b.at + 2) >> 4
+                clock += if c == 1 { 192 } else if c >= 2 && c <= 5 { 576i64 << (c - 2).to_i64() } else if c >= 8 { 256i64 << (c - 8).to_i64() } else { flac_block(d, b, c) }
+            }
+        }
+        _ => fail Error { message: "This sound can't be stored in a film." }
+    }
+    if out.beats.len() == 0 || out.rate == 0 { fail bad }
+    out.scale = out.rate
+    out.long = clock
+    let from = (zero * out.rate.to_f64()).to_i64()
+    for i in 0..out.beats.len() { out.beats[i].show += from }
+    out
+}
+
+/// Beats that lie against each other as one stretch.
+priv fn runs_of(s: Strand) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for b in s.beats { if out.len() > 0 && out[out.len() - 1].1 == b.at { let k = out.len() - 1; out[k].1 = b.at + b.size } else { out.push((b.at, b.at + b.size)) } }
+    out
+}
+
+priv fn flac_block(d: [u8], b: Beat, c: u8) -> i64 {
+    // Behind the number of the frame, which takes one to seven bytes.
+    let at = b.at + 4
+    let lead = byte_at(d, at)
+    at += if lead < 0x80 { 1 } else if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else if lead < 0xf8 { 4 } else if lead < 0xfc { 5 } else if lead < 0xfe { 6 } else { 7 }
+    if c == 6 { byte_at(d, at).to_i64() + 1 } else { BIG.u16(d, at).to_i64() + 1 }
+}
+
+/// An M4A around one strand of sound, for the reader of those.
+fn mp4_sound(s: Strand, d: [u8]) -> Vec<u8> fails { Error } {
+    let f = sound_frames(s, d)?
+    write_mov([move f], d, [], .M4a)?
+}
+
+/// A whole number of ticks in each kind of clock.
+priv fn ticks(v: i64, from: u64, to: u64) -> i64 { (v.to_f64() * to.to_f64() / from.to_f64() + (if v >= 0 { 0.5 } else { -0.5 })).to_i64() }
+
+/// What a strand of pictures looks like in the order in which it is read: when to read each beat, and how much later it shows.
+priv fn reading_times(s: Strand) -> (Vec<i64>, i64) {
+    let sorted: Vec<i64> = []
+    for b in s.beats { sorted.push(b.show) }
+    sorted.sort_by({ (a: i64, b: i64) -> Ordering => a.cmp(b) })
+    let late: i64 = 0
+    for i in 0..sorted.len() { late = std.num.max<i64>(late, sorted[i] - s.beats[i].show) }
+    for i in 0..sorted.len() { sorted[i] -= late }
+    (sorted, late)
+}
+
+/// An MP4, MOV or M4A. The first strand points into `a`, all others into `b`, or into `a` too when `b` is empty.
+fn write_mov(strands: Vec<Strand>, a: [u8], b: [u8], to: Format) -> Vec<u8> fails { Error } {
+    let brand = match to { .Mov => boxed("ftyp", b"qt  \x00\x00\x02\x00qt  "), .M4a => boxed("ftyp", b"M4A \x00\x00\x02\x00M4A isomiso2"), _ => boxed("ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41") }
+    let one: u64 = 65536
+    // The film starts with its first picture or sound.
+    let zero: f64 = 1.0e18
+    let total: u64 = 0
+    for s in strands {
+        if s.beats.len() == 0 { fail film_bad("film") }
+        let least = s.beats[0].show
+        for x in s.beats { least = std.num.min<i64>(least, x.show); total += x.size + s.front.len() }
+        zero = std.f64.min(zero, least.to_f64() / s.scale.to_f64())
+    }
+    if zero < 0.0 { zero = 0.0 }
+    if total > 4200000000 { fail Error { message: "This film is too long to convert here." } }
+    // The beats in the order in which they are stored: about half a second of each strand in turn.
+    let places: Vec<Vec<u64>> = []
+    let chunks: Vec<Vec<(u64, u64)>> = []
+    let times: Vec<(Vec<i64>, i64)> = []
+    let marks: Vec<u64> = []
+    let order: Vec<(u64, u64, u64)> = []
+    for s in strands { places.push([]); chunks.push([]); times.push(reading_times(s)); marks.push(0) }
+    let slice: f64 = 0.0
+    loop {
+        slice += 0.5
+        let left = false
+        for i in 0..strands.len() {
+            let from = marks[i]
+            let k = from
+            let n = strands[i].beats.len()
+            while k < n && (times[i].0[k] - times[i].0[0]).to_f64() / strands[i].scale.to_f64() < slice { k += 1 }
+            if k > from { order.push((i, from, k)); marks[i] = k }
+            if k < n { left = true }
+        }
+        if !left { break }
+    }
+    let traks: Vec<Vec<u8>> = []
+    let film_scale: u64 = 1000
+    let longest: u64 = 0
+    // Built twice: where the beats are depends on how long everything in front of them is.
+    let front = brand.len() + 8
+    for turn in 0..2u64 {
+        for i in 0..strands.len() { chunks[i].clear() }
+        let at = front
+        for o in order { chunks[o.0].push((at, o.2 - o.1)); for k in o.1..o.2 { at += strands[o.0].beats[k].size + strands[o.0].front.len() } }
+        traks = []
+        for i in 0..strands.len() {
+            let s = strands[i]
+            let (reads, late) = (times[i].0.clone(), times[i].1)
+            let n = s.beats.len()
+            let sound = s.kind == .Sound
+            let stts: Vec<u64> = [0, 0]
+            let runs: Vec<(u64, u64)> = []
+            let usual = if n > 1 { std.num.max<i64>((reads[n - 1] - reads[0]) / (n - 1).to_i64(), 1) } else { std.num.max<i64>(s.scale.to_i64() / 25, 1) }
+            let held: u64 = 0
+            for k in 0..n {
+                let step = (if k + 1 < n { std.num.max<i64>(reads[k + 1] - reads[k], 0) } else if s.long > 0 { std.num.max<i64>(s.long - (reads[k] - reads[0]), 1) } else { usual }).to_u64()
+                held += step
+                if runs.len() > 0 && runs[runs.len() - 1].1 == step { let q = runs.len() - 1; runs[q].0 += 1 } else { runs.push((1, step)) }
+            }
+            stts[1] = runs.len()
+            for r in runs { stts.push(r.0); stts.push(r.1) }
+            let stbl: Vec<Vec<u8>> = [boxes_in("stsd", [b"\x00\x00\x00\x00\x00\x00\x00\x01".to_vec(), if sound { sound_entry(s, if i == 0 || b.len() == 0 { a } else { b }, to)? } else { sight_entry(s)? }]), numbers("stts", stts)]
+            if late > 0 {
+                let lags: Vec<(u64, u64)> = []
+                for k in 0..n { let v = (s.beats[k].show - reads[k]).to_u64(); if lags.len() > 0 && lags[lags.len() - 1].1 == v { let q = lags.len() - 1; lags[q].0 += 1 } else { lags.push((1, v)) } }
+                let v: Vec<u64> = [0, lags.len()]
+                for l in lags { v.push(l.0); v.push(l.1) }
+                stbl.push(numbers("ctts", v))
+            }
+            if !sound {
+                let keys: Vec<u64> = [0, 0]
+                for k in 0..n { if s.beats[k].key { keys.push(k + 1) } }
+                keys[1] = keys.len() - 2
+                if keys[1] > 0 && keys[1] < n { stbl.push(numbers("stss", keys)) }
+            }
+            let stsc: Vec<u64> = [0, 0]
+            let was: u64 = 0
+            let stco: Vec<u64> = [0, chunks[i].len()]
+            for c in 0..chunks[i].len() { if chunks[i][c].1 != was { was = chunks[i][c].1; stsc.push(c + 1); stsc.push(was); stsc.push(1) }; stco.push(chunks[i][c].0) }
+            stsc[1] = (stsc.len() - 2) / 3
+            stbl.push(numbers("stsc", stsc))
+            let stsz: Vec<u64> = [0, 0, n]
+            for x in s.beats { stsz.push(x.size + s.front.len()) }
+            stbl.push(numbers("stsz", stsz))
+            stbl.push(numbers("stco", stco))
+            // Where the strand starts within the film.
+            let start = (zero * s.scale.to_f64() + 0.5).to_i64()
+            let first = reads[0] + late
+            let media = late + std.num.max<i64>(start - first, 0)
+            let wait = if first > start { ticks(first - start, s.scale, film_scale).to_u64() } else { 0 }
+            if s.pack == .Opus && s.skip > 0 { media += s.skip.to_i64() }
+            let long = std.num.max<i64>(ticks(held.to_i64() + (if sound { 0 } else { late }) - media, s.scale, film_scale), 1).to_u64()
+            let part: Vec<u64> = [0, if wait > 0 { 2 } else { 1 }]
+            if wait > 0 { part.push(wait); part.push(0xffffffff); part.push(one) }
+            part.push(long); part.push(media.to_u64()); part.push(one)
+            longest = std.num.max<u64>(longest, wait + long)
+            let info = boxes_in("minf", [
+                if sound { numbers("smhd", [0, 0]) } else { boxed("vmhd", b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00") }
+                boxed("dinf", boxed("dref", b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x0curl \x00\x00\x00\x01"))
+                boxes_in("stbl", stbl)
+            ])
+            let lang: u64 = 0
+            for k in 0..3u64 { let c = if s.tongue.len() == 3 { s.tongue.byte(k) } else { "und".byte(k) }; lang = (lang << 5) | (c & 31).to_u64() }
+            let whose = if sound { b"\x00\x00\x00\x00\x00\x00\x00\x00soun\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec() } else { b"\x00\x00\x00\x00\x00\x00\x00\x00vide\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec() }
+            if to == .Mov { for k in 0..4u64 { whose[4 + k] = b"mhlr"[k] } }
+            let mdia = boxes_in("mdia", [numbers("mdhd", [0, 0, 0, s.scale, held, lang << 16]), boxed("hdlr", whose), move info])
+            let (w, h) = if sound { (0u64, 0u64) } else { (std.num.min<u64>(s.w, 65535), std.num.min<u64>(s.h, 65535)) }
+            let track: Vec<u64> = [3, 0, 0, i + 1, 0, wait + long, 0, 0, 0, if sound { 0x1000000 } else { 0 }]
+            let minus = 0xffff0000u64
+            let grid: [u64; 9] = match s.turn {
+                1 => [0, one, 0, minus, 0, 0, h * one, 0, 0x40000000]
+                2 => [minus, 0, 0, 0, minus, 0, w * one, h * one, 0x40000000]
+                3 => [0, minus, 0, one, 0, 0, 0, w * one, 0x40000000]
+                _ => [one, 0, 0, 0, one, 0, 0, 0, 0x40000000]
+            }
+            for g in grid { track.push(g) }
+            track.push(w * one); track.push(h * one)
+            traks.push(boxes_in("trak", [numbers("tkhd", track), boxed("edts", numbers("elst", part)), move mdia]))
+        }
+        let head: Vec<u64> = [0, 0, 0, film_scale, longest, one, 0x1000000, 0, 0, one, 0, 0, 0, one, 0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, strands.len() + 1]
+        let moov: Vec<Vec<u8>> = [numbers("mvhd", head)]
+        for t in traks { moov.push(t.clone()) }
+        let made = boxes_in("moov", moov)
+        if turn == 0 { front += made.len(); continue }
+        let out: Vec<u8> = Vec.with_capacity<u8>(front + total)
+        out.push_bytes(brand); out.push_bytes(made)
+        push_high(mut out, total + 8, 4); out.push_bytes(b"mdat")
+        for o in order {
+            let s = strands[o.0]
+            let d = if o.0 == 0 || b.len() == 0 { a } else { b }
+            for k in o.1..o.2 { out.push_bytes(s.front); let x = s.beats[k]; if x.at + x.size > d.len() { fail film_bad("film") }; out.push_bytes(d[x.at..x.at + x.size]) }
+        }
+        return out
+    }
+    []
+}
+
+/// Notes with a kind and a length each, as the description of MPEG's sound and pictures has them.
+priv fn setup_notes(object: u64, stream: u64, setup: [u8]) -> Vec<u8> {
+    let inner: Vec<u8> = [object.to_u8(), stream.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if setup.len() > 0 { inner.push_bytes(note_of(5, setup)) }
+    let all: Vec<u8> = [0u8, 1, 0]
+    all.push_bytes(note_of(4, inner)); all.push_bytes(note_of(6, [2u8]))
+    let out: Vec<u8> = [0u8, 0, 0, 0]
+    out.push_bytes(note_of(3, all))
+    out
+}
+priv fn note_of(kind: u8, d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    let n = d.len()
+    if n > 16383 { out.push((((n >> 14) & 127) | 128).to_u8()) }
+    if n > 127 { out.push((((n >> 7) & 127) | 128).to_u8()) }
+    out.push((n & 127).to_u8())
+    out.push_bytes(d)
+    out
+}
+
+priv fn sight_entry(s: Strand) -> Vec<u8> fails { Error } {
+    let (w, h) = (if s.rate > 0 { s.rate } else { s.w }, if s.ways > 0 { s.ways } else { s.h })
+    let e: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    push_high(mut e, w, 2); push_high(mut e, h, 2)
+    push_high(mut e, 0x480000, 4); push_high(mut e, 0x480000, 4); push_high(mut e, 0, 4); push_high(mut e, 1, 2)
+    for _ in 0..32u64 { e.push(0) }
+    push_high(mut e, 24, 2); push_high(mut e, 65535, 2)
+    let (name, box) = match s.pack { .Avc => ("avc1", "avcC"), .Hevc => ("hvc1", "hvcC"), .Av1 => ("av01", "av1C"), .Vp9 => ("vp09", "vpcC"), _ => fail Error { message: "These pictures can't be stored in an MP4." } }
+    if s.setup.len() == 0 { fail film_bad("film") }
+    e.push_bytes(boxed(box, s.setup))
+    // Dots that aren't square.
+    let (a, b) = shape_of(Strand { kind: .Sight, w: s.w, h: s.h }, w, h)
+    if a != b { e.push_bytes(numbers("pasp", [a, b])) }
+    boxed(name, e)
+}
+
+priv fn sound_entry(s: Strand, d: [u8], to: Format) -> Vec<u8> fails { Error } {
+    let old = to == .Mov
+    let e: Vec<u8> = [0u8, 0, 0, 0, 0, 0, 0, 1, 0, if old { 1 } else { 0 }, 0, 0, 0, 0, 0, 0]
+    push_high(mut e, std.num.max<u64>(std.num.min<u64>(s.ways, 8), 1), 2); push_high(mut e, 16, 2); push_high(mut e, if old { 0xfffe0000 } else { 0 }, 4); push_high(mut e, if s.rate < 65536 { s.rate << 16 } else { 0 }, 4)
+    if old { push_high(mut e, if s.pack == .Aac { 1024 } else { 1152 }, 4); push_high(mut e, 0, 4); push_high(mut e, 0, 4); push_high(mut e, 2, 4) }
+    let name = match s.pack { .Aac | .Mp3 => "mp4a", .Ac3 => "ac-3", .Alac => "alac", .Opus => "Opus", .Flac => "fLaC", _ => fail Error { message: "This sound can't be stored in an MP4." } }
+    match s.pack {
+        .Aac | .Mp3 => {
+            let none: Vec<u8> = []
+            let esds = boxed("esds", setup_notes(if s.pack == .Aac { 0x40 } else { 0x6b }, 0x15, if s.pack == .Aac { s.setup.clone() } else { move none }))
+            if old { e.push_bytes(boxes_in("wave", [boxed("frma", b"mp4a"), boxed("mp4a", [0u8, 0, 0, 0]), move esds, boxed("\0\0\0\0", [])])) } else { e.push_bytes(esds) }
+        }
+        .Alac => { let c: Vec<u8> = [0u8, 0, 0, 0]; c.push_bytes(s.setup); e.push_bytes(boxed("alac", c)) }
+        .Flac => { let c: Vec<u8> = [0u8, 0, 0, 0]; c.push_bytes(s.setup[4..std.num.min<u64>(42, s.setup.len())]); c[4] = c[4] | 128; e.push_bytes(boxed("dfLa", c)) }
+        .Opus => {
+            if s.setup.len() < 19 { fail film_bad("film") }
+            let c: Vec<u8> = [0u8, s.setup[9]]
+            push_high(mut c, LITTLE.u16(s.setup, 10), 2); push_high(mut c, LITTLE.u32(s.setup, 12), 4); push_high(mut c, LITTLE.u16(s.setup, 16), 2)
+            c.push_bytes(s.setup[18..s.setup.len()])
+            e.push_bytes(boxed("dOps", c))
+        }
+        _ => {
+            let at = s.beats[0].at
+            let .Some(h) = dolby_head(d[at..std.num.min<u64>(at + s.beats[0].size, d.len())]) else { fail film_bad("film") }
+            let v = d[at + 5].to_u64()
+            if h.plus {
+                name = "ec-3"
+                let c: Vec<u8> = []
+                push_high(mut c, std.num.min<u64>(s.beats[0].size * 8 * h.rate / (h.blocks * 256) / 1000, 8191) << 3, 2)
+                let more = s.beats[0].size > h.size
+                push_high(mut c, (h.hz << 22) | ((v >> 3) << 17) | (h.mode << 9) | ((if h.low { 1u64 } else { 0 }) << 8) | ((if more { 1u64 } else { 0 }) << 1), 3)
+                if more { c.push(0) }
+                e.push_bytes(boxed("dec3", c))
+            } else {
+                let code = (d[at + 4] & 63).to_u64()
+                let c: Vec<u8> = []
+                push_high(mut c, (h.hz << 22) | ((v >> 3) << 17) | ((v & 7) << 14) | (h.mode << 11) | ((if h.low { 1u64 } else { 0 }) << 10) | ((code >> 1) << 5), 3)
+                e.push_bytes(boxed("dac3", c))
+            }
+        }
+    }
+    boxed(name, e)
+}
+
+// --- MKV ---
+
+priv fn mkv_id(mut o: Vec<u8>, id: u64) { let n: u64 = if id > 0xffffff { 4 } else if id > 0xffff { 3 } else if id > 0xff { 2 } else { 1 }; push_high(mut o, id, n) }
+priv fn mkv_put(mut o: Vec<u8>, id: u64, d: [u8]) {
+    mkv_id(mut o, id)
+    mkv_size(mut o, d.len())
+    o.push_bytes(d)
+}
+priv fn mkv_size(mut o: Vec<u8>, n: u64) {
+    if n < 127 { o.push((128 + n).to_u8()) } else if n < 16383 { push_high(mut o, 0x4000 | n, 2) } else if n < 2097151 { push_high(mut o, 0x200000 | n, 3) } else if n < 268435455 { push_high(mut o, 0x10000000 | n, 4) } else { push_high(mut o, 0x0100000000000000 | n, 8) }
+}
+priv fn mkv_num(mut o: Vec<u8>, id: u64, v: u64) { let n: u64 = 1; while n < 8 && (v >> (n * 8).to_u32()) > 0 { n += 1 }; let d: Vec<u8> = []; push_high(mut d, v, n); mkv_put(mut o, id, d) }
+priv fn mkv_float(mut o: Vec<u8>, id: u64, v: f64) { let d: Vec<u8> = []; push_high(mut d, v.to_bits(), 8); mkv_put(mut o, id, d) }
+
+/// An MKV of these strands. The first points into `a`, all others into `b`, or into `a` too when `b` is empty.
+fn write_mkv(strands: Vec<Strand>, a: [u8], b: [u8], to: Format) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let head: Vec<u8> = []
+    mkv_num(mut head, 0x4286, 1); mkv_num(mut head, 0x42f7, 1); mkv_num(mut head, 0x42f2, 4); mkv_num(mut head, 0x42f3, 8)
+    mkv_put(mut head, 0x4282, std.bytes.of_str(if to == .Webm { "webm" } else { "matroska" })); mkv_num(mut head, 0x4287, 4); mkv_num(mut head, 0x4285, 2)
+    mkv_put(mut out, 0x1a45dfa3, head)
+    let zero: f64 = 1.0e18
+    let ends: f64 = 0.0
+    let tracks: Vec<u8> = []
+    // Strand, beat, and thousandths of a second.
+    let all: Vec<(i64, u64, u64)> = []
+    for i in 0..strands.len() {
+        let s = strands[i]
+        if s.beats.len() == 0 { fail film_bad("film") }
+        for x in s.beats { zero = std.f64.min(zero, x.show.to_f64() / s.scale.to_f64()) }
+    }
+    for i in 0..strands.len() {
+        let s = strands[i]
+        let (reads, _) = reading_times(s)
+        let step = if reads.len() > 1 { (reads[reads.len() - 1] - reads[0]).to_f64() / (reads.len() - 1).to_f64() } else { 0.0 }
+        for k in 0..s.beats.len() {
+            let t = s.beats[k].show.to_f64() / s.scale.to_f64() - zero
+            ends = std.f64.max(ends, t + step / s.scale.to_f64())
+            // Sorted by when they are read, so that players get them in time.
+            all.push((((reads[k].to_f64() / s.scale.to_f64() - zero) * 1000000.0).to_i64(), i, k))
+        }
+        let e: Vec<u8> = []
+        mkv_num(mut e, 0xd7, i + 1); mkv_num(mut e, 0x73c5, i + 1); mkv_num(mut e, 0x9c, 0)
+        mkv_put(mut e, 0x22b59c, std.bytes.of_str(if s.tongue.len() == 3 { s.tongue.clone() } else { "und" }))
+        let setup: Vec<u8> = s.setup.clone()
+        let code = match s.pack {
+            .Avc => "V_MPEG4/ISO/AVC", .Hevc => "V_MPEGH/ISO/HEVC", .Vp8 => "V_VP8", .Vp9 => "V_VP9", .Av1 => "V_AV1", .Mpeg2 => "V_MPEG2", .Mpeg4 => "V_MPEG4/ISO/ASP", .Mjpeg => "V_MJPEG", .Theora => "V_THEORA"
+            .Aac => "A_AAC", .Mp3 => "A_MPEG/L3", .Mp2 => "A_MPEG/L2", .Ac3 => "A_AC3", .Opus => "A_OPUS", .Vorbis => "A_VORBIS", .Flac => "A_FLAC", .Alac => "A_ALAC"
+            .Pcm => if wav_head(s.wave).tag == 3 { "A_PCM/FLOAT/IEEE" } else if s.big { "A_PCM/INT/BIG" } else { "A_PCM/INT/LIT" }
+            _ => fail Error { message: "This film holds something that an MKV can't." }
+        }
+        if s.pack == .Ac3 { let x = if i == 0 || b.len() == 0 { a } else { b }; if dolby_head(x[s.beats[0].at..std.num.min<u64>(s.beats[0].at + s.beats[0].size, x.len())]) is .Some(h) { if h.plus { code = "A_EAC3" } } }
+        if s.pack == .Mpeg2 || s.pack == .Pcm || s.pack == .Mp3 || s.pack == .Ac3 || s.pack == .Vp8 || s.pack == .Vp9 || s.pack == .Mjpeg { setup.clear() }
+        mkv_put(mut e, 0x86, std.bytes.of_str(code))
+        if setup.len() > 0 { mkv_put(mut e, 0x63a2, setup) }
+        if s.kind == .Sight {
+            mkv_num(mut e, 0x83, 1)
+            let v: Vec<u8> = []
+            let (w, h) = (if s.rate > 0 { s.rate } else { s.w }, if s.ways > 0 { s.ways } else { s.h })
+            mkv_num(mut v, 0xb0, w); mkv_num(mut v, 0xba, h)
+            if (w, h) != (s.w, s.h) { mkv_num(mut v, 0x54b0, s.w); mkv_num(mut v, 0x54ba, s.h) }
+            if s.turn > 0 { let p: Vec<u8> = []; mkv_num(mut p, 0x7671, 0); mkv_float(mut p, 0x7675, if s.turn == 1 { -90.0 } else if s.turn == 2 { 180.0 } else { 90.0 }); mkv_put(mut v, 0x7670, p) }
+            mkv_put(mut e, 0xe0, v)
+        } else {
+            mkv_num(mut e, 0x83, 2)
+            if s.pack == .Opus { mkv_num(mut e, 0x56aa, s.skip * 1000000 / 48); mkv_num(mut e, 0x56bb, 80000000) }
+            let v: Vec<u8> = []
+            mkv_float(mut v, 0xb5, s.rate.to_f64()); mkv_num(mut v, 0x9f, std.num.max<u64>(s.ways, 1))
+            if s.pack == .Pcm { mkv_num(mut v, 0x6264, wav_head(s.wave).bits) }
+            mkv_put(mut e, 0xe1, v)
+        }
+        mkv_put(mut tracks, 0xae, e)
+    }
+    all.sort_by({ (x: (i64, u64, u64), y: (i64, u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    let info: Vec<u8> = []
+    mkv_num(mut info, 0x2ad7b1, 1000000); mkv_float(mut info, 0x4489, ends * 1000.0); mkv_put(mut info, 0x4d80, b"Transfuse"); mkv_put(mut info, 0x5741, b"Transfuse")
+    let body: Vec<u8> = []
+    mkv_put(mut body, 0x1549a966, info)
+    mkv_put(mut body, 0x1654ae6b, tracks)
+    let cues: Vec<u8> = []
+    let (cluster, base): (Vec<u8>, i64) = ([], 0)
+    let place: Option<(i64, u64)> = .None
+    for i in 0..all.len() {
+        let (_, who, k) = all[i]
+        let s = strands[who]
+        let x = s.beats[k]
+        let t = ((x.show.to_f64() / s.scale.to_f64() - zero) * 1000.0 + 0.5).to_i64()
+        // Every key picture starts a cluster, so that players can jump there.
+        if cluster.len() == 0 || s.kind == .Sight && x.key && k > 0 || t - base > 5000 || t < base - 30000 {
+            if cluster.len() > 0 { if place is .Some(p) { mkv_cue(mut cues, p.0, body.len()) }; mkv_put(mut body, 0x1f43b675, cluster) }
+            cluster = []
+            base = std.num.max<i64>(t, 0)
+            mkv_num(mut cluster, 0xe7, base.to_u64())
+            place = if s.kind == .Sight && x.key { .Some((base, 0)) } else { .None }
+        }
+        let d = if who == 0 || b.len() == 0 { a } else { b }
+        if x.at + x.size > d.len() { fail film_bad("film") }
+        mkv_id(mut cluster, 0xa3)
+        mkv_size(mut cluster, x.size + s.front.len() + 4)
+        cluster.push((129 + who).to_u8())
+        push_high(mut cluster, ((t - base + 65536) & 65535).to_u64(), 2)
+        cluster.push(if x.key { 0x80 } else { 0 })
+        cluster.push_bytes(s.front)
+        cluster.push_bytes(d[x.at..x.at + x.size])
+    }
+    if cluster.len() > 0 { if place is .Some(p) { mkv_cue(mut cues, p.0, body.len()) }; mkv_put(mut body, 0x1f43b675, cluster) }
+    if cues.len() > 0 { mkv_put(mut body, 0x1c53bb6b, cues) }
+    mkv_id(mut out, 0x18538067)
+    push_high(mut out, 0x0100000000000000 | body.len(), 8)
+    out.push_bytes(body)
+    out
+}
+priv fn mkv_cue(mut cues: Vec<u8>, time: i64, at: u64) {
+    let p: Vec<u8> = []
+    mkv_num(mut p, 0xf7, 1); mkv_num(mut p, 0xf1, at)
+    let e: Vec<u8> = []
+    mkv_num(mut e, 0xb3, time.to_u64()); mkv_put(mut e, 0xb7, p)
+    mkv_put(mut cues, 0xbb, e)
+}

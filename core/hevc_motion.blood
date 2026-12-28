@@ -1,0 +1,427 @@
+/// Blocks of H.265 that follow earlier pictures (ITU-T H.265, clause 8.5.3).
+namespace transfuse
+
+/// What a slice says about the pictures that it follows.
+struct HevcTurn {
+    swap: bool = false, past: bool = false, counts: [u64; 2] = [0, 0], one_step: bool = false, most: u64 = 5
+    /// The picture whose motion is used as an example: its list and number.
+    first_list: bool = true, example: u64 = 0
+    denom: [u32; 2] = [0, 0], weights: Vec<i32> = []
+}
+
+@derive(Copy)
+struct HevcRef { at: u64 = 0, order: i64 = 0, long: bool = false }
+
+/// Two steps, and the number of the picture in each list, or -1.
+@derive(Copy)
+struct HevcMove { x0: i32 = 0, y0: i32 = 0, x1: i32 = 0, y1: i32 = 0, r0: i32 = -1, r1: i32 = -1 }
+
+fn hevc_same(a: HevcMove, b: HevcMove) -> bool { a.r0 == b.r0 && a.r1 == b.r1 && (a.r0 < 0i32 || a.x0 == b.x0 && a.y0 == b.y0) && (a.r1 < 0i32 || a.x1 == b.x1 && a.y1 == b.y1) }
+
+/// Whether two small squares came from different places, so that the seam between them shows.
+fn hevc_apart(h: Hevc, a: u64, b: u64) -> bool {
+    let (a0, a1, b0, b1) = (h.from[a * 2], h.from[a * 2 + 1], h.from[b * 2], h.from[b * 2 + 1])
+    if a0 == b0 && a1 == b1 {
+        let far = hevc_far(h, a, 0, b, 0) || hevc_far(h, a, 2, b, 2)
+        if !far || a0 != a1 { return far }
+        return hevc_far(h, a, 0, b, 2) || hevc_far(h, a, 2, b, 0)
+    }
+    if a0 == b1 && a1 == b0 { return hevc_far(h, a, 0, b, 2) || hevc_far(h, a, 2, b, 0) }
+    true
+}
+@inline
+fn hevc_far(h: Hevc, a: u64, i: u64, b: u64, j: u64) -> bool { avc_gap(h.mv[a * 4 + i].to_i32(), h.mv[b * 4 + j].to_i32()) >= 4i32 || avc_gap(h.mv[a * 4 + i + 1].to_i32(), h.mv[b * 4 + j + 1].to_i32()) >= 4i32 }
+
+/// Reads and builds a unit that follows other pictures. False when it stands on its own after all.
+fn Hevc.follow_unit(mut h: Hevc, x: u64, y: u64, log: u64, depth: u64) -> bool {
+    let size = 1u64 << log
+    let (gx, gy, g) = (x >> 2, y >> 2, size >> 2)
+    let up = AT_PASS
+    if x > 0 && h.near_key(x - 1, y) && h.marks[gy * h.wide + gx - 1] & 4 != 0 { up += 1 }
+    if y > 0 && h.near_key(x, y - 1) && h.marks[(gy - 1) * h.wide + gx] & 4 != 0 { up += 1 }
+    let passed = h.b.bit(up) == 1
+    if !passed && h.b.bit(AT_INSIDE) == 1 { return false }
+    h.inside = false
+    for j in gy..gy + g { for i in gx..gx + g {
+        let k = j * h.wide + i
+        h.marks[k] = if passed { 4 } else { 0 }
+        h.way[k] = 1
+        // Nothing here counts as known until it is settled.
+        h.from[k * 2] = NOWHEN; h.from[k * 2 + 1] = NOWHEN
+    } }
+    if passed {
+        let want = h.read_join()
+        let m = h.joined(x, y, size, x, y, size, size, 0, 0, want)
+        h.settle_move(x, y, size, size, m)
+        h.mark(x, y, size)
+        return true
+    }
+    let shape: u64 = 0
+    if h.b.bit(AT_PART) == 0 {
+        let level = h.b.bit(AT_SHAPE) == 1
+        if log == h.f.min_cb {
+            shape = if level { 1 } else if log == 3 { 2 } else if h.b.bit(AT_SHAPE + 1) == 1 { 2 } else { 3 }
+        } else if !h.f.uneven || h.b.bit(AT_SHAPE + 2) == 1 { shape = if level { 1 } else { 2 } } else { shape = (if level { 4 } else { 6 }) + h.b.even(1) }
+    }
+    let (half, quarter) = (size / 2, size / 4)
+    let joined_all = false
+    for i in 0..(if shape == 0 { 1u64 } else if shape == 3 { 4u64 } else { 2u64 }) {
+        let (px, py, pw, ph): (u64, u64, u64, u64) = match shape {
+            0 => (0, 0, size, size)
+            1 => (0, i * half, size, half)
+            2 => (i * half, 0, half, size)
+            3 => (i % 2 * half, i / 2 * half, half, half)
+            4 => if i == 0 { (0, 0, size, quarter) } else { (0, quarter, size, size - quarter) }
+            5 => if i == 0 { (0, 0, size, size - quarter) } else { (0, size - quarter, size, quarter) }
+            6 => if i == 0 { (0, 0, quarter, size) } else { (quarter, 0, size - quarter, size) }
+            _ => if i == 0 { (0, 0, size - quarter, size) } else { (size - quarter, 0, quarter, size) }
+        }
+        let m = HevcMove {}
+        if h.b.bit(AT_JOIN) == 1 {
+            joined_all = shape == 0
+            let want = h.read_join()
+            m = h.joined(x, y, size, x + px, y + py, pw, ph, shape, i, want)
+        } else { m = h.read_move(x, y, size, x + px, y + py, pw, ph, depth) }
+        h.settle_move(x + px, y + py, pw, ph, m)
+        // Seams between the pieces, where they lie on the grid of 8.
+        if !h.s.no_deblock && i > 0 {
+            if px > 0 && (x + px) % 8 == 0 { for j in (y + py) >> 2..(y + py + ph) >> 2 { h.edge[j * h.wide + ((x + px) >> 2)] |= 1 } }
+            if py > 0 && (y + py) % 8 == 0 { for k in (x + px) >> 2..(x + px + pw) >> 2 { h.edge[((y + py) >> 2) * h.wide + k] |= 2 } }
+        }
+    }
+    if joined_all || h.b.bit(AT_ANY) == 1 {
+        let u = Unit { x, y, half, four: false, ways: [1, 1, 1, 1], colour: [1, 1, 1, 1], apart: if shape == 0 { 1 } else { 2 } }
+        h.tree(u, x, y, x, y, log, 0, 0, 0, 0)
+    } else { h.mark(x, y, size) }
+    true
+}
+
+fn Hevc.read_join(mut h: Hevc) -> u64 {
+    if h.m.most < 2 || h.b.bit(AT_JOIN_WHICH) == 0 { return 0 }
+    let v: u64 = 1
+    while v + 1 < h.m.most && h.b.even(1) == 1 { v += 1 }
+    v
+}
+
+/// The motion next to a part, if something there is known already.
+fn Hevc.move_at(h: Hevc, cx: u64, cy: u64, size: u64, x: i64, y: i64) -> Option<HevcMove> {
+    if x < 0 || y < 0 || x >= h.f.w.to_i64() || y >= h.f.h.to_i64() { return .None }
+    let (ux, uy) = (x.to_u64(), y.to_u64())
+    let k = (uy >> 2) * h.wide + (ux >> 2)
+    let own = ux >= cx && ux < cx + size && uy >= cy && uy < cy + size
+    if !own && h.done[k] != h.key { return .None }
+    if h.from[k * 2] == NOWHEN && h.from[k * 2 + 1] == NOWHEN { return .None }
+    .Some(HevcMove { x0: h.mv[k * 4].to_i32(), y0: h.mv[k * 4 + 1].to_i32(), x1: h.mv[k * 4 + 2].to_i32(), y1: h.mv[k * 4 + 3].to_i32(), r0: h.which[k * 2].to_i32(), r1: h.which[k * 2 + 1].to_i32() })
+}
+
+/// The motion that a part takes over from a neighbour: number `want` of the ones that offer themselves (8.5.3.2.2).
+fn Hevc.joined(h: Hevc, cx: u64, cy: u64, size: u64, ax: u64, ay: u64, aw: u64, ah: u64, ashape: u64, apart: u64, want: u64) -> HevcMove {
+    let (x, y, w, t, shape, part) = (ax, ay, aw, ah, ashape, apart)
+    let level = h.r.together.to_i64()
+    if level > 2 && size == 8 { x = cx; y = cy; w = size; t = size; shape = 0; part = 0 }
+    let list: [HevcMove; 5] = [HevcMove {}; 5]
+    let n: u64 = 0
+    let (px, py, pw, pt) = (x.to_i64(), y.to_i64(), w.to_i64(), t.to_i64())
+    let spots: [(i64, i64); 5] = [(px - 1, py + pt - 1), (px + pw - 1, py - 1), (px + pw, py - 1), (px - 1, py + pt), (px - 1, py - 1)]
+    let found: [Option<HevcMove>; 5] = [.None, .None, .None, .None, .None]
+    for i in 0..5u64 {
+        if i == 4 && n == 4 { break }
+        if i == 0 && part == 1 && (shape == 2 || shape == 6 || shape == 7) || i == 1 && part == 1 && (shape == 1 || shape == 4 || shape == 5) { continue }
+        let (nx, ny) = spots[i]
+        if px >> level == nx >> level && py >> level == ny >> level { continue }
+        let .Some(m) = h.move_at(cx, cy, size, nx, ny) else { continue }
+        found[i] = .Some(m)
+        // Not the same twice.
+        let first: u64 = if i == 1 || i == 3 || i == 4 { 0 } else { 1 }
+        if i > 0 && found[first] is .Some(o) { if hevc_same(o, m) { continue } }
+        if i == 4 && found[1] is .Some(o) { if hevc_same(o, m) { continue } }
+        list[n] = m
+        n += 1
+    }
+    let two = h.s.kind == 0
+    if n > h.m.most { n = h.m.most }
+    if n <= want && n < h.m.most && h.m.past {
+        let a = h.example(cy, x, y, w, t, 0, 0)
+        let b: Option<(i32, i32)> = if two { h.example(cy, x, y, w, t, 0, 1) } else { .None }
+        let m = HevcMove {}
+        if a is .Some(v) { m.x0 = v.0; m.y0 = v.1; m.r0 = 0 }
+        if b is .Some(v) { m.x1 = v.0; m.y1 = v.1; m.r1 = 0 }
+        if m.r0 >= 0i32 || m.r1 >= 0i32 { list[n] = m; n += 1 }
+    }
+    if n <= want && two && n > 1 && n < h.m.most {
+        // One step of each of two others.
+        let old = n
+        let k: u64 = 0
+        let pairs: [u8; 24] = [0, 1, 1, 0, 0, 2, 2, 0, 1, 2, 2, 1, 0, 3, 3, 0, 1, 3, 3, 1, 2, 3, 3, 2]
+        while k < old * (old - 1) && n < h.m.most {
+            let (a, b) = (list[pairs[k * 2].to_u64()], list[pairs[k * 2 + 1].to_u64()])
+            k += 1
+            if a.r0 < 0i32 || b.r1 < 0i32 { continue }
+            if h.refs[a.r0.to_u64()].order == h.refs[16 + b.r1.to_u64()].order && a.x0 == b.x1 && a.y0 == b.y1 { continue }
+            list[n] = HevcMove { x0: a.x0, y0: a.y0, r0: a.r0, x1: b.x1, y1: b.y1, r1: b.r1 }
+            n += 1
+        }
+    }
+    let m = HevcMove {}
+    if want < n { m = list[want] } else {
+        let count = if two { std.num.min<u64>(h.m.counts[0], h.m.counts[1]) } else { h.m.counts[0] }
+        let r = if want - n < count { (want - n).to_i32() } else { 0i32 }
+        m.r0 = r
+        if two { m.r1 = r }
+    }
+    // Small parts follow one picture at most.
+    if aw + ah == 12 && m.r0 >= 0i32 && m.r1 >= 0i32 { m.r1 = -1; m.x1 = 0; m.y1 = 0 }
+    m
+}
+
+/// Motion at the same place in an example picture, fitted to how far this part looks (8.5.3.2.8).
+fn Hevc.example(h: Hevc, cy: u64, x: u64, y: u64, w: u64, t: u64, r: u64, list: u64) -> Option<(i32, i32)> {
+    let c = h.refs[(if h.m.first_list { 0 } else { 16 }) + h.m.example]
+    let to = h.refs[list * 16 + r]
+    let (bx, by) = (x + w, y + t)
+    if cy >> h.f.ctb == by >> h.f.ctb && by < h.f.h && bx < h.f.w {
+        if hevc_example(h, h.pool[c.at], bx >> 4 << 4, by >> 4 << 4, to, list) is .Some(v) { return .Some(v) }
+    }
+    hevc_example(h, h.pool[c.at], (x + w / 2) >> 4 << 4, (y + t / 2) >> 4 << 4, to, list)
+}
+fn hevc_example(h: Hevc, p: HevcPic, x: u64, y: u64, to: HevcRef, list: u64) -> Option<(i32, i32)> {
+    let k = (y >> 2) * h.wide + (x >> 2)
+    let (a, b) = (p.from[k * 2], p.from[k * 2 + 1])
+    if a == NOWHEN && b == NOWHEN { return .None }
+    let i: u64 = if a == NOWHEN { 1 } else if b == NOWHEN { 0 } else if h.all_before { list } else if h.m.first_list { 1 } else { 0 }
+    let from = if i == 0 { a } else { b }
+    let (long, order) = (from & 1 == 1, from >> 1)
+    if long != to.long { return .None }
+    let (vx, vy) = (p.mv[k * 4 + i * 2].to_i32(), p.mv[k * 4 + i * 2 + 1].to_i32())
+    let (d, n) = (p.order - order, h.order_now - to.order)
+    if long || d == n || d == 0 { return .Some((vx, vy)) }
+    .Some(hevc_stretch(vx, vy, d, n))
+}
+fn hevc_stretch(x: i32, y: i32, from: i64, to: i64) -> (i32, i32) {
+    let (td, tb) = (std.num.clamp<i64>(from, -128, 127), std.num.clamp<i64>(to, -128, 127))
+    let tx = (16384 + std.i64.abs(td) / 2) / td
+    let f = std.num.clamp<i64>((tb * tx + 32) >> 6, -4096, 4095)
+    (hevc_scaled(f * x.to_i64()), hevc_scaled(f * y.to_i64()))
+}
+fn hevc_scaled(v: i64) -> i32 { let a = (std.i64.abs(v) + 127) >> 8; std.num.clamp<i64>(if v < 0 { -a } else { a }, -32768, 32767).to_i32() }
+
+/// Reads motion that is stored: which pictures, a choice of two guesses, and the difference.
+fn Hevc.read_move(mut h: Hevc, cx: u64, cy: u64, size: u64, x: u64, y: u64, w: u64, t: u64, depth: u64) -> HevcMove {
+    let lists: u64 = 1
+    if h.s.kind == 0 {
+        if w + t != 12 && h.b.bit(AT_LISTS + depth) == 1 { lists = 3 } else { lists = 1 + h.b.bit(AT_LISTS + 4) }
+    }
+    let m = HevcMove {}
+    for list in 0..2u64 {
+        if (lists >> list) & 1 == 0 { continue }
+        let n = h.m.counts[list]
+        let r: u64 = 0
+        while r + 1 < n && (if r < 2 { h.b.bit(AT_FROM + r) } else { h.b.even(1) }) == 1 { r += 1 }
+        let (dx, dy): (i32, i32) = (0, 0)
+        if !(list == 1 && h.m.one_step && lists == 3) {
+            let (ax, ay) = (h.b.bit(AT_STEP), h.b.bit(AT_STEP))
+            let mx = if ax == 1 { h.b.bit(AT_STEP_MORE) } else { 0 }
+            let my = if ay == 1 { h.b.bit(AT_STEP_MORE) } else { 0 }
+            if ax == 1 { dx = h.read_step(mx) }
+            if ay == 1 { dy = h.read_step(my) }
+        }
+        let which = h.b.bit(AT_GUESS)
+        let g = h.guess_move(cx, cy, size, x, y, w, t, list, r, which)
+        let (vx, vy) = (avc_wrap(g.0 + dx).to_i32(), avc_wrap(g.1 + dy).to_i32())
+        if list == 0 { m.x0 = vx; m.y0 = vy; m.r0 = r.to_i32() } else { m.x1 = vx; m.y1 = vy; m.r1 = r.to_i32() }
+    }
+    m
+}
+fn Hevc.read_step(mut h: Hevc, more: u64) -> i32 {
+    let v: u64 = 1
+    if more == 1 {
+        v = 2
+        let k: u64 = 1
+        while k < 16 && h.b.even(1) == 1 { v += 1u64 << k; k += 1 }
+        v += h.b.even(k)
+    }
+    if h.b.even(1) == 1 { -v.to_i32() } else { v.to_i32() }
+}
+
+/// The step of a neighbour towards the same picture. With `fit` also towards another, fitted to the distance.
+fn Hevc.lean(h: Hevc, m: HevcMove, list: u64, to: HevcRef, fit: bool) -> Option<(i32, i32)> {
+    for k in 0..2u64 {
+        let l = if k == 0 { list } else { 1 - list }
+        let r = if l == 0 { m.r0 } else { m.r1 }
+        if r < 0i32 { continue }
+        let o = h.refs[l * 16 + r.to_u64()]
+        let (vx, vy) = if l == 0 { (m.x0, m.y0) } else { (m.x1, m.y1) }
+        if !fit { if o.order == to.order { return .Some((vx, vy)) }; continue }
+        if o.long != to.long { continue }
+        let (d, n) = (h.order_now - o.order, h.order_now - to.order)
+        if o.long || d == n || d == 0 { return .Some((vx, vy)) }
+        return .Some(hevc_stretch(vx, vy, d, n))
+    }
+    .None
+}
+
+/// The guess for a step: from the left, from above, or from an example (8.5.3.2.6).
+fn Hevc.guess_move(h: Hevc, cx: u64, cy: u64, size: u64, x: u64, y: u64, w: u64, t: u64, list: u64, r: u64, which: u64) -> (i32, i32) {
+    let to = h.refs[list * 16 + r]
+    let (px, py, pw, pt) = (x.to_i64(), y.to_i64(), w.to_i64(), t.to_i64())
+    let left = [h.move_at(cx, cy, size, px - 1, py + pt), h.move_at(cx, cy, size, px - 1, py + pt - 1)]
+    let above = [h.move_at(cx, cy, size, px + pw, py - 1), h.move_at(cx, cy, size, px + pw - 1, py - 1), h.move_at(cx, cy, size, px - 1, py - 1)]
+    let any = left[0] is .Some(_) || left[1] is .Some(_)
+    let a: Option<(i32, i32)> = .None
+    let b: Option<(i32, i32)> = .None
+    for fit in [false, true] { for m in left { if a is .None { if m is .Some(v) { a = h.lean(v, list, to, fit) } } } }
+    for m in above { if b is .None { if m is .Some(v) { b = h.lean(v, list, to, false) } } }
+    if !any {
+        if b is .Some(v) { a = .Some(v) }
+        b = .None
+        for m in above { if b is .None { if m is .Some(v) { b = h.lean(v, list, to, true) } } }
+    }
+    let n: u64 = 0
+    if a is .Some(v) { if which == 0 { return v }; n = 1 }
+    if b is .Some(v) {
+        let twice = false
+        if a is .Some(o) { twice = o.0 == v.0 && o.1 == v.1 }
+        if !twice { if n == which { return v }; n += 1 }
+    }
+    if h.m.past { if h.example(cy, x, y, w, t, r, list) is .Some(v) { if n == which { return v } } }
+    (0, 0)
+}
+
+/// Stores the motion of a part and fetches its dots.
+fn Hevc.settle_move(mut h: Hevc, x: u64, y: u64, w: u64, t: u64, m: HevcMove) {
+    let (fa, fb) = (h.name_of(0, m.r0), h.name_of(1, m.r1))
+    let (a, b, c, d) = (avc_wrap(m.x0), avc_wrap(m.y0), avc_wrap(m.x1), avc_wrap(m.y1))
+    for j in y >> 2..(y + t) >> 2 { for i in x >> 2..(x + w) >> 2 {
+        let k = j * h.wide + i
+        h.mv[k * 4] = a; h.mv[k * 4 + 1] = b; h.mv[k * 4 + 2] = c; h.mv[k * 4 + 3] = d
+        h.from[k * 2] = fa; h.from[k * 2 + 1] = fb
+        h.which[k * 2] = m.r0.to_i8(); h.which[k * 2 + 1] = m.r1.to_i8()
+    } }
+    let both = m.r0 >= 0i32 && m.r1 >= 0i32
+    for c in 0..(if h.f.chroma == 0 { 1u64 } else { 3u64 }) {
+        if m.r0 >= 0i32 { h.fetch_part(h.refs[m.r0.to_u64()].at, c, x, y, w, t, m.x0, m.y0, false) }
+        if m.r1 >= 0i32 { h.fetch_part(h.refs[16 + m.r1.to_u64()].at, c, x, y, w, t, m.x1, m.y1, both) }
+        let (sx, sy): (u32, u32) = if c == 0 || h.f.chroma == 3 { (0, 0) } else { (1, if h.f.chroma == 1 { 1 } else { 0 }) }
+        let stride = h.f.w >> sx
+        let depth = if c == 0 { h.f.luma_depth } else { h.f.chroma_depth }
+        let l = HevcLay { at: (y >> sy) * stride + (x >> sx), stride, w: w >> sx, h: t >> sy, max: (1i32 << depth.to_i32()) - 1i32, shift: 14i32 - depth.to_i32(), both }
+        if h.m.weights.len() > 0 {
+            l.weighted = true
+            l.shift += h.m.denom[if c == 0 { 0u64 } else { 1u64 }].to_i32()
+            let up = (depth - 8).to_i32()
+            let i = (if m.r0 >= 0i32 { m.r0.to_u64() } else { 16 + m.r1.to_u64() }) * 6 + c * 2
+            l.wa = h.m.weights[i]; l.oa = h.m.weights[i + 1] << up
+            if both { let j = (16 + m.r1.to_u64()) * 6 + c * 2; l.wb = h.m.weights[j]; l.ob = h.m.weights[j + 1] << up }
+        }
+        if c == 0 { hevc_lay(mut h.luma, h.one, h.two, l) } else if c == 1 { hevc_lay(mut h.cb, h.one, h.two, l) } else { hevc_lay(mut h.cr, h.one, h.two, l) }
+    }
+}
+fn Hevc.name_of(h: Hevc, list: u64, r: i32) -> i64 { if r < 0i32 { NOWHEN } else { let o = h.refs[list * 16 + r.to_u64()]; o.order * 2 + (if o.long { 1 } else { 0 }) } }
+
+@derive(Copy)
+struct HevcLay { at: u64, stride: u64, w: u64, h: u64, max: i32, shift: i32, both: bool, weighted: bool = false, wa: i32 = 1, wb: i32 = 1, oa: i32 = 0, ob: i32 = 0 }
+
+fn hevc_lay(mut to: Vec<u16>, a: Vec<i16>, b: Vec<i16>, l: HevcLay) {
+    for y in 0..l.h {
+        let k = l.at + y * l.stride
+        hevc_lay_row(mut to[k..k + l.w], a[y * 64..y * 64 + l.w], b[y * 64..y * 64 + l.w], l)
+    }
+}
+@overflow(wrap)
+fn hevc_lay_row(mut o: [u16], a: [i16], b: [i16], l: HevcLay) {
+    let n = o.len()
+    if a.len() != n || b.len() != n { return }
+    if !l.weighted {
+        if l.both { let round = 1i32 << l.shift; for x in 0..n { o[x] = avc_dot((a[x].to_i32() + b[x].to_i32() + round) >> (l.shift + 1i32), l.max) }; return }
+        let round = 1i32 << (l.shift - 1i32)
+        for x in 0..n { o[x] = avc_dot((a[x].to_i32() + round) >> l.shift, l.max) }
+        return
+    }
+    if l.both { let round = (l.oa + l.ob + 1i32) << l.shift; for x in 0..n { o[x] = avc_dot((a[x].to_i32() * l.wa + b[x].to_i32() * l.wb + round) >> (l.shift + 1i32), l.max) }; return }
+    let round = 1i32 << (l.shift - 1i32)
+    for x in 0..n { o[x] = avc_dot(((a[x].to_i32() * l.wa + round) >> l.shift) + l.oa, l.max) }
+}
+
+const HEVC_TAPS: [i32; 32] = [0, 0, 0, 64, 0, 0, 0, 0, -1, 4, -10, 58, 17, -5, 1, 0, -1, 4, -11, 40, 40, -11, 4, -1, 0, 1, -5, 17, 58, -10, 4, -1]
+const HEVC_COLOUR_TAPS: [i32; 32] = [0, 64, 0, 0, -2, 58, 10, -2, -4, 54, 16, -2, -6, 46, 28, -4, -4, 36, 36, -4, -4, 28, 46, -6, -2, 16, 54, -4, -2, 10, 58, -2]
+
+fn Hevc.fetch_part(mut h: Hevc, at: u64, c: u64, x: u64, y: u64, w: u64, t: u64, mx: i32, my: i32, second: bool) {
+    let light = c == 0
+    let (sx, sy): (u32, u32) = if light || h.f.chroma == 3 { (0, 0) } else { (1, if h.f.chroma == 1 { 1 } else { 0 }) }
+    let f = HevcFetch {
+        x: (x >> sx).to_i64() + (mx >> (2i32 + sx.to_i32())).to_i64(), y: (y >> sy).to_i64() + (my >> (2i32 + sy.to_i32())).to_i64()
+        fx: if light { (mx & 3i32).to_u64() } else if sx == 1 { (mx & 7i32).to_u64() } else { (mx & 3i32).to_u64() * 2 }
+        fy: if light { (my & 3i32).to_u64() } else if sy == 1 { (my & 7i32).to_u64() } else { (my & 3i32).to_u64() * 2 }
+        w: w >> sx, h: t >> sy, wide: h.f.w >> sx, high: h.f.h >> sy, light, depth: (if light { h.f.luma_depth } else { h.f.chroma_depth }).to_i32()
+    }
+    if second {
+        if c == 0 { hevc_fetch(h.pool[at].luma, f, mut h.two, mut h.mid, mut h.pad) } else if c == 1 { hevc_fetch(h.pool[at].cb, f, mut h.two, mut h.mid, mut h.pad) } else { hevc_fetch(h.pool[at].cr, f, mut h.two, mut h.mid, mut h.pad) }
+    } else if c == 0 { hevc_fetch(h.pool[at].luma, f, mut h.one, mut h.mid, mut h.pad) } else if c == 1 { hevc_fetch(h.pool[at].cb, f, mut h.one, mut h.mid, mut h.pad) } else { hevc_fetch(h.pool[at].cr, f, mut h.one, mut h.mid, mut h.pad) }
+}
+
+@derive(Copy)
+struct HevcFetch { x: i64, y: i64, fx: u64, fy: u64, w: u64, h: u64, wide: u64, high: u64, light: bool, depth: i32 }
+
+/// Fetches a part with 14 bits a dot. Near the edge the last dots repeat.
+fn hevc_fetch(s: Vec<u16>, f: HevcFetch, mut out: Vec<i16>, mut mid: Vec<i16>, mut pad: Vec<u16>) {
+    let (before, after): (i64, i64) = if f.light { (3, 4) } else { (1, 2) }
+    let (w, h) = (f.w.to_i64(), f.h.to_i64())
+    if f.x >= before && f.y >= before && f.x + w + after <= f.wide.to_i64() && f.y + h + after <= f.high.to_i64() { hevc_between(s, f.y.to_u64() * f.wide + f.x.to_u64(), f.wide, f, mut out, mut mid); return }
+    let n = (w + before + after).to_u64()
+    for r in 0..(h + before + after).to_u64() {
+        let row = std.num.clamp<i64>(f.y - before + r.to_i64(), 0, f.high.to_i64() - 1).to_u64() * f.wide
+        for k in 0..n { pad[r * 72 + k] = s[row + std.num.clamp<i64>(f.x - before + k.to_i64(), 0, f.wide.to_i64() - 1).to_u64()] }
+    }
+    hevc_between(pad, before.to_u64() * 73, 72, f, mut out, mut mid)
+}
+
+fn hevc_between(s: [u16], at: u64, stride: u64, f: HevcFetch, mut out: Vec<i16>, mut mid: Vec<i16>) {
+    let w = f.w
+    let up = 14i32 - f.depth
+    let shift = f.depth - 8i32
+    if f.fx == 0 && f.fy == 0 { for y in 0..f.h { hevc_raise(s[at + y * stride..at + y * stride + w], mut out[y * 64..y * 64 + w], up) }; return }
+    if f.light {
+        let (cx, cy): ([i32; 8], [i32; 8]) = ([0; 8], [0; 8])
+        for i in 0..8u64 { cx[i] = HEVC_TAPS[f.fx * 8 + i]; cy[i] = HEVC_TAPS[f.fy * 8 + i] }
+        if f.fy == 0 { for y in 0..f.h { hevc_eight(s[at + y * stride - 3..at + y * stride + w + 4], 1, cx, mut out[y * 64..y * 64 + w], shift) }; return }
+        if f.fx == 0 { for y in 0..f.h { hevc_eight(s[at + y * stride - 3 * stride..at + y * stride + 4 * stride + w], stride, cy, mut out[y * 64..y * 64 + w], shift) }; return }
+        for y in 0..f.h + 7 { let k = at + y * stride - 3 * stride; hevc_eight(s[k - 3..k + w + 4], 1, cx, mut mid[y * 64..y * 64 + w], shift) }
+        for y in 0..f.h { hevc_eight_again(mid[y * 64..y * 64 + 448 + w], cy, mut out[y * 64..y * 64 + w]) }
+        return
+    }
+    let (cx, cy): ([i32; 4], [i32; 4]) = ([0; 4], [0; 4])
+    for i in 0..4u64 { cx[i] = HEVC_COLOUR_TAPS[f.fx * 4 + i]; cy[i] = HEVC_COLOUR_TAPS[f.fy * 4 + i] }
+    if f.fy == 0 { for y in 0..f.h { hevc_four(s[at + y * stride - 1..at + y * stride + w + 2], 1, cx, mut out[y * 64..y * 64 + w], shift) }; return }
+    if f.fx == 0 { for y in 0..f.h { hevc_four(s[at + y * stride - stride..at + y * stride + 2 * stride + w], stride, cy, mut out[y * 64..y * 64 + w], shift) }; return }
+    for y in 0..f.h + 3 { let k = at + y * stride - stride; hevc_four(s[k - 1..k + w + 2], 1, cx, mut mid[y * 64..y * 64 + w], shift) }
+    for y in 0..f.h { hevc_four_again(mid[y * 64..y * 64 + 192 + w], cy, mut out[y * 64..y * 64 + w]) }
+}
+
+@overflow(wrap)
+fn hevc_raise(s: [u16], mut o: [i16], up: i32) { let n = o.len(); if s.len() != n { return }; for x in 0..n { o[x] = avc_wrap(s[x].to_i32() << up) } }
+@overflow(wrap)
+fn hevc_eight(s: [u16], step: u64, c: [i32; 8], mut o: [i16], shift: i32) {
+    let n = o.len()
+    let (a, b, d, e) = (s[0..n], s[step..step + n], s[2 * step..2 * step + n], s[3 * step..3 * step + n])
+    let (f, g, h, i) = (s[4 * step..4 * step + n], s[5 * step..5 * step + n], s[6 * step..6 * step + n], s[7 * step..7 * step + n])
+    for x in 0..n { o[x] = avc_wrap((c[0] * a[x].to_i32() + c[1] * b[x].to_i32() + c[2] * d[x].to_i32() + c[3] * e[x].to_i32() + c[4] * f[x].to_i32() + c[5] * g[x].to_i32() + c[6] * h[x].to_i32() + c[7] * i[x].to_i32()) >> shift) }
+}
+@overflow(wrap)
+fn hevc_eight_again(s: [i16], c: [i32; 8], mut o: [i16]) {
+    let n = o.len()
+    let (a, b, d, e) = (s[0..n], s[64..64 + n], s[128..128 + n], s[192..192 + n])
+    let (f, g, h, i) = (s[256..256 + n], s[320..320 + n], s[384..384 + n], s[448..448 + n])
+    for x in 0..n { o[x] = avc_wrap((c[0] * a[x].to_i32() + c[1] * b[x].to_i32() + c[2] * d[x].to_i32() + c[3] * e[x].to_i32() + c[4] * f[x].to_i32() + c[5] * g[x].to_i32() + c[6] * h[x].to_i32() + c[7] * i[x].to_i32()) >> 6) }
+}
+@overflow(wrap)
+fn hevc_four(s: [u16], step: u64, c: [i32; 4], mut o: [i16], shift: i32) {
+    let n = o.len()
+    let (a, b, d, e) = (s[0..n], s[step..step + n], s[2 * step..2 * step + n], s[3 * step..3 * step + n])
+    for x in 0..n { o[x] = avc_wrap((c[0] * a[x].to_i32() + c[1] * b[x].to_i32() + c[2] * d[x].to_i32() + c[3] * e[x].to_i32()) >> shift) }
+}
+@overflow(wrap)
+fn hevc_four_again(s: [i16], c: [i32; 4], mut o: [i16]) {
+    let n = o.len()
+    let (a, b, d, e) = (s[0..n], s[64..64 + n], s[128..128 + n], s[192..192 + n])
+    for x in 0..n { o[x] = avc_wrap((c[0] * a[x].to_i32() + c[1] * b[x].to_i32() + c[2] * d[x].to_i32() + c[3] * e[x].to_i32()) >> 6) }
+}

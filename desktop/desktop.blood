@@ -20,12 +20,14 @@ pub fn main() -> u8 {
             if msg is .Tick {
                 s.motion.tick(std.sys.Clock.now().to_f64() / 1000000000.0)
                 s.ticking = false
-                let _ = s.weigh()
+                // A film goes on for as long as a frame leaves time for it.
+                let until = std.sys.Clock.now() + 30000000
+                while s.work() && s.busy() && std.sys.Clock.now() < until {}
             }
             transfuse.studio.on(mut s, move msg)
-            if !s.ticking && (s.motion.running() || s.weighing()) {
+            if !s.ticking && (s.motion.running() || s.weighing() || s.busy()) {
                 // With the time a frame takes, this comes to 60 a second.
-                cmds.after(std.time.millis(15), .Tick)
+                cmds.after(std.time.millis(if s.busy() { 1 } else { 15 }), .Tick)
                 s.ticking = true
             }
             match s.take_ask() {

@@ -9,10 +9,10 @@
 namespace transfuse
 
 @derive(Copy, Eq, Show)
-pub enum Family { Image, Data, Document, Audio, Subtitle, Archive, Font, Model }
+pub enum Family { Image, Data, Document, Audio, Subtitle, Archive, Font, Model, Video }
 
 /// The families in the order of the opening panel.
-pub const FAMILIES: [Family; 8] = [.Image, .Data, .Document, .Audio, .Subtitle, .Archive, .Font, .Model]
+pub const FAMILIES: [Family; 9] = [.Image, .Video, .Audio, .Document, .Data, .Subtitle, .Archive, .Font, .Model]
 
 @derive(Copy, Eq, Show)
 pub enum Format {
@@ -26,6 +26,7 @@ pub enum Format {
     Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc,
     Zip, SevenZip, Rar, Tar, Tgz, Tbz, Txz, Tzst, Gz, Bz2, Xz, Zst, Lha, Cbz, Cbr, Cb7, Cbt, Djvu,
     Ttf, Otf, Woff, Woff2, Ttc,
+    Mp4, Mov, Mkv, Webm, Avi, ThreeGp, Wmv, Flv, Mpg, Ts, Ogv, Y4m, Yuv, Ivf, H264, H265, Obu, Apng,
     Glb, Gltf, Stl, Obj, ThreeMf, Ply, Dae, X3d, Wrl, Off, Amf, ThreeDs, Usdz, Usd, Fbx, Step, Ifc, Kmz, Vox, Md2, Xyz, Pcd,
 }
 
@@ -59,11 +60,11 @@ struct Kind {
     single: bool = false
 }
 
-const FORMATS: [Kind; 205] = [
-    Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model) }
-    Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image), and_from: .Some(.Model) }
+const FORMATS: [Kind; 223] = [
+    Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model), or_from: .Some(.Video) }
+    Kind { format: .Png, family: .Image, code: "PNG", ext: "png", sign: "89504e47", from: .Some(.Image), and_from: .Some(.Model), or_from: .Some(.Video) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
-    Kind { format: .WebP, family: .Image, code: "WEBP", ext: "webp", sign: "57454250", at: 8, from: .Some(.Image) }
+    Kind { format: .WebP, family: .Image, code: "WEBP", ext: "webp", sign: "57454250", at: 8, from: .Some(.Image), and_from: .Some(.Video) }
     Kind { format: .Pdf, family: .Document, code: "PDF", ext: "pdf", sign: "255044462d", from: .Some(.Image), and_from: .Some(.Document), or_from: .Some(.Data) }
     Kind { format: .Svg, family: .Image, code: "SVG", ext: "svg", by_name: true }
     Kind { format: .Svgz, family: .Image, code: "SVGZ", ext: "svgz" }
@@ -77,7 +78,7 @@ const FORMATS: [Kind; 205] = [
     Kind { format: .Aseprite, family: .Image, code: "ASE", ext: "aseprite", also: "ase" }
     Kind { format: .Piskel, family: .Image, code: "PISKEL", ext: "piskel", by_name: true }
     Kind { format: .Tiff, family: .Image, code: "TIFF", ext: "tiff", also: "tif", sign: "49492a00 4d4d002a 49492b00 4d4d002b", from: .Some(.Image) }
-    Kind { format: .Gif, family: .Image, code: "GIF", ext: "gif", sign: "47494638", from: .Some(.Image) }
+    Kind { format: .Gif, family: .Image, code: "GIF", ext: "gif", sign: "47494638", from: .Some(.Image), and_from: .Some(.Video) }
     Kind { format: .Ico, family: .Image, code: "ICO", ext: "ico", sign: "00000100", from: .Some(.Image) }
     Kind { format: .Icns, family: .Image, code: "ICNS", ext: "icns", sign: "69636e73", from: .Some(.Image) }
     Kind { format: .Bmp, family: .Image, code: "BMP", ext: "bmp", also: "dib", sign: "424d", from: .Some(.Image) }
@@ -169,13 +170,31 @@ const FORMATS: [Kind; 205] = [
     Kind { format: .Eml, family: .Document, code: "EML", ext: "eml", also: "emlx", by_name: true }
     Kind { format: .Msg, family: .Document, code: "MSG", ext: "msg", also: "oft" }
     Kind { format: .Xhtml, family: .Document, code: "XHTML", ext: "xhtml", also: "xht", from: .Some(.Document), by_name: true }
-    Kind { format: .Mp3, family: .Audio, code: "MP3", ext: "mp3", from: .Some(.Audio), graded: true, slow: true }
-    Kind { format: .M4a, family: .Audio, code: "M4A", ext: "m4a", also: "m4b qta 3ga", from: .Some(.Audio), graded: true, slow: true }
-    Kind { format: .Ogg, family: .Audio, code: "OGG", ext: "ogg", also: "oga", from: .Some(.Audio), graded: true, slow: true }
-    Kind { format: .Opus, family: .Audio, code: "OPUS", ext: "opus", from: .Some(.Audio), graded: true, slow: true }
-    Kind { format: .Flac, family: .Audio, code: "FLAC", ext: "flac", sign: "664c6143", from: .Some(.Audio) }
-    Kind { format: .Wav, family: .Audio, code: "WAV", ext: "wav", also: "wave", sign: "57415645", at: 8, from: .Some(.Audio) }
-    Kind { format: .Aiff, family: .Audio, code: "AIFF", ext: "aiff", also: "aif aifc", sign: "414946", at: 8, from: .Some(.Audio) }
+    Kind { format: .Mp4, family: .Video, code: "MP4", ext: "mp4", also: "m4v mp4v f4v", from: .Some(.Video), graded: true }
+    Kind { format: .Mov, family: .Video, code: "MOV", ext: "mov", also: "qt", from: .Some(.Video), graded: true }
+    Kind { format: .Mkv, family: .Video, code: "MKV", ext: "mkv", also: "mka mk3d mks", from: .Some(.Video), graded: true }
+    Kind { format: .Webm, family: .Video, code: "WEBM", ext: "webm" }
+    Kind { format: .Avi, family: .Video, code: "AVI", ext: "avi", also: "divx", from: .Some(.Video), graded: true }
+    Kind { format: .Apng, family: .Video, code: "APNG", ext: "apng", from: .Some(.Video), graded: true }
+    Kind { format: .Wmv, family: .Video, code: "WMV", ext: "wmv", also: "asf" }
+    Kind { format: .Flv, family: .Video, code: "FLV", ext: "flv", sign: "464c5601" }
+    Kind { format: .Mpg, family: .Video, code: "MPG", ext: "mpg", also: "mpeg mpe m1v m2v mpv vob m2p dvd" }
+    Kind { format: .Ts, family: .Video, code: "TS", ext: "ts", also: "m2ts mts m2t mpegts" }
+    Kind { format: .ThreeGp, family: .Video, code: "3GP", ext: "3gp", also: "3g2" }
+    Kind { format: .Ogv, family: .Video, code: "OGV", ext: "ogv" }
+    Kind { format: .Y4m, family: .Video, code: "Y4M", ext: "y4m", sign: "595556344d50454732", from: .Some(.Video) }
+    Kind { format: .Yuv, family: .Video, code: "YUV", ext: "yuv", by_name: true, from: .Some(.Video) }
+    Kind { format: .Ivf, family: .Video, code: "IVF", ext: "ivf", also: "vp8 vp9", sign: "444b4946" }
+    Kind { format: .H264, family: .Video, code: "H264", ext: "h264", also: "264 avc", by_name: true }
+    Kind { format: .H265, family: .Video, code: "H265", ext: "h265", also: "265 hevc", by_name: true }
+    Kind { format: .Obu, family: .Video, code: "AV1", ext: "av1", also: "obu", by_name: true }
+    Kind { format: .Mp3, family: .Audio, code: "MP3", ext: "mp3", from: .Some(.Audio), and_from: .Some(.Video), graded: true, slow: true }
+    Kind { format: .M4a, family: .Audio, code: "M4A", ext: "m4a", also: "m4b qta 3ga", from: .Some(.Audio), and_from: .Some(.Video), graded: true, slow: true }
+    Kind { format: .Ogg, family: .Audio, code: "OGG", ext: "ogg", also: "oga", from: .Some(.Audio), and_from: .Some(.Video), graded: true, slow: true }
+    Kind { format: .Opus, family: .Audio, code: "OPUS", ext: "opus", from: .Some(.Audio), and_from: .Some(.Video), graded: true, slow: true }
+    Kind { format: .Flac, family: .Audio, code: "FLAC", ext: "flac", sign: "664c6143", from: .Some(.Audio), and_from: .Some(.Video) }
+    Kind { format: .Wav, family: .Audio, code: "WAV", ext: "wav", also: "wave", sign: "57415645", at: 8, from: .Some(.Audio), and_from: .Some(.Video) }
+    Kind { format: .Aiff, family: .Audio, code: "AIFF", ext: "aiff", also: "aif aifc", sign: "414946", at: 8, from: .Some(.Audio), and_from: .Some(.Video) }
     Kind { format: .Au, family: .Audio, code: "AU", ext: "au", also: "snd", sign: "2e736e64", from: .Some(.Audio) }
     Kind { format: .Qoa, family: .Audio, code: "QOA", ext: "qoa", sign: "716f6166", from: .Some(.Audio) }
     Kind { format: .Tta, family: .Audio, code: "TTA", ext: "tta", sign: "54544131", from: .Some(.Audio) }
@@ -187,7 +206,7 @@ const FORMATS: [Kind; 205] = [
     Kind { format: .Amr, family: .Audio, code: "AMR", ext: "amr", also: "amrnb awb amrwb", sign: "2321414d52" }
     Kind { format: .Spx, family: .Audio, code: "SPX", ext: "spx" }
     Kind { format: .Dolby, family: .Audio, code: "AC3", ext: "ac3", also: "eac3 ec3", by_name: true }
-    Kind { format: .Wma, family: .Audio, code: "WMA", ext: "wma", also: "asf", sign: "3026b2758e66cf11a6d900aa0062ce6c" }
+    Kind { format: .Wma, family: .Audio, code: "WMA", ext: "wma", sign: "3026b2758e66cf11a6d900aa0062ce6c" }
     Kind { format: .Dsf, family: .Audio, code: "DSF", ext: "dsf", sign: "44534420", slow: true }
     Kind { format: .Dff, family: .Audio, code: "DFF", ext: "dff", sign: "46524d38", slow: true }
     Kind { format: .Mod, family: .Audio, code: "MOD", ext: "mod", slow: true }

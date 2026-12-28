@@ -1,0 +1,579 @@
+/// The dots of H.264: continuing the surroundings, adding what is stored, and smoothing the edges of blocks (ITU-T H.264, clauses 8.3, 8.5 and 8.7).
+namespace transfuse
+
+const AVC_ALPHA: [u8; 52] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36, 40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255]
+const AVC_BETA: [u8; 52] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18]
+/// How much a dot may change, by strength 1 to 3.
+const AVC_LEAST: [u8; 156] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 7, 8, 8, 10, 11, 12, 13, 15, 17,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25]
+
+// --- Transforms ---
+
+/// Adds a block of 4 by 4, and clears its numbers.
+fn avc_four(mut c: Vec<i32>, at: u64, mut plane: Vec<u16>, to: u64, step: u64, max: i32) {
+    avc_small_wave(mut c[at..at + 16])
+    for i in 0..4u64 { avc_add_row(mut c[at + i * 4..at + i * 4 + 4], mut plane[to + i * step..to + i * step + 4], max) }
+}
+/// Adds a row of sums in 64ths.
+@overflow(wrap)
+fn avc_add_row(mut b: [i32], mut o: [u16], max: i32) {
+    let n = o.len()
+    if b.len() != n { return }
+    for i in 0..n { o[i] = avc_dot(o[i].to_i32() + ((b[i] + 32i32) >> 6), max); b[i] = 0 }
+}
+@overflow(wrap)
+fn avc_small_wave(mut b: [i32]) {
+    if b.len() != 16 { return }
+    for i in 0..4u64 {
+        let k = i * 4
+        let (p, q, r, s) = (b[k], b[k + 1], b[k + 2], b[k + 3])
+        let (e, f, g, h) = (p + r, p - r, (q >> 1) - s, q + (s >> 1))
+        b[k] = e + h; b[k + 1] = f + g; b[k + 2] = f - g; b[k + 3] = e - h
+    }
+    for i in 0..4u64 {
+        let (p, q, r, s) = (b[i], b[4 + i], b[8 + i], b[12 + i])
+        let (e, f, g, h) = (p + r, p - r, (q >> 1) - s, q + (s >> 1))
+        b[i] = e + h; b[4 + i] = f + g; b[8 + i] = f - g; b[12 + i] = e - h
+    }
+}
+
+@inline @overflow(wrap)
+fn avc_waves(a: [i32; 8]) -> [i32; 8] {
+    let (e0, e2, e4, e6) = (a[0] + a[4], a[0] - a[4], (a[2] >> 1) - a[6], a[2] + (a[6] >> 1))
+    let (e1, e3) = (a[5] - a[3] - a[7] - (a[7] >> 1), a[1] + a[7] - a[3] - (a[3] >> 1))
+    let (e5, e7) = (a[7] - a[1] + a[5] + (a[5] >> 1), a[3] + a[5] + a[1] + (a[1] >> 1))
+    let (f0, f2, f4, f6) = (e0 + e6, e2 + e4, e2 - e4, e0 - e6)
+    let (f1, f3, f5, f7) = (e1 + (e7 >> 2), e3 + (e5 >> 2), (e3 >> 2) - e5, e7 - (e1 >> 2))
+    [f0 + f7, f2 + f5, f4 + f3, f6 + f1, f6 - f1, f4 - f3, f2 - f5, f0 - f7]
+}
+
+fn avc_large(mut c: Vec<i32>, at: u64, mut plane: Vec<u16>, to: u64, step: u64, max: i32) {
+    avc_large_wave(mut c[at..at + 64])
+    for i in 0..8u64 { avc_add_row(mut c[at + i * 8..at + i * 8 + 8], mut plane[to + i * step..to + i * step + 8], max) }
+}
+fn avc_large_wave(mut b: [i32]) {
+    if b.len() != 64 { return }
+    // Columns first or rows first gives the same only without rounding: the standard starts with the rows.
+    for i in 0..8u64 {
+        let k = i * 8
+        let o = avc_waves([b[k], b[k + 1], b[k + 2], b[k + 3], b[k + 4], b[k + 5], b[k + 6], b[k + 7]])
+        for j in 0..8u64 { b[k + j] = o[j] }
+    }
+    for i in 0..8u64 {
+        let o = avc_waves([b[i], b[8 + i], b[16 + i], b[24 + i], b[32 + i], b[40 + i], b[48 + i], b[56 + i]])
+        for j in 0..8u64 { b[j * 8 + i] = o[j] }
+    }
+}
+
+/// Adds numbers that are differences of dots. `way` 1 counts on from the dot above, 2 from the dot to the left; 3 and 4 do so within the block only.
+fn avc_exact(mut c: Vec<i32>, at: u64, n: u64, mut plane: Vec<u16>, to: u64, step: u64, max: i32, way: u64) {
+    for y in 0..n { for x in 0..n {
+        let k = to + y * step + x
+        let from = if way == 1 || way == 3 && y > 0 { plane[k - step] } else if way == 2 || way == 4 && x > 0 { plane[k - 1] } else { plane[k] }
+        plane[k] = avc_dot(from.to_i32() + c[at + y * n + x], max)
+        c[at + y * n + x] = 0
+    } }
+}
+
+/// The averages of a block of 16, which have a transform of their own.
+@overflow(wrap)
+fn Avc.averages(mut h: Avc, c: u64, scale: i32) {
+    let base = 768 + c * 16
+    let t: [i32; 16] = [0; 16]
+    for i in 0..16u64 { t[i] = h.c[base + i]; h.c[base + i] = 0 }
+    if !h.plain {
+        for way in 0..2u64 { for i in 0..4u64 {
+            let (s, k): (u64, u64) = if way == 0 { (i, 4) } else { (i * 4, 1) }
+            let (p, q, r, u) = (t[s], t[s + k], t[s + 2 * k], t[s + 3 * k])
+            let (e, f, g, m) = (p + q, p - q, r + u, r - u)
+            t[s] = e + g; t[s + k] = e - g; t[s + 2 * k] = f - m; t[s + 3 * k] = f + m
+        } }
+    }
+    for i in 0..16u64 {
+        let v = if h.plain { t[i] } else { (t[i] * scale + 32i32) >> 6 }
+        if v != 0i32 { let z = AVC_TURN[i].to_u64(); h.c[c * 256 + z * 16] = v; h.some[c] |= 1u32 << z.to_u32() }
+    }
+}
+
+/// And those of colour.
+@overflow(wrap)
+fn Avc.colour_averages(mut h: Avc, c: u64, inside: bool) {
+    let base = 768 + c * 16
+    let list = if inside { c } else { 3 + c }
+    let q = h.colour_step(c, h.qp)
+    let o: [i32; 8] = [0; 8]
+    let t: [i32; 8] = [0; 8]
+    for i in 0..8u64 { t[i] = h.c[base + i]; h.c[base + i] = 0 }
+    let count: u64 = if h.f.chroma == 1 { 4 } else { 8 }
+    if h.plain { if count == 4 { o = t } else { o = [t[0], t[2], t[1], t[5], t[3], t[6], t[4], t[7]] } }
+    else if count == 4 {
+        let scale = h.r.small[(list * 88 + q) * 16]
+        let (a, b, d, e) = (t[0] + t[1], t[0] - t[1], t[2] + t[3], t[2] - t[3])
+        o[0] = ((a + d) * scale) >> 5; o[1] = ((b + e) * scale) >> 5; o[2] = ((a - d) * scale) >> 5; o[3] = ((b - e) * scale) >> 5
+    } else {
+        let scale = h.r.small[(list * 88 + q + 3) * 16]
+        let s: [i32; 8] = [t[0], t[2], t[1], t[5], t[3], t[6], t[4], t[7]]
+        let m: [i32; 8] = [0; 8]
+        for k in 0..2u64 {
+            let (p, q, r, u) = (s[k], s[2 + k], s[4 + k], s[6 + k])
+            m[k] = p + q + r + u; m[2 + k] = p + q - r - u; m[4 + k] = p - q - r + u; m[6 + k] = p - q + r - u
+        }
+        for k in 0..4u64 {
+            o[k * 2] = ((m[k * 2] + m[k * 2 + 1]) * scale + 32i32) >> 6
+            o[k * 2 + 1] = ((m[k * 2] - m[k * 2 + 1]) * scale + 32i32) >> 6
+        }
+    }
+    for i in 0..count { if o[i] != 0i32 { h.c[c * 256 + i * 16] = o[i]; h.some[c] |= 1u32 << i.to_u32() } }
+}
+
+/// Adds what is stored to a plane with full size. `way` is for exact films.
+fn Avc.add_plane(mut h: Avc, c: u64, way: u64) {
+    if h.some[c] == 0 { return }
+    let (at, step, _, _) = h.place_of(c)
+    let max = if c == 0 { h.max } else { h.colour_max }
+    let eight = h.now.kind[h.spot] & AVC_EIGHT != 0
+    for z in 0..16u64 {
+        if (h.some[c] >> z.to_u32()) & 1 == 0 { if !h.plain || way == 0 { continue } }
+        let (x, y) = ((z & 1) + (z >> 2 & 1) * 2, (z >> 1 & 1) + (z >> 3) * 2)
+        let to = at + y * 4 * step + x * 4
+        if eight { if z % 4 != 0 { continue } }
+        if h.plain { avc_exact(mut h.c, c * 256 + z * 16, if eight { 8 } else { 4 }, mut h.now.dots[c], to, step, max, way) }
+        else if eight { avc_large(mut h.c, c * 256 + z * 16, mut h.now.dots[c], to, step, max) }
+        else { avc_four(mut h.c, c * 256 + z * 16, mut h.now.dots[c], to, step, max) }
+    }
+}
+
+fn Avc.add_colour(mut h: Avc, inside: bool, way: u64) {
+    if h.f.chroma == 0 || h.f.chroma == 3 { return }
+    for c in 1..3u64 {
+        if (h.average >> c.to_u32()) & 1 == 1 { h.colour_averages(c, inside) }
+        if h.some[c] == 0 { continue }
+        let (at, step, _, t) = h.place_of(c)
+        for k in 0..t / 2 {
+            let to = at + k / 2 * 4 * step + k % 2 * 4
+            if h.plain { if h.some[c] != 0 { avc_exact(mut h.c, c * 256 + k * 16, 4, mut h.now.dots[c], to, step, h.colour_max, way) }; continue }
+            if (h.some[c] >> k.to_u32()) & 1 == 1 { avc_four(mut h.c, c * 256 + k * 16, mut h.now.dots[c], to, step, h.colour_max) }
+        }
+    }
+}
+
+fn Avc.add_grains(mut h: Avc) {
+    if h.filled[h.spot] == 0 { return }
+    h.add_plane(0, 0)
+    if h.f.chroma == 3 { h.add_plane(1, 0); h.add_plane(2, 0) } else { h.add_colour(false, 0) }
+}
+
+// --- Continuing the surroundings ---
+
+/// Which neighbours may be continued: left (upper and lower half), above, above to both sides.
+@derive(Copy)
+struct AvcSides { up: bool = false, low: bool = false, above: bool = false, right: bool = false, corner: bool = false }
+
+fn Avc.may(h: Avc, s: u64) -> bool { s != AVC_NONE && (!h.r.careful || h.now.kind[s] & AVC_IN != 0) }
+
+fn Avc.sides(h: Avc) -> AvcSides {
+    let s = AvcSides { above: h.may(h.nb), right: h.may(h.nc), corner: h.may(h.nd), up: h.may(h.na), low: false }
+    s.low = s.up
+    if h.skew && h.na != AVC_NONE {
+        if h.field { s.low = h.may(h.lspot[8]) } else { let both = h.may(h.lspot[0]) && h.may(h.lspot[1]); s.up = both; s.low = both }
+    }
+    s
+}
+
+/// Fills a block of 4 or 8 in one of nine ways. `p` runs from the bottom left up to the corner, and then to the right.
+@overflow(wrap)
+fn avc_way(mut plane: Vec<u16>, at: u64, step: u64, n: u64, way: i32, p: [i32; 32], left: bool, above: bool) {
+    let z = n
+    for y in 0..n {
+        let to = at + y * step
+        match way {
+            0 => for x in 0..n { plane[to + x] = p[z + 1 + x].to_u16() }
+            1 => { let v = p[z - 1 - y].to_u16(); for x in 0..n { plane[to + x] = v } }
+            3 => for x in 0..n { let k = z + 1 + x + y; plane[to + x] = ((p[k] + 2i32 * p[k + 1] + p[if x + y == 2 * n - 2 { k + 1 } else { k + 2 }] + 2i32) >> 2).to_u16() }
+            4 => for x in 0..n { let k = z + x - y; plane[to + x] = ((p[k - 1] + 2i32 * p[k] + p[k + 1] + 2i32) >> 2).to_u16() }
+            5 => for x in 0..n {
+                let k = z + x - y / 2
+                plane[to + x] = (if 2 * x + 1 < y { let k = z + 2 * x + 1 - y; (p[k - 1] + 2i32 * p[k] + p[k + 1] + 2i32) >> 2 }
+                    else if y % 2 == 0 { (p[k] + p[k + 1] + 1i32) >> 1 } else { (p[k - 1] + 2i32 * p[k] + p[k + 1] + 2i32) >> 2 }).to_u16()
+            }
+            6 => for x in 0..n {
+                let k = z + x / 2 - y
+                plane[to + x] = (if 2 * y + 1 < x { let k = z + x - 2 * y - 1; (p[k - 1] + 2i32 * p[k] + p[k + 1] + 2i32) >> 2 }
+                    else if x % 2 == 0 { (p[k - 1] + p[k] + 1i32) >> 1 } else { (p[k - 1] + 2i32 * p[k] + p[k + 1] + 2i32) >> 2 }).to_u16()
+            }
+            7 => for x in 0..n { let k = z + 1 + x + y / 2; plane[to + x] = (if y % 2 == 0 { (p[k] + p[k + 1] + 1i32) >> 1 } else { (p[k] + 2i32 * p[k + 1] + p[k + 2] + 2i32) >> 2 }).to_u16() }
+            8 => for x in 0..n {
+                let k = y + x / 2
+                plane[to + x] = (if k + 1 >= n { p[0] } else if x % 2 == 0 { (p[n - 1 - k] + p[n - 2 - k] + 1i32) >> 1 } else { (p[n - 1 - k] + 2i32 * p[n - 2 - k] + p[if k + 2 >= n { 0u64 } else { n - 3 - k }] + 2i32) >> 2 }).to_u16()
+            }
+            _ => for x in 0..n { plane[to + x] = p[31].to_u16() }
+        }
+    }
+}
+
+/// The average of what surrounds a block.
+fn avc_mid(p: [i32; 32], n: u64, left: bool, above: bool, none: i32) -> i32 {
+    let sum: i32 = 0
+    if left { for i in 0..n { sum += p[i] } }
+    if above { for i in n + 1..2 * n + 1 { sum += p[i] } }
+    let size = n.to_i32()
+    if left && above { (sum + size) / (2i32 * size) } else if left || above { (sum + size / 2i32) / size } else { none }
+}
+
+/// Builds a plane of small blocks, each from the ones before it.
+fn Avc.small_inside(mut h: Avc, c: u64) fails { Error } {
+    let s = h.sides()
+    let (at, step, _, _) = h.place_of(c)
+    let max = if c == 0 { h.max } else { h.colour_max }
+    let eight = h.now.kind[h.spot] & AVC_EIGHT != 0
+    let grey = (max + 1i32) / 2i32
+    let n: u64 = if eight { 8 } else { 4 }
+    for z in 0..(if eight { 4u64 } else { 16 }) {
+        let (x, y) = if eight { (z & 1, z >> 1) } else { ((z & 1) + (z >> 2 & 1) * 2, (z >> 1 & 1) + (z >> 3) * 2) }
+        let to = at + y * n * step + x * n
+        let left = if x > 0 { true } else if y * n < 8 { s.up } else { s.low }
+        let above = y > 0 || s.above
+        let corner = if x > 0 && y > 0 { true } else if x > 0 { s.above } else if y > 0 { if y * n > 8 { s.low } else { s.up } } else { s.corner }
+        let last = 16 / n - 1
+        let right = if y == 0 { if x == last { s.right } else { s.above } } else if x == last { false } else if eight { true } else { AVC_TURN[(y - 1) * 4 + x + 1].to_u64() < z }
+        let way = h.ways[h.spot * 16 + (if eight { y * 8 + x * 2 } else { y * 4 + x })].to_i32()
+        let p: [i32; 32] = [grey; 32]
+        let d = h.now.dots[c]
+        if left { for i in 0..n { p[n - 1 - i] = d[to + i * step - 1].to_i32() } }
+        if corner { p[n] = d[to - step - 1].to_i32() }
+        if above {
+            for i in 0..n { p[n + 1 + i] = d[to - step + i].to_i32() }
+            for i in 0..n { p[2 * n + 1 + i] = if right { d[to - step + n + i].to_i32() } else { p[2 * n] } }
+        }
+        // Ways that need what isn't there.
+        if !above && (way == 0i32 || way == 3i32 || way == 7i32) || !left && (way == 1i32 || way == 8i32) || way >= 4i32 && way <= 6i32 && !(left && above && corner) { fail avc_damaged() }
+        if eight {
+            let q = p
+            if left {
+                p[n - 1] = if corner { (q[n] + 2i32 * q[n - 1] + q[n - 2] + 2i32) >> 2 } else { (3i32 * q[n - 1] + q[n - 2] + 2i32) >> 2 }
+                for i in 1..n - 1 { p[i] = (q[i - 1] + 2i32 * q[i] + q[i + 1] + 2i32) >> 2 }
+                p[0] = (3i32 * q[0] + q[1] + 2i32) >> 2
+            }
+            if corner {
+                p[n] = if left && above { (q[n - 1] + 2i32 * q[n] + q[n + 1] + 2i32) >> 2 } else if above { (3i32 * q[n] + q[n + 1] + 2i32) >> 2 } else if left { (3i32 * q[n] + q[n - 1] + 2i32) >> 2 } else { q[n] }
+            }
+            if above {
+                p[n + 1] = if corner { (q[n] + 2i32 * q[n + 1] + q[n + 2] + 2i32) >> 2 } else { (3i32 * q[n + 1] + q[n + 2] + 2i32) >> 2 }
+                for i in n + 2..3 * n { p[i] = (q[i - 1] + 2i32 * q[i] + q[i + 1] + 2i32) >> 2 }
+                p[3 * n] = (q[3 * n - 1] + 3i32 * q[3 * n] + 2i32) >> 2
+            }
+        }
+        p[31] = avc_mid(p, n, left, above, grey)
+        avc_way(mut h.now.dots[c], to, step, n, way, p, left, above)
+        let bit = if eight { z * 4 } else { z }
+        if (h.some[c] >> bit.to_u32()) & 1 == 0 { continue }
+        let from = c * 256 + bit * 16
+        if h.plain { avc_exact(mut h.c, from, n, mut h.now.dots[c], to, step, max, if way == 0i32 { 3 } else if way == 1i32 { 4 } else { 0 }) }
+        else if eight { avc_large(mut h.c, from, mut h.now.dots[c], to, step, max) } else { avc_four(mut h.c, from, mut h.now.dots[c], to, step, max) }
+    }
+}
+
+/// A slope through the dots around, for blocks of 16 and for colour.
+@overflow(wrap)
+fn avc_slope(mut plane: Vec<u16>, at: u64, step: u64, w: u64, t: u64, max: i32) {
+    let (hx, hy) = (w / 2, t / 2)
+    let (a, b): (i32, i32) = (0, 0)
+    let up = at - step
+    for i in 1..hx + 1 { a += i.to_i32() * (plane[up + hx - 1 + i].to_i32() - plane[up + hx - 1 - i].to_i32()) }
+    for i in 1..hy + 1 { b += i.to_i32() * (plane[at + (hy - 1 + i) * step - 1].to_i32() - (if i == hy { plane[up - 1] } else { plane[at + (hy - 1 - i) * step - 1] }).to_i32()) }
+    let (sx, sy) = if w == 16 { ((5i32 * a + 32i32) >> 6, (5i32 * b + 32i32) >> 6) } else { ((34i32 * a + 32i32) >> 6, if t == 16 { (5i32 * b + 32i32) >> 6 } else { (34i32 * b + 32i32) >> 6 }) }
+    let mid = 16i32 * (plane[at + (t - 1) * step - 1].to_i32() + plane[up + w - 1].to_i32())
+    for y in 0..t {
+        let v = mid + sy * (y.to_i32() - hy.to_i32() + 1i32) - sx * (hx.to_i32() - 1i32) + 16i32
+        for x in 0..w { plane[at + y * step + x] = avc_dot((v + sx * x.to_i32()) >> 5, max) }
+    }
+}
+
+fn avc_flat(mut plane: Vec<u16>, at: u64, step: u64, w: u64, t: u64, v: i32) {
+    let d = v.to_u16()
+    for y in 0..t { for x in 0..w { plane[at + y * step + x] = d } }
+}
+fn avc_repeat(mut plane: Vec<u16>, at: u64, step: u64, w: u64, t: u64, across: bool) {
+    for y in 0..t { for x in 0..w { plane[at + y * step + x] = if across { plane[at + y * step - 1] } else { plane[at - step + x] } } }
+}
+
+fn Avc.build_inside(mut h: Avc) fails { Error } {
+    let planes: u64 = if h.f.chroma == 3 { 3 } else { 1 }
+    if h.now.kind[h.spot] & AVC_PARTS != 0 {
+        if h.filled[h.spot] == 0 { h.some = [0, 0, 0]; h.plain = false }
+        for c in 0..planes { h.small_inside(c)? }
+    } else {
+        for c in 0..planes {
+            h.sixteen_inside(c)?
+            if (h.average >> c.to_u32()) & 1 == 1 {
+                let q = if c == 0 { (h.qp + (h.f.depth - 8).to_i64() * 6).to_u64() } else { h.colour_step(c, h.qp) }
+                h.averages(c, h.r.small[(c * 88 + q) * 16])
+            }
+            h.add_plane(c, if h.plain && h.way16 < 2 { h.way16 + 1 } else { 0 })
+        }
+    }
+    if h.f.chroma == 1 || h.f.chroma == 2 {
+        let way = h.tints[h.spot]
+        h.colour_inside(way)?
+        if h.filled[h.spot] >> 4 & 3 != 0 { h.add_colour(true, if !h.plain { 0 } else if way == 2 { 1 } else if way == 1 { 2 } else { 0 }) }
+    }
+}
+
+/// Continues the surroundings into a whole block of a plane.
+fn Avc.sixteen_inside(mut h: Avc, c: u64) fails { Error } {
+    let s = h.sides()
+    let left = s.up && s.low
+    let (at, step, _, _) = h.place_of(c)
+    let max = if c == 0 { h.max } else { h.colour_max }
+    match h.way16 {
+        0 => { if !s.above { fail avc_damaged() }; avc_repeat(mut h.now.dots[c], at, step, 16, 16, false) }
+        1 => { if !left { fail avc_damaged() }; avc_repeat(mut h.now.dots[c], at, step, 16, 16, true) }
+        2 => {
+            let sum: i32 = 0
+            if left { for i in 0..16u64 { sum += h.now.dots[c][at + i * step - 1].to_i32() } }
+            if s.above { for i in 0..16u64 { sum += h.now.dots[c][at - step + i].to_i32() } }
+            avc_flat(mut h.now.dots[c], at, step, 16, 16, if left && s.above { (sum + 16i32) >> 5 } else if left || s.above { (sum + 8i32) >> 4 } else { (max + 1i32) / 2i32 })
+        }
+        _ => { if !left || !s.above || !s.corner { fail avc_damaged() }; avc_slope(mut h.now.dots[c], at, step, 16, 16, max) }
+    }
+}
+
+/// Continues the surroundings into both small planes of colour.
+fn Avc.colour_inside(mut h: Avc, way: u8) fails { Error } {
+    let s = h.sides()
+    let max = h.colour_max
+    for c in 1..3u64 {
+        let (at, step, _, t) = h.place_of(c)
+        if way == 0 {
+            for k in 0..t / 2 {
+                let (x, y) = (k % 2, k / 2)
+                let to = at + y * 4 * step + x * 4
+                let left = if y * 4 < t / 2 { s.up } else { s.low }
+                let (a, b): (i32, i32) = (0, 0)
+                if left { for i in 0..4u64 { a += h.now.dots[c][at + (y * 4 + i) * step - 1].to_i32() } }
+                if s.above { for i in 0..4u64 { b += h.now.dots[c][at - step + x * 4 + i].to_i32() } }
+                // On the diagonal both count, elsewhere the nearer side goes first.
+                let v = if x == 0 && y == 0 || x == 1 && y > 0 { if left && s.above { (a + b + 4i32) >> 3 } else if left { (a + 2i32) >> 2 } else if s.above { (b + 2i32) >> 2 } else { (max + 1i32) / 2i32 } }
+                    else if x == 1 { if s.above { (b + 2i32) >> 2 } else if left { (a + 2i32) >> 2 } else { (max + 1i32) / 2i32 } }
+                    else if left { (a + 2i32) >> 2 } else if s.above { (b + 2i32) >> 2 } else { (max + 1i32) / 2i32 }
+                avc_flat(mut h.now.dots[c], to, step, 4, 4, v)
+            }
+            continue
+        }
+        let left = s.up && s.low
+        if way != 2 && !left || way != 1 && !s.above || way == 3 && !s.corner { fail avc_damaged() }
+        if way == 3 { avc_slope(mut h.now.dots[c], at, step, 8, t, max) } else { avc_repeat(mut h.now.dots[c], at, step, 8, t, way == 1) }
+    }
+}
+
+// --- Smoothing the edges between blocks ---
+
+/// One stretch of an edge: `over` steps across it, `along` follows it.
+@derive(Copy)
+struct AvcSeam { at: u64, over: u64, along: u64, n: u64, alpha: i32, beta: i32, most: i32, strong: bool, light: bool, max: i32 }
+
+@overflow(wrap)
+fn avc_seam(mut d: Vec<u16>, s: AvcSeam) {
+    let o = s.over
+    for i in 0..s.n {
+        let k = s.at + i * s.along
+        let (p0, p1, q0, q1) = (d[k - o].to_i32(), d[k - 2 * o].to_i32(), d[k].to_i32(), d[k + o].to_i32())
+        if avc_gap(p0, q0) >= s.alpha || avc_gap(p1, p0) >= s.beta || avc_gap(q1, q0) >= s.beta { continue }
+        if !s.light {
+            if s.strong { d[k - o] = ((2i32 * p1 + p0 + q1 + 2i32) >> 2).to_u16(); d[k] = ((2i32 * q1 + q0 + p1 + 2i32) >> 2).to_u16(); continue }
+            let t = s.most + 1i32
+            let v = avc_held((((q0 - p0) << 2) + (p1 - q1) + 4i32) >> 3, t)
+            d[k - o] = avc_dot(p0 + v, s.max); d[k] = avc_dot(q0 - v, s.max)
+            continue
+        }
+        let (p2, q2) = (d[k - 3 * o].to_i32(), d[k + 2 * o].to_i32())
+        let (ap, aq) = (avc_gap(p2, p0) < s.beta, avc_gap(q2, q0) < s.beta)
+        if s.strong {
+            let near = avc_gap(p0, q0) < (s.alpha >> 2) + 2i32
+            if ap && near {
+                let p3 = d[k - 4 * o].to_i32()
+                d[k - o] = ((p2 + 2i32 * (p1 + p0 + q0) + q1 + 4i32) >> 3).to_u16()
+                d[k - 2 * o] = ((p2 + p1 + p0 + q0 + 2i32) >> 2).to_u16()
+                d[k - 3 * o] = ((2i32 * p3 + 3i32 * p2 + p1 + p0 + q0 + 4i32) >> 3).to_u16()
+            } else { d[k - o] = ((2i32 * p1 + p0 + q1 + 2i32) >> 2).to_u16() }
+            if aq && near {
+                let q3 = d[k + 3 * o].to_i32()
+                d[k] = ((p1 + 2i32 * (p0 + q0 + q1) + q2 + 4i32) >> 3).to_u16()
+                d[k + o] = ((p0 + q0 + q1 + q2 + 2i32) >> 2).to_u16()
+                d[k + 2 * o] = ((2i32 * q3 + 3i32 * q2 + q1 + q0 + p0 + 4i32) >> 3).to_u16()
+            } else { d[k] = ((2i32 * q1 + q0 + p1 + 2i32) >> 2).to_u16() }
+            continue
+        }
+        let t = s.most + (if ap { 1i32 } else { 0i32 }) + (if aq { 1i32 } else { 0i32 })
+        let v = avc_held((((q0 - p0) << 2) + (p1 - q1) + 4i32) >> 3, t)
+        if ap { d[k - 2 * o] = (p1 + avc_held((p2 + ((p0 + q0 + 1i32) >> 1) - 2i32 * p1) >> 1, s.most)).to_u16() }
+        if aq { d[k + o] = (q1 + avc_held((q2 + ((p0 + q0 + 1i32) >> 1) - 2i32 * q1) >> 1, s.most)).to_u16() }
+        d[k - o] = avc_dot(p0 + v, s.max); d[k] = avc_dot(q0 - v, s.max)
+    }
+}
+@inline @overflow(wrap)
+fn avc_gap(a: i32, b: i32) -> i32 { let d = a - b; if d < 0i32 { -d } else { d } }
+@inline @overflow(wrap)
+fn avc_held(v: i32, t: i32) -> i32 { if v < -t { -t } else if v > t { t } else { v } }
+
+/// Whether two small blocks came from different places. `limit` is how far apart up and down is still the same.
+fn avc_apart(p: AvcPic, a: u64, ab: u64, b: u64, bb: u64, limit: i32) -> bool {
+    let (qa, qb) = (a * 8 + (ab >> 3) * 2 + ((ab >> 1) & 1), b * 8 + (bb >> 3) * 2 + ((bb >> 1) & 1))
+    let (a0, a1, b0, b1) = (p.who[qa], p.who[qa + 4], p.who[qb], p.who[qb + 4])
+    let (ma, mb) = ((a * 32 + ab) * 2, (b * 32 + bb) * 2)
+    if a0 == b0 && a1 == b1 {
+        let far = avc_far(p, ma, mb, limit) || avc_far(p, ma + 32, mb + 32, limit)
+        if !far || a0 != a1 { return far }
+        return avc_far(p, ma, mb + 32, limit) || avc_far(p, ma + 32, mb, limit)
+    }
+    if a0 == b1 && a1 == b0 { return avc_far(p, ma, mb + 32, limit) || avc_far(p, ma + 32, mb, limit) }
+    true
+}
+@inline @overflow(wrap)
+fn avc_far(p: AvcPic, a: u64, b: u64, limit: i32) -> bool {
+    avc_gap(p.mv[a].to_i32(), p.mv[b].to_i32()) >= 4i32 || avc_gap(p.mv[a + 1].to_i32(), p.mv[b + 1].to_i32()) >= limit
+}
+
+/// Smooths all edges of the picture that was just finished.
+fn Avc.seams(mut h: Avc) {
+    let step: u64 = if h.s.field { 2 } else { 1 }
+    if h.mixed { for y in 0..h.rows / 2 { for x in 0..h.cols { h.seam_block(x, y * 2); h.seam_block(x, y * 2 + 1) } }; return }
+    let y: u64 = if h.s.bottom { 1 } else { 0 }
+    while y < h.rows { for x in 0..h.cols { h.seam_block(x, y) }; y += step }
+}
+
+/// How strongly the edge between two small blocks is smoothed.
+fn Avc.strength(h: Avc, p: u64, pb: u64, q: u64, qb: u64, outer: bool, down: bool, mixed: bool, limit: i32) -> u8 {
+    let (kp, kq) = (h.now.kind[p], h.now.kind[q])
+    if (kp | kq) & AVC_IN != 0 {
+        if !outer { return 3 }
+        if !down { return 4 }
+        return if (kp | kq) & AVC_FIELD == 0 { 4 } else { 3 }
+    }
+    if (h.lit[p] >> pb.to_u16()) & 1 != 0 || (h.lit[q] >> qb.to_u16()) & 1 != 0 { return 2 }
+    if mixed || avc_apart(h.now, p, pb, q, qb, limit) { 1 } else { 0 }
+}
+
+/// The settings that a slice leaves for smoothing.
+@derive(Copy)
+struct AvcCut { seams: u64 = 0, alpha: i64 = 0, beta: i64 = 0, colour: [i64; 2] = [0, 0] }
+
+/// An edge along a block: `k` is how far in it lies, `shift` an extra row for fields.
+@derive(Copy)
+struct AvcEdge { x: u64, y: u64, down: bool, k: u64, over: u64 = 0, shift: u64 = 0, qp: i64, qq: i64, cut: AvcCut, eight: bool = false }
+
+/// Smooths one edge in every plane, with a strength for each of its 16 lines.
+fn Avc.edge(mut h: Avc, e: AvcEdge, strong: [u8; 16]) {
+    let any: u8 = 0
+    for v in strong { any |= v }
+    if any == 0 { return }
+    let field = h.now.kind[e.y * h.cols + e.x] & AVC_FIELD != 0
+    for c in 0..(if h.f.chroma == 0 { 1u64 } else { 3u64 }) {
+        let full = c == 0 || h.f.chroma == 3
+        let (sx, sy): (u32, u32) = if full { (0, 0) } else { (1, if h.f.chroma == 1 { 1 } else { 0 }) }
+        let (cross, slow) = if e.down { (sy, sx) } else { (sx, sy) }
+        if full && e.eight && e.k % 8 != 0 || cross == 1 && e.k % 8 != 0 { continue }
+        let (a, b) = if c == 0 { (e.qp, e.qq) } else { (avc_colour(std.num.min<i64>(e.qp + e.cut.colour[c - 1], 51)), avc_colour(std.num.min<i64>(e.qq + e.cut.colour[c - 1], 51))) }
+        let mean = (a + b + 1) >> 1
+        let up = ((if c == 0 { h.f.depth } else { h.f.colour_depth }) - 8).to_i32()
+        let (ia, ib) = (std.num.clamp<i64>(mean + e.cut.alpha, 0, 51).to_u64(), std.num.clamp<i64>(mean + e.cut.beta, 0, 51).to_u64())
+        let (alpha, beta) = (AVC_ALPHA[ia].to_i32() << up, AVC_BETA[ib].to_i32() << up)
+        if alpha == 0i32 || beta == 0i32 { continue }
+        let wide = (h.cols * 16) >> sx
+        let tall = 16u64 >> sy
+        let (head, step) = if field { ((e.y >> 1) * 2 * tall + (e.y & 1), wide * 2) } else { (e.y * tall, wide) }
+        let at = (head + e.shift) * wide + ((e.x * 16) >> sx) + (if e.down { (e.k >> cross) * step } else { e.k >> cross })
+        let (over, along) = if e.down { (if e.over > 0 { wide * e.over } else { step }, 1u64) } else { (1u64, step) }
+        let lines = 16u64 >> slow
+        let i: u64 = 0
+        while i < lines {
+            let v = strong[avc_line(i, slow, field || e.down)]
+            let j = i + 1
+            while j < lines && strong[avc_line(j, slow, field || e.down)] == v { j += 1 }
+            if v > 0 {
+                avc_seam(mut h.now.dots[c], AvcSeam { at: at + i * along, over, along, n: j - i, alpha, beta, most: if v < 4 { AVC_LEAST[(v.to_u64() - 1) * 52 + ia].to_i32() << up } else { 0 }, strong: v > 3, light: full, max: if c == 0 { h.max } else { h.colour_max } })
+            }
+            i = j
+        }
+    }
+}
+
+/// The line of light that a line of colour goes with.
+@inline
+fn avc_line(i: u64, slow: u32, plain: bool) -> u64 { if slow == 0 { i } else if plain { i * 2 } else { (i >> 1) * 4 + (i & 1) } }
+
+fn Avc.seam_block(mut h: Avc, x: u64, y: u64) {
+    let cols = h.cols
+    let s = y * cols + x
+    let id = h.of_slice[s]
+    if id == 0 { return }
+    let cut = h.cuts[id.to_u64() - h.cut_base]
+    if cut.seams == 1 { return }
+    let kind = h.now.kind[s]
+    let field = kind & AVC_FIELD != 0
+    let limit: i32 = if field { 2 } else { 4 }
+    let qq = h.qps[s].to_i64()
+    let (low, pair) = (y & 1, s - (y & 1) * cols)
+    let eight = kind & AVC_EIGHT != 0
+    if x > 0 && (cut.seams == 0 || h.of_slice[s - 1] == id) && h.of_slice[s - 1] != 0 {
+        if h.mixed && h.is_field(s - 1) != field {
+            let strong: [[u8; 16]; 2] = [[0; 16], [0; 16]]
+            for k in 0..16u64 {
+                let (which, row) = if field { let r = k * 2 + low; (r >> 4, r & 15) } else { (k & 1, (k + low * 16) >> 1) }
+                strong[which][k] = h.strength(pair - 1 + which * cols, (row >> 2) * 4 + 3, s, (k >> 2) * 4, true, false, true, limit)
+            }
+            for i in 0..2u64 { h.edge(AvcEdge { x, y, down: false, k: 0, qp: h.qps[pair - 1 + i * cols].to_i64(), qq, cut }, strong[i]) }
+        } else {
+            let strong: [u8; 16] = [0; 16]
+            for r in 0..4u64 { let v = h.strength(s - 1, r * 4 + 3, s, r * 4, true, false, false, limit); for k in 0..4u64 { strong[r * 4 + k] = v } }
+            h.edge(AvcEdge { x, y, down: false, k: 0, qp: h.qps[s - 1].to_i64(), qq, cut }, strong)
+        }
+    }
+    let quiet = kind & AVC_WHOLE != 0 && h.lit[s] == 0
+    if !quiet { h.inner_edges(x, y, s, false, kind, limit, qq, cut) }
+    // The top edge.
+    let p = AVC_NONE
+    let across = false
+    if !h.mixed { let up: u64 = if h.s.field { 2 } else { 1 }; if y >= up { p = s - up * cols } }
+    else if field { if y > 1 { let a = pair - cols; if h.is_field(a) { p = a - cols + low * cols } else { p = a; across = true } } }
+    else if low == 1 { p = pair } else if y > 0 {
+        p = s - cols
+        if h.is_field(p) {
+            if h.of_slice[p] != 0 && (cut.seams == 0 || h.of_slice[p] == id) {
+                for i in 0..2u64 {
+                    let a = p - cols + i * cols
+                    let strong: [u8; 16] = [0; 16]
+                    for r in 0..4u64 { let v = h.strength(a, 12 + r, s, r, true, true, true, limit); for k in 0..4u64 { strong[r * 4 + k] = v } }
+                    h.edge(AvcEdge { x, y, down: true, k: 0, over: 2, shift: i, qp: h.qps[a].to_i64(), qq, cut }, strong)
+                }
+            }
+            p = AVC_NONE
+        }
+    }
+    if p != AVC_NONE && h.of_slice[p] != 0 && (cut.seams == 0 || h.of_slice[p] == id) {
+        let strong: [u8; 16] = [0; 16]
+        for r in 0..4u64 { let v = h.strength(p, 12 + r, s, r, true, true, across, limit); for k in 0..4u64 { strong[r * 4 + k] = v } }
+        h.edge(AvcEdge { x, y, down: true, k: 0, qp: h.qps[p].to_i64(), qq, cut }, strong)
+    }
+    if !quiet { h.inner_edges(x, y, s, true, kind, limit, qq, cut) }
+}
+
+fn Avc.inner_edges(mut h: Avc, x: u64, y: u64, s: u64, down: bool, kind: u16, limit: i32, qq: i64, cut: AvcCut) {
+    let eight = kind & AVC_EIGHT != 0
+    for e in 1..4u64 {
+        // Blocks of 8 have one edge inside, but half-width colour still has all of them.
+        if eight && e != 2 && !(down && h.f.chroma == 2) { continue }
+        let strong: [u8; 16] = [0; 16]
+        for r in 0..4u64 {
+            let q = if down { e * 4 + r } else { r * 4 + e }
+            let v = if kind & AVC_IN != 0 { 3u8 } else {
+                let p = if down { q - 4 } else { q - 1 }
+                if (h.lit[s] >> p.to_u16()) & 1 != 0 || (h.lit[s] >> q.to_u16()) & 1 != 0 { 2u8 } else if kind & AVC_WHOLE == 0 && avc_apart(h.now, s, p, s, q, limit) { 1u8 } else { 0u8 }
+            }
+            for k in 0..4u64 { strong[r * 4 + k] = v }
+        }
+        h.edge(AvcEdge { x, y, down, k: e * 4, qp: qq, qq, cut, eight }, strong)
+    }
+}

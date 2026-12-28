@@ -15,6 +15,8 @@ pub enum Taste {
     Files { part: Vec<u8>, share: f64, total: u64, heads: u64, count: u64 }
     /// Some faces out of the middle of every body. `faces` counts all triangles, `pictures` is the size of what is on them.
     Solid { part: Model, share: f64, faces: u64, pictures: u64 }
+    /// One picture of a film and a stretch of its sound, if it has them.
+    Film { look: Vec<Taste>, sound: Vec<Taste> }
     /// Small enough to convert whole.
     Whole
 }
@@ -34,18 +36,7 @@ pub fn taste(data: [u8], f: Format) -> Taste {
         }
         .Audio => {
             let .Ok(a) = try read_audio(data, f) else { return .Nothing }
-            let total = a.pcm_le.len()
-            if total <= MOST_SOUND { return .Sound { part: move a, share: 1.0, total } }
-            let step = (a.format.bits_per_sample.to_u64() + 7) / 8 * a.format.channels.to_u64()
-            let long = MOST_SOUND / STRETCHES / step * step
-            let some: Vec<u8> = Vec.with_capacity<u8>(MOST_SOUND)
-            for i in 0..STRETCHES {
-                let from = (total - long) * i / (STRETCHES - 1) / step * step
-                for k in from..from + long { some.push(a.pcm_le[k]) }
-                soften(mut some, i * long, long, step, a.format.channels.to_u64())
-            }
-            let share = some.len().to_f64() / total.to_f64()
-            .Sound { part: flac.Audio { format: a.format, pcm_le: move some }, share, total }
+            stretches(move a)
         }
         .Archive => {
             if f == .Djvu {
@@ -104,6 +95,7 @@ pub fn taste(data: [u8], f: Format) -> Taste {
             }
             .Solid { part: move part, share: some.to_f64() / all.to_f64(), faces, pictures }
         }
+        .Video => film_taste(data, f)
         _ => .Whole
     }
 }
@@ -145,6 +137,89 @@ priv fn soften(mut d: Vec<u8>, from: u64, long: u64, step: u64, ways: u64) {
     } } }
 }
 
+priv fn stretches(move a: flac.Audio) -> Taste {
+    let total = a.pcm_le.len()
+    if total <= MOST_SOUND { return .Sound { part: move a, share: 1.0, total } }
+    let step = (a.format.bits_per_sample.to_u64() + 7) / 8 * a.format.channels.to_u64()
+    let long = MOST_SOUND / STRETCHES / step * step
+    let some: Vec<u8> = Vec.with_capacity<u8>(MOST_SOUND)
+    for i in 0..STRETCHES {
+        let from = (total - long) * i / (STRETCHES - 1) / step * step
+        for k in from..from + long { some.push(a.pcm_le[k]) }
+        soften(mut some, i * long, long, step, a.format.channels.to_u64())
+    }
+    let share = some.len().to_f64() / total.to_f64()
+    .Sound { part: flac.Audio { format: a.format, pcm_le: move some }, share, total }
+}
+
+/// Eight seconds from the middle of its sound, and a picture.
+priv fn film_taste(data: [u8], f: Format) -> Taste {
+    let (look, sound): (Vec<Taste>, Vec<Taste>) = ([], [])
+    if (try read_reel(data, f)) is .Ok(m) {
+        if m.first(.Sound) is .Some(i) {
+            let s = m.strands[i].twin()
+            let n = s.beats.len()
+            let long = if s.beats[n - 1].show > s.beats[0].show && s.beats[0].show != NOWHEN { (s.beats[n - 1].show - s.beats[0].show).to_f64() / s.scale.to_f64() } else { n.to_f64() / 40.0 }
+            let k = std.num.clamp<u64>((n.to_f64() * 8.0 / std.f64.max(long, 8.0) + 1.0).to_u64(), 1, n)
+            if k < n { s.beats = s.beats[(n - k) / 2..(n - k) / 2 + k].to_vec() }
+            if (try reel_sound(Movie { strands: [move s], called: m.called.clone() }, m.bytes(data))) is .Ok(a) {
+                if a.pcm_le.len() > 0 {
+                    if k == n { sound.push(stretches(move a)) } else { let part = k.to_f64() / n.to_f64(); let total = (a.pcm_le.len().to_f64() / part).to_u64(); sound.push(.Sound { part: move a, share: part, total }) }
+                }
+            }
+        }
+        if (try film_as(data, f, .Bmp, .Good)) is .Ok(shot) { if (try decode_image(shot, .Bmp)) is .Ok(p) { look.push(bands(move p)) } }
+    }
+    if f == .Wmv || f == .Ogv { if (try film_sound(data, f)) is .Ok(a) { sound.push(stretches(move a)) } }
+    .Film { look, sound }
+}
+
+/// How large a film will be: from what goes over as it is, or from a few pictures out of its middle.
+priv fn film_weight(data: [u8], from: Format, to: Format, quality: Quality, sound: [Taste]) -> Option<Weight> {
+    let .Ok(m) = try Making.open(data, from, to, quality) else { return .None }
+    let heard: u64 = 0
+    if to.family() == .Video && to != .Apng && to != .Y4m && to != .Yuv {
+        for s in m.movie.strands { if s.kind == .Sound && to != .Avi && lay_sound(s, m.movie.bytes(data), to) is .Some(_) { for b in s.beats { heard += b.size + s.front.len() } } }
+        if heard == 0 && sound.len() > 0 { if weigh(sound[0], data, from, if to == .Avi { .Wav } else { .M4a }, quality) is .Some(w) { heard = w.bytes } }
+    }
+    let s = m.movie.strands[m.sight ?? 0]
+    let n = s.beats.len()
+    if m.laid.len() > 0 {
+        let sum: u64 = heard + 2000
+        for b in m.laid[0].s.beats { sum += b.size + 14 }
+        return .Some(Weight { bytes: sum, exact: false })
+    }
+    // From a picture that stands on its own, in the middle if there is one.
+    let from_: u64 = 0
+    for i in 0..n { if s.beats[i].key && (i <= n / 2 || from_ == 0) { from_ = i } }
+    m.watch[0].next = from_
+    let area = std.num.max<u64>(s.w * s.h, 1)
+    let most = std.num.clamp<u64>(5000000 / area, 3, 16)
+    let got: u64 = 0
+    while got < most {
+        let .Ok(more) = try m.taste(data) else { return .None }
+        if !more { break }
+        got += 1
+    }
+    if got == 0 { return .None }
+    let long = n.to_f64() * m.pace[1].to_f64() / m.pace[0].to_f64()
+    let bytes: f64 = match to {
+        .Mp4 | .Mov | .Mkv => {
+            let first = m.beats[0].size.to_f64()
+            let rest = if got > 1 { (m.film.len() - m.beats[0].size).to_f64() / (got - 1).to_f64() } else { first }
+            first * (n / 250 + 1).to_f64() + (rest + 14.0) * n.to_f64()
+        }
+        .Avi => m.avis[0].total.to_f64() / std.num.max<u64>(m.avis[0].shots.len(), 1).to_f64() * n.to_f64()
+        .Y4m | .Yuv => m.out.len().to_f64() / std.num.max<u64>(m.count, 1).to_f64() * n.to_f64()
+        _ => {
+            let ends = std.f64.max(m.time(m.watch[0].last + m.watch[0].step), 0.02)
+            if n <= got { long = ends }
+            (if to == .Gif { m.gifs[0].finish((ends * 100.0 + 0.5).to_i64()) } else { m.apngs[0].finish((ends * 1000.0 + 0.5).to_i64()) }).len().to_f64() * long / ends
+        }
+    }
+    .Some(Weight { bytes: bytes.to_u64() + heard, exact: false })
+}
+
 priv fn bands(move src: image.Image) -> Taste {
     let (w, h) = (src.w.to_u64(), src.h.to_u64())
     if w * h <= MOST_PIXELS { return .Picture { part: move src, share: 1.0, w, h, icon: 0, mac: 0 } }
@@ -166,8 +241,15 @@ priv fn bands(move src: image.Image) -> Taste {
 
 /// The size of `data` as a `to`, or none when it can't become one.
 pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -> Option<Weight> {
+    if from == .Gif && to.family() == .Video { return film_weight(data, from, to, quality, []) }
     match t {
         .Nothing => .None
+        .Film { look, sound } => {
+            if to.family() == .Video || to == .Gif { return film_weight(data, from, to, quality, sound) }
+            let part: [Taste] = if to.family() == .Audio { sound } else { look }
+            if part.len() == 0 { return .None }
+            weigh(part[0], data, from, to, quality)
+        }
         .Whole => whole(data, from, to, quality)
         .Picture { part, share, w, h, icon, mac } => {
             // A JPEG goes into a PDF as it is.
@@ -207,7 +289,7 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             let extra = read_notes(data, from).size(to)
             if to == .Mp3 {
                 let step = (part.format.bits_per_sample.to_u64() + 7) / 8 * part.format.channels.to_u64()
-                return .Some(Weight { bytes: mp3_size(part.format, total / step, quality) + extra, exact: true })
+                return .Some(Weight { bytes: mp3_size(part.format, total / step, quality) + extra, exact: from.family() == .Audio || share == 1.0 })
             }
             if share == 1.0 { return whole(data, from, to, quality) }
             if to == .M4a || to == .Ogg || to == .Opus {
@@ -217,12 +299,13 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
                 return .Some(Weight { bytes: ((made.len() - front).to_f64() / share).to_u64() + front + extra, exact: false })
             }
             // These three keep every sample as it is, behind a header.
-            if to == .Wav { return .Some(Weight { bytes: total + (total & 1) + extra + 44, exact: true }) }
-            if to == .Aiff { return .Some(Weight { bytes: total + (total & 1) + extra + 54, exact: true }) }
-            if to == .Au { return .Some(Weight { bytes: total + 24, exact: true }) }
-            if to == .W64 { return .Some(Weight { bytes: (total + 7) / 8 * 8 + 104, exact: true }) }
-            if to == .Rf64 { return .Some(Weight { bytes: total + (total & 1) + 80, exact: true }) }
-            if to == .Caf { return .Some(Weight { bytes: total + 68, exact: true }) }
+            let sure = from.family() == .Audio
+            if to == .Wav { return .Some(Weight { bytes: total + (total & 1) + extra + 44, exact: sure }) }
+            if to == .Aiff { return .Some(Weight { bytes: total + (total & 1) + extra + 54, exact: sure }) }
+            if to == .Au { return .Some(Weight { bytes: total + 24, exact: sure }) }
+            if to == .W64 { return .Some(Weight { bytes: (total + 7) / 8 * 8 + 104, exact: sure }) }
+            if to == .Rf64 { return .Some(Weight { bytes: total + (total & 1) + 80, exact: sure }) }
+            if to == .Caf { return .Some(Weight { bytes: total + 68, exact: sure }) }
             let .Ok(made) = try write_audio(flac.Audio { format: part.format, pcm_le: part.pcm_le.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64() + extra, exact: false })
         }

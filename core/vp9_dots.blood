@@ -1,0 +1,356 @@
+/// From stored values back to dots in VP9 (sections 8.6 and 8.7), and the smoothing of the seams (section 8.8).
+namespace transfuse
+
+@inline @overflow(wrap)
+fn vp9_r(v: i64) -> i64 { (v + 8192) >> 14 }
+/// Turns a pair by an angle: a × p - b × q, and a × q + b × p.
+@inline @overflow(wrap)
+fn vp9_turn(a: i64, b: i64, p: i64, q: i64) -> (i64, i64) { (vp9_r(a * p - b * q), vp9_r(a * q + b * p)) }
+
+@inline @overflow(wrap)
+fn vp9_dct4(a: i64, b: i64, c: i64, d: i64) -> (i64, i64, i64, i64) {
+    let (e, f) = (vp9_r((a + c) * 11585), vp9_r((a - c) * 11585))
+    let (g, h) = vp9_turn(b, d, 6270, 15137)
+    (e + h, f + g, f - g, e - h)
+}
+@overflow(wrap)
+fn vp9_dct8(i: [i64; 8]) -> [i64; 8] {
+    let (e0, e1, e2, e3) = vp9_dct4(i[0], i[2], i[4], i[6])
+    let (a4, a7) = vp9_turn(i[1], i[7], 3196, 16069)
+    let (a5, a6) = vp9_turn(i[5], i[3], 13623, 9102)
+    let (b4, b5, b6, b7) = (a4 + a5, a4 - a5, a7 - a6, a6 + a7)
+    let (c5, c6) = (vp9_r((b6 - b5) * 11585), vp9_r((b5 + b6) * 11585))
+    [e0 + b7, e1 + c6, e2 + c5, e3 + b4, e3 - b4, e2 - c5, e1 - c6, e0 - b7]
+}
+@overflow(wrap)
+fn vp9_dct16(i: [i64; 16]) -> [i64; 16] {
+    let e = vp9_dct8([i[0], i[2], i[4], i[6], i[8], i[10], i[12], i[14]])
+    let (s8, s15) = vp9_turn(i[1], i[15], 1606, 16305)
+    let (s9, s14) = vp9_turn(i[9], i[7], 12665, 10394)
+    let (s10, s13) = vp9_turn(i[5], i[11], 7723, 14449)
+    let (s11, s12) = vp9_turn(i[13], i[3], 15679, 4756)
+    let (t8, t9, t10, t11) = (s8 + s9, s8 - s9, s11 - s10, s10 + s11)
+    let (t12, t13, t14, t15) = (s12 + s13, s12 - s13, s15 - s14, s14 + s15)
+    let (u9, u14) = vp9_turn(t14, t9, 6270, 15137)
+    let (u10, u13) = (vp9_r(0i64 - t10 * 6270 - t13 * 15137), vp9_r(t13 * 6270 - t10 * 15137))
+    let (w8, w9, w10, w11) = (t8 + t11, u9 + u10, u9 - u10, t8 - t11)
+    let (w12, w13, w14, w15) = (t15 - t12, u14 - u13, u13 + u14, t12 + t15)
+    let (x10, x13) = (vp9_r((w13 - w10) * 11585), vp9_r((w10 + w13) * 11585))
+    let (x11, x12) = (vp9_r((w12 - w11) * 11585), vp9_r((w11 + w12) * 11585))
+    let o: [i64; 8] = [w15, w14, x13, x12, x11, x10, w9, w8]
+    let out: [i64; 16] = [0; 16]
+    for k in 0..8u64 { out[k] = e[k] + o[k]; out[15 - k] = e[k] - o[k] }
+    out
+}
+@overflow(wrap)
+fn vp9_dct32(i: [i64; 32]) -> [i64; 32] {
+    let half: [i64; 16] = [0; 16]
+    for k in 0..16u64 { half[k] = i[k * 2] }
+    let e = vp9_dct16(half)
+    let (a16, a31) = vp9_turn(i[1], i[31], 804, 16364)
+    let (a17, a30) = vp9_turn(i[17], i[15], 12140, 11003)
+    let (a18, a29) = vp9_turn(i[9], i[23], 7005, 14811)
+    let (a19, a28) = vp9_turn(i[25], i[7], 15426, 5520)
+    let (a20, a27) = vp9_turn(i[5], i[27], 3981, 15893)
+    let (a21, a26) = vp9_turn(i[21], i[11], 14053, 8423)
+    let (a22, a25) = vp9_turn(i[13], i[19], 9760, 13160)
+    let (a23, a24) = vp9_turn(i[29], i[3], 16207, 2404)
+    let (b16, b17, b18, b19) = (a16 + a17, a16 - a17, a19 - a18, a18 + a19)
+    let (b20, b21, b22, b23) = (a20 + a21, a20 - a21, a23 - a22, a22 + a23)
+    let (b24, b25, b26, b27) = (a24 + a25, a24 - a25, a27 - a26, a26 + a27)
+    let (b28, b29, b30, b31) = (a28 + a29, a28 - a29, a31 - a30, a30 + a31)
+    let (c17, c30) = vp9_turn(b30, b17, 3196, 16069)
+    let (c18, c29) = (vp9_r(0i64 - b18 * 3196 - b29 * 16069), vp9_r(b29 * 3196 - b18 * 16069))
+    let (c21, c26) = vp9_turn(b26, b21, 13623, 9102)
+    let (c22, c25) = (vp9_r(0i64 - b22 * 13623 - b25 * 9102), vp9_r(b25 * 13623 - b22 * 9102))
+    let (d16, d17, d18, d19) = (b16 + b19, c17 + c18, c17 - c18, b16 - b19)
+    let (d20, d21, d22, d23) = (b23 - b20, c22 - c21, c21 + c22, b20 + b23)
+    let (d24, d25, d26, d27) = (b24 + b27, c25 + c26, c25 - c26, b24 - b27)
+    let (d28, d29, d30, d31) = (b31 - b28, c30 - c29, c29 + c30, b28 + b31)
+    let (f18, f29) = vp9_turn(d29, d18, 6270, 15137)
+    let (f19, f28) = vp9_turn(d28, d19, 6270, 15137)
+    let (f20, f27) = (vp9_r(0i64 - d20 * 6270 - d27 * 15137), vp9_r(d27 * 6270 - d20 * 15137))
+    let (f21, f26) = (vp9_r(0i64 - d21 * 6270 - d26 * 15137), vp9_r(d26 * 6270 - d21 * 15137))
+    let (g16, g17, g18, g19) = (d16 + d23, d17 + d22, f18 + f21, f19 + f20)
+    let (g20, g21, g22, g23) = (f19 - f20, f18 - f21, d17 - d22, d16 - d23)
+    let (g24, g25, g26, g27) = (d31 - d24, d30 - d25, f29 - f26, f28 - f27)
+    let (g28, g29, g30, g31) = (f27 + f28, f26 + f29, d25 + d30, d24 + d31)
+    let o: [i64; 16] = [g31, g30, g29, g28, vp9_r((g20 + g27) * 11585), vp9_r((g21 + g26) * 11585), vp9_r((g22 + g25) * 11585), vp9_r((g23 + g24) * 11585), vp9_r((g24 - g23) * 11585), vp9_r((g25 - g22) * 11585), vp9_r((g26 - g21) * 11585), vp9_r((g27 - g20) * 11585), g19, g18, g17, g16]
+    let out: [i64; 32] = [0; 32]
+    for k in 0..16u64 { out[k] = e[k] + o[k]; out[31 - k] = e[k] - o[k] }
+    out
+}
+
+// --- The other wave, for blocks that differ more as they go on ---
+
+@overflow(wrap)
+fn vp9_adst4(a: i64, b: i64, c: i64, d: i64) -> (i64, i64, i64, i64) {
+    let s0 = 5283 * a + 15212 * c + 9929 * d
+    let s1 = 9929 * a - 5283 * c - 15212 * d
+    let s3 = 13377 * b
+    (vp9_r(s0 + s3), vp9_r(s1 + s3), vp9_r(13377 * (a - c + d)), vp9_r(s0 + s1 - s3))
+}
+@overflow(wrap)
+fn vp9_adst8(i: [i64; 8]) -> [i64; 8] {
+    let (s0, s1) = (16305 * i[7] + 1606 * i[0], 1606 * i[7] - 16305 * i[0])
+    let (s2, s3) = (14449 * i[5] + 7723 * i[2], 7723 * i[5] - 14449 * i[2])
+    let (s4, s5) = (10394 * i[3] + 12665 * i[4], 12665 * i[3] - 10394 * i[4])
+    let (s6, s7) = (4756 * i[1] + 15679 * i[6], 15679 * i[1] - 4756 * i[6])
+    let (x0, x1, x2, x3) = (vp9_r(s0 + s4), vp9_r(s1 + s5), vp9_r(s2 + s6), vp9_r(s3 + s7))
+    let (x4, x5, x6, x7) = (vp9_r(s0 - s4), vp9_r(s1 - s5), vp9_r(s2 - s6), vp9_r(s3 - s7))
+    let (t4, t5) = (15137 * x4 + 6270 * x5, 6270 * x4 - 15137 * x5)
+    let (t6, t7) = (15137 * x7 - 6270 * x6, 15137 * x6 + 6270 * x7)
+    let (y2, y3) = (x0 - x2, x1 - x3)
+    let (y4, y5, y6, y7) = (vp9_r(t4 + t6), vp9_r(t5 + t7), vp9_r(t4 - t6), vp9_r(t5 - t7))
+    [x0 + x2, 0i64 - y4, vp9_r(11585 * (y6 + y7)), 0i64 - vp9_r(11585 * (y2 + y3)), vp9_r(11585 * (y2 - y3)), 0i64 - vp9_r(11585 * (y6 - y7)), y5, 0i64 - (x1 + x3)]
+}
+@overflow(wrap)
+fn vp9_adst16(i: [i64; 16]) -> [i64; 16] {
+    let s: [i64; 16] = [0; 16]
+    // Pairs from both ends: value 15 - 2k with value 2k.
+    let p: [i64; 8] = [16364, 15893, 14811, 13160, 11003, 8423, 5520, 2404]
+    let q: [i64; 8] = [804, 3981, 7005, 9760, 12140, 14053, 15426, 16207]
+    for k in 0..8u64 { let (a, b) = (i[15 - 2 * k], i[2 * k]); s[2 * k] = a * p[k] + b * q[k]; s[2 * k + 1] = a * q[k] - b * p[k] }
+    let x: [i64; 16] = [0; 16]
+    for k in 0..8u64 { x[k] = vp9_r(s[k] + s[k + 8]); x[k + 8] = vp9_r(s[k] - s[k + 8]) }
+    let (s8, s9) = (x[8] * 16069 + x[9] * 3196, x[8] * 3196 - x[9] * 16069)
+    let (s10, s11) = (x[10] * 9102 + x[11] * 13623, x[10] * 13623 - x[11] * 9102)
+    let (s12, s13) = (x[13] * 16069 - x[12] * 3196, x[12] * 16069 + x[13] * 3196)
+    let (s14, s15) = (x[15] * 9102 - x[14] * 13623, x[14] * 9102 + x[15] * 13623)
+    let y: [i64; 16] = [x[0] + x[4], x[1] + x[5], x[2] + x[6], x[3] + x[7], x[0] - x[4], x[1] - x[5], x[2] - x[6], x[3] - x[7], vp9_r(s8 + s12), vp9_r(s9 + s13), vp9_r(s10 + s14), vp9_r(s11 + s15), vp9_r(s8 - s12), vp9_r(s9 - s13), vp9_r(s10 - s14), vp9_r(s11 - s15)]
+    let z: [i64; 16] = [0; 16]
+    for k in 0..2u64 {
+        let b = k * 8
+        let (t4, t5) = (y[b + 4] * 15137 + y[b + 5] * 6270, y[b + 4] * 6270 - y[b + 5] * 15137)
+        let (t6, t7) = (y[b + 7] * 15137 - y[b + 6] * 6270, y[b + 6] * 15137 + y[b + 7] * 6270)
+        z[b] = y[b] + y[b + 2]; z[b + 1] = y[b + 1] + y[b + 3]; z[b + 2] = y[b] - y[b + 2]; z[b + 3] = y[b + 1] - y[b + 3]
+        z[b + 4] = vp9_r(t4 + t6); z[b + 5] = vp9_r(t5 + t7); z[b + 6] = vp9_r(t4 - t6); z[b + 7] = vp9_r(t5 - t7)
+    }
+    [z[0], 0i64 - z[8], z[12], 0i64 - z[4], vp9_r(11585 * (z[6] + z[7])), vp9_r((0i64 - 11585) * (z[14] + z[15])), vp9_r(11585 * (z[10] + z[11])), vp9_r((0i64 - 11585) * (z[2] + z[3])), vp9_r(11585 * (z[2] - z[3])), vp9_r(11585 * (z[11] - z[10])), vp9_r(11585 * (z[14] - z[15])), vp9_r(11585 * (z[7] - z[6])), z[5], 0i64 - z[13], z[9], 0i64 - z[1]]
+}
+
+/// One row or column of `n` values, `step` apart.
+@overflow(wrap)
+priv fn vp9_line(mut c: Vec<i32>, at: u64, step: u64, tx: u64, wave: bool) {
+    match tx {
+        0 => {
+            let (a, b, d, e) = (c[at].to_i64(), c[at + step].to_i64(), c[at + 2 * step].to_i64(), c[at + 3 * step].to_i64())
+            let o = if wave { vp9_adst4(a, b, d, e) } else { vp9_dct4(a, b, d, e) }
+            c[at] = o.0.to_i32(); c[at + step] = o.1.to_i32(); c[at + 2 * step] = o.2.to_i32(); c[at + 3 * step] = o.3.to_i32()
+        }
+        1 => {
+            let i: [i64; 8] = [0; 8]
+            for k in 0..8u64 { i[k] = c[at + k * step].to_i64() }
+            let o = if wave { vp9_adst8(i) } else { vp9_dct8(i) }
+            for k in 0..8u64 { c[at + k * step] = o[k].to_i32() }
+        }
+        2 => {
+            let i: [i64; 16] = [0; 16]
+            for k in 0..16u64 { i[k] = c[at + k * step].to_i64() }
+            let o = if wave { vp9_adst16(i) } else { vp9_dct16(i) }
+            for k in 0..16u64 { c[at + k * step] = o[k].to_i32() }
+        }
+        _ => {
+            let i: [i64; 32] = [0; 32]
+            for k in 0..32u64 { i[k] = c[at + k * step].to_i64() }
+            let o = vp9_dct32(i)
+            for k in 0..32u64 { c[at + k * step] = o[k].to_i32() }
+        }
+    }
+}
+
+/// Turns stored values into differences and adds them to the picture. Leaves `c` empty.
+@overflow(wrap)
+fn vp9_undo(mut c: Vec<i32>, tx: u64, kind: u64, end: u64, exact: bool, mut p: Vec<u16>, at: u64, stride: u64, max: i32) {
+    let n = 4u64 << tx
+    if exact { vp9_exact(mut c); vp9_add(mut c, 4, 0, mut p, at, stride, max); return }
+    let shift: i32 = match tx { 0 => 4, 1 => 5, _ => 6 }
+    if end == 1 && kind == 0 {
+        // Only the average.
+        let v = (vp9_r(vp9_r(c[0].to_i64() * 11585) * 11585).to_i32() + (1i32 << (shift - 1))) >> shift
+        c[0] = 0
+        for y in 0..n { vp9_lift(mut p[at + y * stride..at + y * stride + n], v, max) }
+        return
+    }
+    for y in 0..n {
+        let some = false
+        for x in 0..n { if c[y * n + x] != 0 { some = true; break } }
+        if some { vp9_line(mut c, y * n, 1, tx, kind >= 2) }
+    }
+    for x in 0..n { vp9_line(mut c, x, n, tx, kind % 2 == 1) }
+    vp9_add(mut c, n, shift, mut p, at, stride, max)
+}
+@overflow(wrap)
+priv fn vp9_add(mut c: Vec<i32>, n: u64, shift: i32, mut p: Vec<u16>, at: u64, stride: u64, max: i32) {
+    for y in 0..n { vp9_add_row(mut c[y * n..y * n + n], mut p[at + y * stride..at + y * stride + n], shift, max) }
+}
+@overflow(wrap)
+priv fn vp9_add_row(mut c: [i32], mut p: [u16], shift: i32, max: i32) {
+    let n = p.len()
+    if c.len() != n { return }
+    let round = (1i32 << shift) >> 1
+    for x in 0..n { p[x] = avc_dot(p[x].to_i32() + ((c[x] + round) >> shift), max); c[x] = 0 }
+}
+@overflow(wrap)
+priv fn vp9_lift(mut p: [u16], v: i32, max: i32) { for x in 0..p.len() { p[x] = avc_dot(p[x].to_i32() + v, max) } }
+
+/// Without loss: a transform that only adds and halves.
+@overflow(wrap)
+priv fn vp9_exact(mut c: Vec<i32>) {
+    for pass in 0..2u64 {
+        for k in 0..4u64 {
+            let (at, s) = if pass == 0 { (k * 4, 1u64) } else { (k, 4u64) }
+            let down: i32 = if pass == 0 { 2 } else { 0 }
+            let (a, b, d, e) = (c[at] >> down, c[at + 3 * s] >> down, c[at + s] >> down, c[at + 2 * s] >> down)
+            a += d
+            e -= b
+            let m = (a - e) >> 1
+            b = m - b
+            d = m - d
+            c[at] = a - b; c[at + s] = b; c[at + 2 * s] = d; c[at + 3 * s] = e + d
+        }
+    }
+}
+
+// --- Seams ---
+
+fn Vp9.smooth(mut v: Vp9) {
+    let row: u64 = 0
+    while row < v.rows {
+        let col: u64 = 0
+        while col < v.cols {
+            for p in 0..3u64 { v.smooth_square(p, row, col) }
+            col += 8
+        }
+        row += 8
+    }
+}
+
+/// Smooths the seams in one square of 64 × 64, first all upright ones, then the level ones.
+priv fn Vp9.smooth_square(mut v: Vp9, p: u64, row: u64, col: u64) {
+    let (sx, sy) = if p > 0 { (v.sx, v.sy) } else { (0u64, 0u64) }
+    let stride = v.now.stride >> sx
+    let lift = (v.depth - 8).to_i32()
+    // Per block of 8: how wide the smoothing is to the left, above, and halfway, and how strong.
+    let left: [u8; 64] = [0; 64]
+    let over: [u8; 64] = [0; 64]
+    let inner: [bool; 64] = [false; 64]
+    let power: [u8; 64] = [0; 64]
+    let r: u64 = 0
+    while r < 8 && row + r < v.rows {
+        let c: u64 = 0
+        while c < 8 && col + c < v.cols {
+            let k = (r >> sy) * 8 + (c >> sx)
+            let id = v.grid[(row + r) * v.cols + col + c].to_u64()
+            let size = v.recs[id].size.to_u64()
+            let a = v.recs[id].a
+            let way = v.recs[id].way
+            let level = v.levels[v.recs[id].set.to_u64() * 8 + a.to_u64() * 2 + (if way < 10 || way == 12 { 0u64 } else { 1u64 })]
+            if level > 0 {
+                power[k] = level
+                let skip = v.recs[id].skip && a > 0
+                let tx = if p > 0 { vp9_small(size, v.recs[id].tx.to_u64(), sx, sy) } else { v.recs[id].tx.to_u64() }
+                let (w, h) = ((1u64 << VP9_WIDE[size].to_u64()) / 2, (1u64 << VP9_HIGH[size].to_u64()) / 2)
+                let by_side = !skip || w <= 1 || c % w == 0
+                let by_top = !skip || h <= 1 || r % h == 0
+                let (last_c, last_r) = (sx == 1 && col + c + 1 == v.cols, sy == 1 && row + r + 1 == v.rows)
+                let (cc, rr) = (c >> sx, r >> sy)
+                if tx >= 2 {
+                    let every: u64 = if tx == 3 { 4 } else { 2 }
+                    if by_side && cc % every == 0 { left[k] = if last_c { 8 } else { 16 } }
+                    if by_top && rr % every == 0 { over[k] = if last_r { 8 } else { 16 } }
+                } else {
+                    if by_side { left[k] = if tx == 1 || cc % 4 == 0 { 8 } else { 4 } }
+                    if by_top { over[k] = if tx == 1 || rr % 4 == 0 { 8 } else { 4 } }
+                    inner[k] = !skip && tx == 0 && !last_c
+                }
+            }
+            c += 1 << sx
+        }
+        r += 1 << sy
+    }
+    let (px, py) = ((col * 8) >> sx, (row * 8) >> sy)
+    for pass in 0..2u64 {
+        let k: u64 = 0
+        while k < 64 {
+            let (cc, rr) = (k % 8, k / 8)
+            if power[k] > 0 {
+                let at = (py + rr * 8) * stride + px + cc * 8
+                let e = vp9_seam_of(power[k].to_i32(), v.sharp.to_i32(), lift)
+                let (step, along) = if pass == 0 { (1u64, stride) } else { (stride, 1u64) }
+                let wide = if pass == 0 { if col + cc == 0 { 0u8 } else { left[k] } } else if row + rr == 0 { 0u8 } else { over[k] }
+                let half = inner[k] && (pass == 0 || !(sy == 1 && row + (rr << sy) + 1 == v.rows))
+                if p == 0 { vp9_seams(mut v.now.luma, at, step, along, wide, half, e) } else if p == 1 { vp9_seams(mut v.now.cb, at, step, along, wide, half, e) } else { vp9_seams(mut v.now.cr, at, step, along, wide, half, e) }
+            }
+            k += 1
+        }
+    }
+}
+
+@derive(Copy)
+struct Vp9Seam { inside: i32, edge: i32, rough: i32, one: i32, max: i32, lift: i32 }
+
+priv fn vp9_seam_of(level: i32, sharp: i32, lift: i32) -> Vp9Seam {
+    let inside = level >> ((if sharp > 0 { 1i32 } else { 0i32 }) + (if sharp > 4 { 1i32 } else { 0i32 }))
+    if sharp > 0 { inside = std.num.min<i32>(inside, 9 - sharp) }
+    inside = std.num.max<i32>(inside, 1)
+    Vp9Seam { inside: inside << lift, edge: (2 * (level + 2) + inside) << lift, rough: (level >> 4) << lift, one: 1i32 << lift, max: (256i32 << lift) - 1, lift }
+}
+
+/// The seam at a place and, for the smallest squares, the one halfway.
+priv fn vp9_seams(mut p: Vec<u16>, at: u64, step: u64, along: u64, wide: u8, half: bool, e: Vp9Seam) {
+    if wide > 0 { vp9_seam(mut p, at, step, along, wide, e) }
+    if half { vp9_seam(mut p, at + 4 * step, step, along, 4, e) }
+}
+
+@overflow(wrap)
+priv fn vp9_seam(mut p: Vec<u16>, at: u64, s: u64, along: u64, wide: u8, e: Vp9Seam) {
+    for i in 0..8u64 {
+        let k = at + i * along
+        let (p3, p2, p1, p0) = (p[k - 4 * s].to_i32(), p[k - 3 * s].to_i32(), p[k - 2 * s].to_i32(), p[k - s].to_i32())
+        let (q0, q1, q2, q3) = (p[k].to_i32(), p[k + s].to_i32(), p[k + 2 * s].to_i32(), p[k + 3 * s].to_i32())
+        let t = e.inside
+        if avc_gap(p0, q0) * 2 + avc_gap(p1, q1) / 2 > e.edge || avc_gap(p1, p0) > t || avc_gap(q1, q0) > t || avc_gap(p2, p1) > t || avc_gap(q2, q1) > t || avc_gap(p3, p2) > t || avc_gap(q3, q2) > t { continue }
+        let f = e.one
+        if wide > 4 && avc_gap(p1, p0) <= f && avc_gap(q1, q0) <= f && avc_gap(p2, p0) <= f && avc_gap(q2, q0) <= f && avc_gap(p3, p0) <= f && avc_gap(q3, q0) <= f {
+            if wide == 16 {
+                let (p7, p6, p5, p4) = (p[k - 8 * s].to_i32(), p[k - 7 * s].to_i32(), p[k - 6 * s].to_i32(), p[k - 5 * s].to_i32())
+                let (q4, q5, q6, q7) = (p[k + 4 * s].to_i32(), p[k + 5 * s].to_i32(), p[k + 6 * s].to_i32(), p[k + 7 * s].to_i32())
+                if avc_gap(p4, p0) <= f && avc_gap(q4, q0) <= f && avc_gap(p5, p0) <= f && avc_gap(q5, q0) <= f && avc_gap(p6, p0) <= f && avc_gap(q6, q0) <= f && avc_gap(p7, p0) <= f && avc_gap(q7, q0) <= f {
+                    // A running sum over fifteen dots, with the middle one twice.
+                    let sum = p7 * 7 + p6 * 2 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8
+                    p[k - 7 * s] = (sum >> 4).to_u16()
+                    sum += p5 + q1 - p7 - p6; p[k - 6 * s] = (sum >> 4).to_u16()
+                    sum += p4 + q2 - p7 - p5; p[k - 5 * s] = (sum >> 4).to_u16()
+                    sum += p3 + q3 - p7 - p4; p[k - 4 * s] = (sum >> 4).to_u16()
+                    sum += p2 + q4 - p7 - p3; p[k - 3 * s] = (sum >> 4).to_u16()
+                    sum += p1 + q5 - p7 - p2; p[k - 2 * s] = (sum >> 4).to_u16()
+                    sum += p0 + q6 - p7 - p1; p[k - s] = (sum >> 4).to_u16()
+                    sum += q0 + q7 - p7 - p0; p[k] = (sum >> 4).to_u16()
+                    sum += q1 + q7 - p6 - q0; p[k + s] = (sum >> 4).to_u16()
+                    sum += q2 + q7 - p5 - q1; p[k + 2 * s] = (sum >> 4).to_u16()
+                    sum += q3 + q7 - p4 - q2; p[k + 3 * s] = (sum >> 4).to_u16()
+                    sum += q4 + q7 - p3 - q3; p[k + 4 * s] = (sum >> 4).to_u16()
+                    sum += q5 + q7 - p2 - q4; p[k + 5 * s] = (sum >> 4).to_u16()
+                    sum += q6 + q7 - p1 - q5; p[k + 6 * s] = (sum >> 4).to_u16()
+                    continue
+                }
+            }
+            p[k - 3 * s] = ((3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+            p[k - 2 * s] = ((2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3).to_u16()
+            p[k - s] = ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3).to_u16()
+            p[k] = ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3).to_u16()
+            p[k + s] = ((p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3).to_u16()
+            p[k + 2 * s] = ((p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3).to_u16()
+            continue
+        }
+        let rough = avc_gap(p1, p0) > e.rough || avc_gap(q1, q0) > e.rough
+        let low = 0i32 - (128i32 << e.lift)
+        let high = -1i32 - low
+        let a = std.num.clamp<i32>((if rough { std.num.clamp<i32>(p1 - q1, low, high) } else { 0i32 }) + 3i32 * (q0 - p0), low, high)
+        let b = std.num.min<i32>(a + 3i32, high) >> 3
+        a = std.num.min<i32>(a + 4i32, high) >> 3
+        p[k] = avc_dot(q0 - a, e.max); p[k - s] = avc_dot(p0 + b, e.max)
+        if !rough { a = (a + 1i32) >> 1; p[k + s] = avc_dot(q1 - a, e.max); p[k - 2 * s] = avc_dot(p1 + a, e.max) }
+    }
+}

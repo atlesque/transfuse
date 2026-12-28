@@ -12,6 +12,13 @@ struct AsfSound {
 
 const ASF_HEAD: [u8; 16] = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
 
+/// Whether pictures are in it too.
+fn has_sights(d: [u8]) -> bool {
+    let kind: [u8; 16] = b"\xc0\xef\x19\xbc\x4d\x5b\xcf\x11\xa8\xfd\x00\x80\x5f\x5c\x44\x2b"
+    for i in 0..std.num.min<u64>(d.len(), 8192) { if d[i] == 0xc0 && starts(d[i..d.len()], kind) { return true } }
+    false
+}
+
 priv fn asf_bad() -> Error { Error { message: "This Windows Media file is damaged and can't be read." } }
 
 /// A number of 0, 1, 2 or 4 bytes, as two bits say.

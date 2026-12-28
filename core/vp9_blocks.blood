@@ -1,0 +1,359 @@
+/// Blocks of VP9: how each is guessed, and the values that are stored (sections 5.11, 6.4 and 9.3).
+namespace transfuse
+
+/// Which block a square motion points at, as one number: down in the upper half, right in the lower.
+@inline @overflow(wrap)
+fn vp9_mv(y: i32, x: i32) -> i32 { (y << 16) | (x & 0xffffi32) }
+@inline @overflow(wrap)
+fn vp9_down(m: i32) -> i32 { m >> 16 }
+@inline @overflow(wrap)
+fn vp9_right(m: i32) -> i32 { (m << 16) >> 16 }
+
+fn Vp9.block(mut v: Vp9, mut t: Toss, row: u64, col: u64, size: u64, w: u64, h: u64) fails { Error } {
+    let r = Vp9Rec { size: size.to_u8() }
+    let cell = row * v.cols + col
+    let (cw, ch) = (std.num.min<u64>(w, v.cols - col), std.num.min<u64>(h, v.rows - row))
+    let up = row > 0
+    let left = col > v.from
+    let over = if up { v.recs[v.grid[cell - v.cols].to_u64()] } else { Vp9Rec {} }
+    let beside = if left { v.recs[v.grid[cell - 1].to_u64()] } else { Vp9Rec {} }
+    let sides = (if up { 1u64 } else { 0u64 }) + (if left { 2u64 } else { 0u64 })
+
+    // The part that it belongs to.
+    if v.parts {
+        let was: u8 = 7
+        for y in 0..ch { for x in 0..cw { was = std.num.min<u8>(was, v.old_map[cell + y * v.cols + x]) } }
+        if !v.new_map {
+            for y in 0..ch { for x in 0..cw { v.map[cell + y * v.cols + x] = v.old_map[cell + y * v.cols + x] } }
+            r.set = if v.alone { 0 } else { was }
+        } else {
+            if !v.alone && v.foresee {
+                let near = (if over.foreseen { 1u64 } else { 0u64 }) + (if beside.foreseen { 1u64 } else { 0u64 })
+                r.foreseen = t.bit(v.guess_odds[near].to_u64())
+            }
+            r.set = if r.foreseen { was } else { vp9_leaf(mut t, VP9_SETS, v.set_odds) }
+            for y in 0..ch { for x in 0..cw { v.map[cell + y * v.cols + x] = r.set } }
+        }
+    }
+    let part = r.set.to_u64() * 4
+    let skips = v.parts && v.set_on[part + 3]
+    let tied = v.parts && v.set_on[part + 2]
+    if skips { r.skip = true } else {
+        let near = (if over.skip { 1u64 } else { 0u64 }) + (if beside.skip { 1u64 } else { 0u64 })
+        r.skip = t.bit(v.odds[VP9_AT_SKIP + near].to_u64())
+        v.note(VP9_N_SKIP + near * 2 + (if r.skip { 1u64 } else { 0u64 }))
+    }
+    let moves = false
+    if !v.alone {
+        if tied { moves = v.set_to[part + 2] != 0 } else {
+            let near: u64 = 0
+            if sides == 3 { near = if over.a == 0 && beside.a == 0 { 3 } else if over.a == 0 || beside.a == 0 { 1 } else { 0 } } else if sides > 0 { near = if (if up { over.a } else { beside.a }) == 0 { 2 } else { 0 } }
+            moves = t.bit(v.odds[VP9_AT_INTER + near].to_u64())
+            v.note(VP9_N_INTER + near * 2 + (if moves { 1u64 } else { 0u64 }))
+        }
+    }
+
+    // How large the squares of values are.
+    let most: u64 = size / 3
+    if size == 12 { most = 3 }
+    r.tx = std.num.min<u64>(most, std.num.min<u64>(v.tx_mode, 3)).to_u8()
+    if v.tx_mode == 4 && most > 0 && (!r.skip || !moves) {
+        let a = if up && !over.skip { over.tx.to_u64() } else { most }
+        let b = if left && !beside.skip { beside.tx.to_u64() } else { most }
+        if !left { b = a }
+        if !up { a = b }
+        let near: u64 = if a + b > most { 1 } else { 0 }
+        let at = VP9_AT_TX[most] + near * most
+        let tx: u64 = 0
+        while tx < most && t.bit(v.odds[at + tx].to_u64()) { tx += 1 }
+        v.note(VP9_N_TX[most] + near * (most + 1) + tx)
+        r.tx = tx.to_u8()
+    }
+
+    // Blocks below 8 × 8 have up to four of everything.
+    let (sw, sh): (u64, u64) = (if size == 2 || size >= 3 { 2 } else { 1 }, if size == 1 || size >= 3 { 2 } else { 1 })
+    if moves { v.find_motion(mut t, mut r, over, beside, sides, row, col, w, h, sw, sh, skips, tied)? } else if v.alone {
+        let y: u64 = 0
+        while y < 2 {
+            let x: u64 = 0
+            while x < 2 {
+                let i = y * 2 + x
+                let a = if y > 0 { r.ways[i - 2] } else if up { over.ways[i + 2] } else { 0u8 }
+                let b = if x > 0 { r.ways[i - 1] } else if left { beside.ways[i + 1] } else { 0u8 }
+                let at = a.to_u64() * 90 + b.to_u64() * 9
+                let way = vp9_leaf(mut t, VP9_WAYS, VP9_ALONE_WAYS[at..at + 9])
+                r.ways[i] = way
+                if sw == 2 { r.ways[i + 1] = way }
+                if sh == 2 { r.ways[i + 2] = way; if sw == 2 { r.ways[i + 3] = way } }
+                x += sw
+            }
+            y += sh
+        }
+        r.way = r.ways[3]
+        let at = r.way.to_u64() * 9
+        r.colour = vp9_leaf(mut t, VP9_WAYS, VP9_ALONE_COLOUR[at..at + 9])
+    } else {
+        let group: u64 = if size < 3 { 0 } else { std.num.min<u64>(size / 3, 3) }
+        let at = VP9_AT_LIGHT + group * 9
+        let y: u64 = 0
+        while y < 2 {
+            let x: u64 = 0
+            while x < 2 {
+                let i = y * 2 + x
+                let way = vp9_leaf(mut t, VP9_WAYS, v.odds[at..at + 9])
+                v.note(VP9_N_LIGHT + group * 10 + way.to_u64())
+                r.ways[i] = way
+                if sw == 2 { r.ways[i + 1] = way }
+                if sh == 2 { r.ways[i + 2] = way; if sw == 2 { r.ways[i + 3] = way } }
+                x += sw
+            }
+            y += sh
+        }
+        r.way = r.ways[3]
+        let from = VP9_AT_COLOUR + r.way.to_u64() * 9
+        r.colour = vp9_leaf(mut t, VP9_WAYS, v.odds[from..from + 9])
+        v.note(VP9_N_COLOUR + r.way.to_u64() * 10 + r.colour.to_u64())
+    }
+
+    let id = v.recs.len()
+    v.recs.push(r)
+    for y in 0..ch { for x in 0..cw { v.grid[cell + y * v.cols + x] = id.to_u32() } }
+
+    if r.skip { v.nothing(row, col, w, h) }
+    if moves { v.move_block(r, row, col, w, h)?; if r.skip { return } }
+    let any = v.fill_block(mut t, r, moves, row, col, w, h)
+    // A block that turns out empty counts as skipped, for its neighbours and for smoothing.
+    if moves && !any && size >= 3 { v.recs[id].skip = true }
+}
+
+/// No values are stored here.
+priv fn Vp9.nothing(mut v: Vp9, row: u64, col: u64, w: u64, h: u64) {
+    for p in 0..3u64 {
+        let (sx, sy) = if p > 0 { (v.sx, v.sy) } else { (0u64, 0u64) }
+        for i in 0..(w * 2) >> sx { v.some_above[p * v.some_wide + ((col * 2) >> sx) + i] = 0 }
+        for i in 0..(h * 2) >> sy { v.some_left[p * 32 + ((row % 8 * 2) >> sy) + i] = 0 }
+    }
+}
+
+/// How large the squares of colour are, given those of light.
+fn vp9_small(size: u64, tx: u64, sx: u64, sy: u64) -> u64 {
+    if size < 3 { return 0 }
+    let (w, h) = (VP9_WIDE[size].to_u64(), VP9_HIGH[size].to_u64())
+    let a = if w > sx { w - sx } else { 0 }
+    let b = if h > sy { h - sy } else { 0 }
+    std.num.min<u64>(tx, std.num.min<u64>(std.num.min<u64>(a, b), 3))
+}
+
+/// Guesses from the picture itself where that is asked, and adds the stored values. Says whether there were any.
+priv fn Vp9.fill_block(mut v: Vp9, mut t: Toss, r: Vp9Rec, moves: bool, row: u64, col: u64, w: u64, h: u64) -> bool {
+    let size = r.size.to_u64()
+    let any = false
+    let max = (1i32 << v.depth.to_i32()) - 1
+    for p in 0..3u64 {
+        let (sx, sy) = if p > 0 { (v.sx, v.sy) } else { (0u64, 0u64) }
+        let tx = if p > 0 { vp9_small(size, r.tx.to_u64(), sx, sy) } else { r.tx.to_u64() }
+        let step = 1u64 << tx
+        let (nw, nh) = ((w * 2) >> sx, (h * 2) >> sy)
+        // Squares that start outside the picture are not stored.
+        let (ew, eh) = (std.num.min<u64>(nw, vp9_inside(v.cols - col, sx)), std.num.min<u64>(nh, vp9_inside(v.rows - row, sy)))
+        let (px, py) = ((col * 8) >> sx, (row * 8) >> sy)
+        let (ax, ay) = (p * v.some_wide + px / 4, p * 32 + ((row % 8 * 8) >> sy) / 4)
+        let stride = v.now.stride >> sx
+        let (fw, fh) = ((v.cols * 8) >> sx, (v.rows * 8) >> sy)
+        let y: u64 = 0
+        while y < eh {
+            let x: u64 = 0
+            while x < ew {
+                let at = (py + y * 4) * stride + px + x * 4
+                let way: u8 = if p > 0 { r.colour } else if size < 3 { r.ways[y * 2 + x] } else { r.way }
+                if !moves {
+                    let e = Vp9Edge { up: y > 0 || row > 0, left: x > 0 || col > v.from, more: x + step < nw, x: px + x * 4, y: py + y * 4, w: fw, h: fh }
+                    if p == 0 { vp9_guess(way, tx, e, mut v.now.luma, at, stride, v.depth, mut v.top, mut v.side) } else if p == 1 { vp9_guess(way, tx, e, mut v.now.cb, at, stride, v.depth, mut v.top, mut v.side) } else { vp9_guess(way, tx, e, mut v.now.cr, at, stride, v.depth, mut v.top, mut v.side) }
+                }
+                if !r.skip {
+                    let kind: u64 = 0
+                    if !moves && p == 0 && tx < 3 && !v.lossless { kind = match way { 1 | 5 | 8 => 1u64, 2 | 6 | 7 => 2u64, 4 | 9 => 3u64, _ => 0u64 } }
+                    let near: u64 = 0
+                    for i in 0..step { if v.some_above[ax + x + i] > 0 { near = 1; break } }
+                    for i in 0..step { if v.some_left[ay + y + i] > 0 { near += 1; break } }
+                    let n = 16u64 << (tx * 2)
+                    let order = if tx == 3 { 1008 } else { (match tx { 0 => 0u64, 1 => 48u64, _ => 240u64 }) + (kind % 3) * n }
+                    let odds = tx * 432 + (if p > 0 { 216u64 } else { 0u64 }) + (if moves { 108u64 } else { 0u64 })
+                    let part = r.set.to_u64() * 4 + (if p > 0 { 2u64 } else { 0u64 })
+                    let seen = odds / 3 * 5
+                    let end = vp9_values(mut t, v.odds[odds..odds + 108], mut v.seen, seen, v.counting, mut v.cache, mut v.c, VP9_ORDER[order..order + n], VP9_NEAR[order * 2..(order + n) * 2], tx, near, v.scales[part], v.scales[part + 1], v.depth)
+                    let some: u8 = if end > 0 { 1 } else { 0 }
+                    for i in 0..step {
+                        v.some_above[ax + x + i] = if x + i < ew { some } else { 0 }
+                        v.some_left[ay + y + i] = if y + i < eh { some } else { 0 }
+                    }
+                    if end > 0 {
+                        any = true
+                        if p == 0 { vp9_undo(mut v.c, tx, kind, end, v.lossless, mut v.now.luma, at, stride, max) } else if p == 1 { vp9_undo(mut v.c, tx, 0, end, v.lossless, mut v.now.cb, at, stride, max) } else { vp9_undo(mut v.c, tx, 0, end, v.lossless, mut v.now.cr, at, stride, max) }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+    }
+    any
+}
+priv fn vp9_inside(n: u64, s: u64) -> u64 { (n * 2 + s) >> s }
+
+/// Reads the values of a square and returns where they end.
+fn vp9_values(mut t: Toss, odds: [u8], mut seen: Vec<u32>, from: u64, counting: bool, mut cache: Vec<u8>, mut c: Vec<i32>, order: [u16], near: [u16], tx: u64, first: u64, flat: i32, step: i32, depth: u64) -> u64 {
+    let n = order.len()
+    let i: u64 = 0
+    let ctx = first
+    let scale = flat
+    let checks = true
+    while i < n {
+        let k = vp9_band(i, tx) * 6 + ctx
+        if checks {
+            if counting { seen[from + k * 5 + 4] += 1 }
+            if !t.bit(odds[k * 3].to_u64()) { if counting { seen[from + k * 5 + 3] += 1 }; return i }
+        }
+        let at = order[i].to_u64()
+        if !t.bit(odds[k * 3 + 1].to_u64()) {
+            if counting { seen[from + k * 5] += 1 }
+            cache[at] = 0
+            checks = false
+        } else {
+            let size: u64 = 1
+            if !t.bit(odds[k * 3 + 2].to_u64()) {
+                if counting { seen[from + k * 5 + 1] += 1 }
+                cache[at] = 1
+            } else {
+                if counting { seen[from + k * 5 + 2] += 1 }
+                let p = (odds[k * 3 + 2].to_u64() - 1) * 8
+                if !t.bit(VP9_LARGE[p].to_u64()) {
+                    if !t.bit(VP9_LARGE[p + 1].to_u64()) { size = 2; cache[at] = 2 } else { size = 3 + (if t.bit(VP9_LARGE[p + 2].to_u64()) { 1u64 } else { 0u64 }); cache[at] = 3 }
+                } else if !t.bit(VP9_LARGE[p + 3].to_u64()) {
+                    cache[at] = 4
+                    size = if t.bit(VP9_LARGE[p + 4].to_u64()) { vp9_more(mut t, 7, b"\xa5\x91") } else { vp9_more(mut t, 5, b"\x9f") }
+                } else {
+                    cache[at] = 5
+                    if !t.bit(VP9_LARGE[p + 5].to_u64()) {
+                        size = if t.bit(VP9_LARGE[p + 6].to_u64()) { vp9_more(mut t, 19, b"\xb0\x9b\x8c\x87") } else { vp9_more(mut t, 11, b"\xad\x94\x8c") }
+                    } else if !t.bit(VP9_LARGE[p + 7].to_u64()) { size = vp9_more(mut t, 35, b"\xb4\x9d\x8d\x86\x82") } else {
+                        let top: u64 = 0
+                        if depth > 8 {
+                            // More bits per dot give more bits at the front.
+                            for _ in 0..depth - 8 { top = top * 2 + (if t.bit(255) { 1u64 } else { 0u64 }) }
+                        }
+                        size = vp9_more(mut t, 0, b"\xfe\xfe\xfe\xfc\xf9\xf3\xe6\xc4\xb1\x99\x8c\x85\x82\x81") + (top << 14) + 67
+                    }
+                }
+            }
+            c[at] = vp9_scaled(size, scale, if tx == 3 { 1i64 } else { 0i64 }, t.flag())
+            checks = true
+        }
+        scale = step
+        i += 1
+        if i < n { ctx = (1 + cache[near[i * 2].to_u64()].to_u64() + cache[near[i * 2 + 1].to_u64()].to_u64()) >> 1 }
+    }
+    n
+}
+@inline
+fn vp9_band(i: u64, tx: u64) -> u64 {
+    if tx == 0 { return if i == 0 { 0u64 } else if i < 3 { 1u64 } else if i < 6 { 2u64 } else if i < 10 { 3u64 } else if i < 13 { 4u64 } else { 5u64 } }
+    if i >= 21 { 5 } else if i == 0 { 0 } else if i < 3 { 1 } else if i < 6 { 2 } else if i < 10 { 3 } else { 4 }
+}
+fn vp9_more(mut t: Toss, base: u64, odds: [u8]) -> u64 { let v: u64 = 0; for o in odds { v = v * 2 + (if t.bit(o.to_u64()) { 1u64 } else { 0u64 }) }; base + v }
+@inline @overflow(wrap)
+fn vp9_scaled(size: u64, step: i32, half: i64, minus: bool) -> i32 {
+    let v = ((size.to_i64() * step.to_i64()) >> half).to_i32()
+    if minus { -v } else { v }
+}
+
+// --- Guessing from the picture itself (section 8.5.1) ---
+
+@derive(Copy)
+struct Vp9Edge { up: bool, left: bool, more: bool, x: u64, y: u64, w: u64, h: u64 }
+
+@overflow(wrap)
+fn vp9_guess(way: u8, tx: u64, e: Vp9Edge, mut p: Vec<u16>, at: u64, stride: u64, depth: u64, mut top: Vec<u16>, mut side: Vec<u16>) {
+    let n = 4u64 << tx
+    let base = 128u16 << (depth - 8).to_u16()
+    // `top` starts with the corner. Outside the picture the last dot goes on.
+    if e.up {
+        let row = at - stride
+        let room = std.num.min<u64>(if e.w > e.x { e.w - e.x } else { 1 }, n)
+        for i in 0..room { top[1 + i] = p[row + i] }
+        for i in room..n { top[1 + i] = p[row + room - 1] }
+        if n == 4 && e.more { for i in 4..8u64 { top[1 + i] = p[row + std.num.min<u64>(i, e.w - e.x - 1)] } } else { for i in n..n + 3 { top[1 + i] = top[n] }; if n == 4 { top[8] = top[4] } }
+        top[0] = if e.left { p[row - 1] } else { base + 1 }
+    } else { for i in 0..n + 5 { top[i] = base - 1 } }
+    if e.left {
+        let room = std.num.min<u64>(if e.h > e.y { e.h - e.y } else { 1 }, n)
+        for i in 0..room { side[i] = p[at + i * stride - 1] }
+        for i in room..n { side[i] = side[room - 1] }
+    } else { for i in 0..n { side[i] = base + 1 } }
+    match way {
+        0 => {
+            let sum: u32 = 0
+            let c: u32 = 0
+            if e.up { for i in 0..n { sum += top[1 + i].to_u32() }; c += n.to_u32() }
+            if e.left { for i in 0..n { sum += side[i].to_u32() }; c += n.to_u32() }
+            let d = if c > 0 { ((sum + c / 2) / c).to_u16() } else { base }
+            for y in 0..n { for x in 0..n { p[at + y * stride + x] = d } }
+        }
+        1 => { for y in 0..n { for x in 0..n { p[at + y * stride + x] = top[1 + x] } } }
+        2 => { for y in 0..n { let d = side[y]; for x in 0..n { p[at + y * stride + x] = d } } }
+        3 => {
+            // Down to the left.
+            let last = if n == 4 { top[8] } else { top[n] }
+            for y in 0..n {
+                for x in 0..n {
+                    let i = x + y
+                    p[at + y * stride + x] = if n == 4 { if i == 6 { last } else { vp9_three(top[1 + i], top[2 + i], top[3 + i]) } } else if i >= n - 1 { last } else { vp9_three(top[1 + i], top[2 + i], top[3 + i]) }
+                }
+            }
+        }
+        8 => {
+            // Steeply down to the left.
+            for y in 0..n {
+                for x in 0..n {
+                    let i = x + y / 2
+                    p[at + y * stride + x] = if n > 4 && y >= 2 && i >= n - 1 { top[n] } else if y % 2 == 0 { vp9_two(top[1 + i], top[2 + i]) } else { vp9_three(top[1 + i], top[2 + i], top[3 + i]) }
+                }
+            }
+        }
+        7 => {
+            // Up to the right, from the left side only.
+            let l = side[n - 1]
+            for y in 0..n {
+                for x in 0..n {
+                    let i = y + x / 2
+                    p[at + y * stride + x] = if i >= n - 1 { l } else if x % 2 == 0 { vp9_two(side[i], side[i + 1]) } else { vp9_three(side[i], side[i + 1], side[std.num.min<u64>(i + 2, n - 1)]) }
+                }
+            }
+        }
+        4 | 5 | 6 => {
+            // Down to the right: one line around the corner, from the bottom of the side to the end of the top.
+            let line: [u16; 65] = [0; 65]
+            for i in 0..n { line[n - 1 - i] = side[i] }
+            for i in 0..n + 1 { line[n + i] = top[i] }
+            for y in 0..n {
+                for x in 0..n {
+                    let v: u16 = 0
+                    if way == 4 { let k = n + x - y; v = vp9_three(line[k - 1], line[k], line[k + 1]) } else if way == 5 {
+                        // Two rows down for one to the right.
+                        if x >= y / 2 { let k = n + x - y / 2; v = if y % 2 == 0 { vp9_two(line[k], line[k + 1]) } else { vp9_three(line[k - 1], line[k], line[k + 1]) } } else { let k = n + 2 * x + 1 - y; v = vp9_three(line[k - 1], line[k], line[k + 1]) }
+                    } else if y >= x / 2 { let k = n + x / 2 - y; v = if x % 2 == 0 { vp9_two(line[k - 1], line[k]) } else { vp9_three(line[k - 1], line[k], line[k + 1]) } } else { let k = n + x - 2 * y - 1; v = vp9_three(line[k - 1], line[k], line[k + 1]) }
+                    p[at + y * stride + x] = v
+                }
+            }
+        }
+        _ => {
+            let max = (1i32 << depth.to_i32()) - 1
+            let corner = top[0].to_i32()
+            for y in 0..n { let d = side[y].to_i32() - corner; for x in 0..n { p[at + y * stride + x] = avc_dot(top[1 + x].to_i32() + d, max) } }
+        }
+    }
+}
+@inline @overflow(wrap)
+fn vp9_two(a: u16, b: u16) -> u16 { ((a.to_u32() + b.to_u32() + 1u32) >> 1).to_u16() }
+@inline @overflow(wrap)
+fn vp9_three(a: u16, b: u16, c: u16) -> u16 { ((a.to_u32() + 2u32 * b.to_u32() + c.to_u32() + 2u32) >> 2).to_u16() }

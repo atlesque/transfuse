@@ -15,8 +15,8 @@ priv fn panel_height(rows: u64, grades: bool) -> f32 { 214.0 + rows.to_f32() * 6
 /// The room for the choice of quality. It stays reserved, so nothing jumps when another format is picked.
 const GRADES: f32 = 46.0
 
-priv fn graded(f: transfuse.Format) -> bool {
-    for o in transfuse.targets(f) { if o.has_quality() { return true } }
+priv fn graded(options: Vec<transfuse.Format>) -> bool {
+    for o in options { if o.has_quality() { return true } }
     false
 }
 
@@ -43,14 +43,14 @@ priv fn wide_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
         v.space()
         let .Some(f) = s.file else { welcome(s, mut v, std.num.min<f32>(w - transfuse.EDGE * 2.0, 1080.0), true); return }
         // A long list of formats scrolls inside its panel when the window is too low for it.
-        let full = panel_height((transfuse.targets(f.format).len() + 2) / 3, graded(f.format))
+        let full = panel_height((f.options.len() + 2) / 3, graded(f.options))
         let tall = std.num.max<f32>(std.num.min<f32>(full, h - transfuse.EDGE * 2.0 - 64.0), 310.0)
         v.row("panels", ui.Box { align: .Center }) { mut v =>
             panel(mut v, "from", transfuse.SOURCE_WIDTH, 310.0, 24.0) { mut v => source(s, f, mut v, transfuse.SOURCE_WIDTH - 48.0) }
             v.col("middle", ui.Box { w: .Fill, h: .Fixed(tall), justify: .End, align: .Center }) { mut v =>
                 trouble(s, mut v, w - transfuse.SOURCE_WIDTH - transfuse.TARGET_WIDTH - transfuse.EDGE * 2.0 - 32.0)
             }
-            panel(mut v, "to", transfuse.TARGET_WIDTH, tall, 24.0) { mut v => outcome(s, f, mut v, transfuse.TARGET_WIDTH - 48.0, 3, if tall < full { tall - panel_height(0, graded(f.format)) } else { 0.0 }, true) }
+            panel(mut v, "to", transfuse.TARGET_WIDTH, tall, 24.0) { mut v => outcome(s, f, mut v, transfuse.TARGET_WIDTH - 48.0, 3, if tall < full { tall - panel_height(0, graded(f.options)) } else { 0.0 }, true) }
         }
         v.space()
     }
@@ -69,8 +69,8 @@ priv fn tall_page(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
                 trouble(s, mut v, inner)
                 panel(mut v, "from", inner, 78.0, 16.0) { mut v => source_strip(s, f, mut v, inner - 32.0) }
                 let per = std.num.clamp<u64>(((inner - 32.0) / 76.0).to_u64(), 3, 6)
-                let rows = (transfuse.targets(f.format).len() + per - 1) / per
-                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0 + (if graded(f.format) { GRADES } else { 0.0 }), 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, 0.0, false) }
+                let rows = (f.options.len() + per - 1) / per
+                panel(mut v, "to", inner, 124.0 + rows.to_f32() * 64.0 + (if graded(f.options) { GRADES } else { 0.0 }), 16.0) { mut v => outcome(s, f, mut v, inner - 32.0, per, 0.0, false) }
             }
         }
     }
@@ -188,7 +188,7 @@ priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, wide: bool) {
 /// What one family of files can come from, and what it can become.
 priv fn kind(s: State, mut v: ui.View<Msg>, i: u64, w: f32, wide: bool) {
     let family = transfuse.FAMILIES[i]
-    let name = match family { .Image => "Pictures", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles", .Archive => "Archives", .Font => "Fonts", .Model => "3D models" }
+    let name = match family { .Image => "Pictures", .Video => "Films", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles", .Archive => "Archives", .Font => "Fonts", .Model => "3D models" }
     v.col_ix(i, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v =>
         line(mut v, "name", name, 15.0, s.bold, BONE, .Left)
         if !wide { short_list(s, mut v, "opens", transfuse.opens(family), w); return }
@@ -268,7 +268,7 @@ priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room
         air(mut v, "b", 10.0)
     }
     // On a phone a long list would push the button off the screen, so there it comes first.
-    let early = !roomy && transfuse.targets(f.format).len() > per * 4
+    let early = !roomy && f.options.len() > per * 4
     if early { go(s, mut v, to, w); air(mut v, "e", 10.0) }
     if room > 0.0 { v.scroll("list", ui.Box { w: .Fixed(w), h: .Fixed(room) }) { mut v => vials(s, f, mut v, w, per, 56.0) } } else { vials(s, f, mut v, w, per, 56.0) }
     if to.has_quality() { air(mut v, "d", 10.0); grades(s, mut v, w) }
@@ -277,13 +277,30 @@ priv fn outcome(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, room
 }
 
 priv fn go(s: State, mut v: ui.View<Msg>, to: transfuse.Format, w: f32) {
-    if s.result is .Some(_) { pill(s, mut v, "save", "Save again", w, .Save) } else { pill(s, mut v, "convert", "Convert to ${to.code()}", w, .Convert) }
+    if s.busy() { filling(s, mut v, w) }
+    else if s.result is .Some(_) { pill(s, mut v, "save", "Save again", w, .Save) } else { pill(s, mut v, "convert", "Convert to ${to.code()}", w, .Convert) }
+}
+
+/// While a film is made, its button fills up. Pressing it stops the work.
+priv fn filling(s: State, mut v: ui.View<Msg>, w: f32) {
+    let part = s.part().to_f32()
+    let words = "${(part * 100.0).to_u64()}% done, press to stop"
+    v.stack("filling", ui.Box { w: .Fixed(w), h: .Fixed(50.0) }) { mut v =>
+        let look = ui.Style { bg: .Some(rgb(0x3a0d17u32)), hover_bg: .Some(rgb(0x4a1420u32)), radius: 25.0, border_w: 1.0, border: .Some(film(BONE, 0.2)), hover_border: .Some(film(BONE, 0.6)), ..silent(s) }
+        v.button_box("press", words, .Fixed(w), .Fixed(50.0), v.style(look), .Stop)
+        v.row("level", ui.Box { w: .Fixed(w), h: .Fixed(50.0), pad: ui.Insets.all(3.0) }) { mut v =>
+            shape(mut v, 0, 44.0 + (w - 50.0) * part, 44.0, ui.Style { bg: .Some(rgb(0xb5142cu32)), radius: 22.0 })
+        }
+        v.decorative()
+        v.col("words", ui.Box { w: .Fixed(w), h: .Fixed(50.0), justify: .Center }) { mut v => line(mut v, "label", words, 16.0, s.bold, BONE, .Center) }
+        v.decorative()
+    }
 }
 
 /// Every format the file can become, as a vial that is fuller the larger it would be.
 /// The level follows the square root, or one bulky format would leave the others looking empty.
 priv fn vials(s: State, f: Sample, mut v: ui.View<Msg>, w: f32, per: u64, h: f32) {
-    let options = transfuse.targets(f.format)
+    let options = f.options
     let to = s.target ?? f.format
     let gap: f32 = 8.0
     let each = (w - gap * (per - 1).to_f32()) / per.to_f32()

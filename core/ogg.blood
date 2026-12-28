@@ -433,6 +433,14 @@ fn ogg_place(channels: u64, c: u64) -> u64 {
 }
 
 /// One packet, added to `pcm`. The first one only prepares the second.
+/// How long the block of a packet is, both halves that overlap included.
+fn Vorbis.span(v: Vorbis, d: [u8]) -> u64 {
+    if d.len() == 0 || v.modes.len() == 0 { return 0 }
+    let mode = (d[0].to_u64() >> 1) & ((1u64 << log2_up(v.modes.len() - 1).to_u32()) - 1)
+    if mode >= v.modes.len() { return 0 }
+    if v.modes[mode].0 { v.sizes[1] } else { v.sizes[0] }
+}
+
 @overflow(wrap)
 priv fn Vorbis.packet(mut v: Vorbis, d: [u8], mut pcm: Vec<u8>) {
     let b = OggBits { d: d.to_vec() }

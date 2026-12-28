@@ -1,0 +1,860 @@
+/// Reads H.264, the kind of film that most cameras and sites use (ITU-T H.264, clauses 7 and 8).
+/// The parts are in avc_head (settings), avc_blocks (numbers), avc_motion (earlier pictures) and avc_dots (transforms and edges).
+namespace transfuse
+
+/// A picture in stock. Everything per block is stored by its place in the whole picture; the rows of fields take turns.
+struct AvcPic {
+    dots: Vec<Vec<u16>> = []
+    /// Per block: 32 pairs, 16 for each list. Per quarter: the number in the list, and which picture that was.
+    mv: Vec<i16> = [], refs: Vec<i8> = [], who: Vec<u32> = [], kind: Vec<u16> = []
+    id: u32 = 0, num: i64 = 0, wrap: i64 = 0, far: i64 = 0
+    /// Which fields later pictures may use: 1 the upper, 2 the lower. As recent ones, and as kept ones.
+    recent: u8 = 0, kept: u8 = 0
+    order: [i64; 2] = [0, 0], have: u8 = 0, fields: bool = false
+    /// Not shown yet, and when.
+    waits: bool = false, epoch: u64 = 0, show: i64 = 0
+    /// Stands in for a picture that is missing.
+    absent: bool = false
+}
+
+/// An entry of a list: where it is in stock (-1 is this very picture, -2 nothing), and which field of it.
+@derive(Copy)
+struct AvcRef { at: i64 = -2, part: u8 = 0, id: u32 = 0, order: i64 = 0, long: bool = false }
+
+struct Avc {
+    raw_films: Vec<Vec<u8>> = [], raw_rules: Vec<Vec<u8>> = []
+    films: Vec<AvcFilm> = [], rules: Vec<AvcRules> = []
+    /// What is in use now.
+    f: AvcFilm = AvcFilm {}, r: AvcRules = AvcRules {}, s: AvcSlice = AvcSlice {}
+    film_id: u64 = 99, rules_id: u64 = 999
+    now: AvcPic = AvcPic {}, open: bool = false, pool: Vec<AvcPic> = []
+    cols: u64 = 0, rows: u64 = 0, mixed: bool = false, max: i32 = 255, colour_max: i32 = 255
+    b: AvcBits = AvcBits {}, n: Bins = Bins {}
+    /// Per block: its slice, how many numbers its small blocks have, which are filled, ways, colour way, steps, quality, lit small blocks, derived quarters.
+    of_slice: Vec<u32> = [], nums: Vec<u8> = [], filled: Vec<u16> = [], ways: Vec<i8> = [], tints: Vec<u8> = [], steps: Vec<u8> = [], qps: Vec<i8> = [], lit: Vec<u16> = [], derived: Vec<u8> = []
+    /// Every slice gets a number that is never used again.
+    id: u32 = 0, cuts: Vec<AvcCut> = [], cut_base: u64 = 1
+    /// Two times 96: for whole pictures, and for the upper and the lower block of a pair made of fields.
+    lists: Vec<AvcRef> = [], pull: Vec<i16> = [], shares: Vec<i16> = [], orders: [i64; 3] = [0, 0, 0]
+    /// The block that is being read, and its neighbours.
+    x: u64 = 0, y: u64 = 0, spot: u64 = 0, field: bool = false, set: u64 = 0
+    na: u64 = 0, nb: u64 = 0, nc: u64 = 0, nd: u64 = 0, drow: u64 = 3, skew: bool = false, lspot: Vec<u64> = [], lrow: Vec<u64> = []
+    qp: i64 = 0, stepped: bool = false, plain: bool = false, way16: u64 = 0
+    c: Vec<i32> = [], some: [u32; 3] = [0, 0, 0], average: u32 = 0, found: Vec<u8> = []
+    one: Vec<u16> = [], two: Vec<u16> = [], aux: Vec<u16> = [], mid: Vec<i32> = [], pad: Vec<u16> = []
+    tokens: Vec<Vec<u16>> = [], zeros: Vec<Vec<u16>> = [], runs: Vec<Vec<u16>> = [], odds: Vec<Vec<i8>> = [], places: Vec<u8> = []
+    groups: Vec<u8> = []
+    /// For the order of showing: the last picture that others use, and the last of all.
+    last_high: i64 = 0, last_low: i64 = 0, last_num: i64 = 0, last_ref_num: i64 = 0, base: i64 = 0, last_reset: bool = false, reset: bool = false
+    epoch: u64 = 0, next_id: u32 = 0, most_far: i64 = 0
+    last: Option<AvcSlice> = .None
+    show: i64 = 0
+}
+
+fn avc_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2)
+    for i in 0..s.len() / 2 { out.push((hex_digit(s.byte(i * 2)) ?? 0) * 16 + (hex_digit(s.byte(i * 2 + 1)) ?? 0)) }
+    out
+}
+
+fn avc_open() -> Avc {
+    let h = Avc {}
+    for _ in 0..32u64 { h.raw_films.push([]); h.films.push(AvcFilm {}) }
+    for _ in 0..256u64 { h.raw_rules.push([]); h.rules.push(AvcRules {}) }
+    for t in AVC_TOKENS { h.tokens.push(avc_codes(t)) }
+    for t in AVC_ZEROS { h.zeros.push(avc_codes(t)) }
+    for t in AVC_ZEROS_2 { h.zeros.push(avc_codes(t)) }
+    for t in AVC_ZEROS_4 { h.zeros.push(avc_codes(t)) }
+    for t in AVC_RUNS { h.runs.push(avc_codes(t)) }
+    for t in AVC_ODDS { let v: Vec<i8> = []; for b in avc_hex(t) { v.push(if b > 127 { (b.to_i32() - 256i32).to_i8() } else { b.to_i8() }) }; h.odds.push(move v) }
+    for t in AVC_PLACES { for i in 0..64u64 { h.places.push(if i < t.len() { hex_digit(t.byte(i)) ?? 0 } else { 0 }) } }
+    h.c = Vec.filled(832, 0i32); h.found = Vec.filled(64, 0u8)
+    h.one = Vec.filled(256, 0u16); h.two = Vec.filled(256, 0u16); h.aux = Vec.filled(256, 0u16); h.mid = Vec.filled(32, 0i32); h.pad = Vec.filled(24 * 24, 0u16)
+    h.lspot = Vec.filled(16, 0u64); h.lrow = Vec.filled(16, 0u64)
+    h.lists = Vec.filled(192, AvcRef {})
+    h.pull = Vec.filled(96, 9999i16)
+    h
+}
+
+/// The settings that a container keeps apart from the pictures. Returns how many bytes a length takes, 0 for start codes.
+fn Avc.set_up(mut h: Avc, d: [u8]) -> u64 {
+    if d.len() < 7 || d[0] != 1 { for n in nal_places(d, 0) { h.setting(d[n.0..n.1]) }; return 0 }
+    let at: u64 = 5
+    for round in 0..2u64 {
+        if at >= d.len() { break }
+        let n = if round == 0 { d[at] & 31 } else { d[at] }
+        at += 1
+        for _ in 0..n {
+            if at + 2 > d.len() { break }
+            let size = BIG.u16(d, at)
+            at += 2
+            if at + size > d.len() { break }
+            h.setting(d[at..at + size])
+            at += size
+        }
+    }
+    (d[4] & 3).to_u64() + 1
+}
+
+/// Ticks a second and ticks a picture, from the first settings in a bare stream.
+fn avc_pace(d: [u8]) -> (u64, u64) {
+    for n in nal_places(d[0..std.num.min<u64>(d.len(), 65536)], 0) {
+        if n.1 > n.0 + 4 && d[n.0] & 31 == 7 { if (try avc_film(avc_payload(d[n.0..n.1]))) is .Ok(f) { return (f.ticks, f.every) } }
+    }
+    (0, 0)
+}
+
+fn Avc.setting(mut h: Avc, nal: [u8]) {
+    if nal.len() < 4 { return }
+    let kind = nal[0] & 31
+    if kind == 7 {
+        let d = avc_payload(nal)
+        let b = Plain { d: d.clone(), at: 24 }
+        let id = b.ue()
+        if id > 31 || h.raw_films[id] == d { return }
+        if (try avc_film(d.clone())) is .Ok(f) {
+            h.films[id] = f
+            h.raw_films[id] = d
+            // Rules depend on it.
+            for i in 0..256u64 { if h.rules[i].film == id { h.rules[i].ready = false } }
+            if h.film_id == id { h.film_id = 99 }
+            h.rules_id = 999
+        }
+    }
+    if kind == 8 {
+        let d = avc_payload(nal)
+        let b = Plain { d: d.clone() }
+        let id = b.ue()
+        if id > 255 || h.raw_rules[id] == d { return }
+        h.raw_rules[id] = d
+        h.rules[id].ready = false
+        if h.rules_id == id { h.rules_id = 999 }
+    }
+}
+
+/// Takes in what belongs to one moment, and adds pictures that are ready to `out`.
+fn Avc.feed(mut h: Avc, d: [u8], held: u64, show: i64, mut out: Vec<Shown>) fails { Error } {
+    h.show = show
+    let trouble: Option<Error> = .None
+    for n in nal_places(d, held) {
+        if n.1 <= n.0 { continue }
+        let nal = d[n.0..n.1]
+        match nal[0] & 31 {
+            7 | 8 => h.setting(nal)
+            1 | 5 => try { h.slice(nal, mut out)? } catch { Error { message } => trouble = .Some(Error { message }) }
+            2 => trouble = .Some(avc_unusual("parts of slices stored apart"))
+            _ => {}
+        }
+    }
+    if trouble is .Some(e) { fail e }
+}
+
+/// The end of the film: everything that still waits is shown.
+fn Avc.flush(mut h: Avc, mut out: Vec<Shown>) {
+    h.finish(mut out)
+    h.close_frame(mut out)
+    h.show_until(0, mut out)
+}
+
+// --- Slices ---
+
+fn Avc.slice(mut h: Avc, nal: [u8], mut out: Vec<Shown>) fails { Error } {
+    let d = avc_payload(nal)
+    let b = Plain { d: d.clone() }
+    b.ue(); b.ue()
+    let id = b.ue()
+    if id > 255 || h.raw_rules[id].len() == 0 { fail avc_damaged() }
+    if !h.rules[id].ready { h.rules[id] = avc_rules(h.raw_rules[id].clone(), h.films)? }
+    let film = h.rules[id].film
+    if !h.films[film].ready { fail avc_damaged() }
+    b.at = 0
+    let s = avc_slice(nal[0], mut b, h.films[film], h.rules[id])?
+    if s.spare > 0 { return }
+    let fresh = true
+    if h.last is .Some(l) { fresh = avc_fresh(l, s, h.films[film].order) }
+    if fresh || !h.open {
+        h.finish(mut out)
+        if h.film_id != film || h.rules_id == 999 && h.film_id == 99 {
+            if !s.idr && s.kind != 2 && h.film_id == 99 && h.cols == 0 { fail avc_damaged() }
+            h.close_frame(mut out)
+            h.show_until(0, mut out)
+            h.film_id = film
+            h.f = h.films[film].clone()
+            h.resize()?
+        }
+    }
+    if h.rules_id != id { h.r = h.rules[id].clone(); h.rules_id = id }
+    h.s = s
+    h.last = .Some(h.s.clone())
+    if fresh || !h.open { h.begin(mut out)? }
+    h.id += 1
+    h.cuts.push(AvcCut { seams: h.s.seams, alpha: h.s.alpha, beta: h.s.beta, colour: h.r.colour })
+    if h.s.kind < 2 { h.make_lists()?; h.weigh_lists() }
+    let end = d.len() * 8
+    let k = d.len()
+    while k > 0 && d[k - 1] == 0 { k -= 1 }
+    if k > 0 { end = k * 8 - 1 - d[k - 1].trailing_zeros().to_u64() }
+    for _ in 0..8u64 { d.push(0) }
+    h.qp = h.s.qp
+    h.stepped = false
+    if h.r.cabac {
+        h.n.d = d.clone()
+        h.n.dry = false
+        h.n.start((h.s.body + 7) / 8)
+        h.start_odds()
+    }
+    h.b = AvcBits { d, at: h.s.body, end }
+    h.run()?
+}
+
+fn avc_fresh(a: AvcSlice, b: AvcSlice, order: u64) -> bool {
+    a.num != b.num || a.rules != b.rules || a.field != b.field || a.bottom != b.bottom || (a.ref_idc == 0) != (b.ref_idc == 0) || a.idr != b.idr || a.idr && a.idr_id != b.idr_id
+        || order == 0 && (a.lsb != b.lsb || a.delta_lower != b.delta_lower) || order == 1 && (a.delta[0] != b.delta[0] || a.delta[1] != b.delta[1])
+}
+
+fn Avc.start_odds(mut h: Avc) {
+    let qp = std.num.clamp<i64>(h.s.qp, 0, 51)
+    let t = h.odds[h.s.start]
+    h.n.odds.clear()
+    for i in 0..1024u64 {
+        let p = std.num.clamp<i64>(((t[i * 2].to_i64() * qp) >> 4) + t[i * 2 + 1].to_i64(), 1, 126)
+        h.n.odds.push((if p > 63 { (p - 64) * 2 + 1 } else { (63 - p) * 2 }).to_u8())
+    }
+}
+
+/// Goes to a block by its number.
+fn Avc.go(mut h: Avc, at: u64) {
+    if h.mixed { let p = at / 2; h.x = p % h.cols; h.y = p / h.cols * 2 + at % 2 }
+    else { h.x = at % h.cols; h.y = at / h.cols; if h.s.field { h.y = h.y * 2 + (if h.s.bottom { 1 } else { 0 }) } }
+    h.spot = h.y * h.cols + h.x
+    h.set = if h.field { 1 + (h.y & 1) } else { 0 }
+}
+
+/// Whether a pair is made of fields when nothing says so: like the pair to the left, or else the one above.
+fn Avc.usual_field(h: Avc) -> bool {
+    let top = h.spot - (h.y & 1) * h.cols
+    if h.x > 0 && h.of_slice[top - 1] == h.id { return h.is_field(top - 1) }
+    if h.y > 1 && h.of_slice[top - h.cols] == h.id { return h.is_field(top - h.cols) }
+    false
+}
+
+fn Avc.pick_field(mut h: Avc) -> bool {
+    let top = h.spot - (h.y & 1) * h.cols
+    let up: u64 = 70
+    if h.x > 0 && h.of_slice[top - 1] == h.id && h.is_field(top - 1) { up += 1 }
+    if h.y > 1 && h.of_slice[top - h.cols] == h.id && h.is_field(top - h.cols) { up += 1 }
+    h.n.bit(up) == 1
+}
+
+/// All blocks of a slice.
+fn Avc.run(mut h: Avc) fails { Error } {
+    let total = h.cols * h.rows / (if h.s.field { 2 } else { 1 })
+    let at = h.s.first * (if h.mixed { 2 } else { 1 })
+    if at >= total { fail avc_damaged() }
+    let inter = h.s.kind != 2
+    let run: u64 = AVC_NONE
+    // In a pair: whether the upper block was skipped, and what was already read of the lower one.
+    let (above, below): (bool, bool) = (false, false)
+    h.field = false
+    while true {
+        h.go(at)
+        let low = h.mixed && at % 2 == 1
+        if h.mixed && !low { h.field = h.usual_field(); h.go(at) }
+        let skipped = false
+        if inter {
+            if h.r.cabac {
+                if low && above { skipped = below } else {
+                    h.around()
+                    skipped = h.pick_skip()
+                }
+                if h.mixed && !low && skipped {
+                    // The lower block decides whether the pair is made of fields.
+                    let s = h.spot
+                    h.of_slice[s] = h.id
+                    h.now.kind[s] = AVC_SKIPPED | (if h.s.kind == 1 { AVC_STRAIGHT } else { 0u16 }) | (if h.field { AVC_FIELD } else { 0u16 })
+                    h.go(at + 1)
+                    h.of_slice[h.spot] = h.id
+                    h.now.kind[h.spot] = if h.field { AVC_FIELD } else { 0u16 }
+                    h.around()
+                    below = h.pick_skip()
+                    if !below { h.field = h.pick_field() }
+                    h.go(at)
+                }
+            } else {
+                if run == AVC_NONE { run = h.b.ue(); if run > total { fail avc_damaged() } }
+                if run > 0 { skipped = true; run -= 1 } else { run = AVC_NONE }
+                if h.mixed && !low && skipped && run == 0 && h.b.more() { h.field = h.b.look(1) == 1; h.go(at) }
+            }
+        }
+        if h.mixed && !skipped && (!low || above) {
+            if h.r.cabac { if !low { h.field = h.pick_field() } } else { h.field = h.b.take(1) == 1 }
+            h.go(at)
+        }
+        h.of_slice[h.spot] = h.id
+        if h.mixed && !low {
+            // The lower block counts as there, and of the same make.
+            h.of_slice[h.spot + h.cols] = h.id
+            h.now.kind[h.spot + h.cols] = if h.field { AVC_FIELD } else { 0u16 }
+        }
+        h.around()
+        if skipped { h.skip()? } else { h.block()? }
+        above = skipped
+        // Is there more?
+        let more = if h.r.cabac { if h.mixed && !low { true } else { if h.n.dry { fail avc_damaged() }; !h.n.over() } }
+            else if h.b.at > h.b.end { fail avc_damaged() } else if inter && run != AVC_NONE { run > 0 || h.b.more() } else { h.b.more() }
+        if !more { break }
+        if h.r.groups > 1 {
+            let unit: u64 = if h.mixed { 2 } else { 1 }
+            if at % unit + 1 < unit { at += 1 } else {
+                let n = at / unit
+                let g = h.groups[n]
+                n += 1
+                while n < total / unit && h.groups[n] != g { n += 1 }
+                at = n * unit
+            }
+        } else { at += 1 }
+        if at >= total { break }
+    }
+}
+
+// --- Pictures ---
+
+fn Avc.resize(mut h: Avc) fails { Error } {
+    if h.f.chroma > 3 { fail avc_damaged() }
+    h.cols = h.f.cols; h.rows = h.f.rows
+    let n = h.cols * h.rows
+    h.pool = []
+    h.now = AvcPic {}
+    h.max = ((1u32 << h.f.depth.to_u32()) - 1).to_i32()
+    h.colour_max = ((1u32 << h.f.colour_depth.to_u32()) - 1).to_i32()
+    h.of_slice = Vec.filled(n, 0u32); h.nums = Vec.filled(n * 48, 0u8); h.filled = Vec.filled(n, 0u16); h.ways = Vec.filled(n * 16, 2i8); h.tints = Vec.filled(n, 0u8)
+    h.steps = Vec.filled(n * 64, 0u8); h.qps = Vec.filled(n, 0i8); h.lit = Vec.filled(n, 0u16); h.derived = Vec.filled(n, 0u8)
+    h.last_ref_num = 0
+    h.rules_id = 999
+}
+
+fn Avc.blank(h: Avc) -> AvcPic {
+    let n = h.cols * h.rows
+    let p = AvcPic {}
+    let light = n * 256
+    p.dots.push(Vec.filled(light, ((h.max + 1i32) / 2i32).to_u16()))
+    if h.f.chroma > 0 { for _ in 0..2u64 { p.dots.push(Vec.filled(match h.f.chroma { 1 => light / 4, 2 => light / 2, _ => light }, ((h.colour_max + 1i32) / 2i32).to_u16())) } }
+    p.mv = Vec.filled(n * 64, 0i16); p.refs = Vec.filled(n * 8, -1i8); p.who = Vec.filled(n * 8, 0u32); p.kind = Vec.filled(n, AVC_IN)
+    p
+}
+
+/// Room for a new picture: an old one that nobody needs any more, or a new one.
+fn Avc.fresh_pic(mut h: Avc) -> AvcPic {
+    let p = AvcPic {}
+    let found = false
+    for i in 0..h.pool.len() {
+        if h.pool[i].waits || h.pool[i].recent | h.pool[i].kept != 0 || h.pool[i].dots.len() == 0 { continue }
+        p = std.mem.replace(mut h.pool[i], AvcPic {})
+        found = true
+        break
+    }
+    if !found { p = h.blank() }
+    p.recent = 0; p.kept = 0; p.have = 0; p.fields = false; p.waits = false; p.absent = false; p.far = 0; p.wrap = 0
+    h.next_id += 4
+    p.id = h.next_id
+    p
+}
+
+/// Puts the picture at hand into stock.
+fn Avc.put_away(mut h: Avc) {
+    let p = std.mem.replace(mut h.now, AvcPic {})
+    for i in 0..h.pool.len() { if h.pool[i].dots.len() == 0 { h.pool[i] = p; return } }
+    h.pool.push(move p)
+}
+
+/// The start of a picture, or of its second field.
+fn Avc.begin(mut h: Avc, mut out: Vec<Shown>) fails { Error } {
+    let (num, most) = (h.s.num.to_i64(), 1i64 << h.f.num_bits.to_i64())
+    let bit: u8 = if h.s.field { if h.s.bottom { 2 } else { 1 } } else { 3 }
+    let second = h.now.dots.len() > 0 && h.now.fields && h.s.field && h.now.have == 3 - bit && h.now.num == num && !h.reset && !(h.s.idr && h.now.recent | h.now.kept == 0)
+    if !second {
+        h.close_frame(mut out)
+        if h.s.idr || h.reset { h.last_ref_num = 0 }
+        // Numbers that were passed over stand for pictures that are missing.
+        if !h.s.idr && num != h.last_ref_num && num != (h.last_ref_num + 1) % most {
+            let gap = (num - h.last_ref_num - 1 + most * 2) % most
+            let n = std.num.min<i64>(gap, std.num.max<i64>(h.f.refs.to_i64(), 1))
+            if h.pool.len() > 0 { for k in 0..n {
+                let missing = (num - n + k + most) % most
+                let p = h.fresh_pic()
+                let near = h.latest()
+                if near < h.pool.len() { for c in 0..p.dots.len() { p.dots[c] = h.pool[near].dots[c].clone() }; p.order = h.pool[near].order }
+                p.num = missing; p.absent = true; p.have = 3; p.epoch = h.epoch
+                for i in 0..p.kind.len() { p.kind[i] = AVC_IN }
+                h.now = p
+                h.slide(missing, most)
+                h.now.recent = 3
+                h.put_away()
+            } }
+            h.last_ref_num = (num - 1 + most) % most
+        }
+        h.now = h.fresh_pic()
+        h.now.num = num
+        h.now.fields = h.s.field
+        h.now.show = h.show
+        for i in 0..h.of_slice.len() { h.of_slice[i] = 0 }
+        h.cut_base = h.id.to_u64() + 1
+        h.cuts.clear()
+    }
+    h.mixed = h.f.mixed && !h.s.field
+    h.open = true
+    if h.s.idr && !second { h.epoch += 1 }
+    h.order_of(most, second)
+    h.map_groups()
+}
+
+/// The last picture that was decoded, to stand in for what is missing.
+fn Avc.latest(h: Avc) -> u64 {
+    let (best, id) = (h.pool.len(), 0u32)
+    for i in 0..h.pool.len() { if h.pool[i].dots.len() > 0 && h.pool[i].id > id { best = i; id = h.pool[i].id } }
+    best
+}
+
+/// Where the picture comes in the order of showing (8.2.1).
+fn Avc.order_of(mut h: Avc, most: i64, second: bool) {
+    let (top, low): (i64, i64) = (0, 0)
+    let num = h.s.num.to_i64()
+    if h.f.order == 0 {
+        if h.s.idr { h.last_high = 0; h.last_low = 0 }
+        let wrap = 1i64 << h.f.order_bits.to_i64()
+        let lsb = h.s.lsb.to_i64()
+        let high = h.last_high
+        if lsb < h.last_low && h.last_low - lsb >= wrap / 2 { high += wrap } else if lsb > h.last_low && lsb - h.last_low > wrap / 2 { high -= wrap }
+        top = high + lsb
+        low = if h.s.field { top } else { top + h.s.delta_lower }
+        if h.s.ref_idc > 0 { h.last_high = high; h.last_low = lsb }
+    } else {
+        if h.s.idr { h.base = 0 } else if h.last_num > num { h.base += most }
+        if h.f.order == 1 {
+            let n = h.f.cycle.len().to_i64()
+            let abs = if n > 0 { h.base + num } else { 0 }
+            if h.s.ref_idc == 0 && abs > 0 { abs -= 1 }
+            let want: i64 = 0
+            if abs > 0 {
+                let sum: i64 = 0
+                for v in h.f.cycle { sum += v }
+                want = (abs - 1) / n * sum
+                for i in 0..((abs - 1) % n + 1).to_u64() { want += h.f.cycle[i] }
+            }
+            if h.s.ref_idc == 0 { want += h.f.off }
+            top = want + h.s.delta[0]
+            low = if h.s.field { want + h.f.off_lower + h.s.delta[0] } else { top + h.f.off_lower + h.s.delta[1] }
+        } else {
+            top = 2 * (h.base + num) - (if h.s.ref_idc == 0 && !h.s.idr { 1 } else { 0 })
+            low = top
+        }
+    }
+    h.last_num = num
+    if !h.s.field || !h.s.bottom { h.now.order[0] = top }
+    if !h.s.field || h.s.bottom { h.now.order[1] = low }
+    if h.s.field && !second { h.now.order[if h.s.bottom { 0u64 } else { 1u64 }] = if h.s.bottom { low } else { top } }
+    h.orders = [if h.s.field { if h.s.bottom { low } else { top } } else { std.num.min<i64>(top, low) }, h.now.order[0], h.now.order[1]]
+}
+
+/// Which group each block belongs to, for films that store them apart (8.2.2).
+fn Avc.map_groups(mut h: Avc) {
+    if h.r.groups < 2 { return }
+    let units = h.cols * h.rows / (if h.f.whole { 1 } else { 2 })
+    let (cols, rows) = (h.cols, units / h.cols)
+    let m: Vec<u8> = Vec.filled(units, 0u8)
+    let n = h.r.groups
+    let part = std.num.min<u64>(h.s.cycle * h.r.rate, units)
+    let first = if h.r.turned { units - part } else { part }
+    match h.r.shape {
+        0 => { let i: u64 = 0; while i < units { for g in 0..n { for _ in 0..h.r.runs[g] { if i < units { m[i] = g.to_u8(); i += 1 } } } } }
+        1 => for i in 0..units { m[i] = ((i % cols + (i / cols * n) / 2) % n).to_u8() }
+        2 => {
+            for i in 0..units { m[i] = (n - 1).to_u8() }
+            for k in 0..n - 1 {
+                let g = n - 2 - k
+                let (a, b) = (h.r.corners[g * 2], h.r.corners[g * 2 + 1])
+                if b >= units || a > b || a % cols > b % cols { continue }
+                for y in a / cols..b / cols + 1 { for x in a % cols..b % cols + 1 { m[y * cols + x] = g.to_u8() } }
+            }
+        }
+        3 => {
+            for i in 0..units { m[i] = 1 }
+            let turn: i64 = if h.r.turned { 1 } else { 0 }
+            let (x, y) = ((cols.to_i64() - turn) / 2, (rows.to_i64() - turn) / 2)
+            let (left, top, right, low) = (x, y, x, y)
+            let (dx, dy) = (turn - 1, turn)
+            let k: u64 = 0
+            while k < part {
+                let at = (y * cols.to_i64() + x).to_u64()
+                if m[at] == 1 { m[at] = 0; k += 1 }
+                if dx == -1 && x == left { left = std.num.max<i64>(left - 1, 0); x = left; dx = 0; dy = 2 * turn - 1 }
+                else if dx == 1 && x == right { right = std.num.min<i64>(right + 1, cols.to_i64() - 1); x = right; dx = 0; dy = 1 - 2 * turn }
+                else if dy == -1 && y == top { top = std.num.max<i64>(top - 1, 0); y = top; dx = 1 - 2 * turn; dy = 0 }
+                else if dy == 1 && y == low { low = std.num.min<i64>(low + 1, rows.to_i64() - 1); y = low; dx = 2 * turn - 1; dy = 0 }
+                else { x += dx; y += dy }
+            }
+        }
+        4 => for i in 0..units { m[i] = if (i < first) != h.r.turned { 0 } else { 1 } }
+        5 => { let k: u64 = 0; for x in 0..cols { for y in 0..rows { m[y * cols + x] = if (k < first) != h.r.turned { 0 } else { 1 }; k += 1 } } }
+        _ => for i in 0..units { m[i] = if i < h.r.ids.len() { h.r.ids[i] } else { 0 } }
+    }
+    if h.f.whole || h.s.field || h.mixed { h.groups = m; return }
+    h.groups = Vec.filled(h.cols * h.rows, 0u8)
+    for i in 0..h.groups.len() { h.groups[i] = m[i / (2 * cols) * cols + i % cols] }
+}
+
+// --- Lists of earlier pictures (8.2.4) ---
+
+fn Avc.entry(h: Avc, at: i64, part: u8) -> AvcRef {
+    if at < 0 { avc_entry(h.now, at, part) } else { avc_entry(h.pool[at.to_u64()], at, part) }
+}
+fn avc_entry(p: AvcPic, at: i64, part: u8) -> AvcRef {
+    AvcRef { at, part, id: p.id + part.to_u32(), order: if part == 0 { std.num.min<i64>(p.order[0], p.order[1]) } else { p.order[(part - 1).to_u64()] }, long: p.kept != 0 }
+}
+
+/// Fields of one list of pictures, taking turns between both kinds.
+fn Avc.take_turns(h: Avc, from: Vec<i64>, long: bool, mut out: Vec<AvcRef>) {
+    let want: u8 = if h.s.bottom { 2 } else { 1 }
+    let next: [u64; 2] = [0, 0]
+    let turn: u64 = 0
+    let missed: u64 = 0
+    while missed < 2 {
+        let bit = if turn == 0 { want } else { 3 - want }
+        let hit = false
+        while next[turn] < from.len() {
+            let at = from[next[turn]]
+            next[turn] += 1
+            let have = if at < 0 { if long { h.now.kept } else { h.now.recent } } else if long { h.pool[at.to_u64()].kept } else { h.pool[at.to_u64()].recent }
+            if have & bit != 0 { out.push(h.entry(at, bit)); hit = true; break }
+        }
+        if hit { missed = 0; turn = 1 - turn } else {
+            missed += 1
+            turn = 1 - turn
+            // What is left of the other kind follows in its own order.
+            if missed == 1 {
+                let other = if turn == 0 { want } else { 3 - want }
+                while next[turn] < from.len() {
+                    let at = from[next[turn]]
+                    next[turn] += 1
+                    let have = if at < 0 { if long { h.now.kept } else { h.now.recent } } else if long { h.pool[at.to_u64()].kept } else { h.pool[at.to_u64()].recent }
+                    if have & other != 0 { out.push(h.entry(at, other)) }
+                }
+                break
+            }
+        }
+    }
+}
+
+fn avc_sort(mut v: Vec<(i64, i64)>, down: bool) -> Vec<i64> {
+    v.sort_by({ (a: (i64, i64), b: (i64, i64)) -> Ordering => a.1.cmp(b.1) })
+    let out: Vec<i64> = []
+    for i in 0..v.len() { out.push(v[if down { v.len() - 1 - i } else { i }].0) }
+    out
+}
+
+fn Avc.make_lists(mut h: Avc) fails { Error } {
+    let most = 1i64 << h.f.num_bits.to_i64()
+    let num = h.s.num.to_i64()
+    let field = h.s.field
+    let recent: Vec<(i64, i64)> = []
+    let kept: Vec<(i64, i64)> = []
+    let (before, after): (Vec<(i64, i64)>, Vec<(i64, i64)>) = ([], [])
+    let here = h.orders[0]
+    let start: u64 = if h.now.recent | h.now.kept != 0 { 0 } else { 1 }
+    for k in start..h.pool.len() + 1 {
+        let at = k.to_i64() - 1
+        let (short, long, n, far, order) = if at < 0 { (h.now.recent, h.now.kept, h.now.num, h.now.far, h.now.order) } else { let p = h.pool[at.to_u64()]; (p.recent, p.kept, p.num, p.far, p.order) }
+        let wrap = if n > num { n - most } else { n }
+        if at < 0 { h.now.wrap = wrap } else { h.pool[at.to_u64()].wrap = wrap }
+        if field && short != 0 || short == 3 {
+            recent.push((at, wrap))
+            let o = if at < 0 { order[if h.s.bottom { 0u64 } else { 1u64 }] } else { std.num.min<i64>(order[0], order[1]) }
+            if o <= here && (field || o < here) { before.push((at, o)) } else { after.push((at, o)) }
+        }
+        if field && long != 0 || long == 3 { kept.push((at, far)) }
+    }
+    let far = avc_sort(mut kept, false)
+    let lists: [Vec<AvcRef>; 2] = [[], []]
+    if h.s.kind == 0 {
+        let near = avc_sort(mut recent, true)
+        if field { h.take_turns(near, false, mut lists[0]); h.take_turns(far, true, mut lists[0]) }
+        else { for at in near { lists[0].push(h.entry(at, 0)) }; for at in far { lists[0].push(h.entry(at, 0)) } }
+    } else {
+        let (a, b) = (avc_sort(mut before, true), avc_sort(mut after, false))
+        for list in 0..2u64 {
+            let order: Vec<i64> = []
+            for v in (if list == 0 { a } else { b }) { order.push(v) }
+            for v in (if list == 0 { b } else { a }) { order.push(v) }
+            if field { h.take_turns(order, false, mut lists[list]); h.take_turns(far, true, mut lists[list]) }
+            else { for at in order { lists[list].push(h.entry(at, 0)) }; for at in far { lists[list].push(h.entry(at, 0)) } }
+        }
+        if lists[1].len() > 1 {
+            let same = lists[0].len() == lists[1].len()
+            for i in 0..lists[1].len() { if same && lists[0][i].id != lists[1][i].id { same = false } }
+            if same { let t = lists[1][0]; lists[1][0] = lists[1][1]; lists[1][1] = t }
+        }
+    }
+    let want: u8 = if h.s.bottom { 2 } else { 1 }
+    for i in 0..192u64 { h.lists[i] = AvcRef {} }
+    for list in 0..h.s.kind + 1 {
+        let n = h.s.count[list]
+        let v = lists[list].clone()
+        v.truncate(n)
+        while v.len() < n { v.push(AvcRef {}) }
+        // Changes that the slice asks for.
+        let (top, here) = (if field { most * 2 } else { most }, if field { num * 2 + 1 } else { num })
+        let guess = here
+        let put: u64 = 0
+        for m in h.s.moves {
+            if m.0 != list || put >= n { continue }
+            let found: Option<AvcRef> = .None
+            if m.1 < 2 {
+                let by = m.2.to_i64() + 1
+                guess = if m.1 == 0 { (guess - by + top * 4) % top } else { (guess + by) % top }
+                let wanted = if guess > here { guess - top } else { guess }
+                found = h.find(wanted, false, want)
+            } else { found = h.find(m.2.to_i64(), true, want) }
+            if found is .Some(r) {
+                let _ = try v.insert(put, r)
+                put += 1
+                // The same picture further on goes.
+                let k = put
+                while k < v.len() { if v[k].id == r.id && v[k].at != -2 { let _ = try v.remove(k); break }; k += 1 }
+                v.truncate(n)
+            }
+        }
+        // Holes are filled with whatever is there, so that a damaged film goes on.
+        let spare = AvcRef {}
+        for r in v { if r.at > -2 { spare = r; break } }
+        if spare.at == -2 { let near = h.latest(); if near < h.pool.len() { spare = h.entry(near.to_i64(), if field { want } else { 0 }) } }
+        for i in 0..n {
+            let r = if i < v.len() && v[i].at > -2 { v[i] } else { spare }
+            h.lists[list * 96 + i] = r
+            if h.mixed && r.at > -2 {
+                for p in 0..2u64 {
+                    h.lists[list * 96 + 32 + p * 32 + i * 2] = h.entry(r.at, (1 + p).to_u8())
+                    h.lists[list * 96 + 32 + p * 32 + i * 2 + 1] = h.entry(r.at, (2 - p).to_u8())
+                }
+            }
+        }
+    }
+}
+
+/// The picture with a number, among the recent ones or the ones that are kept.
+fn Avc.find(h: Avc, n: i64, long: bool, want: u8) -> Option<AvcRef> {
+    let start: u64 = if h.now.recent | h.now.kept != 0 { 0 } else { 1 }
+    for k in start..h.pool.len() + 1 {
+        let at = k.to_i64() - 1
+        let (short, far, wrap, index) = if at < 0 { (h.now.recent, h.now.kept, h.now.wrap, h.now.far) } else { let p = h.pool[at.to_u64()]; (p.recent, p.kept, p.wrap, p.far) }
+        let (have, v) = if long { (far, index) } else { (short, wrap) }
+        if !h.s.field { if have == 3 && v == n { return .Some(h.entry(at, 0)) }; continue }
+        if have & want != 0 && v * 2 + 1 == n { return .Some(h.entry(at, want)) }
+        if have & (3 - want) != 0 && v * 2 == n { return .Some(h.entry(at, 3 - want)) }
+    }
+    .None
+}
+
+/// How far each picture is, for weights and for motion that follows from another picture.
+fn Avc.weigh_lists(mut h: Avc) {
+    if h.s.kind != 1 { return }
+    let implied = h.r.both == 2
+    if implied && h.shares.len() == 0 { h.shares = Vec.filled(3072, 32i16) }
+    for set in 0..(if h.mixed { 3u64 } else { 1u64 }) {
+        let twice: u64 = if set > 0 { 2 } else { 1 }
+        for i in 0..h.s.count[0] * twice {
+            let a = h.lists[set * 32 + i]
+            for j in 0..(if implied { h.s.count[1] * twice } else { 1u64 }) {
+                let b = h.lists[96 + set * 32 + j]
+                let scale: i64 = 9999
+                if !a.long && b.order != a.order {
+                    let (tb, td) = (std.num.clamp<i64>(h.orders[set] - a.order, -128, 127), std.num.clamp<i64>(b.order - a.order, -128, 127))
+                    let tx = (16384 + std.i64.abs(td / 2)) / td
+                    scale = std.num.clamp<i64>((tb * tx + 32) >> 6, -1024, 1023)
+                }
+                if j == 0 { h.pull[set * 32 + i] = scale.to_i16() }
+                if implied { let w = scale >> 2; h.shares[set * 1024 + i * 32 + j] = if scale == 9999 || b.long || w < -64 || w > 128 { 32 } else { w.to_i16() } }
+            }
+        }
+    }
+}
+
+// --- What becomes of a picture ---
+
+/// Ends the picture or field at hand: smooths it, and settles which earlier ones are still needed.
+fn Avc.finish(mut h: Avc, mut out: Vec<Shown>) {
+    if !h.open { return }
+    h.open = false
+    h.last = .None
+    h.patch()
+    h.seams()
+    let bit: u8 = if h.s.field { if h.s.bottom { 2 } else { 1 } } else { 3 }
+    h.now.have |= bit
+    h.reset = false
+    if h.s.ref_idc > 0 { h.mark(bit); h.last_ref_num = if h.reset { 0 } else { h.s.num.to_i64() } }
+}
+
+/// Blocks that never came are taken from the picture before.
+fn Avc.patch(mut h: Avc) {
+    let near = AVC_NONE
+    for y in 0..h.rows {
+        if h.s.field && (y & 1 == 1) != h.s.bottom { continue }
+        for x in 0..h.cols {
+            let s = y * h.cols + x
+            if h.of_slice[s] != 0 { continue }
+            if near == AVC_NONE { near = h.latest() }
+            h.x = x; h.y = y; h.spot = s; h.field = false
+            h.now.kind[s] = AVC_IN | (if h.s.field { AVC_FIELD } else { 0u16 })
+            h.still()
+            if near >= h.pool.len() { continue }
+            for c in 0..h.now.dots.len() {
+                let (at, step, w, t) = h.place_of(c)
+                for k in 0..t { for i in 0..w { h.now.dots[c][at + k * step + i] = h.pool[near].dots[c][at + k * step + i] } }
+            }
+        }
+    }
+}
+
+/// Lets go of the oldest recent picture when there are too many (8.2.5.3).
+fn Avc.slide(mut h: Avc, num: i64, most: i64) {
+    let count: u64 = 0
+    let (oldest, wrap) = (AVC_NONE, 0i64)
+    for i in 0..h.pool.len() {
+        if h.pool[i].recent | h.pool[i].kept != 0 { count += 1 }
+        if h.pool[i].recent != 0 {
+            let w = if h.pool[i].num > num { h.pool[i].num - most } else { h.pool[i].num }
+            if oldest == AVC_NONE || w < wrap { oldest = i; wrap = w }
+        }
+    }
+    if count >= std.num.max<u64>(h.f.refs, 1) && oldest != AVC_NONE { h.pool[oldest].recent = 0 }
+}
+
+fn Avc.mark(mut h: Avc, bit: u8) {
+    let most = 1i64 << h.f.num_bits.to_i64()
+    let num = h.s.num.to_i64()
+    if h.s.idr {
+        for i in 0..h.pool.len() { h.pool[i].recent = 0; h.pool[i].kept = 0 }
+        if h.s.keep_long { h.now.kept |= bit; h.now.far = 0; h.most_far = 1 } else { h.now.recent |= bit; h.most_far = 0 }
+        return
+    }
+    if !h.s.adapts {
+        // The second field goes with the first.
+        if h.now.recent == 0 { h.slide(num, most) }
+        h.now.recent |= bit
+        return
+    }
+    let field = h.s.field
+    let here = if field { num * 2 + 1 } else { num }
+    let long = false
+    let marks = h.s.marks.clone()
+    let want = bit
+    for i in 0..h.pool.len() { h.pool[i].wrap = if h.pool[i].num > num { h.pool[i].num - most } else { h.pool[i].num } }
+    h.now.wrap = num
+    for m in marks {
+        match m.0 {
+            1 | 3 => {
+                let n = here - (m.1.to_i64() + 1)
+                let r = h.find(n, false, want)
+                if r is .Some(e) {
+                    let part = if e.part == 0 { 3u8 } else { e.part }
+                    if m.0 == 1 { if e.at < 0 { h.now.recent &= 3 - part } else { h.pool[e.at.to_u64()].recent &= 3 - part } } else {
+                        let far = m.2.to_i64()
+                        // The number moves over from another picture, but both fields of one may share it.
+                        for i in 0..h.pool.len() { if h.pool[i].kept != 0 && h.pool[i].far == far && i.to_i64() != e.at { h.pool[i].kept = 0 } }
+                        if h.now.kept != 0 && h.now.far == far && e.at >= 0 { h.now.kept = 0 }
+                        if e.at < 0 { h.now.recent &= 3 - part; h.now.kept |= part; h.now.far = far }
+                        else { let i = e.at.to_u64(); if h.pool[i].kept != 0 && h.pool[i].far != far { h.pool[i].kept = 0 }; h.pool[i].recent &= 3 - part; h.pool[i].kept |= part; h.pool[i].far = far }
+                    }
+                }
+            }
+            2 => if h.find(m.1.to_i64(), true, want) is .Some(e) {
+                let part = if e.part == 0 { 3u8 } else { e.part }
+                if e.at < 0 { h.now.kept &= 3 - part } else { h.pool[e.at.to_u64()].kept &= 3 - part }
+            }
+            4 => { h.most_far = m.1.to_i64(); for i in 0..h.pool.len() { if h.pool[i].kept != 0 && h.pool[i].far >= h.most_far { h.pool[i].kept = 0 } } }
+            5 => {
+                for i in 0..h.pool.len() { h.pool[i].recent = 0; h.pool[i].kept = 0 }
+                h.now.recent = 0; h.now.kept = 0
+                h.reset = true
+            }
+            _ => {
+                let far = m.1.to_i64()
+                for i in 0..h.pool.len() { if h.pool[i].kept != 0 && h.pool[i].far == far { h.pool[i].kept = 0 } }
+                h.now.kept |= bit; h.now.far = far; long = true
+            }
+        }
+    }
+    if !long { h.now.recent |= bit }
+    if h.reset {
+        // From here on everything counts anew.
+        h.epoch += 1
+        h.now.num = 0
+        let low = if field { h.orders[0] } else { std.num.min<i64>(h.now.order[0], h.now.order[1]) }
+        h.now.order[0] -= low; h.now.order[1] -= low
+        h.last_high = 0
+        h.last_low = if h.s.field && h.s.bottom { 0 } else { h.now.order[0] }
+        h.last_num = 0; h.base = 0
+        h.now.epoch = h.epoch
+    }
+}
+
+/// Puts the whole picture away, and shows what is due.
+fn Avc.close_frame(mut h: Avc, mut out: Vec<Shown>) {
+    if h.now.dots.len() == 0 || h.now.have == 0 { return }
+    if h.now.have != 3 {
+        // One field alone: its rows count twice.
+        let from: u64 = if h.now.have == 2 { 1 } else { 0 }
+        for c in 0..h.now.dots.len() {
+            let wide = if c == 0 || h.f.chroma == 3 { h.cols * 16 } else { h.cols * 8 }
+            for y in 0..h.now.dots[c].len() / wide / 2 { for x in 0..wide { h.now.dots[c][(y * 2 + 1 - from) * wide + x] = h.now.dots[c][(y * 2 + from) * wide + x] } }
+        }
+    }
+    h.now.epoch = h.epoch
+    h.now.waits = true
+    h.put_away()
+    h.show_until(h.f.wait, mut out)
+}
+
+/// Shows pictures in their order until at most `n` are left waiting.
+fn Avc.show_until(mut h: Avc, n: u64, mut out: Vec<Shown>) {
+    while true {
+        let count: u64 = 0
+        let (best, order, first) = (AVC_NONE, 0i64, AVC_NONE)
+        for i in 0..h.pool.len() {
+            if !h.pool[i].waits { continue }
+            count += 1
+            let o = std.num.min<i64>(h.pool[i].order[0], h.pool[i].order[1])
+            if best == AVC_NONE || h.pool[i].epoch < h.pool[best].epoch || h.pool[i].epoch == h.pool[best].epoch && o < order { best = i; order = o }
+            if h.pool[i].show != NOWHEN && (first == AVC_NONE || h.pool[i].show < h.pool[first].show) { first = i }
+        }
+        if best == AVC_NONE || count <= n && h.pool[best].epoch == h.epoch { return }
+        // Times go out in order, whatever order they came in.
+        if first != AVC_NONE && h.pool[best].show != NOWHEN { let t = h.pool[best].show; h.pool[best].show = h.pool[first].show; h.pool[first].show = t }
+        h.pool[best].waits = false
+        out.push(Shown { planes: .Some(h.trimmed(h.pool[best])), show: h.pool[best].show })
+    }
+}
+
+/// The part of a picture that is meant to be seen.
+fn Avc.trimmed(h: Avc, p: AvcPic) -> Planes {
+    let f = h.f
+    let (ux, uy): (u64, u64) = (if f.chroma == 1 || f.chroma == 2 { 2 } else { 1 }, (if f.chroma == 1 { 2u64 } else { 1u64 }) * (if f.whole { 1 } else { 2 }))
+    let (w, t) = (h.cols * 16, h.rows * 16)
+    let (l, r, a, b) = (f.crop[0] * ux, f.crop[1] * ux, f.crop[2] * uy, f.crop[3] * uy)
+    if l + r >= w || a + b >= t { l = 0; r = 0; a = 0; b = 0 }
+    let out = Planes { w: w - l - r, h: t - a - b, chroma: f.chroma, depth: f.depth, luma: avc_cut(p.dots[0], w, l, a, w - l - r, t - a - b), cb: [], cr: [], full: f.full, matrix: f.matrix, primaries: f.primaries, transfer: f.transfer, middle: f.middle }
+    if f.chroma > 0 {
+        let (sx, sy): (u32, u32) = (if f.chroma < 3 { 1 } else { 0 }, if f.chroma == 1 { 1 } else { 0 })
+        out.cb = avc_cut(p.dots[1], w >> sx, l >> sx, a >> sy, (out.w + sx.to_u64()) >> sx, (out.h + sy.to_u64()) >> sy)
+        out.cr = avc_cut(p.dots[2], w >> sx, l >> sx, a >> sy, (out.w + sx.to_u64()) >> sx, (out.h + sy.to_u64()) >> sy)
+        // Light and colour with a different number of steps meet at the finer one.
+        if f.depth < f.colour_depth { avc_finer(mut out.luma, f.colour_depth - f.depth); out.depth = f.colour_depth }
+        if f.colour_depth < f.depth { avc_finer(mut out.cb, f.depth - f.colour_depth); avc_finer(mut out.cr, f.depth - f.colour_depth) }
+    }
+    out
+}
+fn avc_cut(p: [u16], stride: u64, x: u64, y: u64, w: u64, h: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(w * h)
+    for r in y..y + h { for v in p[r * stride + x..r * stride + x + w] { out.push(v) } }
+    out
+}
+fn avc_finer(mut p: Vec<u16>, by: u64) { for i in 0..p.len() { p[i] = p[i] << by.to_u16() } }

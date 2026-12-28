@@ -13,6 +13,8 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | From | To |
 |---|---|
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
+| MP4, MOV, MKV, WEBM, AVI, FLV, 3GP, MPG (also VOB), TS (also MTS and M2TS), Y4M and YUV (raw video), IVF, H264, H265, AV1, and moving GIF and PNG (APNG) | MP4, MOV, MKV, AVI, Y4M, YUV, a moving GIF or APNG, any of the sounds below, or the first picture |
+| WMV and OGV | any of the sounds below |
 | CUR, ANI and XCUR (mouse pointers), HDR (Radiance), PFM (float maps), FITS (astronomy), DDS (game textures), SGI, PCX, FF (Farbfeld), XPM, XBM, WBMP | any of the pictures above and each other, or PDF |
 | EPS, EMF and WMF (drawings), EXR (OpenEXR), DCM (medical scans), XCF (GIMP), KRA (Krita), ORA (OpenRaster), ASEPRITE and PISKEL (pixel art) | any of the pictures above, or PDF |
 | AVIF, JXL (JPEG XL), JXR (JPEG XR), JP2 (JPEG 2000), and the raw photos of cameras: DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF and about 20 more | any of the pictures above, or PDF |
@@ -36,7 +38,7 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | STEP (CAD), IFC (buildings), FBX, USD and USDZ, 3DS, KMZ (Google Earth), VOX (MagicaVoxel), MD2 (Quake II) | any of the 3D models above, or a PNG or JPG |
 | XYZ, PCD (loose points) | PLY, GLB, GLTF, OBJ, OFF, or a PNG or JPG |
 
-HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
+HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. A GIF that moves keeps all its pictures as a film, and only the first as another picture. TIFFs keep their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
 Sizes are shown before you convert. Small files are simply converted, so those sizes are exact. For large pictures Transfuse converts a few strips and works out the rest, which it marks as "about". On our test photos most came within 5%, HEIC about 10% too high, WEBP about 12% and GIF about 19%. The size of an MP3 is always exact; for longer M4A, OGG and OPUS files it was within about 5%.
 
@@ -57,6 +59,14 @@ Blood can't read or write these yet, so Transfuse does it itself, in Blood.
 - **Writing OPUS** ([`opus_write.blood`](core/opus_write.blood)): on 15 test clips the average noise compared with what the ear can hear was about the same as with the official encoder at the same size. A calculation again, not a listening test.
 
 In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song opens in about a second. Saving a two-minute song as MP3 takes under two seconds, and a one-minute song as M4A, OGG or OPUS in about one. A 12-megapixel photo becomes a HEIC in one to five seconds, depending on how much detail it has, and the page stands still meanwhile.
+
+## Its own video
+
+A film is opened, taken apart and put together again without any outside program. Where the pictures already fit the new file, they are copied and lose nothing: H.264 and H.265 go into MP4, MOV and MKV as they are, and VP8, VP9, AV1 and MPEG-2 into MKV. Otherwise they are packed anew as H.264.
+
+- **Files** ([`film_mov.blood`](core/film_mov.blood), [`film_mkv.blood`](core/film_mkv.blood), [`film_avi.blood`](core/film_avi.blood), [`film_mpg.blood`](core/film_mpg.blood), [`film_write.blood`](core/film_write.blood), [`film_lay.blood`](core/film_lay.blood)): 40 kinds of film made with ffmpeg open, and the MP4, MOV and MKV made of them play in ffmpeg without a warning, with every picture at its own time and the sound in step.
+- **Reading pictures**: compared dot by dot with ffmpeg, dav1d and the checksums that come with the official test films. H.264 ([`avc.blood`](core/avc.blood)): 186 of 195 test films are exact, up to 14 bits and with fields. H.265 ([`hevc_film.blood`](core/hevc_film.blood)): 170 of 188. VP8 ([`vp8.blood`](core/vp8.blood)): all 17. VP9 ([`vp9.blood`](core/vp9.blood)): all 226. AV1 ([`av1_film.blood`](core/av1_film.blood)): all 67. MPEG-1 and MPEG-2 ([`mpeg.blood`](core/mpeg.blood)): the same as ffmpeg but for a few pictures, where a film is cut off or uses an old way of motion that ffmpeg reads otherwise. The others use rare extensions, listed under [Limits](#limits), or are damaged on purpose.
+- **Writing H.264** ([`avc_make.blood`](core/avc_make.blood)): the simplest kind of H.264, which every player knows. On four test clips the files were 20% smaller to 19% larger than x264's with the same tools and step size, with a slightly larger error. Next to x264 at its best they are much larger.
 
 ## Its own archives and fonts
 
@@ -90,8 +100,8 @@ The [roadmap](ROADMAP.md) lists the formats that other open source converters kn
 Every format is one row in [`kinds.blood`](core/kinds.blood). That row says how to recognise it, what can be saved as it, and where it stands in the lists. The interface, the command line and the sizes all follow from the table.
 
 1. Add the name to `Format` and a row to `FORMATS`.
-2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown, sound samples, timed lines, packed files, font tables or triangles. A writer does the reverse.
-3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood), [`sound.blood`](core/sound.blood), [`subtitles.blood`](core/subtitles.blood), [`bundle.blood`](core/bundle.blood), [`font.blood`](core/font.blood) or [`models.blood`](core/models.blood).
+2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown, sound samples, timed lines, packed files, font tables, strands of film or triangles. A writer does the reverse.
+3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood), [`sound.blood`](core/sound.blood), [`subtitles.blood`](core/subtitles.blood), [`bundle.blood`](core/bundle.blood), [`font.blood`](core/font.blood), [`film.blood`](core/film.blood) or [`models.blood`](core/models.blood).
 
 Writers of documents can start from [`parts.blood`](core/parts.blood), which takes any document apart into headings, paragraphs, lists and tables.
 
@@ -165,6 +175,10 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Archives with a password or in several parts are refused, and so are RAR files from before version 3 or with RAR 7's method for very large files, ZIP with Deflate64, and the LHA methods lh2 and lh3. At most 1 GB is unpacked. A TAR in another form keeps names, dates, links and whether a file is a program, not its owner.
 - Old LZH files don't say in which alphabet their names are. Transfuse reads those as DOS did in Western Europe.
 - A font turned from TTF into OTF or back loses its hinting, the fine-tuning for small sizes on old screens. A variable font keeps only its normal weight then. Of a font collection only the first font is taken.
+- Of a film, one picture strand and one sound strand go along. Subtitles, chapters, covers and further languages are left out. The pictures of WMV, OGV (Theora), DivX and Xvid, Sorenson and On2 VP6 can't be read yet; their sound can. WEBM can be opened but not saved.
+- Films packed anew are H.264 in 8 bits with colour at half size, which suits films from a camera. Films for very bright screens are not brought down to ordinary light, and come out pale. Packing takes time: about 150 small pictures (320 by 240) a second in the app, and fewer in the browser, where the page shows how far it is and can stop.
+- H.264 with separate colour planes, with several layers or for two eyes gives only its base picture or is refused, and so do such films in H.265. Films with copy protection are refused.
+- Of raw YUV the file doesn't say how large the pictures are. Transfuse guesses among the usual sizes, and takes 25 pictures a second.
 - AU and QOA have no place for song titles or covers.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
@@ -174,7 +188,7 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - HEIC files that use tiles inside one picture, or uncompressed blocks, should work but are untested: no encoder here makes them. Pictures over 67 megapixels are refused, and a GIF stops at 32.
 - Pictures with more light than a screen can show (HDR, PFM, EXR, FITS and some DDS) are turned into ordinary ones, and saving as HDR or PFM doesn't bring that light back. EXR with DWA packing or with only separate depth samples is refused.
 - Of a moving pointer, a scan with several slices and pixel art with several frames, the first picture is taken. A scan is shown with the brightness its file asks for. Don't use the result to judge a scan.
-- Of an animated AVIF or JPEG XL, the first picture is taken. An AVIF or JPEG XL that comes in steps from rough to fine opens: of an AVIF you get the first, roughest step. Pictures for very bright screens are brought to a normal one, and what is brighter than white paper becomes white.
+- Of an animated AVIF, WEBP or JPEG XL, the first picture is taken. An AVIF or JPEG XL that comes in steps from rough to fine opens: of an AVIF you get the first, roughest step. Pictures for very bright screens are brought to a normal one, and what is brighter than white paper becomes white.
 - JPEG XL files made for printing (CMYK) come out in slightly other colours, and a few that mix sizes of extra layers are refused. Noise that a JPEG XL asks for is drawn, but was only checked without enlarging.
 - JPEG XR in 5 or 6 bits per colour, with shared exponents, or from the earliest version of the format should work but are untested: no program here makes them.
 - A raw photo is developed with the camera's own white balance and colours, close to dcraw's. Where Transfuse doesn't know how a camera packs its photos, you get the smaller finished photo that the camera put in the file. That goes for sRAW and mRAW from Canon, compressed and Super CCD files from Fujifilm, the newest Panasonics, and Sigma. Files without such a photo are refused: Kodak and Canon models from around 1999, GoPro's GPR, and DNG packed with loss in 12 bits.

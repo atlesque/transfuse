@@ -1,0 +1,686 @@
+/// Films in MPEG-1 and MPEG-2 (ISO 11172-2 and ISO 13818-2).
+namespace transfuse
+
+// Codes as `bits * 32 + length`, in the order of what they stand for.
+/// Runs and levels (table B.14): for every run in MPEG_LEVELS all its levels.
+const MPEG_FIRST: [u16; 111] = [
+    98, 132, 165, 199, 1224, 1064, 330, 940, 780, 620, 524, 845, 813, 781, 749, 1006, 974, 942, 910, 878, 846, 814,
+    782, 750, 718, 686, 654, 622, 590, 558, 526, 783, 751, 719, 687, 655, 623, 591, 559, 527, 99, 198, 1192, 394, 876,
+    717, 685, 1007, 975, 943, 911, 879, 847, 815, 624, 592, 560, 528, 164, 135, 362, 652, 653, 229, 1160, 908, 621,
+    197, 490, 588, 230, 298, 589, 166, 972, 656, 134, 684, 231, 556, 167, 557, 1256, 525, 1128, 848, 1096, 816, 1032,
+    784, 458, 752, 426, 720, 266, 688, 1004, 844, 812, 748, 716, 1005, 973, 941, 909, 877, 1008, 976, 944, 912, 880
+]
+/// The same for table B.15.
+const MPEG_SECOND: [u16; 111] = [
+    66, 195, 228, 901, 933, 166, 134, 3943, 3975, 1128, 1096, 8008, 8040, 8136, 8168, 1006, 974, 942, 910, 878, 846,
+    814, 782, 750, 718, 686, 654, 622, 590, 558, 526, 783, 751, 719, 687, 655, 623, 591, 559, 527, 67, 197, 3879,
+    1256, 1032, 717, 685, 1007, 975, 943, 911, 879, 847, 815, 624, 592, 560, 528, 165, 231, 8072, 394, 653, 229, 1224,
+    908, 621, 198, 8104, 588, 230, 137, 589, 199, 972, 656, 135, 684, 167, 556, 3847, 557, 3911, 525, 1064, 848, 1192,
+    816, 1160, 784, 169, 752, 233, 720, 426, 688, 1004, 844, 812, 748, 716, 1005, 973, 941, 909, 877, 1008, 976, 944,
+    912, 880
+]
+/// Which of six blocks hold something (B.9).
+const MPEG_CELLS: [u16; 64] = [
+    41, 357, 293, 422, 420, 743, 615, 1000, 388, 711, 583, 968, 613, 872, 744, 616, 356, 679, 551, 936, 549, 808, 680,
+    552, 486, 488, 424, 105, 485, 360, 232, 233, 324, 647, 519, 904, 454, 456, 392, 73, 517, 776, 648, 520, 453, 328,
+    200, 201, 581, 840, 712, 584, 421, 296, 168, 169, 389, 264, 136, 137, 227, 325, 261, 390
+]
+/// How many squares further on, from 1 (B.1).
+const MPEG_ON: [u16; 33] = [
+    33, 99, 67, 100, 68, 101, 69, 231, 199, 360, 328, 296, 264, 232, 200, 746, 714, 682, 650, 618, 586, 1131, 1099,
+    1067, 1035, 1003, 971, 939, 907, 875, 843, 811, 779
+]
+/// How far a vector moves (B.10).
+const MPEG_MOVES: [u16; 17] = [
+    33, 34, 35, 36, 102, 167, 135, 103, 361, 329, 297, 554, 522, 490, 458, 426, 394
+]
+/// Bits in a difference of brightness (B.12).
+const MPEG_DC: [u16; 12] = [
+    131, 2, 34, 163, 195, 452, 965, 1990, 4039, 8136, 16329, 16361
+]
+/// The same for colour (B.13).
+const MPEG_DC_HUE: [u16; 12] = [
+    2, 34, 66, 195, 452, 965, 1990, 4039, 8136, 16329, 32714, 32746
+]
+/// How many levels each run from 0 on has in the tables of codes.
+const MPEG_LEVELS: [u8; 32] = [40, 18, 5, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+const MPEG_WEIGHTS: [u8; 64] = [
+    8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34, 34, 38, 22, 22, 26, 27, 29, 34, 37, 40,
+    22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58, 26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83
+]
+const MPEG_STEPS: [u8; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112]
+const MPEG_ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+/// The way through a block that suits pictures with odd and even rows.
+const MPEG_UPRIGHT: [u8; 64] = [
+    0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49, 41, 33, 26, 18, 3, 11, 4, 12, 19, 27, 34, 42, 50, 58, 35, 43,
+    51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45, 53, 61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63
+]
+const MPEG_PACES: [(u64, u64); 9] = [(25, 1), (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)]
+
+/// Reads bits. Behind the end there are only zeros.
+struct Rill { d: Vec<u8> = [], at: u64 = 0, end: u64 = 0 }
+
+fn rill(d: [u8]) -> Rill { let r = Rill { d: d.to_vec(), end: d.len() * 8 }; for _ in 0..8u64 { r.d.push(0) }; r }
+/// The next bits, 25 at most, without going on.
+@inline
+fn Rill.see(b: Rill, n: u64) -> u64 {
+    let p = b.at >> 3
+    if p + 4 > b.d.len() { return 0 }
+    let v = (b.d[p].to_u64() << 24) | (b.d[p + 1].to_u64() << 16) | (b.d[p + 2].to_u64() << 8) | b.d[p + 3].to_u64()
+    ((v << (b.at & 7)) & 0xffffffff) >> (32 - n)
+}
+@inline
+fn Rill.take(mut b: Rill, n: u64) -> u64 { if n == 0 { return 0 }; let v = b.see(n); b.at += n; v }
+fn Rill.flag(mut b: Rill) -> bool { b.take(1) == 1 }
+/// Looks a code up: the table holds what it stands for and its length.
+@inline
+fn Rill.code(mut b: Rill, table: [u16], bits: u64) -> u64 {
+    let v = table[b.see(bits)].to_u64()
+    b.at += v & 31
+    if v == 0 { 999 } else { v >> 5 }
+}
+
+/// A table for all beginnings of so many bits.
+priv fn mpeg_table(codes: [u16], bits: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(1 << bits, 0u16)
+    for i in 0..codes.len() {
+        let (code, n) = (codes[i].to_u64() >> 5, codes[i].to_u64() & 31)
+        let from = code << (bits - n)
+        for k in from..from + (1 << (bits - n)) { out[k] = (i * 32 + n).to_u16() }
+    }
+    out
+}
+
+/// Runs and levels: 1024 entries for the first ten bits, then 512 for codes that start with seven zeros. Each is run, level and length.
+priv fn mpeg_runs(codes: [u16], end: (u64, u64)) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(1536, 0u16)
+    let k: u64 = 0
+    for run in 0..32u64 {
+        for level in 1..MPEG_LEVELS[run].to_u64() + 1 {
+            mpeg_put(mut out, codes[k].to_u64() >> 5, codes[k].to_u64() & 31, run * 2048 + level * 32)
+            k += 1
+        }
+    }
+    // Without a level: run 0 is the end, 1 a value written out.
+    mpeg_put(mut out, end.0, end.1, 0)
+    mpeg_put(mut out, 1, 6, 2048)
+    out
+}
+priv fn mpeg_put(mut out: Vec<u16>, code: u64, n: u64, what: u64) {
+    let (at, bits): (u64, u64) = if n > 10 { (1024, 16) } else { (0, 10) }
+    let from = at + (code << (bits - n))
+    for i in from..from + (1 << (bits - n)) { out[i] = (what + n).to_u16() }
+}
+
+struct MpegPic { dots: Vec<Vec<u16>> = [], show: i64 = 0 }
+
+struct Mpeg {
+    b: Rill = Rill {}
+    /// What the head of the film says.
+    w: u64 = 0, h: u64 = 0, chroma: u64 = 1, second: bool = false, whole: bool = true, matrix: u64 = 2, primaries: u64 = 2, transfer: u64 = 2
+    weights: Vec<u8> = []
+    /// Size in blocks of 16, and what the stock was made for.
+    wide: u64 = 0, high: u64 = 0, made: [u64; 3] = [0, 0, 0]
+    /// The picture at hand: 1 stands alone, 2 follows, 3 lies between.
+    kind: u64 = 0, codes: [u64; 4] = [1, 1, 1, 1], full: [bool; 2] = [false, false]
+    fine: u64 = 0, shape: u64 = 3, top_first: bool = true, plain: bool = true, spare: bool = false, bent: bool = false, other_runs: bool = false, upright: bool = false
+    /// The two pictures to borrow from, older first, and whether they are there. Field 2 is the second of a picture.
+    stock: Vec<MpegPic> = [], now: MpegPic = MpegPic {}, open: bool = false, field: u64 = 0, first_shape: u64 = 0, drop: bool = false, held: bool = false, show: i64 = 0
+    dc: [i32; 3] = [0i32; 3], step: i32 = 2, near: [i64; 8] = [0; 8], mv: [i64; 8] = [0; 8], pick: [u64; 4] = [0; 4], twist: [i64; 2] = [0; 2]
+    way: u64 = 0, dirs: u64 = 0
+    c: Vec<i32> = [], block: Vec<u16> = [], pad: Vec<u16> = []
+    first: Vec<u16> = [], other: Vec<u16> = [], cells: Vec<u16> = [], on: Vec<u16> = [], moves: Vec<u16> = [], dcs: Vec<u16> = [], hues: Vec<u16> = []
+}
+
+fn mpeg_open() -> Mpeg {
+    Mpeg {
+        weights: mpeg_usual(), c: Vec.filled(64, 0i32), block: Vec.filled(768, 0u16), pad: Vec.filled(17 * 17, 0u16)
+        first: mpeg_runs(MPEG_FIRST, (2, 2)), other: mpeg_runs(MPEG_SECOND, (6, 4)), cells: mpeg_table(MPEG_CELLS, 9), on: mpeg_table(MPEG_ON, 11)
+        moves: mpeg_table(MPEG_MOVES, 10), dcs: mpeg_table(MPEG_DC, 9), hues: mpeg_table(MPEG_DC_HUE, 10)
+    }
+}
+
+/// The weights for blocks that stand alone and those that follow, for brightness and then for colour.
+priv fn mpeg_usual() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..2u64 { for v in MPEG_WEIGHTS { out.push(v) }; for _ in 0..64u64 { out.push(16) } }
+    out
+}
+
+/// Pictures a second as the head of a bare film names them.
+fn mpeg_pace(d: [u8]) -> (u64, u64) {
+    for i in 0..std.num.min<u64>(d.len(), 65536) {
+        if i + 8 <= d.len() && starts(d[i..d.len()], b"\0\0\x01\xb3") { let k = (d[i + 7] & 15).to_u64(); return if k < 9 { MPEG_PACES[k] } else { (25, 1) } }
+    }
+    (25, 1)
+}
+
+/// Takes in what belongs to one moment, and adds pictures that are ready to `out`.
+fn Mpeg.feed(mut m: Mpeg, d: [u8], show: i64, mut out: Vec<Shown>) fails { Error } {
+    let trouble: Option<Error> = .None
+    let bad = film_bad("film")
+    let at = mpeg_mark(d, 0)
+    let any = false
+    while at + 4 <= d.len() {
+        let next = mpeg_mark(d, at + 4)
+        let kind = d[at + 3]
+        m.b = rill(d[at + 4..next])
+        if kind == 0xb3 { m.finish(mut out); m.film_head() }
+        else if kind == 0xb5 { m.extra() }
+        else if kind == 0 { m.picture_head(show, mut out); any = true }
+        else if kind == 0xb7 { m.finish(mut out); m.flush(mut out) }
+        else if kind >= 1 && kind <= 0xaf {
+            if (try m.slice(kind.to_u64() - 1, mut out)) is .Err(e) { if trouble is .None { trouble = .Some(e) } }
+        }
+        at = next
+    }
+    if trouble is .Some(e) { fail e }
+    if any && m.w == 0 { fail bad }
+}
+
+/// Where the next mark (0, 0, 1) is.
+priv fn mpeg_mark(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 3 <= d.len() { if d[i + 2] > 1 { i += 3 } else if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 { return i } else { i += 1 } }
+    d.len()
+}
+
+/// Hands out the last picture, which waits for ones that might lie before it.
+fn Mpeg.flush(mut m: Mpeg, mut out: Vec<Shown>) {
+    m.finish(mut out)
+    if m.held { m.held = false; out.push(m.view(m.stock[m.stock.len() - 1])) }
+}
+
+priv fn Mpeg.film_head(mut m: Mpeg) {
+    let (w, h) = (m.b.take(12), m.b.take(12))
+    m.b.at += 8 + 18 + 1 + 10 + 1
+    m.weights = mpeg_usual()
+    if m.b.flag() { m.read_weights(0); for i in 0..64u64 { m.weights[128 + i] = m.weights[i] } }
+    if m.b.flag() { m.read_weights(1); for i in 64..128u64 { m.weights[128 + i] = m.weights[i] } }
+    if m.b.at > m.b.end { return }
+    m.w = w; m.h = h
+    m.chroma = 1; m.second = false; m.whole = true
+}
+priv fn Mpeg.read_weights(mut m: Mpeg, which: u64) { for i in 0..64u64 { m.weights[which * 64 + MPEG_ZIGZAG[i].to_u64()] = std.num.max<u64>(m.b.take(8), 1).to_u8() } }
+
+/// What MPEG-2 has to add.
+priv fn Mpeg.extra(mut m: Mpeg) {
+    let what = m.b.take(4)
+    match what {
+        1 => {
+            m.second = true
+            m.b.at += 8
+            m.whole = m.b.flag()
+            m.chroma = std.num.max<u64>(m.b.take(2), 1)
+            m.w = (m.w & 4095) | (m.b.take(2) << 12); m.h = (m.h & 4095) | (m.b.take(2) << 12)
+        }
+        2 => { m.b.at += 3; if m.b.flag() { m.primaries = m.b.take(8); m.transfer = m.b.take(8); m.matrix = m.b.take(8) } }
+        3 => {
+            if m.b.flag() { m.read_weights(0); for i in 0..64u64 { m.weights[128 + i] = m.weights[i] } }
+            if m.b.flag() { m.read_weights(1); for i in 64..128u64 { m.weights[128 + i] = m.weights[i] } }
+            if m.b.flag() { m.read_weights(2) }
+            if m.b.flag() { m.read_weights(3) }
+        }
+        8 => {
+            for i in 0..4u64 { m.codes[i] = m.b.take(4) }
+            m.full = [false, false]
+            m.fine = m.b.take(2); m.shape = m.b.take(2)
+            m.top_first = m.b.flag(); m.plain = m.b.flag(); m.spare = m.b.flag(); m.bent = m.b.flag(); m.other_runs = m.b.flag(); m.upright = m.b.flag()
+        }
+        _ => {}
+    }
+}
+
+priv fn Mpeg.picture_head(mut m: Mpeg, show: i64, mut out: Vec<Shown>) {
+    // The second field goes on in the same picture.
+    let going_on = m.open && m.field == 1
+    if !going_on { m.finish(mut out) }
+    m.b.at += 10
+    m.kind = m.b.take(3)
+    m.b.at += 16
+    m.codes = [1, 1, 1, 1]; m.full = [false, false]
+    if m.kind == 2 || m.kind == 3 { m.full[0] = m.b.flag(); let c = std.num.max<u64>(m.b.take(3), 1); m.codes[0] = c; m.codes[1] = c }
+    if m.kind == 3 { m.full[1] = m.b.flag(); let c = std.num.max<u64>(m.b.take(3), 1); m.codes[2] = c; m.codes[3] = c }
+    m.fine = 0; m.shape = 3; m.top_first = true; m.plain = true; m.spare = false; m.bent = false; m.other_runs = false; m.upright = false
+    m.show = show
+    m.drop = m.kind == 0 || m.kind > 3
+}
+
+/// Makes room for a picture once its head is complete.
+priv fn Mpeg.start(mut m: Mpeg, mut out: Vec<Shown>) fails { Error } {
+    let bad = film_bad("film")
+    if m.w == 0 || m.h == 0 || m.w * m.h > 67108864 || m.shape == 0 { m.drop = true; fail bad }
+    if m.field == 1 && m.open {
+        // Two of the same kind don't make a picture; the new one takes the place of the old.
+        m.field = if m.shape == 3 { 0 } else { 2 }
+        if m.stock.len() == 0 && m.kind != 1 { m.stock.push(MpegPic { dots: m.now.dots.clone() }) }
+        return
+    }
+    m.wide = (m.w + 15) / 16
+    m.high = if m.whole { (m.h + 15) / 16 } else { (m.h + 31) / 32 * 2 }
+    if m.made != [m.wide, m.high, m.chroma] {
+        if m.held { m.held = false; out.push(m.view(m.stock[m.stock.len() - 1])) }
+        m.made = [m.wide, m.high, m.chroma]
+        m.stock.clear()
+    }
+    if m.stock.len() < (if m.kind == 3 { 2 } else if m.kind == 2 { 1 } else { 0 }) {
+        // Nothing to go by. A film that starts in the middle does so until a picture stands alone.
+        m.drop = true
+        return
+    }
+    let n = m.wide * m.high * 256
+    let c = n >> (match m.chroma { 1 => 2u64, 2 => 1u64, _ => 0u64 })
+    let dots: Vec<Vec<u16>> = []
+    // What a damaged part leaves out stays as it was.
+    if m.stock.len() > 0 { dots = m.stock[m.stock.len() - 1].dots.clone() } else { dots.push(Vec.filled(n, 128u16)); dots.push(Vec.filled(c, 128u16)); dots.push(Vec.filled(c, 128u16)) }
+    m.now = MpegPic { dots: move dots, show: m.show }
+    m.open = true
+    m.field = if m.shape == 3 { 0 } else { 1 }
+    m.first_shape = m.shape
+}
+
+/// Ends the picture at hand, and shows what is due.
+priv fn Mpeg.finish(mut m: Mpeg, mut out: Vec<Shown>) {
+    if !m.open { return }
+    m.open = false
+    m.field = 0
+    let p = std.mem.replace(mut m.now, MpegPic {})
+    if m.kind == 3 { out.push(m.view(p)); return }
+    if m.held { out.push(m.view(m.stock[m.stock.len() - 1])) }
+    if m.stock.len() > 1 { let _ = try m.stock.remove(0) }
+    // Until there are two, the one there is serves as both, except for what lies between.
+    m.stock.push(move p)
+    m.held = true
+}
+
+priv fn Mpeg.view(m: Mpeg, p: MpegPic) -> Shown {
+    let (sx, sy): (u64, u64) = (if m.made[2] < 3 { 1 } else { 0 }, if m.made[2] == 1 { 1 } else { 0 })
+    let stride = m.made[0] * 16
+    let (w, h) = (std.num.min<u64>(m.w, stride), std.num.min<u64>(m.h, m.made[1] * 16))
+    let (cw, ch) = ((w + sx) >> sx, (h + sy) >> sy)
+    Shown { planes: .Some(Planes {
+        w, h, chroma: m.made[2], depth: 8, luma: hevc_crop(p.dots[0], stride, 0, 0, w, h), cb: hevc_crop(p.dots[1], stride >> sx, 0, 0, cw, ch), cr: hevc_crop(p.dots[2], stride >> sx, 0, 0, cw, ch)
+        full: false, matrix: m.matrix, primaries: m.primaries, transfer: m.transfer
+    }), show: p.show }
+}
+
+// --- Rows of blocks ---
+
+priv fn Mpeg.slice(mut m: Mpeg, place: u64, mut out: Vec<Shown>) fails { Error } {
+    if m.drop || m.kind == 0 { return }
+    if !m.open || m.field == 1 && (m.shape == 3 || m.shape != m.first_shape) { m.start(mut out)?; if m.drop { return } }
+    let bad = film_bad("film")
+    let rows = if m.shape == 3 { m.high } else { m.high / 2 }
+    let row = place
+    if m.h > 2800 { row += m.b.take(3) << 7 }
+    if row >= rows { fail bad }
+    m.set_step()
+    while m.b.flag() { m.b.at += 8 }
+    m.calm()
+    m.near = [0; 8]
+    let (at, first): (u64, bool) = (row * m.wide, true)
+    m.dirs = 0
+    while true {
+        let more: u64 = 0
+        while true {
+            let v = m.b.see(11)
+            if v == 8 { more += 33; m.b.at += 11 } else if v == 15 { m.b.at += 11 } else { break }
+            if m.b.at > m.b.end { fail bad }
+        }
+        let k = m.b.code(m.on, 11)
+        if k == 999 { fail bad }
+        more += k
+        if first { at += more; first = false } else {
+            for _ in 0..more { if at >= m.wide * rows { fail bad }; m.pass(at); at += 1 }
+        }
+        if at >= m.wide * rows { fail bad }
+        m.square(at)?
+        at += 1
+        if m.b.at > m.b.end { fail bad }
+        if m.b.see(23) == 0 { return }
+    }
+}
+
+priv fn Mpeg.set_step(mut m: Mpeg) { let v = m.b.take(5); m.step = (if m.bent { MPEG_STEPS[v].to_u64() } else { v * 2 }).to_i32() }
+priv fn Mpeg.calm(mut m: Mpeg) { let v = 128i32 << m.fine.to_i32(); m.dc = [v, v, v] }
+
+/// A block that isn't in the file. It follows, or goes on as the one before.
+priv fn Mpeg.pass(mut m: Mpeg, at: u64) {
+    m.calm()
+    if m.kind != 3 { m.near = [0; 8]; m.dirs = 1 }
+    if m.dirs == 0 { m.dirs = 1 }
+    m.straight()
+    m.borrow(at)
+}
+/// One vector for each direction, as they were before.
+priv fn Mpeg.straight(mut m: Mpeg) {
+    m.way = if m.shape == 3 { 2 } else { 1 }
+    for s in 0..2u64 {
+        let twice: i64 = if m.full[s] { 2 } else { 1 }
+        m.mv[s * 2] = m.near[s * 2] * twice; m.mv[s * 2 + 1] = m.near[s * 2 + 1] * twice
+        m.pick[s] = if m.shape == 2 { 1 } else { 0 }
+    }
+}
+
+priv fn Mpeg.square(mut m: Mpeg, at: u64) fails { Error } {
+    let bad = film_bad("film")
+    // Bit 0: new step; 1 and 2: borrows from before and behind; 3: something is stored; 4: stands alone.
+    let what = m.b.what(m.kind)
+    if what == 0 { fail bad }
+    let alone = what & 16 != 0
+    let (moves, stored) = (what & 6 != 0, what & 8 != 0)
+    let way: u64 = if m.shape == 3 { 2 } else { 1 }
+    if moves { if m.shape != 3 || !m.plain { way = m.b.take(2) } }
+    let woven = m.shape == 3 && !m.plain && (alone || stored) && m.b.flag()
+    if way == 0 { fail bad }
+    if what & 1 != 0 { m.set_step() }
+    m.way = way
+    if what & 2 != 0 || alone && m.spare { m.vectors(0)? }
+    if what & 4 != 0 { m.vectors(1)? }
+    if alone && m.spare { m.b.at += 1 }
+    if alone {
+        if !m.spare { m.near = [0; 8] }
+        m.dirs = 0
+    } else {
+        m.calm()
+        m.dirs = (what >> 1) & 3
+        if m.dirs == 0 { m.near = [0; 8]; m.dirs = 1; m.straight() }
+        m.borrow(at)
+    }
+    let count: u64 = match m.chroma { 1 => 6, 2 => 8, _ => 12 }
+    let full: u64 = (1 << count) - 1
+    if stored {
+        full = m.b.code(m.cells, 9)
+        if full == 999 || full == 0 && m.chroma == 1 && !m.second { fail bad }
+        if count > 6 { full = (full << (count - 6)) | m.b.take(count - 6) }
+    } else if !alone { return }
+    let (sx, sy): (u64, u64) = (if m.chroma < 3 { 1 } else { 0 }, if m.chroma == 1 { 1 } else { 0 })
+    let (col, row) = (at % m.wide, at / m.wide)
+    for i in 0..count {
+        if (full >> (count - 1 - i)) & 1 == 0 { continue }
+        let plane: u64 = if i < 4 { 0 } else { 1 + (i & 1) }
+        m.block(plane, alone)?
+        let stride = if plane == 0 { m.wide * 16 } else { (m.wide * 16) >> sx }
+        // Where it goes: column and row in squares of 8.
+        let (x, y): (u64, u64) = if i < 4 { (i & 1, i >> 1) } else { ((i - 4) >> 2, ((i - 4) >> 1) & 1) }
+        let (bw, bh): (u64, u64) = if plane == 0 { (16, 16) } else { (16u64 >> sx, 16u64 >> sy) }
+        let (start, step) = if m.shape != 3 { ((if m.shape == 2 { stride } else { 0 }) + (row * bh + y * 8) * stride * 2, stride * 2) }
+            else if woven && bh == 16 { ((row * bh + y) * stride, stride * 2) }
+            else { ((row * bh + y * 8) * stride, stride) }
+        mpeg_back(mut m.c)
+        mpeg_add(mut m.now.dots[plane], start + col * bw + x * 8, step, m.c, alone)
+    }
+}
+
+/// What kind of block it is (tables B.2 to B.4).
+priv fn Rill.what(mut b: Rill, kind: u64) -> u64 {
+    let v = b.see(6)
+    if v == 0 { return 0 }
+    let (n, k): (u64, u64) = match kind {
+        1 => if v >= 32 { (1, 16) } else if v >= 16 { (2, 17) } else { (0, 0) }
+        2 => if v >= 32 { (1, 10) } else if v >= 16 { (2, 8) } else if v >= 8 { (3, 2) } else if v >= 6 { (5, 16) } else if v >= 4 { (5, 11) } else if v >= 2 { (5, 9) } else { (6, 17) }
+        _ => if v >= 48 { (2, 14) } else if v >= 32 { (2, 6) } else if v >= 24 { (3, 12) } else if v >= 16 { (3, 4) } else if v >= 12 { (4, 10) } else if v >= 8 { (4, 2) }
+            else if v >= 6 { (5, 16) } else if v >= 4 { (5, 15) } else if v == 3 { (6, 11) } else if v == 2 { (6, 13) } else { (6, 17) }
+    }
+    b.at += n
+    k
+}
+
+// --- Vectors ---
+
+/// `near` and `mv` hold pairs: first forward and backward, then the same for the second vector.
+priv fn Mpeg.vectors(mut m: Mpeg, s: u64) fails { Error } {
+    let (frame, twin) = (m.shape == 3, m.way == 3)
+    let two = if frame { m.way == 1 } else { m.way == 2 }
+    // Vectors within fields of a whole picture count half as many rows.
+    let half = frame && m.way != 2
+    if two {
+        m.pick[s] = m.b.take(1); m.vector(s, s, half)?
+        m.pick[2 + s] = m.b.take(1); m.vector(2 + s, s, half)?
+        return
+    }
+    if !frame && !twin { m.pick[s] = m.b.take(1) }
+    m.vector(s, s, half)?
+    for t in 0..2u64 { m.near[4 + s * 2 + t] = m.near[s * 2 + t] }
+}
+
+priv fn Mpeg.vector(mut m: Mpeg, k: u64, s: u64, half: bool) fails { Error } {
+    for t in 0..2u64 {
+        let code = m.codes[s * 2 + t]
+        if code > 9 || code == 0 { fail film_bad("film") }
+        let v = m.b.code(m.moves, 10).to_i64()
+        if v == 999 { fail film_bad("film") }
+        let size = code - 1
+        if v > 0 {
+            let less = m.b.flag()
+            v = ((v - 1) << size.to_i64()) + m.b.take(size).to_i64() + 1
+            if less { v = -v }
+        }
+        let near = m.near[k * 2 + t]
+        if half && t == 1 { near >>= 1 }
+        v += near
+        let span = 16i64 << size.to_i64()
+        if v < -span { v += span * 2 } else if v >= span { v -= span * 2 }
+        m.near[k * 2 + t] = if half && t == 1 { v * 2 } else { v }
+        m.mv[k * 2 + t] = if m.full[s] { v * 2 } else { v }
+        if m.way == 3 { m.twist[t] = if !m.b.flag() { 0 } else if m.b.flag() { -1 } else { 1 } }
+    }
+}
+
+// --- Borrowing from other pictures ---
+
+priv fn Mpeg.borrow(mut m: Mpeg, at: u64) {
+    let (x, y) = (at % m.wide * 16, at / m.wide * 16)
+    let mean = false
+    if m.stock.len() == 0 { return }
+    let latest = m.stock.len() - 1
+    // From the field with the same rows, which for a second field can be in the same picture.
+    let own: u64 = if m.shape == 2 { 1 } else { 0 }
+    for s in 0..2u64 {
+        if (m.dirs >> s) & 1 == 0 { continue }
+        let from: u64 = if m.kind == 3 && s == 0 { 0 } else { latest }
+        let a = (m.mv[s * 2], m.mv[s * 2 + 1])
+        let b = (m.mv[4 + s * 2], m.mv[5 + s * 2])
+        if m.shape == 3 {
+            if m.way == 2 { m.lay(from, 2, 0, 1, a, x, y, 16, mean) }
+            else if m.way == 1 {
+                m.lay(from, m.pick[s], 0, 2, a, x, y / 2, 8, mean)
+                m.lay(from, m.pick[2 + s], 1, 2, b, x, y / 2, 8, mean)
+            } else {
+                m.lay(from, 0, 0, 2, a, x, y / 2, 8, false)
+                m.lay(from, 1, 1, 2, a, x, y / 2, 8, false)
+                let (one, three): (i64, i64) = if m.top_first { (1, 3) } else { (3, 1) }
+                m.lay(from, 1, 0, 2, m.twisted(a, one, -1), x, y / 2, 8, true)
+                m.lay(from, 0, 1, 2, m.twisted(a, three, 1), x, y / 2, 8, true)
+            }
+        } else {
+            let (one, two) = (m.place_of(from, m.pick[s], own), m.place_of(from, m.pick[2 + s], own))
+            if m.way == 1 { m.lay(one, m.pick[s], 0, 1, a, x, y, 16, mean) }
+            else if m.way == 2 {
+                m.lay(one, m.pick[s], 0, 1, a, x, y, 8, mean)
+                m.lay(two, m.pick[2 + s], 8, 1, b, x, y + 8, 8, mean)
+            } else {
+                m.lay(from, own, 0, 1, a, x, y, 16, false)
+                m.lay(m.place_of(from, 1 - own, own), 1 - own, 0, 1, m.twisted(a, 1, if own == 0 { -1i64 } else { 1i64 }), x, y, 16, true)
+            }
+        }
+        mean = true
+    }
+    let (sx, sy): (u64, u64) = (if m.chroma < 3 { 1 } else { 0 }, if m.chroma == 1 { 1 } else { 0 })
+    for p in 0..3u64 {
+        let (hx, hy): (u64, u64) = if p == 0 { (0, 0) } else { (sx, sy) }
+        let stride = (m.wide * 16) >> hx
+        let (start, step) = if m.shape == 3 { ((y >> hy) * stride + (x >> hx), stride) } else { (own * stride + (y >> hy) * stride * 2 + (x >> hx), stride * 2) }
+        mpeg_paste(mut m.now.dots[p], start, step, m.block[p * 256..p * 256 + 256], 16u64 >> hx, 16u64 >> hy)
+    }
+}
+/// The picture that holds a field: 9 is the one at hand.
+priv fn Mpeg.place_of(m: Mpeg, from: u64, field: u64, own: u64) -> u64 { if m.field == 2 && m.kind == 2 && field != own { 9 } else { from } }
+
+/// The vector to the other field, reckoned from the one to the field of the same rows.
+priv fn Mpeg.twisted(m: Mpeg, v: (i64, i64), far: i64, down: i64) -> (i64, i64) {
+    (((v.0 * far + (if v.0 > 0 { 1 } else { 0 })) >> 1) + m.twist[0], ((v.1 * far + (if v.1 > 0 { 1 } else { 0 })) >> 1) + m.twist[1] + down)
+}
+
+/// Fetches a block of 16 dots wide from a picture, or from every second row of it.
+priv fn Mpeg.lay(mut m: Mpeg, from: u64, field: u64, row: u64, step: u64, v: (i64, i64), x: u64, y: u64, h: u64, mean: bool) {
+    let (sx, sy): (u64, u64) = (if m.chroma < 3 { 1 } else { 0 }, if m.chroma == 1 { 1 } else { 0 })
+    for p in 0..3u64 {
+        let (hx, hy): (u64, u64) = if p == 0 { (0, 0) } else { (sx, sy) }
+        let stride = (m.wide * 16) >> hx
+        let tall = (m.high * 16) >> hy
+        let vx = if hx == 1 { v.0 / 2 } else { v.0 }
+        let vy = if hy == 1 { v.1 / 2 } else { v.1 }
+        let at = p * 256 + (if step == 2 { row } else { row >> hy }) * 16
+        let (start, jump, rows) = if field == 2 { (0u64, stride, tall) } else { (field * stride, stride * 2, tall / 2) }
+        let place = ((x >> hx).to_i64() + (vx >> 1), (y >> hy).to_i64() + (vy >> 1))
+        let way = (vx & 1).to_u64() + (vy & 1).to_u64() * 2
+        if from == 9 { mpeg_fetch(mut m.block, at, step * 16, m.now.dots[p], start, jump, stride, rows, place, way, 16u64 >> hx, h >> hy, mean, mut m.pad) }
+        else { mpeg_fetch(mut m.block, at, step * 16, m.stock[from].dots[p], start, jump, stride, rows, place, way, 16u64 >> hx, h >> hy, mean, mut m.pad) }
+    }
+}
+
+priv fn mpeg_fetch(mut o: Vec<u16>, at: u64, step: u64, src: [u16], start: u64, jump: u64, wide: u64, tall: u64, place: (i64, i64), way: u64, w: u64, h: u64, mean: bool, mut pad: Vec<u16>) {
+    let (x, y) = place
+    if x < 0 || y < 0 || x + w.to_i64() + 1 > wide.to_i64() || y + h.to_i64() + 1 > tall.to_i64() {
+        // Over the edge, where the last dots go on.
+        for j in 0..h + 1 {
+            let r = std.num.min<i64>(std.num.max<i64>(y + j.to_i64(), 0), tall.to_i64() - 1).to_u64()
+            for i in 0..w + 1 { pad[j * 17 + i] = src[start + r * jump + std.num.min<i64>(std.num.max<i64>(x + i.to_i64(), 0), wide.to_i64() - 1).to_u64()] }
+        }
+        for j in 0..h { mpeg_row(mut o[at + j * step..at + j * step + w], pad[j * 17..j * 17 + w + 1], pad[(j + 1) * 17..(j + 1) * 17 + w + 1], way, mean) }
+        return
+    }
+    for j in 0..h {
+        let a = start + (y.to_u64() + j) * jump + x.to_u64()
+        mpeg_row(mut o[at + j * step..at + j * step + w], src[a..a + w + 1], src[a + jump..a + jump + w + 1], way, mean)
+    }
+}
+
+/// One row, from between the dots if need be.
+@overflow(wrap)
+priv fn mpeg_row(mut o: [u16], a: [u16], b: [u16], way: u64, mean: bool) {
+    let n = o.len()
+    if !mean {
+        if way == 0 { for i in 0..n { o[i] = a[i] } }
+        else if way == 1 { for i in 0..n { o[i] = (a[i] + a[i + 1] + 1) >> 1 } }
+        else if way == 2 { for i in 0..n { o[i] = (a[i] + b[i] + 1) >> 1 } }
+        else { for i in 0..n { o[i] = (a[i] + a[i + 1] + b[i] + b[i + 1] + 2) >> 2 } }
+        return
+    }
+    if way == 0 { for i in 0..n { o[i] = (o[i] + a[i] + 1) >> 1 } }
+    else if way == 1 { for i in 0..n { o[i] = (o[i] + ((a[i] + a[i + 1] + 1) >> 1) + 1) >> 1 } }
+    else if way == 2 { for i in 0..n { o[i] = (o[i] + ((a[i] + b[i] + 1) >> 1) + 1) >> 1 } }
+    else { for i in 0..n { o[i] = (o[i] + ((a[i] + a[i + 1] + b[i] + b[i + 1] + 2) >> 2) + 1) >> 1 } }
+}
+
+priv fn mpeg_paste(mut o: Vec<u16>, start: u64, step: u64, a: [u16], w: u64, h: u64) { for j in 0..h { mpeg_same(mut o[start + j * step..start + j * step + w], a[j * 16..j * 16 + w]) } }
+priv fn mpeg_same(mut o: [u16], a: [u16]) { for i in 0..o.len() { o[i] = a[i] } }
+
+// --- What is stored for a block ---
+
+/// Reads a block and multiplies it out.
+@overflow(wrap)
+priv fn Mpeg.block(mut m: Mpeg, plane: u64, alone: bool) fails { Error } {
+    let bad = film_bad("film")
+    for i in 0..64u64 { m.c[i] = 0 }
+    let i: u64 = 0
+    let weight: u64 = (if alone { 0 } else { 64 }) + (if plane > 0 { 128 } else { 0 })
+    let sum: i32 = 0
+    if alone {
+        let n = if plane == 0 { m.b.code(m.dcs, 9) } else { m.b.code(m.hues, 10) }
+        if n > 11 { fail bad }
+        let v = m.b.take(n).to_i32()
+        if n > 0 && v < (1i32 << (n.to_i32() - 1)) { v -= (1i32 << n.to_i32()) - 1 }
+        m.dc[plane] += v
+        m.c[0] = m.dc[plane] << (3 - m.fine.to_i32())
+        sum = m.c[0]
+        i = 1
+        if m.kind == 4 { return }
+    }
+    let other = alone && m.other_runs
+    let fresh = !alone
+    while true {
+        let (run, level): (u64, i32) = (0, 0)
+        if fresh && m.b.see(1) == 1 { level = if m.b.take(2) == 3 { -1 } else { 1 }; fresh = false }
+        else {
+            fresh = false
+            let v = m.b.see(16)
+            let at = if v < 512 { 1024 + v } else { v >> 6 }
+            let e = (if other { m.other[at] } else { m.first[at] }).to_u64()
+            if e == 0 { fail bad }
+            m.b.at += e & 31
+            run = e >> 11
+            level = ((e >> 5) & 63).to_i32()
+            if level == 0 {
+                if run == 0 { break }
+                run = m.b.take(6)
+                if m.second { level = m.b.take(12).to_i32(); if level >= 2048 { level -= 4096 } }
+                else {
+                    level = m.b.take(8).to_i32()
+                    if level == 0 { level = m.b.take(8).to_i32() } else if level == 128 { level = m.b.take(8).to_i32() - 256 } else if level > 128 { level -= 256 }
+                }
+            } else if m.b.flag() { level = -level }
+        }
+        i += run
+        if i > 63 { fail bad }
+        let k = (if m.upright { MPEG_UPRIGHT[i] } else { MPEG_ZIGZAG[i] }).to_u64()
+        let far = (if level < 0 { -level } else { level }) * 2
+        if !alone { far += 1 }
+        far = (far * m.step * m.weights[weight + k].to_i32()) >> 5
+        // Two ways to keep rounding from adding up: odd values, or an odd sum.
+        if !m.second && far > 0 && far % 2 == 0 { far -= 1 }
+        if far > 2047 { far = if level < 0 && far > 2047 { 2048 } else { 2047 } }
+        let value = if level < 0 { -far } else { far }
+        m.c[k] = value
+        sum += value
+        i += 1
+        if m.b.at > m.b.end { fail bad }
+    }
+    if m.second && sum & 1 == 0 { m.c[63] ^= 1 }
+}
+
+/// From waves back to dots: rows, then columns, in whole numbers of 14 bits.
+@overflow(wrap)
+fn mpeg_back(mut c: Vec<i32>) {
+    for r in 0..8u64 {
+        let k = r * 8
+        if (c[k + 1] | c[k + 2] | c[k + 3] | c[k + 4] | c[k + 5] | c[k + 6] | c[k + 7]) == 0 {
+            let v = c[k] * 8
+            for i in k..k + 8 { c[i] = v }
+            continue
+        }
+        let o = mpeg_waves(c[k] * 16383 + 1024, c[k + 1], c[k + 2], c[k + 3], c[k + 4], c[k + 5], c[k + 6], c[k + 7])
+        for i in 0..8u64 { c[k + i] = o[i] >> 11 }
+    }
+    for k in 0..8u64 {
+        let o = mpeg_waves((c[k] + 32) * 16383, c[k + 8], c[k + 16], c[k + 24], c[k + 32], c[k + 40], c[k + 48], c[k + 56])
+        for i in 0..8u64 { c[k + i * 8] = o[i] >> 20 }
+    }
+}
+@overflow(wrap)
+@inline
+fn mpeg_waves(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> [i32; 8] {
+    let a0 = a + c * 21407 + e * 16383 + g * 8867
+    let a1 = a + c * 8867 - e * 16383 - g * 21407
+    let a2 = a - c * 8867 - e * 16383 + g * 21407
+    let a3 = a - c * 21407 + e * 16383 - g * 8867
+    let b0 = b * 22725 + d * 19266 + f * 12873 + h * 4520
+    let b1 = b * 19266 - d * 4520 - f * 22725 - h * 12873
+    let b2 = b * 12873 - d * 22725 + f * 4520 + h * 19266
+    let b3 = b * 4520 - d * 12873 + f * 19266 - h * 22725
+    [a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0]
+}
+
+/// Puts a block in place, or adds it to what was borrowed.
+fn mpeg_add(mut o: Vec<u16>, at: u64, step: u64, c: [i32], put: bool) { for j in 0..8u64 { mpeg_eight(mut o[at + j * step..at + j * step + 8], c[j * 8..j * 8 + 8], put) } }
+@overflow(wrap)
+priv fn mpeg_eight(mut o: [u16], c: [i32], put: bool) {
+    for i in 0..8u64 {
+        let v = c[i] + (if put { 0i32 } else { o[i].to_i32() })
+        o[i] = (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u16()
+    }
+}

@@ -1,7 +1,8 @@
 /// What AV1 does to a picture when all blocks are drawn: smoothing seams, removing ripples, enlarging, restoring and film grain.
 namespace transfuse
 
-fn Av1.finish(move a: Av1) -> Planes {
+/// Returns the planes without margins, before the film grain.
+fn Av1.finish(mut a: Av1) -> Vec<Vec<u16>> {
     let (sx, sy) = (a.r.sx, a.r.sy)
     let count: u64 = if a.r.mono { 1 } else { 3 }
     let depth = a.r.depth
@@ -33,11 +34,15 @@ fn Av1.finish(move a: Av1) -> Planes {
         }
         done.push(move now)
     }
-    let (w, h) = (a.f.up, a.f.h)
-    if a.f.grain.len() > 0 { av1_grain(mut done, a.f.grain[0], a.r, w, h) }
-    let chroma: u64 = if a.r.mono { 0 } else if sx == 0 { 3 } else if sy == 0 { 2 } else { 1 }
-    let out = Planes { w, h, chroma, depth, luma: [], cb: [], cr: [], full: a.r.full, matrix: a.r.matrix, primaries: a.r.primaries, transfer: a.r.transfer, middle: a.r.middle }
-    if count == 3 { out.cr = done.pop() ?? []; out.cb = done.pop() ?? [] }
+    done
+}
+
+/// The picture as it is shown, with its grain.
+fn av1_view(move done: Vec<Vec<u16>>, r: Av1Rules, w: u64, h: u64, grain: [Speck]) -> Planes {
+    if grain.len() > 0 { av1_grain(mut done, grain[0], r, w, h) }
+    let chroma: u64 = if r.mono { 0 } else if r.sx == 0 { 3 } else if r.sy == 0 { 2 } else { 1 }
+    let out = Planes { w, h, chroma, depth: r.depth, luma: [], cb: [], cr: [], full: r.full, matrix: r.matrix, primaries: r.primaries, transfer: r.transfer, middle: r.middle }
+    if done.len() == 3 { out.cr = done.pop() ?? []; out.cb = done.pop() ?? [] }
     out.luma = done.pop() ?? []
     out
 }
@@ -53,7 +58,11 @@ priv fn Av1.softness(a: Av1, at: u64, i: u64) -> i64 {
     let v = a.f.lf[i]
     if a.f.delta_lf { v = std.num.min<i64>(std.num.max<i64>(v + a.lfs[at * 4 + (if a.f.delta_lf_many { i } else { 0 })].to_i64(), 0), 63) }
     if a.f.segments && a.f.on[seg * 8 + 1 + i] { v = std.num.min<i64>(std.num.max<i64>(v + a.f.data[seg * 8 + 1 + i], 0), 63) }
-    if a.f.lf_delta { v = std.num.min<i64>(std.num.max<i64>(v + a.f.lf_intra * (1i64 << (v >> 5)), 0), 63) }
+    if a.f.lf_delta {
+        let c = a.cells[at]
+        let more = a.f.lf_refs[c.a.to_u64()] + (if c.a > 0 && c.mode != 16 && c.mode != 24 { a.f.lf_modes[1] } else if c.a > 0 { a.f.lf_modes[0] } else { 0 })
+        v = std.num.min<i64>(std.num.max<i64>(v + more * (1i64 << (v >> 5)), 0), 63)
+    }
     v
 }
 
@@ -65,6 +74,7 @@ priv fn Av1.smooth_seams(a: Av1, mut d: Vec<u16>, p: u64, way: u64) {
     let i = if p == 0 { way } else { p + 1 }
     let (step, along) = if way == 0 { (1u64, wide) } else { (wide, 1u64) }
     let shift = (a.r.depth - 8).to_i32()
+    let films = a.f.borrows()
     for y in 0..rows {
         if (y << sy) * 4 >= a.f.h { break }
         if way == 1 && y == 0 { continue }
@@ -77,6 +87,14 @@ priv fn Av1.smooth_seams(a: Av1, mut d: Vec<u16>, p: u64, way: u64) {
             let (size, size0) = if way == 0 { (4u64 << (AV_TW[tx] - 2), 4u64 << (AV_TW[tx0] - 2)) } else { (4u64 << (AV_TH[tx] - 2), 4u64 << (AV_TH[tx0] - 2)) }
             if ((if way == 0 { x } else { y }) * 4) % size != 0 { continue }
             let cell = ((y << sy) | sy) * a.f.cols + ((x << sx) | sx)
+            if films {
+                // A block without waves has no seams inside.
+                let c = a.cells[cell]
+                if c.skip && c.a > 0 {
+                    let n = if way == 0 { std.num.max<u64>((1u64 << AV_W[c.size]) >> sx, 1) } else { std.num.max<u64>((1u64 << AV_H[c.size]) >> sy, 1) }
+                    if (if way == 0 { x } else { y }) % n != 0 { continue }
+                }
+            }
             let level = a.softness(cell, i)
             if level == 0 { level = a.softness(if way == 0 { cell - (1u64 << sx) } else { cell - (a.f.cols << sy) }, i) }
             if level == 0 { continue }

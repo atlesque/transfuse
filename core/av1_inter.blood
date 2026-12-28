@@ -1,0 +1,643 @@
+/// Blocks of AV1 films: which pictures they come from and how they moved, told from what the blocks around them did.
+namespace transfuse
+
+/// How large a block is, for the chances of its guess.
+const AV_GROUP: [u8; 22] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 0, 0, 1, 1, 2, 2]
+const AV_PAIR_CTX: [u8; 15] = [0, 1, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7]
+
+/// Motion found nearby, the most common first.
+@derive(Copy)
+struct Av1Hunt {
+    a: i8 = 0, b: i8 = -1, pair: bool = false, n: u64 = 0,
+    m: [[i32; 4]; 9] = [[0i32; 4]; 9], w: [u64; 9] = [0u64; 9],
+    global: [i32; 4] = [0i32; 4], fresh: bool = false, hit: bool = false,
+    new_ctx: u64 = 0, zero_ctx: u64 = 0, close_ctx: u64 = 0
+}
+
+priv fn Av1Hunt.add(mut h: Av1Hunt, m: [i32; 4], weight: u64) {
+    for i in 0..h.n { if av1_same(h.m[i], m) { h.w[i] += weight; return } }
+    if h.n < 8 { h.m[h.n] = m; h.w[h.n] = weight; h.n += 1 }
+}
+@inline
+priv fn av1_same(a: [i32; 4], b: [i32; 4]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+/// Which chances say whether the next choice down the list is taken.
+priv fn Av1Hunt.further(h: Av1Hunt, i: u64) -> u64 {
+    if i + 1 >= h.n { 0 } else if h.w[i] < 640 { 2 } else if h.w[i + 1] < 640 { 1 } else { 0 }
+}
+
+/// Whether something holds for all blocks of this segment: 5 the picture, 6 no waves, 7 no motion of its own.
+priv fn Av1.always(a: Av1, what: u64) -> bool { a.f.segments && a.f.on[a.p.seg * 8 + what] }
+
+/// The first answers of a block: its segment, and whether it has waves.
+fn Av1.start_film_block(mut a: Av1) {
+    a.read_film_segment(true)
+    let (over, beside) = a.around()
+    if a.f.easy && a.p.bw > 1 && a.p.bh > 1 && !a.always(5) && !a.always(6) && !a.always(7) {
+        a.p.easy = a.b.yes(AV_SKIP_MODE + ((if over.easy { 1 } else { 0u64 }) + (if beside.easy { 1 } else { 0u64 })) * 2)
+    }
+    if a.p.easy { a.p.skip = true } else { a.read_skip() }
+    if !a.f.early { a.read_film_segment(false) }
+}
+
+/// The blocks above and to the left.
+priv fn Av1.around(a: Av1) -> (Crumb, Crumb) {
+    let at = a.p.row * a.f.cols + a.p.col
+    (if a.p.up { a.cells[at - a.f.cols] } else { Crumb {} }, if a.p.left { a.cells[at - 1] } else { Crumb {} })
+}
+
+priv fn Av1.read_film_segment(mut a: Av1, first: bool) {
+    if a.f.segments {
+        if first && !a.f.early && a.f.seg_new { a.p.seg = 0 }
+        else if a.f.seg_new && !first && a.p.skip { a.read_segment() }
+        else {
+            let before: u64 = 0
+            if a.film.segs.len() > 0 {
+                before = 7
+                for y in a.p.row..std.num.min<u64>(a.p.row + a.p.bh, a.f.rows) { for x in a.p.col..std.num.min<u64>(a.p.col + a.p.bw, a.f.cols) { before = std.num.min<u64>(before, a.film.segs[y * a.f.cols + x].to_u64()) } }
+            }
+            if !a.f.seg_new { a.p.seg = before }
+            else if a.f.seg_time {
+                let (over, beside) = a.around()
+                a.p.seg_same = a.b.yes(AV_SEG_SAME + ((if over.seg_same { 1 } else { 0u64 }) + (if beside.seg_same { 1 } else { 0u64 })) * 2)
+                if a.p.seg_same { a.p.seg = before } else { a.read_segment() }
+            } else { a.read_segment() }
+        }
+    }
+    a.p.exact = a.f.exact[a.p.seg]
+}
+
+/// Whether the block moved, from where and how.
+fn Av1.read_moves(mut a: Av1, wl: u64, hl: u64) {
+    let (over, beside) = a.around()
+    let moves = true
+    if !a.p.easy {
+        if a.always(5) { moves = a.f.data[a.p.seg * 8 + 5] != 0 }
+        else if !a.always(7) {
+            let (u, l): (u64, u64) = (if over.a <= 0 { 1 } else { 0 }, if beside.a <= 0 { 1 } else { 0 })
+            let ctx = if a.p.up && a.p.left { if u + l == 2 { 3 } else { u + l } } else if a.p.up { 2 * u } else if a.p.left { 2 * l } else { 0 }
+            moves = a.b.yes(AV_INTER + ctx * 2)
+        }
+    }
+    if !moves { a.read_modes(wl, hl); return }
+    a.p.moves = true
+    a.p.copy = true
+    a.read_refs(over, beside)
+    let pair = a.p.b > 0
+    let h = a.hunt(pair)
+    a.read_move_mode(h, pair)
+    let two: u64 = if pair { 2 } else { 1 }
+    let which: u64 = 0
+    let mode = a.p.mode
+    if mode == 17 || mode == 25 {
+        for i in 0..2u64 { if h.n > i + 1 { if !a.b.yes(AV_FURTHER + h.further(i) * 2) { which = i; break }; which = i + 1 } }
+    } else if mode == 15 || mode == 19 || mode == 22 || mode == 23 {
+        which = 1
+        for i in 1..3u64 { if h.n > i + 1 { if !a.b.yes(AV_FURTHER + h.further(i) * 2) { which = i; break }; which = i + 1 } }
+    }
+    for i in 0..two {
+        // 0 the nearest, 1 the one after, 2 with the whole picture, 3 new.
+        let way: u64 = if mode < 18 { mode - 14 } else if i == 0 { [0u64, 1, 0, 3, 1, 3, 2, 3][mode - 18] } else { [0u64, 1, 3, 0, 3, 1, 2, 3][mode - 18] }
+        let (y, x) = (h.global[i * 2], h.global[i * 2 + 1])
+        if way != 2 {
+            let at = if way == 0 || way == 3 && h.n <= 1 { 0 } else { which }
+            y = h.m[at][i * 2]
+            x = h.m[at][i * 2 + 1]
+        }
+        if way == 3 {
+            let joint = a.b.pick(AV_FAR_JOINT, 4)
+            if joint >= 2 { y += a.read_film_far(0) }
+            if joint % 2 == 1 { x += a.read_film_far(1) }
+        }
+        a.p.mv[i * 2] = y
+        a.p.mv[i * 2 + 1] = x
+    }
+    a.read_join(over, beside, pair)
+    a.read_sweeps(over, beside)
+}
+
+priv fn Av1.read_move_mode(mut a: Av1, h: Av1Hunt, pair: bool) {
+    a.p.mode = if a.p.easy { 18 } else if a.always(6) || a.always(7) { 16 }
+        else if pair { 18 + a.b.pick(AV_TWO_MODE + AV_PAIR_CTX[(h.close_ctx >> 1) * 5 + std.num.min<u64>(h.new_ctx, 4)].to_u64() * 8, 8) }
+        else if !a.b.yes(AV_NEW + h.new_ctx * 2) { 17 }
+        else if !a.b.yes(AV_STILL + h.zero_ctx * 2) { 16 }
+        else if !a.b.yes(AV_CLOSE + h.close_ctx * 2) { 14 } else { 15 }
+}
+
+priv fn Av1.read_film_far(mut a: Av1, way: u64) -> i32 {
+    let back = a.b.yes(AV_FAR_SIGN + way * 2)
+    let kind = a.b.pick(AV_FAR_CLASS + way * 11, 11)
+    let (n, from, part, half): (u64, u64, u64, u64) = (0, 0, 3, 1)
+    if kind == 0 {
+        n = a.b.pick(AV_FAR_FIRST + way * 2, 2)
+        if !a.f.whole { part = a.b.pick(AV_FAR_FIRST_PART + (way * 2 + n) * 4, 4) }
+        if a.f.fine { half = a.b.pick(AV_FAR_FIRST_HALF + way * 2, 2) }
+    } else {
+        for i in 0..kind { n |= a.b.pick(AV_FAR_BIT + (way * 10 + i) * 2, 2) << i }
+        from = 2u64 << (kind + 2)
+        if !a.f.whole { part = a.b.pick(AV_FAR_PART + way * 4, 4) }
+        if a.f.fine { half = a.b.pick(AV_FAR_HALF + way * 2, 2) }
+    }
+    let v = (from + n * 8 + part * 2 + half + 1).to_i32()
+    if back { -v } else { v }
+}
+
+// --- Which pictures ---
+
+/// How often the neighbours use pictures from `x` to `y`, as a bit each, against others.
+priv fn av1_more(over: Crumb, beside: Crumb, x: u64, y: u64) -> u64 {
+    let (n, m): (u64, u64) = (0, 0)
+    for r in [over.a, over.b, beside.a, beside.b] {
+        if r <= 0 { continue }
+        let bit = 1u64 << r.to_u64()
+        if (x & bit) != 0 { n += 1 }
+        if (y & bit) != 0 { m += 1 }
+    }
+    if n < m { 0 } else if n == m { 1 } else { 2 }
+}
+
+@inline
+priv fn av1_later(r: i8) -> bool { r >= 5 }
+
+priv fn Av1.read_refs(mut a: Av1, over: Crumb, beside: Crumb) {
+    if a.p.easy { a.p.a = a.f.easy_pair[0]; a.p.b = a.f.easy_pair[1]; return }
+    if a.always(5) { a.p.a = a.f.data[a.p.seg * 8 + 5].to_i8(); return }
+    if a.always(6) || a.always(7) { a.p.a = 1; return }
+    let (up, left) = (a.p.up, a.p.left)
+    if a.f.pairs && a.p.bw > 1 && a.p.bh > 1 {
+        let (u1, l1) = (over.b <= 0, beside.b <= 0)
+        let ctx: u64 = 1
+        if up && left {
+            ctx = if u1 && l1 { if av1_later(over.a) != av1_later(beside.a) { 1 } else { 0 } }
+                else if u1 { if av1_later(over.a) || over.a <= 0 { 3 } else { 2 } }
+                else if l1 { if av1_later(beside.a) || beside.a <= 0 { 3 } else { 2 } } else { 4 }
+        } else if up { ctx = if u1 { if av1_later(over.a) { 1 } else { 0 } } else { 3 } }
+        else if left { ctx = if l1 { if av1_later(beside.a) { 1 } else { 0 } } else { 3 } }
+        if a.b.yes(AV_TWO + ctx * 2) { a.read_pair(over, beside); return }
+    }
+    if a.b.yes(AV_ONE_REF + av1_more(over, beside, 30, 224) * 12) {
+        if a.b.yes(AV_ONE_REF + av1_more(over, beside, 96, 128) * 12 + 2) { a.p.a = 7 }
+        else { a.p.a = if a.b.yes(AV_ONE_REF + av1_more(over, beside, 32, 64) * 12 + 10) { 6 } else { 5 } }
+    } else if a.b.yes(AV_ONE_REF + av1_more(over, beside, 6, 24) * 12 + 4) {
+        a.p.a = if a.b.yes(AV_ONE_REF + av1_more(over, beside, 8, 16) * 12 + 8) { 4 } else { 3 }
+    } else { a.p.a = if a.b.yes(AV_ONE_REF + av1_more(over, beside, 2, 4) * 12 + 6) { 2 } else { 1 } }
+}
+
+priv fn Av1.read_pair(mut a: Av1, over: Crumb, beside: Crumb) {
+    let (up, left) = (a.p.up, a.p.left)
+    let (u, l) = (up && over.a > 0, left && beside.a > 0)
+    let (u2, l2) = (u && over.b > 0, l && beside.b > 0)
+    let (u3, l3) = (u2 && av1_later(over.a) == av1_later(over.b), l2 && av1_later(beside.a) == av1_later(beside.b))
+    let same: u64 = if av1_later(over.a) == av1_later(beside.a) { 1 } else { 0 }
+    let ctx: u64 = 2
+    if u && l {
+        ctx = if !u2 && !l2 { 1 + 2 * same } else if !u2 { if l3 { 3 + same } else { 1 } } else if !l2 { if u3 { 3 + same } else { 1 } }
+            else if !u3 && !l3 { 0 } else if !u3 || !l3 { 2 } else { 3 + (if (over.a == 5) == (beside.a == 5) { 1 } else { 0u64 }) }
+    } else if up && left { ctx = if u2 { if u3 { 3 } else { 1 } } else if l2 { if l3 { 3 } else { 1 } } else { 2 } }
+    else if u2 { ctx = if u3 { 4 } else { 0 } }
+    else if l2 { ctx = if l3 { 4 } else { 0 } }
+    if !a.b.yes(AV_ONE_WAY + ctx * 2) {
+        if a.b.yes(AV_ONE_WAY_REF + av1_more(over, beside, 30, 224) * 6) { a.p.a = 5; a.p.b = 7; return }
+        a.p.a = 1
+        a.p.b = 2
+        if a.b.yes(AV_ONE_WAY_REF + av1_more(over, beside, 4, 24) * 6 + 2) { a.p.b = if a.b.yes(AV_ONE_WAY_REF + av1_more(over, beside, 8, 16) * 6 + 4) { 4 } else { 3 } }
+        return
+    }
+    a.p.a = if !a.b.yes(AV_TWO_REF + av1_more(over, beside, 6, 24) * 6) { if a.b.yes(AV_TWO_REF + av1_more(over, beside, 2, 4) * 6 + 2) { 2 } else { 1 } }
+        else if a.b.yes(AV_TWO_REF + av1_more(over, beside, 8, 16) * 6 + 4) { 4 } else { 3 }
+    a.p.b = if a.b.yes(AV_TWO_BACK + av1_more(over, beside, 96, 128) * 4) { 7 }
+        else if a.b.yes(AV_TWO_BACK + av1_more(over, beside, 32, 64) * 4 + 2) { 6 } else { 5 }
+}
+
+// --- How the pictures are put together ---
+
+priv fn Av1.read_join(mut a: Av1, over: Crumb, beside: Crumb, pair: bool) {
+    let size = a.p.size
+    if !a.p.easy && a.r.mix && !pair && size >= 3 && size <= 9 {
+        let group = AV_GROUP[size].to_u64() - 1
+        if a.b.yes(AV_MIX + group * 2) {
+            a.p.mix = true
+            a.p.mix_mode = a.b.pick(AV_MIX_MODE + group * 4, 4)
+            a.p.b = 0
+            a.p.join = 3
+            if a.b.yes(AV_WEDGE_MIX + size * 2) { a.p.join = 0; a.p.wedge = a.b.pick(AV_WEDGE + size * 16, 16) }
+        }
+    }
+    a.read_motion(pair)
+    a.p.even = 1
+    if a.p.easy || !pair { return }
+    if a.r.mask {
+        let ctx = av1_group_of(over) + av1_group_of(beside)
+        a.p.group = a.b.pick(AV_MASKED + std.num.min<u64>(ctx, 5) * 2, 2).to_u8()
+    }
+    if a.p.group == 0 {
+        if !a.r.by_time { return }
+        let bits = a.r.order_bits
+        let (x, y) = (std.i64.abs(av1_apart(bits, a.f.orders[a.p.a.to_u64()], a.f.order)), std.i64.abs(av1_apart(bits, a.f.orders[a.p.b.to_u64()], a.f.order)))
+        let ctx: u64 = if x == y { 3 } else { 0 }
+        ctx += av1_even_of(over) + av1_even_of(beside)
+        a.p.even = a.b.pick(AV_EVEN + ctx * 2, 2).to_u8()
+        a.p.join = if a.p.even == 1 { 2 } else { 4 }
+        return
+    }
+    a.p.join = 1
+    if av1_wedged(size) { a.p.join = a.b.pick(AV_MASK_KIND + size * 2, 2) }
+    if a.p.join == 0 { a.p.wedge = a.b.pick(AV_WEDGE + size * 16, 16) }
+    a.p.other_way = a.b.even(1) == 1
+}
+priv fn av1_group_of(c: Crumb) -> u64 { if c.b > 0 { c.group.to_u64() } else if c.a == 7 { 3 } else { 0 } }
+priv fn av1_even_of(c: Crumb) -> u64 { if c.b > 0 { c.even.to_u64() } else if c.a == 7 { 1 } else { 0 } }
+fn av1_wedged(size: u64) -> bool { size >= 3 && size <= 9 || size == 18 || size == 19 }
+
+/// Whether the block laps over its neighbours or bends.
+priv fn Av1.read_motion(mut a: Av1, pair: bool) {
+    if a.p.easy || !a.f.lively || a.p.bw < 2 || a.p.bh < 2 { return }
+    if !a.f.whole && a.p.mode == 16 && a.f.global_kind[a.p.a.to_u64()] > 1 { return }
+    if pair || a.p.mix || !a.can_lap() { return }
+    a.find_samples()
+    if a.f.whole || a.film.sample_count == 0 || !a.f.bend || a.film.links[a.p.a.to_u64()].scaled { a.p.motion = a.b.pick(AV_LAP + a.p.size * 2, 2) }
+    else { a.p.motion = a.b.pick(AV_MOTION + a.p.size * 3, 3) }
+}
+
+priv fn Av1.can_lap(a: Av1) -> bool {
+    let (row, col, cols) = (a.p.row, a.p.col, a.f.cols)
+    if a.p.up {
+        let x = col
+        while x < std.num.min<u64>(cols, col + a.p.bw) { if a.cells[(row - 1) * cols + (x | 1)].a > 0 { return true }; x += 2 }
+    }
+    if a.p.left {
+        let y = row
+        while y < std.num.min<u64>(a.f.rows, row + a.p.bh) { if a.cells[(y | 1) * cols + col - 1].a > 0 { return true }; y += 2 }
+    }
+    false
+}
+
+priv fn Av1.read_sweeps(mut a: Av1, over: Crumb, beside: Crumb) {
+    if a.f.sweep != 4 { a.p.down = a.f.sweep.to_u8(); a.p.across = a.p.down; return }
+    let large = a.p.bw > 1 && a.p.bh > 1
+    let needs = if a.p.easy || a.p.motion == 2 { false }
+        else if large && a.p.mode == 16 { a.f.global_kind[a.p.a.to_u64()] == 1 }
+        else if large && a.p.mode == 24 { a.f.global_kind[a.p.a.to_u64()] == 1 || a.f.global_kind[a.p.b.to_u64()] == 1 } else { true }
+    if !needs { return }
+    for way in 0..(if a.r.dual { 2 } else { 1u64 }) {
+        let left: u64 = if beside.a == a.p.a || beside.b == a.p.a { (if way == 0 { beside.down } else { beside.across }).to_u64() } else { 3 }
+        let up: u64 = if over.a == a.p.a || over.b == a.p.a { (if way == 0 { over.down } else { over.across }).to_u64() } else { 3 }
+        let ctx = (way * 2 + (if a.p.b > 0 { 1 } else { 0u64 })) * 4 + (if left == up { left } else if left == 3 { up } else if up == 3 { left } else { 3 })
+        let v = a.b.pick(AV_SWEEP + ctx * 3, 3).to_u8()
+        if way == 0 { a.p.down = v; a.p.across = v } else { a.p.across = v }
+    }
+}
+
+// --- Motion nearby (section 7.10.2) ---
+
+/// Less exact motion, where the picture asks for that.
+priv fn Av1.lower(a: Av1, v: i32) -> i32 {
+    if a.f.fine { return v }
+    if a.f.whole { return av1_near_whole(v).to_i32() }
+    if v % 2 == 0 { v } else if v > 0 { v - 1 } else { v + 1 }
+}
+priv fn Av1.lower_all(a: Av1, m: [i32; 4]) -> [i32; 4] { [a.lower(m[0]), a.lower(m[1]), a.lower(m[2]), a.lower(m[3])] }
+
+/// How the middle of the block moves when it follows the whole picture.
+@overflow(wrap)
+priv fn Av1.with_all(a: Av1, who: i8) -> (i32, i32) {
+    if who <= 0 { return (0, 0) }
+    let kind = a.f.global_kind[who.to_u64()]
+    let g = a.f.global[who.to_u64()]
+    if kind == 0 { return (0, 0) }
+    if kind == 1 { return (a.lower((g[0] >> 13).to_i32()), a.lower((g[1] >> 13).to_i32())) }
+    let x = (a.p.col * 4 + a.p.bw * 2).to_i64() - 1
+    let y = (a.p.row * 4 + a.p.bh * 2).to_i64() - 1
+    let right = (g[2] - 65536) * x + g[3] * y + g[0]
+    let down = g[4] * x + (g[5] - 65536) * y + g[1]
+    let (v, h) = if a.f.fine { (av1_nearest(down, 13), av1_nearest(right, 13)) } else { (av1_nearest(down, 14) * 2, av1_nearest(right, 14) * 2) }
+    let most = 1i64 << 24
+    (a.lower(std.num.min<i64>(std.num.max<i64>(v, -most), most).to_i32()), a.lower(std.num.min<i64>(std.num.max<i64>(h, -most), most).to_i32()))
+}
+
+/// Adds what the block at a place did, if it comes from the same pictures.
+priv fn Av1.ask(a: Av1, y: u64, x: u64, weight: u64, mut h: Av1Hunt) {
+    let at = y * a.f.cols + x
+    let c = a.cells[at]
+    if c.a <= 0 { return }
+    let mode = c.mode
+    let fresh = mode == 17 || mode >= 20 && mode != 24
+    let m = a.mvs[at]
+    let all = mode == 16 || mode == 24
+    if !h.pair {
+        for i in 0..2u64 {
+            if (if i == 0 { c.a } else { c.b }) != h.a { continue }
+            let v: [i32; 4] = [m[i * 2], m[i * 2 + 1], 0, 0]
+            if all && a.f.global_kind[h.a.to_u64()] > 1 && AV_W[c.size] > 0 && AV_H[c.size] > 0 { v = [h.global[0], h.global[1], 0, 0] }
+            if fresh { h.fresh = true }
+            h.hit = true
+            h.add(a.lower_all(v), weight)
+        }
+    } else if c.a == h.a && c.b == h.b {
+        let v = m
+        if mode == 24 {
+            if a.f.global_kind[h.a.to_u64()] > 1 { v[0] = h.global[0]; v[1] = h.global[1] }
+            if a.f.global_kind[h.b.to_u64()] > 1 { v[2] = h.global[2]; v[3] = h.global[3] }
+        }
+        if fresh { h.fresh = true }
+        h.hit = true
+        h.add(a.lower_all(v), weight)
+    }
+}
+
+/// Asks along the row above, or the column to the left, `away` fours from the block.
+priv fn Av1.ask_along(a: Av1, away: u64, up: bool, mut h: Av1Hunt) {
+    let p = a.p
+    let (long, edge) = if up { (p.bw, a.f.cols - p.col) } else { (p.bh, a.f.rows - p.row) }
+    let end = std.num.min<u64>(std.num.min<u64>(long, edge), 16)
+    let (row, col) = (p.row, p.col)
+    if away > 1 { if up { row += row % 2; col += 1 - col % 2 } else { col += col % 2; row += 1 - row % 2 } }
+    if up { if row < a.r0 + away { return }; row -= away } else { if col < a.c0 + away { return }; col -= away }
+    let i: u64 = 0
+    while i < end {
+        let (y, x) = if up { (row, col + i) } else { (row + i, col) }
+        if y >= a.r1 || x >= a.c1 { break }
+        let c = a.cells[y * a.f.cols + x]
+        let n = std.num.min<u64>(long, if c.size > 21 { 1 } else if up { 1u64 << AV_W[c.size] } else { 1u64 << AV_H[c.size] })
+        if away > 1 { n = std.num.max<u64>(n, 2) }
+        if long >= 16 { n = std.num.max<u64>(n, 4) }
+        a.ask(y, x, n * 2, mut h)
+        i += n
+    }
+}
+
+/// Asks what an earlier picture suggests for a place.
+priv fn Av1.ask_before(a: Av1, down: i64, right: i64, mut h: Av1Hunt) {
+    let (y, x) = ((a.p.row.to_i64() + down) | 1, (a.p.col.to_i64() + right) | 1)
+    if y < a.r0.to_i64() || y >= a.r1.to_i64() || x < a.c0.to_i64() || x >= a.c1.to_i64() { return }
+    let first = down == 0 && right == 0
+    if first { h.zero_ctx = 1 }
+    let m = a.film.drift[(y >> 1).to_u64() * (a.f.cols >> 1) + (x >> 1).to_u64()]
+    if m[2] == 0 { return }
+    let v: [i32; 4] = [0i32; 4]
+    for i in 0..(if h.pair { 2 } else { 1u64 }) {
+        let to = av1_apart(a.r.order_bits, a.f.order, a.f.orders[(if i == 0 { h.a } else { h.b }).to_u64()])
+        v[i * 2] = a.lower(av1_stretch(m[0], to, m[2].to_i64()))
+        v[i * 2 + 1] = a.lower(av1_stretch(m[1], to, m[2].to_i64()))
+    }
+    if first {
+        h.zero_ctx = 0
+        for i in 0..4u64 { let d = v[i] - h.global[i]; if (i < 2 || h.pair) && (d >= 16 || d <= -16) { h.zero_ctx = 1 } }
+    }
+    h.add(v, 2)
+}
+
+priv fn av1_order(mut h: Av1Hunt, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let next = from
+        for i in from + 1..end {
+            if h.w[i - 1] < h.w[i] {
+                let (w, m) = (h.w[i - 1], h.m[i - 1])
+                h.w[i - 1] = h.w[i]
+                h.m[i - 1] = h.m[i]
+                h.w[i] = w
+                h.m[i] = m
+                next = i
+            }
+        }
+        end = next
+    }
+}
+
+/// Collects the motion of the neighbours, by how much they count.
+priv fn Av1.hunt(a: Av1, pair: bool) -> Av1Hunt {
+    let p = a.p
+    let h = Av1Hunt { a: p.a, b: p.b, pair }
+    let g = a.with_all(p.a)
+    h.global[0] = g.0
+    h.global[1] = g.1
+    if pair { let g = a.with_all(p.b); h.global[2] = g.0; h.global[3] = g.1 }
+    a.ask_along(1, true, mut h)
+    let up = h.hit
+    h.hit = false
+    a.ask_along(1, false, mut h)
+    let left = h.hit
+    h.hit = false
+    if std.num.max<u64>(p.bw, p.bh) <= 16 && p.up && p.col + p.bw < a.c1 && a.cells[(p.row - 1) * a.f.cols + p.col + p.bw].size < 255 { a.ask(p.row - 1, p.col + p.bw, 4, mut h) }
+    if h.hit { up = true }
+    let close: u64 = (if up { 1 } else { 0u64 }) + (if left { 1 } else { 0u64 })
+    let (near, fresh) = (h.n, h.fresh)
+    for i in 0..near { h.w[i] += 640 }
+    if a.film.drift.len() > 0 {
+        let (y, step_y, step_x): (u64, u64, u64) = (0, if p.bh >= 16 { 4 } else { 2 }, if p.bw >= 16 { 4 } else { 2 })
+        while y < std.num.min<u64>(p.bh, 16) {
+            let x: u64 = 0
+            while x < std.num.min<u64>(p.bw, 16) { a.ask_before(y.to_i64(), x.to_i64(), mut h); x += step_x }
+            y += step_y
+        }
+        if p.bh >= 2 && p.bh < 16 && p.bw >= 2 && p.bw < 16 {
+            let (bw, bh) = (p.bw.to_i64(), p.bh.to_i64())
+            for s in [(bh, -2i64), (bh, bw), (bh - 2, bw)] {
+                let (r, c) = ((p.row & 15).to_i64() + s.0, (p.col & 15).to_i64() + s.1)
+                if r >= 0 && r < 16 && c >= 0 && c < 16 { a.ask_before(s.0, s.1, mut h) }
+            }
+        }
+    }
+    h.hit = false
+    if p.up && p.left { a.ask(p.row - 1, p.col - 1, 4, mut h) }
+    a.ask_along(3, true, mut h)
+    if h.hit { up = true }
+    h.hit = false
+    a.ask_along(3, false, mut h)
+    if h.hit { left = true }
+    h.hit = false
+    if p.bh > 1 { a.ask_along(5, true, mut h) }
+    if h.hit { up = true }
+    h.hit = false
+    if p.bw > 1 { a.ask_along(5, false, mut h) }
+    if h.hit { left = true }
+    let all: u64 = (if up { 1 } else { 0u64 }) + (if left { 1 } else { 0u64 })
+    av1_order(mut h, 0, near)
+    av1_order(mut h, near, h.n)
+    if h.n < 2 { a.ask_others(mut h) }
+    // Not too far outside the picture.
+    let (top, side) = (-((p.row * 32).to_i32()) - 128 - (p.bh * 32).to_i32(), -((p.col * 32).to_i32()) - 128 - (p.bw * 32).to_i32())
+    let (bottom, right) = ((a.f.rows.to_i32() - p.row.to_i32()) * 32 + 128, (a.f.cols.to_i32() - p.col.to_i32()) * 32 + 128)
+    for i in 0..h.n { for k in 0..2u64 {
+        h.m[i][k * 2] = std.num.min<i32>(std.num.max<i32>(h.m[i][k * 2], top), bottom)
+        h.m[i][k * 2 + 1] = std.num.min<i32>(std.num.max<i32>(h.m[i][k * 2 + 1], side), right)
+    } }
+    if close == 0 { h.new_ctx = std.num.min<u64>(all, 1); h.close_ctx = all }
+    else if close == 1 { h.new_ctx = if fresh { 2 } else { 3 }; h.close_ctx = 2 + all }
+    else { h.new_ctx = if fresh { 4 } else { 5 }; h.close_ctx = 5 }
+    h
+}
+
+/// Fills up the list with motion to other pictures.
+priv fn Av1.ask_others(a: Av1, mut h: Av1Hunt) {
+    let p = a.p
+    let count = std.num.min<u64>(std.num.min<u64>(std.num.min<u64>(16, p.bw), a.f.cols - p.col), std.num.min<u64>(std.num.min<u64>(16, p.bh), a.f.rows - p.row))
+    // For two pictures: motion to the same one, and to others.
+    let (same, others): ([[i32; 2]; 4], [[i32; 2]; 4]) = ([[0i32; 2]; 4], [[0i32; 2]; 4])
+    let (n, m): ([u64; 2], [u64; 2]) = ([0u64; 2], [0u64; 2])
+    let two: u64 = if h.pair { 2 } else { 1 }
+    for pass in 0..2u64 {
+        let i: u64 = 0
+        while i < count && h.n < 2 {
+            if !(if pass == 0 { p.up } else { p.left }) { break }
+            let (y, x) = if pass == 0 { (p.row - 1, p.col + i) } else { (p.row + i, p.col - 1) }
+            if y >= a.r1 || x >= a.c1 { break }
+            let at = y * a.f.cols + x
+            let c = a.cells[at]
+            for k in 0..2u64 {
+                let who = if k == 0 { c.a } else { c.b }
+                if who <= 0 { continue }
+                for list in 0..two {
+                    let want = if list == 0 { h.a } else { h.b }
+                    let v: [i32; 2] = [a.mvs[at][k * 2], a.mvs[at][k * 2 + 1]]
+                    if h.pair && who == want && n[list] < 2 { same[list * 2 + n[list]] = v; n[list] += 1; continue }
+                    if a.f.ahead[who.to_u64()] != a.f.ahead[want.to_u64()] { v = [-v[0], -v[1]] }
+                    if h.pair { if m[list] < 2 { others[list * 2 + m[list]] = v; m[list] += 1 } }
+                    else {
+                        let known = false
+                        for j in 0..h.n { if h.m[j][0] == v[0] && h.m[j][1] == v[1] { known = true } }
+                        if !known { h.m[h.n] = [v[0], v[1], 0, 0]; h.w[h.n] = 2; h.n += 1 }
+                    }
+                }
+            }
+            i += if pass == 0 { 1u64 << AV_W[c.size] } else { 1u64 << AV_H[c.size] }
+        }
+    }
+    if !h.pair { for i in h.n..2 { h.m[i] = h.global }; return }
+    let v: [[i32; 4]; 2] = [[0i32; 4]; 2]
+    for list in 0..2u64 {
+        for i in 0..2u64 {
+            let e = if i < n[list] { same[list * 2 + i] } else if i - n[list] < m[list] { others[list * 2 + i - n[list]] } else { [h.global[list * 2], h.global[list * 2 + 1]] }
+            v[i][list * 2] = e[0]
+            v[i][list * 2 + 1] = e[1]
+        }
+    }
+    if h.n == 1 { h.m[1] = if av1_same(v[0], h.m[0]) { v[1] } else { v[0] } } else { h.m[0] = v[0]; h.m[1] = v[1]; h.w[0] = 2 }
+    h.w[1] = 2
+    h.n = 2
+}
+
+// --- Bending (sections 7.10.4 and 7.11.3.8) ---
+
+/// How the middles of the blocks around moved, for as far as they come from the same picture.
+priv fn Av1.find_samples(mut a: Av1) {
+    let p = a.p
+    a.film.sample_count = 0
+    let seen: u64 = 0
+    let (corner, beyond) = (true, true)
+    if p.up {
+        let n = 1u64 << AV_W[a.cells[(p.row - 1) * a.f.cols + p.col].size]
+        if p.bw <= n {
+            let off = p.col & (n - 1)
+            if off > 0 { corner = false }
+            if n > p.bw + off { beyond = false }
+            a.sample(p.row - 1, p.col, mut seen)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min<u64>(p.bw, a.f.cols - p.col) {
+                a.sample(p.row - 1, p.col + i, mut seen)
+                i += std.num.min<u64>(p.bw, 1u64 << AV_W[a.cells[(p.row - 1) * a.f.cols + p.col + i].size])
+            }
+        }
+    }
+    if p.left {
+        let n = 1u64 << AV_H[a.cells[p.row * a.f.cols + p.col - 1].size]
+        if p.bh <= n {
+            if (p.row & (n - 1)) > 0 { corner = false }
+            a.sample(p.row, p.col - 1, mut seen)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min<u64>(p.bh, a.f.rows - p.row) {
+                a.sample(p.row + i, p.col - 1, mut seen)
+                i += std.num.min<u64>(p.bh, 1u64 << AV_H[a.cells[(p.row + i) * a.f.cols + p.col - 1].size])
+            }
+        }
+    }
+    if corner && p.up && p.left { a.sample(p.row - 1, p.col - 1, mut seen) }
+    if beyond && p.up && std.num.max<u64>(p.bw, p.bh) <= 16 { a.sample(p.row - 1, p.col + p.bw, mut seen) }
+    if a.film.sample_count == 0 && seen > 0 { a.film.sample_count = 1 }
+}
+
+priv fn Av1.sample(mut a: Av1, y: u64, x: u64, mut seen: u64) {
+    if seen >= 8 || y >= a.r1 || x >= a.c1 { return }
+    let at = y * a.f.cols + x
+    let c = a.cells[at]
+    if c.size > 21 || c.a != a.p.a || c.b != -1 { return }
+    let (w, h) = (1u64 << AV_W[c.size], 1u64 << AV_H[c.size])
+    let (mid_y, mid_x) = (((y & ~(h - 1)) * 4 + h * 2).to_i64() - 1, ((x & ~(w - 1)) * 4 + w * 2).to_i64() - 1)
+    let m = a.mvs[at]
+    let (dy, dx) = (std.i32.abs(m[0] - a.p.mv[0]), std.i32.abs(m[1] - a.p.mv[1]))
+    let fits = dy + dx <= std.num.min<i32>(std.num.max<i32>((std.num.max<u64>(a.p.bw, a.p.bh) * 4).to_i32(), 16), 112)
+    seen += 1
+    if !fits && seen > 1 { return }
+    a.film.samples[a.film.sample_count] = [mid_y * 8, mid_x * 8, mid_y * 8 + m[0].to_i64(), mid_x * 8 + m[1].to_i64()]
+    if fits { a.film.sample_count += 1 }
+}
+
+/// The nearest whole number of a division by `d`, as a factor and a shift.
+fn av1_divide(d: i64) -> (i64, i64) {
+    let n = av1_high(std.i64.abs(d).to_u64()).to_i64()
+    let e = std.i64.abs(d) - (1i64 << n)
+    let f = if n > 8 { (e + (1i64 << (n - 9))) >> (n - 8) } else { e << (8 - n) }
+    let k = (4194304 + (256 + f) / 2) / (256 + f)
+    (if d < 0 { -k } else { k }, n + 14)
+}
+
+@overflow(wrap)
+priv fn av1_product(a: i64, b: i64) -> i64 { ((a * b) >> 2) + a + b }
+
+/// Works out how the block bends, from how its neighbours moved.
+@overflow(wrap)
+fn Av1.find_bend(mut a: Av1) {
+    let p = a.p
+    let (mid_y, mid_x) = ((p.row * 4 + p.bh * 2).to_i64() - 1, (p.col * 4 + p.bw * 2).to_i64() - 1)
+    let (mv_y, mv_x) = (p.mv[0].to_i64(), p.mv[1].to_i64())
+    let (xx, xy, yy, bx0, bx1, by0, by1): (i64, i64, i64, i64, i64, i64, i64) = (0, 0, 0, 0, 0, 0, 0)
+    for i in 0..a.film.sample_count {
+        let s = a.film.samples[i]
+        let (sy, sx) = (s[0] - mid_y * 8, s[1] - mid_x * 8)
+        let (dy, dx) = (s[2] - mid_y * 8 - mv_y, s[3] - mid_x * 8 - mv_x)
+        if std.i64.abs(sx - dx) >= 256 || std.i64.abs(sy - dy) >= 256 { continue }
+        xx += av1_product(sx, sx) + 8
+        xy += av1_product(sx, sy) + 4
+        yy += av1_product(sy, sy) + 8
+        bx0 += av1_product(sx, dx) + 8
+        bx1 += av1_product(sy, dx) + 4
+        by0 += av1_product(sx, dy) + 4
+        by1 += av1_product(sy, dy) + 8
+    }
+    let det = xx * yy - xy * xy
+    a.film.local_fits = false
+    if det == 0 { return }
+    let (k, shift) = av1_divide(det)
+    shift -= 16
+    if shift < 0 { k = k << (-shift); shift = 0 }
+    let g: [i64; 6] = [0i64; 6]
+    g[2] = av1_near_one(yy * bx0 - xy * bx1, k, shift, 65536)
+    g[3] = av1_near_one(xx * bx1 - xy * bx0, k, shift, 0)
+    g[4] = av1_near_one(yy * by0 - xy * by1, k, shift, 0)
+    g[5] = av1_near_one(xx * by1 - xy * by0, k, shift, 65536)
+    let vx = mv_x * 8192 - (mid_x * (g[2] - 65536) + mid_y * g[3])
+    let vy = mv_y * 8192 - (mid_x * g[4] + mid_y * (g[5] - 65536))
+    g[0] = std.num.min<i64>(std.num.max<i64>(vx, -8388608), 8388607)
+    g[1] = std.num.min<i64>(std.num.max<i64>(vy, -8388608), 8388607)
+    a.film.local = g
+    a.film.local_fits = av1_shear(g)[4] == 1
+}
+@overflow(wrap)
+priv fn av1_near_one(v: i64, k: i64, shift: i64, base: i64) -> i64 { std.num.min<i64>(std.num.max<i64>(av1_nearest(v * k, shift), base - 8191), base + 8191) }
+
+/// A bend as two slants, one after the other. The last number is 1 if that is possible.
+@overflow(wrap)
+fn av1_shear(g: [i64; 6]) -> [i64; 5] {
+    if g[2] <= 0 { return [0i64; 5] }
+    let (k, shift) = av1_divide(g[2])
+    let a = av1_step64(g[2] - 65536)
+    let b = av1_step64(g[3])
+    let c = av1_step64(av1_nearest((g[4] << 16) * k, shift))
+    let d = av1_step64(g[5] - av1_nearest(g[3] * g[4] * k, shift) - 65536)
+    let fits = 4 * std.i64.abs(a) + 7 * std.i64.abs(b) < 65536 && 4 * std.i64.abs(c) + 4 * std.i64.abs(d) < 65536
+    [a, b, c, d, if fits { 1 } else { 0 }]
+}
+priv fn av1_step64(v: i64) -> i64 { av1_nearest(std.num.min<i64>(std.num.max<i64>(v, -32768), 32767), 6) * 64 }

@@ -1,0 +1,347 @@
+/// Films in H.265: which pictures are kept, in what order they show, and what a slice says about them (ITU-T H.265, clauses 7.3.6 and 8.3).
+namespace transfuse
+
+/// A picture in stock, with the motion of its blocks.
+struct HevcPic {
+    luma: Vec<u16> = [], cb: Vec<u16> = [], cr: Vec<u16> = [], mv: Vec<i16> = [], from: Vec<i64> = []
+    order: i64 = 0, id: u64 = 0
+    /// 1 for a recent picture that others may use, 2 for one that is kept for long.
+    use_: u8 = 0, waits: bool = false, epoch: u64 = 0, show: i64 = 0
+}
+
+struct HevcFilm {
+    /// `why` tells what is wrong with the last settings that couldn't be read.
+    raw_frames: Vec<Vec<u8>> = [], raw_rules: Vec<Vec<u8>> = [], frames: Vec<Frame> = [], rules: Vec<Rules> = []
+    h: Hevc = Hevc {}, ready: bool = false, open: bool = false, frame_id: u64 = 99, rules_id: u64 = 99
+    /// Pictures that hang on ones from before the start are left out.
+    leave_out: bool = false, started: bool = false, ended: bool = false, drop_early: bool = false
+    why: str = "", epoch: u64 = 0, next_id: u64 = 0, show: i64 = 0, now_shows: i64 = 0
+}
+
+fn hevc_open() -> HevcFilm {
+    let f = HevcFilm {}
+    for _ in 0..16u64 { f.raw_frames.push([]); f.frames.push(Frame {}) }
+    for _ in 0..64u64 { f.raw_rules.push([]); f.rules.push(Rules {}) }
+    f
+}
+
+/// The settings that a container keeps apart. Returns how many bytes a length takes, 0 for start codes.
+fn HevcFilm.set_up(mut f: HevcFilm, d: [u8]) -> u64 {
+    if d.len() < 23 || d[0] == 0 && d[1] == 0 { for n in nal_places(d, 0) { f.setting(d[n.0..n.1]) }; return 0 }
+    let at: u64 = 23
+    for _ in 0..d[22] {
+        if at + 3 > d.len() { break }
+        let n = BIG.u16(d, at + 1)
+        at += 3
+        for _ in 0..n {
+            if at + 2 > d.len() { break }
+            let size = BIG.u16(d, at)
+            at += 2
+            if at + size > d.len() { break }
+            f.setting(d[at..at + size])
+            at += size
+        }
+    }
+    (d[21] & 3).to_u64() + 1
+}
+
+fn HevcFilm.setting(mut f: HevcFilm, nal: [u8]) {
+    if nal.len() < 4 || (nal[0] & 1) == 1 || (nal[1] >> 3) != 0 { return }
+    let kind = (nal[0] >> 1) & 63
+    if kind == 33 {
+        let id = hevc_frame_id(nal)
+        if id > 15 || f.raw_frames[id] == nal.to_vec() { return }
+        match (try hevc_frame(nal)) {
+            .Ok(v) => { f.frames[id] = v; f.raw_frames[id] = nal.to_vec(); if f.frame_id == id { f.frame_id = 99 } }
+            .Err(e) => f.why = e.message
+        }
+    }
+    if kind == 34 {
+        let (id, of) = hevc_rules_id(nal)
+        if id > 63 || of > 15 || f.raw_rules[id] == nal.to_vec() { return }
+        match (try hevc_rules(nal)) {
+            .Ok(v) => { v.extra += of * 16; f.rules[id] = v; f.raw_rules[id] = nal.to_vec(); if f.rules_id == id { f.rules_id = 99 } }
+            .Err(e) => f.why = e.message
+        }
+    }
+}
+
+/// Ticks a second and ticks a picture, from the first settings in a bare stream.
+fn hevc_pace(d: [u8]) -> (u64, u64) {
+    for n in nal_places(d[0..std.num.min<u64>(d.len(), 65536)], 0) {
+        if n.1 > n.0 + 4 && (d[n.0] >> 1) & 63 == 33 { if (try hevc_frame(d[n.0..n.1])) is .Ok(f) { return (f.ticks, f.every) } }
+    }
+    (0, 0)
+}
+
+/// Takes in what belongs to one moment, and adds pictures that are ready to `out`.
+fn HevcFilm.feed(mut f: HevcFilm, d: [u8], held: u64, show: i64, mut out: Vec<Shown>) fails { Error } {
+    f.show = show
+    let trouble: Option<Error> = .None
+    for n in nal_places(d, held) {
+        if n.1 < n.0 + 3 { continue }
+        let nal = d[n.0..n.1]
+        let kind = ((nal[0] >> 1) & 63).to_u64()
+        // Other layers hold depth and the like.
+        if (nal[0] & 1) == 1 || (nal[1] >> 3) != 0 { continue }
+        if kind == 33 || kind == 34 { f.setting(nal) }
+        if kind == 36 || kind == 37 { f.finish(mut out); f.ended = true }
+        if kind < 10 || kind >= 16 && kind < 22 {
+            try { f.slice(nal, kind, mut out)? } catch { Error { message } => if trouble is .None { trouble = .Some(Error { message: message.replace("This HEIC", "This film") }) } }
+        }
+    }
+    if trouble is .Some(e) { fail e }
+}
+
+fn HevcFilm.flush(mut f: HevcFilm, mut out: Vec<Shown>) { f.finish(mut out); f.show_until(0, mut out) }
+
+fn HevcFilm.slice(mut f: HevcFilm, nal: [u8], kind: u64, mut out: Vec<Shown>) fails { Error } {
+    let p = Plain { d: hevc_payload(nal[0..std.num.min<u64>(nal.len(), 32)]) }
+    let first = p.flag()
+    if first {
+        f.finish(mut out)
+        let whole = kind >= 16
+        if !f.started && !whole { fail hevc_damaged() }
+        let fresh = whole && (kind <= 20 || !f.started || f.ended)
+        if whole { f.drop_early = fresh; f.ended = false }
+        f.leave_out = (kind == 8 || kind == 9) && f.drop_early
+        if f.leave_out { return }
+        if whole { p.u(1) }
+        let id = p.ue()
+        if id > 63 || !f.rules[id].ready { fail f.unready() }
+        let of = f.rules[id].extra / 16
+        if !f.frames[of].ready { fail f.unready() }
+        if of != f.frame_id || id != f.rules_id {
+            let r = f.rules[id].clone()
+            r.extra = r.extra % 16
+            let same = of == f.frame_id
+            if !same { f.show_until(0, mut out) }
+            let h = Hevc.open(f.frames[of].clone(), move r)?
+            h.film = true
+            let n = h.wide * h.high
+            h.which = Vec.filled(n * 2, -1i8)
+            h.refs = Vec.filled(32, HevcRef {})
+            h.one = Vec.filled(4096, 0i16); h.two = Vec.filled(4096, 0i16); h.mid = Vec.filled(64 * 72, 0i16); h.pad = Vec.filled(72 * 72, 0u16)
+            if same { h.pool = std.mem.replace(mut f.h.pool, []) }
+            h.last_order = f.h.last_order
+            f.h = h
+            f.frame_id = of; f.rules_id = id
+        } else {
+            let n = f.h.wide * f.h.high
+            for i in 0..n { f.h.done[i] = 0; f.h.edge[i] = 0; f.h.marks[i] = 1; f.h.way[i] = 1 }
+            for i in 0..n { f.h.alone[i] = 0 }
+            for i in 0..f.h.sao.len() { f.h.sao[i] = 0 }
+            // Blocks that a damaged picture leaves out belong to its first slice.
+            for i in 0..f.h.of_slice.len() { f.h.of_slice[i] = 0 }
+        }
+        f.h.slices.clear()
+        if fresh { f.show_until(0, mut out); f.epoch += 1 }
+        f.started = true
+        f.now_shows = f.show
+        f.h.fresh = fresh
+        f.h.tid = (nal[1] & 7).to_u64() - (if nal[1] & 7 > 0 { 1 } else { 0 })
+        f.take_room()
+        f.open = true
+    } else if !f.open || f.leave_out { return }
+    f.h.slice(nal, kind)?
+}
+
+fn HevcFilm.unready(f: HevcFilm) -> Error { if f.why.len() > 0 { Error { message: f.why.clone() } } else { hevc_damaged() } }
+
+/// Room for the next picture: that of an old one, or new.
+fn HevcFilm.take_room(mut f: HevcFilm) {
+    let p = f.h.fresh_pic()
+    f.h.luma = std.mem.replace(mut p.luma, []); f.h.cb = std.mem.replace(mut p.cb, []); f.h.cr = std.mem.replace(mut p.cr, [])
+    f.h.mv = std.mem.replace(mut p.mv, []); f.h.from = std.mem.replace(mut p.from, [])
+    // What never comes looks like the picture before.
+    let best = f.h.pool.len()
+    let id: u64 = 0
+    for i in 0..f.h.pool.len() { if f.h.pool[i].luma.len() > 0 && f.h.pool[i].id > id { best = i; id = f.h.pool[i].id } }
+    if best < f.h.pool.len() { hevc_copy(f.h.pool[best].luma, mut f.h.luma); hevc_copy(f.h.pool[best].cb, mut f.h.cb); hevc_copy(f.h.pool[best].cr, mut f.h.cr) }
+    for i in 0..f.h.from.len() { f.h.from[i] = NOWHEN }
+}
+fn hevc_copy(a: Vec<u16>, mut b: Vec<u16>) { let n = std.num.min<u64>(a.len(), b.len()); avc_same_row(a[0..n], mut b[0..n]) }
+
+fn Hevc.fresh_pic(mut h: Hevc) -> HevcPic {
+    for i in 0..h.pool.len() {
+        if h.pool[i].use_ != 0 || h.pool[i].waits || h.pool[i].luma.len() == 0 { continue }
+        let p = std.mem.replace(mut h.pool[i], HevcPic {})
+        p.show = 0
+        return p
+    }
+    let light = h.f.w * h.f.h
+    let colour = match h.f.chroma { 0 => 0u64, 1 => light / 4, 2 => light / 2, _ => light }
+    let n = h.wide * h.high
+    HevcPic {
+        luma: Vec.filled(light, (1u64 << (h.f.luma_depth - 1)).to_u16()), cb: Vec.filled(colour, (1u64 << (h.f.chroma_depth - 1)).to_u16()), cr: Vec.filled(colour, (1u64 << (h.f.chroma_depth - 1)).to_u16())
+        mv: Vec.filled(n * 4, 0i16), from: Vec.filled(n * 2, NOWHEN)
+    }
+}
+fn Hevc.store(mut h: Hevc, move p: HevcPic) -> u64 {
+    for i in 0..h.pool.len() { if h.pool[i].luma.len() == 0 { h.pool[i] = p; return i } }
+    h.pool.push(move p)
+    h.pool.len() - 1
+}
+
+/// Ends the picture at hand, puts it in stock, and shows what is due.
+fn HevcFilm.finish(mut f: HevcFilm, mut out: Vec<Shown>) {
+    if !f.open { return }
+    f.open = false
+    f.h.smooth()
+    f.next_id += 1
+    let p = HevcPic {
+        luma: std.mem.replace(mut f.h.luma, []), cb: std.mem.replace(mut f.h.cb, []), cr: std.mem.replace(mut f.h.cr, []), mv: std.mem.replace(mut f.h.mv, []), from: std.mem.replace(mut f.h.from, [])
+        order: f.h.order_now, id: f.next_id, use_: 1, waits: f.h.shown, epoch: f.epoch, show: f.now_shows
+    }
+    f.h.store(move p)
+    f.show_until(f.h.f.wait, mut out)
+}
+
+fn HevcFilm.show_until(mut f: HevcFilm, n: u64, mut out: Vec<Shown>) {
+    while true {
+        let count: u64 = 0
+        let (best, first) = (AVC_NONE, AVC_NONE)
+        for i in 0..f.h.pool.len() {
+            if !f.h.pool[i].waits { continue }
+            count += 1
+            if best == AVC_NONE || f.h.pool[i].order < f.h.pool[best].order { best = i }
+            if f.h.pool[i].show != NOWHEN && (first == AVC_NONE || f.h.pool[i].show < f.h.pool[first].show) { first = i }
+        }
+        if count <= n || best == AVC_NONE { return }
+        if first != AVC_NONE && f.h.pool[best].show != NOWHEN { let t = f.h.pool[best].show; f.h.pool[best].show = f.h.pool[first].show; f.h.pool[first].show = t }
+        f.h.pool[best].waits = false
+        let show = f.h.pool[best].show
+        out.push(Shown { planes: .Some(hevc_trimmed(f.h.f, f.h.pool[best].luma.clone(), f.h.pool[best].cb.clone(), f.h.pool[best].cr.clone())), show })
+    }
+}
+
+// --- What a slice says ---
+
+/// Where the picture comes in the order of showing (8.3.1).
+fn Hevc.place_in_time(mut h: Hevc, low: i64, kind: u64) {
+    let wrap = 1i64 << h.f.poc_bits.to_i64()
+    if h.fresh { h.order_now = low } else {
+        let last = h.last_order & (wrap - 1)
+        let high = h.last_order - last
+        if low < last && last - low >= wrap / 2 { high += wrap } else if low > last && low - last > wrap / 2 { high -= wrap }
+        h.order_now = high + low
+    }
+    if h.tid == 0 && !(kind >= 6 && kind <= 9) && !(kind < 16 && kind % 2 == 0) { h.last_order = h.order_now }
+}
+
+/// Pictures that are kept for long: the number, whether that is all of it, and whether this picture uses it.
+fn Hevc.read_kept(h: Hevc, mut p: Plain) -> Vec<(i64, bool, bool)> {
+    let out: Vec<(i64, bool, bool)> = []
+    let known = h.f.kept.len()
+    let a = if known > 0 { std.num.min<u64>(p.ue(), 32) } else { 0 }
+    let b = std.num.min<u64>(p.ue(), 32)
+    let wrap = 1i64 << h.f.poc_bits.to_i64()
+    let cycle: i64 = 0
+    for i in 0..a + b {
+        let (low, used) = if i < a { let k = if known > 1 { p.u(hevc_log(known)) } else { 0 }; h.f.kept[std.num.min<u64>(k, known - 1)] } else { let n = p.u(h.f.poc_bits); (n, p.flag()) }
+        let full = p.flag()
+        if i == 0 || i == a { cycle = 0 }
+        if full { cycle += p.ue().to_i64() }
+        let n = low.to_i64()
+        if full { n += h.order_now - cycle * wrap - (h.order_now & (wrap - 1)) }
+        out.push((n, full, used))
+    }
+    out
+}
+
+/// Finds the pictures that a slice names. For the first slice of a picture the others may go.
+fn Hevc.gather(mut h: Hevc, set: HevcSet, kept: Vec<(i64, bool, bool)>, first: bool) {
+    h.near_before = []; h.near_after = []; h.near_kept = []
+    if first && h.fresh { for i in 0..h.pool.len() { h.pool[i].use_ = 0 } }
+    let wrap = 1i64 << h.f.poc_bits.to_i64()
+    let stays: Vec<(u64, u8)> = []
+    for k in kept {
+        let found = AVC_NONE
+        for i in 0..h.pool.len() { if h.pool[i].use_ != 0 && (if k.1 { h.pool[i].order } else { h.pool[i].order & (wrap - 1) }) == k.0 { found = i; break } }
+        if found == AVC_NONE && k.2 { found = h.missing(k.0) }
+        if found == AVC_NONE { continue }
+        stays.push((found, 2))
+        if k.2 { h.near_kept.push(found) }
+    }
+    for way in 0..2u64 { for e in (if way == 0 { set.before } else { set.after }) {
+        let want = h.order_now + e.0
+        let found = AVC_NONE
+        for i in 0..h.pool.len() { if h.pool[i].use_ == 1 && h.pool[i].order == want { found = i; break } }
+        if found == AVC_NONE && e.1 { found = h.missing(want) }
+        if found == AVC_NONE { continue }
+        stays.push((found, 1))
+        if e.1 { if way == 0 { h.near_before.push(found) } else { h.near_after.push(found) } }
+    } }
+    if first {
+        for i in 0..h.pool.len() { h.pool[i].use_ = 0 }
+        for s in stays { h.pool[s.0].use_ = std.num.max<u8>(h.pool[s.0].use_, s.1) }
+    }
+}
+
+/// Something to stand in for a picture that isn't there: grey, or the one that shows nearest.
+fn Hevc.missing(mut h: Hevc, order: i64) -> u64 {
+    let near = AVC_NONE
+    for i in 0..h.pool.len() { if h.pool[i].luma.len() > 0 && (near == AVC_NONE || std.i64.abs(h.pool[i].order - order) < std.i64.abs(h.pool[near].order - order)) { near = i } }
+    let p = h.fresh_pic()
+    if near != AVC_NONE && h.pool[near].luma.len() == p.luma.len() { hevc_copy(h.pool[near].luma, mut p.luma); hevc_copy(h.pool[near].cb, mut p.cb); hevc_copy(h.pool[near].cr, mut p.cr) }
+    for i in 0..p.from.len() { p.from[i] = NOWHEN }
+    p.order = order; p.use_ = 1; p.waits = false; p.id = 0
+    h.store(move p)
+}
+
+/// What a slice says about the pictures that it follows.
+fn Hevc.read_turn(mut h: Hevc, mut p: Plain, way: u64) fails { Error } {
+    let two = way == 0
+    h.m.counts = h.r.refs
+    if p.flag() { h.m.counts[0] = p.ue() + 1; if two { h.m.counts[1] = p.ue() + 1 } }
+    if !two { h.m.counts[1] = 0 }
+    if h.m.counts[0] > 16 || h.m.counts[1] > 16 { fail hevc_damaged() }
+    let total = h.near_before.len() + h.near_after.len() + h.near_kept.len()
+    if total == 0 { fail hevc_damaged() }
+    h.all_before = true
+    for list in 0..(if two { 2u64 } else { 1u64 }) {
+        let all: Vec<HevcRef> = []
+        for k in 0..3u64 {
+            let from = if k == 2 { h.near_kept.clone() } else if (k == 0) == (list == 0) { h.near_before.clone() } else { h.near_after.clone() }
+            for i in from { all.push(HevcRef { at: i, order: h.pool[i].order, long: k == 2 }) }
+        }
+        let moved = h.r.moves && total > 1 && p.flag()
+        for i in 0..h.m.counts[list] {
+            let k = if moved { p.u(hevc_log(total)) } else { i % total }
+            let r = all[std.num.min<u64>(k, total - 1)]
+            h.refs[list * 16 + i] = r
+            if r.order > h.order_now { h.all_before = false }
+        }
+    }
+    if two { h.m.one_step = p.flag() }
+    if h.r.may_swap { h.m.swap = p.flag() }
+    if h.m.past {
+        if two { h.m.first_list = p.flag() }
+        if h.m.counts[if h.m.first_list { 0u64 } else { 1u64 }] > 1 { h.m.example = p.ue() }
+        if h.m.example >= h.m.counts[if h.m.first_list { 0u64 } else { 1u64 }] { fail hevc_damaged() }
+    }
+    if !two && h.r.one_weighted || two && h.r.two_weighted {
+        let light = p.ue()
+        let colour = if h.f.chroma > 0 { light.to_i64() + p.se() } else { 0 }
+        if light > 7 || colour < 0 || colour > 7 { fail hevc_damaged() }
+        h.m.denom = [light.to_u32(), colour.to_u32()]
+        h.m.weights = Vec.filled(192, 0i32)
+        for list in 0..(if two { 2u64 } else { 1u64 }) {
+            let (a, b): ([bool; 16], [bool; 16]) = ([false; 16], [false; 16])
+            for i in 0..h.m.counts[list] { a[i] = p.flag() }
+            if h.f.chroma > 0 { for i in 0..h.m.counts[list] { b[i] = p.flag() } }
+            for i in 0..h.m.counts[list] {
+                let at = (list * 16 + i) * 6
+                h.m.weights[at] = 1i32 << light.to_i32()
+                h.m.weights[at + 2] = 1i32 << colour.to_i32(); h.m.weights[at + 4] = 1i32 << colour.to_i32()
+                if a[i] { h.m.weights[at] += std.num.clamp<i64>(p.se(), -128, 127).to_i32(); h.m.weights[at + 1] = std.num.clamp<i64>(p.se(), -128, 127).to_i32() }
+                if b[i] { for c in 1..3u64 {
+                    let w = (1i64 << colour) + std.num.clamp<i64>(p.se(), -128, 127)
+                    h.m.weights[at + c * 2] = w.to_i32()
+                    h.m.weights[at + c * 2 + 1] = std.num.clamp<i64>(128 + std.num.clamp<i64>(p.se(), -512, 511) - ((128 * w) >> colour), -128, 127).to_i32()
+                } }
+            }
+        }
+    }
+    h.m.most = 5 - std.num.min<u64>(p.ue(), 4)
+}
