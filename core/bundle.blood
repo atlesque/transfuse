@@ -25,7 +25,7 @@ fn pressed_kind(d: [u8], how: Packer) -> Format {
     let head = first_bytes(d, how)
     let tar = is_tar(head)
     match how {
-        .Gzip => if tar { .Tgz } else if std.text.from_utf8_lossy(head).contains("<svg") { .Svgz } else { .Gz }
+        .Gzip => if tar { .Tgz } else if std.text.from_utf8_lossy(head).contains("<svg") { .Svgz } else if is_abw(head) { .Abw } else { .Gz }
         .Bzip => if tar { .Tbz } else { .Bz2 }
         .Xz => if tar { .Txz } else { .Xz }
         .Zstd => if tar { .Tzst } else { .Zst }
@@ -353,6 +353,7 @@ priv fn safe_name(name: str) -> str {
 
 /// Goes by what the file is, not by what it is called: many a `.cbr` is a ZIP.
 pub fn read_bundle(data: [u8], from: Format) -> Vec<Packed> fails { Error } {
+    if from == .Djvu { return djvu_pages(data)? }
     if from.is_single() { return [Packed { name: safe_name(if from == .Gz { gzip_name(data) } else { "" }), data: unpress(data)? }] }
     let found: Vec<Packed> = []
     if starts(data, b"PK") { found = read_zip(data)? }

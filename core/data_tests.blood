@@ -121,7 +121,7 @@ test "damaged data never traps" {
 test "damaged documents never trap" {
     let start = b"# A *title*\n\nSome **bold** [link](https://a.b/).\n\n1. one\n   - two\n\n| a | b |\n| --- | --- |\n| c | d |\n"
     let whole: Vec<(Format, Vec<u8>)> = []
-    for f in opens(.Document) { if f != .Pdf { whole.push((f, if f == .Markdown { start.to_vec() } else { convert(start, .Markdown, f)? })) } }
+    for f in opens(.Document) { if f != .Pdf && (f == .Markdown || targets(.Markdown).contains(f)) { whole.push((f, if f == .Markdown { start.to_vec() } else { convert(start, .Markdown, f)? })) } }
     for f in [Format.Xlsx, Format.Ods] { whole.push((f, convert(b"a,b\n1,x\n,true\n", .Csv, f)?)) }
     verify.property(seed: 12, trials: 1500) { mut t =>
         let n = t.pick(whole.len())

@@ -1,0 +1,277 @@
+/// FictionBook, e-books in one file of XML.
+namespace transfuse
+
+/// The XML of a book, which may be in a zip.
+priv fn fb2_body(data: [u8]) -> Vec<u8> fails { Error } {
+    if !starts(data, b"PK") { return std.bytes.of_str(xml_letters(data)) }
+    for f in read_zip(data)? { if lower(f.name).ends_with(".fb2") { return std.bytes.of_str(xml_letters(f.data)) } }
+    fail Error { message: "There is no FictionBook in this zip." }
+}
+
+pub fn read_fb2(data: [u8]) -> str fails { Error } {
+    let body = fb2_body(data)?
+    let notes = fb2_notes(body)
+    let q = Inkwell.new()
+    let (open, named): (Vec<str>, Vec<bool>) = ([], [])
+    let links: Vec<str> = []
+    let (book, author, told): (str, str, bool) = ("", "", false)
+    // Within a title, a poem's line, code, and in the notes at the end, which already stand in the text.
+    let (title, line, mono, away, any): (bool, bool, u64, u64, bool) = (false, false, 0, 0, false)
+    let lift: u64 = 0
+    let first = true
+    // Paragraphs of nothing but code belong together. `held` is the code of this one so far.
+    let (program, held): (Vec<str>, str) = ([], "")
+    let s = xml_scan(body)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                any = true
+                let name = str_of(t.local(b))
+                if away > 0 { if t.kind is .StartTag { away += 1 }; continue }
+                if name == "empty-line" && program.len() > 0 { program.push("") }
+                else if name != "p" && name != "code" { fb2_code(mut q, mut program, mut held) }
+                match name {
+                    "body" => {
+                        if xml_attr(t, s, "name") == "notes" && t.kind is .StartTag { away = 1; continue }
+                        named = []
+                    }
+                    "binary" | "stylesheet" | "document-info" | "publish-info" | "custom-info" | "src-title-info" | "annotation" | "coverpage" => { if t.kind is .StartTag { away = 1 }; continue }
+                    "title" => {
+                        q.end()
+                        if t.kind is .StartTag {
+                            let n: u64 = if named.len() > 0 && (told || book.len() > 0) { 2 } else { 1 }
+                            for x in named { if x { n += 1 } }
+                            if named.len() > 0 { named[named.len() - 1] = true } else { told = true }
+                            if named.len() > 0 && !told && book.len() > 0 { q.heading(1); q.words(book); q.end(); told = true }
+                            q.heading(std.num.min<u64>(n, 6))
+                            title = true
+                            first = true
+                        }
+                    }
+                    "section" => { q.end(); if t.kind is .StartTag { named.push(false) } }
+                    "p" | "v" => {
+                        if title { if !first { q.words(" ") }; first = false }
+                        else if name == "v" { if line { q.turn() } else { q.end() }; line = true }
+                        else { q.end() }
+                    }
+                    "subtitle" => { q.end(); if t.kind is .StartTag { q.bold += 1 } }
+                    "text-author" => { q.end(); if t.kind is .StartTag { q.slant += 1 } }
+                    "epigraph" | "cite" => { q.end(); if t.kind is .StartTag { q.quote_open() } }
+                    "poem" | "stanza" => { q.end(); line = false }
+                    "empty-line" => q.end()
+                    "strong" => if t.kind is .StartTag { q.bold += 1 }
+                    "emphasis" => if t.kind is .StartTag { q.slant += 1 }
+                    "strikethrough" => if t.kind is .StartTag { q.struck += 1 }
+                    "code" => if t.kind is .StartTag { mono += 1 }
+                    "sup" => if t.kind is .StartTag { lift = 1 }
+                    "sub" => if t.kind is .StartTag { lift = 2 }
+                    "a" => {
+                        if t.kind is .EmptyTag { continue }
+                        let to = xml_attr(t, s, "href")
+                        if to.starts_with("#") && notes.contains(to[1..to.len()]) {
+                            q.words(" (${notes.get(to[1..to.len()]) ?? ""}")
+                            q.tuck(")")
+                            away = 1
+                            continue
+                        }
+                        if to.contains(":") { q.link_open() } else { to = "" }
+                        links.push(move to)
+                    }
+                    "table" => if t.kind is .StartTag { q.table_open() }
+                    "tr" => if t.kind is .StartTag { q.row_open() }
+                    "td" | "th" => { q.cell_open(std.num.parse_u64(xml_attr(t, s, "colspan")) ?? 1, std.num.parse_u64(xml_attr(t, s, "rowspan")) ?? 1); if t.kind is .EmptyTag { q.cell_close() } }
+                    _ => {}
+                }
+                if t.kind is .StartTag && open.len() < 10000 { open.push(name) }
+            }
+            .EndTag => {
+                if away > 0 { away -= 1; continue }
+                let name = str_of(t.local(b))
+                if name != "p" && name != "code" { fb2_code(mut q, mut program, mut held) }
+                if open.len() > 0 { open.truncate(open.len() - 1) }
+                match name {
+                    "title" => { q.end(); title = false }
+                    "section" => { q.end(); named.truncate(std.num.max<u64>(named.len(), 1) - 1) }
+                    "p" => if held.trim().len() > 0 && !title && !open.contains("td") && !open.contains("th") { program.push(move held); held = "" } else if !title { q.end() }
+                    "subtitle" => { q.end(); q.bold -= std.num.min<u64>(q.bold, 1) }
+                    "text-author" => { q.end(); q.slant -= std.num.min<u64>(q.slant, 1) }
+                    "epigraph" | "cite" => { q.end(); q.quote_close() }
+                    "poem" | "stanza" => { q.end(); line = false }
+                    "strong" => q.bold -= std.num.min<u64>(q.bold, 1)
+                    "emphasis" => q.slant -= std.num.min<u64>(q.slant, 1)
+                    "strikethrough" => q.struck -= std.num.min<u64>(q.struck, 1)
+                    "code" => mono -= std.num.min<u64>(mono, 1)
+                    "sup" | "sub" => lift = 0
+                    "a" => if links.len() > 0 { let to = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to.len() > 0 { q.link_close(to) } }
+                    "td" | "th" => q.cell_close()
+                    "tr" => q.row_close()
+                    "table" => q.table_close()
+                    _ => {}
+                }
+            }
+            .Text => {
+                if away > 0 || open.len() == 0 { continue }
+                let text = std.text.from_utf8_lossy(std.bytes.of_str(xml.decode(t.content(b))))
+                if open.contains("description") { if open[open.len() - 1] == "book-title" { book.push(text) }; continue }
+                // Only what stands in a paragraph is text; the rest is room between tags.
+                if !(open.contains("p") || open.contains("v") || open.contains("subtitle") || open.contains("text-author") || open.contains("td") || open.contains("th") || open.contains("date")) { continue }
+                if mono > 0 && held.len() == 0 && q.at_start() && !title { held = text.clone(); continue }
+                if mono > 0 && held.len() > 0 { held.push(text); continue }
+                if open.contains("subtitle") && (text.trim() == "* * *" || text.trim() == "***") { q.rule(); continue }
+                if text.trim().len() > 0 || mono > 0 { fb2_code(mut q, mut program, mut held) }
+                if mono > 0 { q.mono(text) } else { q.words(if lift > 0 { raised(text, lift == 1) } else { text }) }
+            }
+            _ => {}
+        }
+    }
+    fb2_code(mut q, mut program, mut held)
+    if !any { fail Error { message: "This FictionBook is damaged and can't be read." } }
+    let text = q.finish()
+    let name = line_of(book)
+    if told || name.len() == 0 { return text }
+    let top = Inkwell.new()
+    top.heading(1)
+    top.words(name)
+    top.end()
+    "${top.finish()}\n${text}"
+}
+
+/// Lets go of the code that was held back: whole paragraphs as a block, the start of one as words.
+priv fn fb2_code(mut q: Inkwell, mut program: Vec<str>, mut held: str) {
+    if program.len() > 0 {
+        while program.len() > 0 && program[program.len() - 1].len() == 0 { program.truncate(program.len() - 1) }
+        q.end()
+        q.block_of_code("", joined(program, "\n").replace("\u{a0}", " "))
+        program = []
+    }
+    if held.len() > 0 { q.mono(held); held = "" }
+}
+
+/// The notes by the name that the text calls them by.
+priv fn fb2_notes(body: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let (inside, title, deep): (bool, bool, u64) = (false, false, 0)
+    let (id, said): (str, str) = ("", "")
+    let s = xml_scan(body)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag => {
+                if t.named(b, "body") { inside = xml_attr(t, s, "name") == "notes" }
+                else if inside && t.named(b, "section") { deep += 1; if xml_attr(t, s, "id").len() > 0 { id = xml_attr(t, s, "id"); said = "" } }
+                else if t.named(b, "title") { title = true }
+                else if t.named(b, "p") { said.push(" ") }
+            }
+            .EndTag => {
+                if t.named(b, "body") { inside = false }
+                else if t.named(b, "title") { title = false }
+                else if inside && t.named(b, "section") { deep -= std.num.min<u64>(deep, 1); if id.len() > 0 { out.insert(id.clone(), line_of(said)); id = "" } }
+            }
+            .Text => if inside && !title && id.len() > 0 { said.push(xml.decode(t.content(b))) }
+            _ => {}
+        }
+    }
+    out
+}
+
+// --- Writing ---
+
+priv fn fb2_runs(runs: [Run]) -> Vec<str> {
+    // A paragraph has no line breaks, so every line becomes one.
+    let out: Vec<str> = [""]
+    let i: u64 = 0
+    while i < runs.len() {
+        let r = runs[i].clone()
+        if r.brk { out.push(""); i += 1; continue }
+        let link = r.link.clone()
+        let line: str = ""
+        while i < runs.len() && !runs[i].brk && runs[i].link == link {
+            let x = runs[i].clone()
+            i += 1
+            let t = xml_quiet(for_xml(x.text))
+            if x.code { t = "<code>${t}</code>" }
+            if x.struck { t = "<strikethrough>${t}</strikethrough>" }
+            if x.slant { t = "<emphasis>${t}</emphasis>" }
+            if x.bold { t = "<strong>${t}</strong>" }
+            line.push(t)
+        }
+        if link.len() > 0 { line = "<a l:href=\"${xml_quiet(for_xml(link))}\">${line}</a>" }
+        let last = out.len() - 1
+        out[last].push(line)
+    }
+    out
+}
+
+priv fn fb2_part(p: Part, mut counts: Map<u64, u64>) -> str {
+    let out: Vec<str> = []
+    match p.shape {
+        .Para | .Heading => {
+            let mark: str = ""
+            if p.marked { if p.ordered { let n = counts.get(p.list) ?? p.start; counts.insert(p.list, n + 1); mark = "${n}. " } else { mark = "• " } }
+            let first = true
+            for l in fb2_runs(p.runs) { let room: str = if first { mark.clone() } else { "" }; let deep = "\u{a0}\u{a0}".repeat(if p.depth > 1 { p.depth - 1 } else { 0 }); out.push("<p>${deep}${room}${if p.shape == .Heading { "<strong>${l}</strong>" } else { l }}</p>"); first = false }
+        }
+        .Code => for r in p.runs { for l in r.text.trim_end().split("\n") { out.push(if l.len() > 0 { "<p><code>${xml_quiet(for_xml(l)).replace("  ", "\u{a0}\u{a0}")}</code></p>" } else { "<empty-line/>" }) } }
+        .Rule => out.push("<subtitle>* * *</subtitle>")
+        .Table => {
+            out.push("<table>")
+            for i in 0..p.rows.len() {
+                let tag: str = if i == 0 { "th" } else { "td" }
+                let row: str = "<tr>"
+                for j in 0..p.rows[i].len() {
+                    let way: str = if j < p.aligns.len() { match p.aligns[j] { .Center => " align=\"center\"", .Right => " align=\"right\"", _ => "" } } else { "" }
+                    row.push("<${tag}${way}>${std.text.join(fb2_runs(p.rows[i][j]), " ")}</${tag}>")
+                }
+                out.push("${row}</tr>")
+            }
+            out.push("</table>")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// What stands before the next heading, with quotes in frames of their own.
+priv fn fb2_text(parts: [Part], mut at: u64, mut counts: Map<u64, u64>) -> str {
+    let out: Vec<str> = []
+    while at < parts.len() && !(parts[at].shape == .Heading && parts[at].quote == 0 && parts[at].depth == 0) {
+        let quoted = parts[at].quote > 0
+        if quoted { out.push("<cite>") }
+        while at < parts.len() && (parts[at].quote > 0) == quoted && !(parts[at].shape == .Heading && parts[at].quote == 0 && parts[at].depth == 0) { out.push(fb2_part(parts[at], mut counts)); at += 1 }
+        if quoted { out.push("</cite>") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// A section holds either text or more sections, never both.
+priv fn fb2_sections(parts: [Part], mut at: u64, above: u64, mut counts: Map<u64, u64>) -> str {
+    let out: Vec<str> = []
+    while at < parts.len() && parts[at].level > above {
+        let level = parts[at].level
+        let title: str = ""
+        for l in fb2_runs(parts[at].runs) { title.push("<p>${l}</p>") }
+        at += 1
+        let text = fb2_text(parts, mut at, mut counts)
+        let below = if at < parts.len() && parts[at].level > level { fb2_sections(parts, mut at, level, mut counts) } else { "" }
+        if below.len() > 0 && text.len() > 0 { text = "<section>\n${text}\n</section>" }
+        if below.len() == 0 && text.len() == 0 { text = "<empty-line/>" }
+        out.push("<section>\n<title>${title}</title>\n${text}${if text.len() > 0 && below.len() > 0 { "\n" } else { "" }}${below}\n</section>")
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn write_fb2(text: str) -> str {
+    let parts = parts_of(text)
+    let counts: Map<u64, u64> = Map.new()
+    let at: u64 = 0
+    let name = for_xml(line_of(first_title(parts)))
+    // A book that opens with its name has that as its own title.
+    let top: str = ""
+    if one_title(parts) { for l in fb2_runs(parts[0].runs) { top.push("<p>${l}</p>") }; top = "<title>${top}</title>\n"; at = 1 }
+    let lead = fb2_text(parts, mut at, mut counts)
+    let body: Vec<str> = []
+    if lead.len() > 0 { body.push("<section>\n${lead}\n</section>") }
+    if at < parts.len() { body.push(fb2_sections(parts, mut at, 0, mut counts)) }
+    if body.len() == 0 { body.push("<section>\n<empty-line/>\n</section>") }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" xmlns:l=\"http://www.w3.org/1999/xlink\">\n<description>\n<title-info>\n<genre>nonfiction</genre>\n<author><nickname>-</nickname></author>\n<book-title>${xml_quiet(name)}</book-title>\n<lang>en</lang>\n</title-info>\n<document-info>\n<author><nickname>-</nickname></author>\n<program-used>Transfuse</program-used>\n<date>-</date>\n<id>${xml_quiet(name)}</id>\n<version>1.0</version>\n</document-info>\n</description>\n<body>\n${top}${std.text.join(body, "\n")}\n</body>\n</FictionBook>\n"
+}

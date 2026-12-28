@@ -6,6 +6,9 @@ fn broken(kind: str) -> Error { Error { message: "This ${kind} is damaged, or lo
 /// What kind of document a zip holds, told by what is inside.
 fn office_kind(data: [u8]) -> Option<Format> {
     let .Ok(z) = try zip.Archive.from_bytes(data) else { return .None }
+    if z.find("Contents/section0.xml") is .Some(_) { return .Some(.Hwpx) }
+    if z.find("Index/Document.iwa") is .Some(_) || z.find("Index.zip") is .Some(_) { return .Some(.Pages) }
+    if has_word(entry(z, "index.xml"), b"<sl:document") || z.find("index.xml.gz") is .Some(_) || (z.find("index.xml") is .Some(_) && z.find("buildVersionHistory.plist") is .Some(_) && entry(z, "index.xml").len() == 0) { return .Some(.Pages) }
     if z.find("xl/workbook.xml") is .Some(_) { return .Some(.Xlsx) }
     if z.find("word/document.xml") is .Some(_) { return .Some(.Docx) }
     if z.find("ppt/presentation.xml") is .Some(_) { return .Some(.Pptx) }
@@ -14,12 +17,16 @@ fn office_kind(data: [u8]) -> Option<Format> {
     let mime = std.text.from_utf8_lossy(entry(z, "mimetype"))
     if mime.contains("x-krita") { return .Some(.Kra) }
     if mime.contains("openraster") { return .Some(.Ora) }
+    if zipped_name(data).ends_with(".fb2") { return .Some(.Fb2) }
     if z.find("content.xml") is .None { return .None }
-    if mime.contains("opendocument.spreadsheet") { return .Some(.Ods) }
-    if mime.contains("opendocument.presentation") { return .Some(.Odp) }
-    if mime.contains("opendocument.text") { return .Some(.Odt) }
+    if mime.contains("opendocument.spreadsheet") || mime.contains("sun.xml.calc") { return .Some(.Ods) }
+    if mime.contains("opendocument.presentation") || mime.contains("sun.xml.impress") { return .Some(.Odp) }
+    if mime.contains("opendocument.text") || mime.contains("sun.xml.writer") { return .Some(.Odt) }
     .None
 }
+
+/// The name of the first file in a zip, in small letters.
+fn zipped_name(d: [u8]) -> str { if d.len() < 30 { return "" }; lower(std.text.from_utf8_lossy(d[30..std.num.clamp<u64>(30 + LOW.u16(d, 26), 30, d.len())])) }
 
 fn entry(z: zip.Archive, path: str) -> Vec<u8> { z.bytes(path, zip.Options.default()) ?? [] }
 

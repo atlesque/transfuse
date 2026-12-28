@@ -168,18 +168,40 @@ fn html_attr(tag: [u8], name: str) -> str {
     ""
 }
 
-/// The names people use most; numbers and the rest of XML's own come from the library.
+/// Letters by the names that HTML gives them.
+const HTML_LETTERS: str = "|AElig=198|Aacute=193|Abreve=258|Acirc=194|Agrave=192|Alpha=913|Aogon=260|Aring=197|Atilde=195|Auml=196|Beta=914|Cacute=262|Ccaron=268|Ccedil=199|Chi=935|Dagger=8225|Dcaron=270|Delta=916|Dstrok=272|ETH=208|Eacute=201|Ecaron=282|Ecirc=202|Egrave=200|Eogon=280|Epsilon=917|Eta=919|Euml=203|Gamma=915|Gbreve=286|Hat=94|Iacute=205|Icirc=206|Idot=304|Igrave=204|Iota=921|Iuml=207|Kappa=922|Lambda=923|Lstrok=321|Mu=924|Nacute=323|Ncaron=327|NewLine=10|Ntilde=209|Nu=925|OElig=338|Oacute=211|Ocirc=212|Odblac=336|Ograve=210|Omega=937|Omicron=927|Oslash=216|Otilde=213|Ouml=214|Phi=934|Pi=928|Prime=8243|Psi=936|Rcaron=344|Rho=929|Sacute=346|Scaron=352|Scedil=350|Sigma=931|THORN=222|Tab=9|Tau=932|Tcaron=356|Theta=920|Uacute=218|Ucirc=219|Udblac=368|Ugrave=217|Upsilon=933|Uring=366|Uuml=220|Xi=926|Yacute=221|Yuml=376|Zacute=377|Zcaron=381|Zdot=379|Zeta=918|aacute=225|abreve=259|acirc=226|acute=180|aelig=230|agrave=224|alefsym=8501|alpha=945|amp=38|and=8743|ang=8736|aogon=261|apos=39|aring=229|ast=42|asymp=8776|atilde=227|auml=228|bdquo=8222|beta=946|brvbar=166|bsol=92|bull=8226|cacute=263|cap=8745|ccaron=269|ccedil=231|cedil=184|cent=162|check=10003|chi=967|circ=710|clubs=9827|colon=58|comma=44|commat=64|cong=8773|copy=169|crarr=8629|cross=10007|cup=8746|curren=164|dArr=8659|dagger=8224|darr=8595|dcaron=271|deg=176|delta=948|diams=9830|divide=247|dollar=36|dstrok=273|eacute=233|ecaron=283|ecirc=234|egrave=232|empty=8709|emsp=8195|ensp=8194|eogon=281|epsilon=949|equals=61|equiv=8801|eta=951|eth=240|euml=235|euro=8364|excl=33|exist=8707|fnof=402|forall=8704|frac12=189|frac14=188|frac34=190|frasl=8260|gamma=947|gbreve=287|ge=8805|grave=96|gt=62|hArr=8660|harr=8596|hearts=9829|hellip=8230|horbar=8213|hyphen=8208|iacute=237|icirc=238|iexcl=161|igrave=236|image=8465|infin=8734|inodot=305|int=8747|iota=953|iquest=191|isin=8712|iuml=239|kappa=954|lArr=8656|lambda=955|lang=9001|laquo=171|larr=8592|lbrace=123|lbrack=91|lceil=8968|lcub=123|ldquo=8220|le=8804|lfloor=8970|lowast=8727|lowbar=95|loz=9674|lpar=40|lrm=8206|lsaquo=8249|lsqb=91|lsquo=8216|lstrok=322|lt=60|macr=175|mdash=8212|micro=181|middot=183|minus=8722|mu=956|nabla=8711|nacute=324|nbsp=160|ncaron=328|ndash=8211|ne=8800|ni=8715|not=172|notin=8713|nsub=8836|ntilde=241|nu=957|num=35|oacute=243|ocirc=244|odblac=337|oelig=339|ograve=242|oline=8254|omega=969|omicron=959|oplus=8853|or=8744|ordf=170|ordm=186|oslash=248|otilde=245|otimes=8855|ouml=246|para=182|part=8706|percnt=37|period=46|permil=8240|perp=8869|phi=966|pi=960|piv=982|plus=43|plusmn=177|pound=163|prime=8242|prod=8719|prop=8733|psi=968|quest=63|quot=34|rArr=8658|radic=8730|rang=9002|raquo=187|rarr=8594|rbrace=125|rbrack=93|rcaron=345|rceil=8969|rcub=125|rdquo=8221|real=8476|reg=174|rfloor=8971|rho=961|rlm=8207|rpar=41|rsaquo=8250|rsqb=93|rsquo=8217|sacute=347|sbquo=8218|scaron=353|scedil=351|sdot=8901|sect=167|semi=59|shy=173|sigma=963|sigmaf=962|sim=8764|sol=47|spades=9824|star=9734|starf=9733|sub=8834|sube=8838|sum=8721|sup=8835|sup1=185|sup2=178|sup3=179|supe=8839|szlig=223|tau=964|tcaron=357|there4=8756|theta=952|thetasym=977|thinsp=8201|thorn=254|tilde=732|times=215|trade=8482|uArr=8657|uacute=250|uarr=8593|ucirc=251|udblac=369|ugrave=249|uml=168|upsih=978|upsilon=965|uring=367|uuml=252|verbar=124|vert=124|weierp=8472|xi=958|yacute=253|yen=165|yuml=255|zacute=378|zcaron=382|zdot=380|zeta=950|zwj=8205|zwnj=8204|zwsp=8203|"
+
+/// Text with its names and numbers for letters made into those letters.
 fn entities(raw: [u8]) -> str {
     let t = std.text.from_utf8_lossy(raw)
     if !t.contains("&") { return t }
-    let names: Vec<(str, str)> = [
-        ("&bsol;", "\\"), ("&lowbar;", "_"), ("&ast;", "*"), ("&num;", "#"), ("&lcub;", "{"), ("&rcub;", "}"), ("&lbrace;", "{"), ("&rbrace;", "}"), ("&lsqb;", "["), ("&rsqb;", "]"), ("&lbrack;", "["), ("&rbrack;", "]"), ("&vert;", "|"), ("&verbar;", "|"), ("&grave;", "`"), ("&dollar;", "$$"), ("&excl;", "!"), ("&quest;", "?"), ("&equals;", "="), ("&plus;", "+"), ("&percnt;", "%"), ("&commat;", "@"), ("&colon;", ":"), ("&semi;", ";"), ("&comma;", ","), ("&period;", "."), ("&sol;", "/"), ("&Hat;", "^"), ("&lpar;", "("), ("&rpar;", ")")
-        ("&nbsp;", " "), ("&ndash;", "–"), ("&mdash;", "—"), ("&hellip;", "…"), ("&rsquo;", "’"), ("&lsquo;", "‘"), ("&rdquo;", "”"), ("&ldquo;", "“")
-        ("&euro;", "€"), ("&copy;", "©"), ("&eacute;", "é"), ("&egrave;", "è"), ("&euml;", "ë"), ("&iuml;", "ï"), ("&ouml;", "ö"), ("&uuml;", "ü"), ("&agrave;", "à"), ("&ccedil;", "ç"), ("&middot;", "·"), ("&times;", "×"), ("&bull;", "•"), ("&rarr;", "→")
-    ]
-    for n in names { t = t.replace(n.0, n.1) }
-    xml.decode(std.bytes.of_str(t))
+    let d = std.bytes.of_str(t)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '&' { out.push_byte(d[i]); i += 1; continue }
+        let end = i + 1
+        let digits = end < d.len() && d[end] == '#'
+        if digits { end += 1 }
+        while end < d.len() && end - i < 40 && (letter(d[end]) || (d[end] >= '0' && d[end] <= '9')) { end += 1 }
+        let shut = end < d.len() && d[end] == ';'
+        let name = str_of(d[i + 1..end])
+        let code: u64 = 0
+        if digits && name.len() > 1 {
+            code = if name.byte(1) == 'x' || name.byte(1) == 'X' { hex_number(name[2..name.len()].clone()) } else { std.num.parse_u64(name[1..name.len()]) ?? 0 }
+            // These numbers belong to the old alphabet of Windows.
+            if code >= 128 && code < 160 { code = PAGE_1252[code - 128].to_u64() }
+        } else if name.len() > 0 && (shut || name == "nbsp" || name == "amp" || name == "lt" || name == "gt" || name == "quot" || name == "copy" || name == "reg") {
+            let at = HTML_LETTERS.find("|${name}=") ?? HTML_LETTERS.len()
+            if at < HTML_LETTERS.len() { let k = at + name.len() + 2; while HTML_LETTERS.byte(k) != '|' { code = code * 10 + (HTML_LETTERS.byte(k) - '0').to_u64(); k += 1 } }
+        }
+        if code == 0 || code > 1114111 { out.push_byte('&'); i += 1; continue }
+        push_rune(mut out, if code == 160 { 32 } else { code.to_u32() })
+        i = if shut { end + 1 } else { end }
+    }
+    str_of(out.view_of())
 }
+priv fn hex_number(t: str) -> u64 { let v: u64 = 0; for i in 0..t.len() { let .Some(x) = hex_digit(t.byte(i)) else { return 0 }; v = std.num.min<u64>(v * 16 + x.to_u64(), 0xffffffff) }; v }
 
 /// Text without any Markdown marks: what a page says, not how.
 pub fn plain(markdown: str) -> str {

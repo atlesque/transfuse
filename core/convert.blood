@@ -21,6 +21,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
         fail Error { message: "${from.code()} can't become ${to.code()}." }
     }
     if from == .Jpeg && to == .Pdf { if jpeg_sheet(data) is .Some(sheet) { return pictures_pdf([move sheet]) } }
+    if from == .Mobi && to == .Pdf { if kindle_pdf(data) is .Some(own) { return own } }
     // The same drawing, packed or not.
     if from == .Svg && to == .Svgz { return press(data, .Gzip, "") }
     if from == .Svgz && to == .Svg { return unpress(data)? }
@@ -35,7 +36,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
             write_data(if table { rows_in(n, from) } else { move n }, to)?
         }
         .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)
-        .Archive => if to == .Pdf { comic_pdf(data, from)? } else { write_bundle(read_bundle(data, from)?, to)? }
+        .Archive => if from == .Djvu && to == .Pdf { djvu_pdf(data)? } else if from == .Djvu && to == .Text { djvu_text(data)? } else if to == .Pdf { comic_pdf(data, from)? } else { write_bundle(read_bundle(data, from)?, to)? }
         .Font => write_font(read_font(data)?, to)?
         .Model => if to.family() == .Image { encode_image(draw_model(read_model(data, from)?, 1200, 900, 2), to, quality)? } else { write_model(read_model(data, from)?, to)? }
         .Subtitle => write_cues(read_cues(data, from)?, to)?

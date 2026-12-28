@@ -1,0 +1,484 @@
+/// E-mail: EML as it was sent, and MSG as Outlook keeps it.
+namespace transfuse
+
+/// What a message says about itself, and its text.
+struct Letter { subject: str = "", from: str = "", to: str = "", cc: str = "", date: str = "", plain: str = "", page: str = "", rich: str = "", files: Vec<str> = [], inner: Vec<str> = [], bodies: Vec<str> = [] }
+
+/// A letter with its heads above it and the names of what is attached below.
+fn Letter.told(l: Letter) -> str {
+    let q = Inkwell.new()
+    if line_of(l.subject).len() > 0 { q.heading(1); q.words(line_of(l.subject)); q.end() }
+    let first = true
+    for (name, said) in [("From", l.from.clone()), ("To", l.to.clone()), ("Cc", l.cc.clone()), ("Date", l.date.clone())] {
+        let t = line_of(said)
+        if t.len() == 0 { continue }
+        if !first { q.turn() }
+        first = false
+        q.bold = 1
+        q.words("${name}:")
+        q.bold = 0
+        q.words(" ${t}")
+    }
+    q.end()
+    let some = l.bodies.len() > 0 || l.page.trim().len() > 0 || l.rich.len() > 0 || l.plain.trim().len() > 0
+    if !first && some { q.rule() }
+    let head = q.finish()
+    // Pages laid out with tables in tables read worse than the plain text that came along.
+    let laid = l.plain.trim().len() > 0 && nested_tables(l.page)
+    let body = if l.bodies.len() > 0 { std.text.join(l.bodies, "\n") } else if l.page.trim().len() > 0 && !laid { read_leaf(l.page) } else if l.rich.len() > 0 { l.rich.clone() } else { mail_lines(l.plain) }
+    let out = if head.len() > 0 && body.trim().len() > 0 { "${head}\n${body}" } else { "${head}${body}" }
+    // Messages that were sent along with this one.
+    for x in l.inner { out = "${out}\n---\n\n${x}" }
+    if l.files.len() == 0 { return out }
+    let f = Inkwell.new()
+    f.rule()
+    f.bold = 1
+    f.words("Attached:")
+    f.bold = 0
+    f.end()
+    f.list_open(false, 1)
+    for x in l.files { f.item(); f.words(x); f.end() }
+    f.list_close()
+    "${out}\n${f.finish()}"
+}
+
+priv fn nested_tables(page: str) -> bool {
+    let d = std.bytes.of_str(page)
+    let (deep, i): (u64, u64) = (0, 0)
+    while i + 7 < d.len() {
+        if d[i] == '<' {
+            if lower(str_of(d[i..i + 6])) == "<table" { deep += 1; if deep > 1 { return true } }
+            else if lower(str_of(d[i..i + 7])) == "</table" { deep -= std.num.min<u64>(deep, 1) }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Plain text with its lines kept, and what was answered to as a quote.
+fn mail_lines(text: str) -> str {
+    let q = Inkwell.new()
+    let deep: u64 = 0
+    let open = false
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    for l in clean.split("\n") {
+        let (n, at): (u64, u64) = (0, 0)
+        while at < l.len() && (l.byte(at) == '>' || (n > 0 && l.byte(at) == ' ' && at + 1 < l.len() && l.byte(at + 1) == '>')) { if l.byte(at) == '>' { n += 1 }; at += 1 }
+        n = std.num.min<u64>(n, 20)
+        if n != deep { q.end(); open = false; while deep < n { q.quote_open(); deep += 1 }; while deep > n { q.quote_close(); deep -= 1 } }
+        let rest = l[at..l.len()].trim().clone()
+        if rest.len() == 0 { q.end(); open = false; continue }
+        if open { q.turn() }
+        q.words(rest)
+        open = true
+    }
+    q.end()
+    while deep > 0 { q.quote_close(); deep -= 1 }
+    q.finish()
+}
+
+// --- EML ---
+
+/// One part: its heads, and where its content stands.
+priv struct MailPart { heads: Vec<(str, str)>, from: u64, to: u64 }
+
+pub fn is_mail(d: [u8]) -> bool {
+    let (known, i): (u64, u64) = (0, 0)
+    for _ in 0..40u64 {
+        let end = line_end_at(d, i)
+        if end >= d.len() || end == i { break }
+        let l = d[i..end]
+        if l[0] == ' ' || l[0] == '\t' { i = end + 1; continue }
+        let k: u64 = 0
+        while k < l.len() && l[k] > 32 && l[k] != ':' { k += 1 }
+        if k == 0 || k >= l.len() || l[k] != ':' { return known > 1 && end - i < 3 }
+        match lower(str_of(l[0..k])) { "from" | "to" | "subject" | "date" | "received" | "message-id" | "mime-version" | "return-path" | "delivered-to" => known += 1, _ => {} }
+        i = end + 1
+    }
+    known > 1
+}
+
+priv fn mail_part(d: [u8], from: u64, to: u64) -> MailPart {
+    let heads: Vec<(str, str)> = []
+    let i = from
+    while i < to {
+        let end = std.num.min<u64>(line_end_at(d, i), to)
+        let l = d[i..if end > i && d[end - 1] == '\r' { end - 1 } else { end }]
+        i = std.num.min<u64>(end + 1, to)
+        if l.len() == 0 { break }
+        if (l[0] == ' ' || l[0] == '\t') && heads.len() > 0 { let k = heads.len() - 1; if heads[k].1.len() < 100000 { heads[k].1.push(" "); heads[k].1.push(mail_letters(l).trim()) }; continue }
+        let k: u64 = 0
+        while k < l.len() && l[k] != ':' { k += 1 }
+        if k < l.len() && heads.len() < 1000 { heads.push((lower(str_of(l[0..k]).trim()), mail_letters(l[k + 1..l.len()]).trim().clone())) }
+    }
+    MailPart { heads, from: i, to }
+}
+/// Heads should be plain, but some hold letters as they are.
+priv fn mail_letters(l: [u8]) -> str { text_as(l, "") }
+
+priv fn MailPart.head(p: MailPart, name: str) -> str { for h in p.heads { if h.0 == name { return h.1.clone() } }; "" }
+/// What a head says after its first word, such as the `charset` of a content type.
+priv fn said_with(head: str, name: str) -> str {
+    let d = std.bytes.of_str(head)
+    let i: u64 = 0
+    let pieces: str = ""
+    let encoded = false
+    while i < d.len() && d[i] != ';' { i += 1 }
+    while i < d.len() {
+        i += 1
+        while i < d.len() && d[i] <= 32 { i += 1 }
+        let from = i
+        while i < d.len() && d[i] != '=' && d[i] != ';' { i += 1 }
+        let key = lower(str_of(d[from..i]).trim())
+        if i >= d.len() || d[i] == ';' { continue }
+        i += 1
+        while i < d.len() && d[i] <= 32 { i += 1 }
+        let v: Vec<u8> = []
+        if i < d.len() && d[i] == '"' {
+            i += 1
+            while i < d.len() && d[i] != '"' { if d[i] == '\\' && i + 1 < d.len() { i += 1 }; v.push(d[i]); i += 1 }
+            while i < d.len() && d[i] != ';' { i += 1 }
+        } else { while i < d.len() && d[i] != ';' { v.push(d[i]); i += 1 } }
+        let value = str_of(v).trim().clone()
+        if key == name { return value }
+        // Long names come in numbered pieces, and with a star when letters are written by number.
+        if key.starts_with("${name}*") { pieces.push(value); if key.ends_with("*") { encoded = true } }
+    }
+    if !encoded { return pieces }
+    let (page, rest): (str, str) = ("utf-8", pieces.clone())
+    let bits: Vec<str> = []
+    for x in pieces.split("'") { bits.push(x.clone()) }
+    if bits.len() > 2 { page = bits[0].clone(); rest = joined(bits[2..bits.len()], "'") }
+    text_as(percent_out(std.bytes.of_str(rest)), page)
+}
+/// The byte that two signs stand for.
+priv fn hex_pair(d: [u8], at: u64) -> Option<u8> { if at + 1 >= d.len() { return .None }; if hex_digit(d[at]) is .Some(a) { if hex_digit(d[at + 1]) is .Some(b) { return .Some(a * 16 + b) } }; .None }
+priv fn percent_out(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() { if hex_pair(d, i + 1) is .Some(x) { out.push(x); i += 3; continue } }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+/// Bytes from their 64 letters, whatever stands between them.
+fn sixty_four(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (hold, bits): (u32, u32) = (0, 0)
+    for c in d {
+        let v: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 } else if c == '+' || c == '-' { 62 } else if c == '/' || c == '_' { 63 } else if c == '=' { hold = 0; bits = 0; continue } else { continue }
+        hold = ((hold << 6) | v) & 0xffffff
+        bits += 6
+        if bits >= 8 { bits -= 8; out.push(((hold >> bits) & 255).to_u8()) }
+    }
+    out
+}
+/// Text where `=E4` stands for a byte, and `=` at the end of a line for no line end.
+priv fn unprinted(d: [u8], head: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '_' && head { out.push(' '); i += 1; continue }
+        if d[i] == '=' {
+            if i + 2 < d.len() { if hex_pair(d, i + 1) is .Some(x) { out.push(x); i += 3; continue } }
+            let k = i + 1
+            while k < d.len() && (d[k] == ' ' || d[k] == '\t' || d[k] == '\r') { k += 1 }
+            if k >= d.len() || d[k] == '\n' { i = std.num.min<u64>(k + 1, d.len()); continue }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+/// A head with the words in it that were written in plain letters, such as `=?utf-8?Q?caf=C3=A9?=`.
+fn mail_head(text: str) -> str {
+    if !text.contains("=?") { return text.clone() }
+    let out: str = ""
+    let rest = text.clone()
+    // Pieces that follow each other can cut a letter in two, so they are kept as bytes until the alphabet changes.
+    let (held, page): (Vec<u8>, str) = ([], "")
+    loop {
+        let at = rest.find("=?") ?? rest.len()
+        let bits: Vec<str> = []
+        if at < rest.len() { let tail = rest[at + 2..rest.len()].clone(); for x in tail.split("?") { bits.push(x.clone()); if bits.len() > 3 { break } } }
+        let good = bits.len() > 3 && bits[3].starts_with("=") && (lower(bits[1]) == "b" || lower(bits[1]) == "q")
+        let between = rest[0..if good { at } else { rest.len() }].clone()
+        if held.len() > 0 && (!good || between.trim().len() > 0) { out.push(text_as(held, page)); held.clear(); out.push(between) } else if held.len() == 0 { out.push(between) }
+        if !good { return out }
+        let charset = bits[0].clone()
+        for x in bits[0].split("*") { charset = x.clone(); break }
+        if held.len() > 0 && charset != page { out.push(text_as(held, page)); held.clear() }
+        page = charset
+        for b in if lower(bits[1]) == "b" { sixty_four(std.bytes.of_str(bits[2])) } else { unprinted(std.bytes.of_str(bits[2]), true) } { held.push(b) }
+        rest = rest[at + 2 + bits[0].len() + bits[1].len() + bits[2].len() + 4..rest.len()].clone()
+    }
+}
+
+priv fn mail_body(d: [u8], p: MailPart) -> Vec<u8> {
+    let raw = d[p.from..p.to]
+    match lower(p.head("content-transfer-encoding")).trim() { "base64" => sixty_four(raw), "quoted-printable" => unprinted(raw, false), _ => raw.to_vec() }
+}
+
+priv fn mail_walk(d: [u8], p: MailPart, mut l: Letter, deep: u64) {
+    let kind = p.head("content-type")
+    let word = lower(kind)
+    let place = p.head("content-disposition")
+    let name = said_with(place, "filename")
+    if name.len() == 0 { name = said_with(kind, "name") }
+    name = mail_head(name)
+    if word.starts_with("multipart/") && deep < 20 {
+        let bound = said_with(kind, "boundary")
+        if bound.len() == 0 { return }
+        let mark = std.bytes.of_str("--${bound}")
+        let (i, start): (u64, u64) = (p.from, 0)
+        let parts: Vec<MailPart> = []
+        while i < p.to && parts.len() < 2000 {
+            let end = std.num.min<u64>(line_end_at(d, i), p.to)
+            if starts(d[i..end], mark) {
+                let after_ = str_of(d[i + mark.len()..end]).trim().clone()
+                if after_.len() == 0 || after_ == "--" {
+                    if start > 0 { let stop = if i > start && d[i - 1] == '\n' { i - 1 } else { i }; if stop > start && d[stop - 1] == '\r' { stop -= 1 }; parts.push(mail_part(d, start, stop)) }
+                    start = if after_ == "--" { 0 } else { std.num.min<u64>(end + 1, p.to) }
+                }
+            }
+            i = end + 1
+        }
+        if start > 0 && start < p.to { parts.push(mail_part(d, start, p.to)) }
+        if !word.starts_with("multipart/alternative") { for x in parts { mail_walk(d, x, mut l, deep + 1) }; return }
+        // The same said in several ways, the best one last.
+        let (best, plain_): (Letter, Letter) = (Letter {}, Letter {})
+        for x in parts {
+            let one = Letter {}
+            mail_walk(d, x, mut one, deep + 1)
+            for f in one.files { l.files.push(f.clone()) }
+            for i in one.inner { l.inner.push(i.clone()) }
+            if one.bodies.len() == 0 { continue }
+            if one.page.len() == 0 && plain_.bodies.len() == 0 { plain_ = one.clone() }
+            best = move one
+        }
+        // Pages laid out with tables in tables read worse than the plain text that came along.
+        if plain_.bodies.len() > 0 && nested_tables(best.page) { best = move plain_ }
+        l.page.push(best.page)
+        for b in best.bodies { l.bodies.push(b.clone()) }
+        return
+    }
+    let attached = lower(place).starts_with("attachment")
+    let bare = word.starts_with("text/plain") || !word.contains("/")
+    if !attached && (bare || word.starts_with("text/html")) {
+        let text = text_as(mail_body(d, p), said_with(kind, "charset"))
+        if bare { if name.len() == 0 { let made = mail_lines(text); if made.len() > 0 { l.bodies.push(made) }; return } } else { l.page.push(text); let made = read_leaf(text); if made.trim().len() > 0 { l.bodies.push(made) }; return }
+    }
+    if word.starts_with("message/rfc822") && !attached && name.len() == 0 { if l.inner.len() < 200 { l.inner.push(mail_letter(d, p.from, p.to, deep + 1).told()) }; return }
+    if name.len() == 0 { if attached { name = "file" } else { return } }
+    // Pictures that belong to the page itself are no attachments.
+    if p.head("content-id").len() > 0 && !attached && word.starts_with("image/") { return }
+    if l.files.len() < 1000 { l.files.push(line_of(name)) }
+}
+
+priv fn mail_letter(d: [u8], from: u64, to: u64, deep: u64) -> Letter {
+    let p = mail_part(d, from, to)
+    let l = Letter { subject: mail_head(p.head("subject")), from: mail_head(p.head("from")), to: mail_head(p.head("to")), cc: mail_head(p.head("cc")), date: p.head("date") }
+    if deep < 20 { mail_walk(d, p, mut l, deep) }
+    l
+}
+
+pub fn read_eml(data: [u8]) -> str fails { Error } {
+    let from: u64 = if starts(data, b"\xef\xbb\xbf") { 3 } else { 0 }
+    // Mail in a box starts with a line that isn't a head, and so does what Apple Mail keeps.
+    let end = line_end_at(data, from)
+    if starts(data[from..data.len()], b"From ") || (end > from && end - from < 12 && all_digits(str_of(data[from..end]).trim())) { from = std.num.min<u64>(end + 1, data.len()) }
+    if mail_part(data, from, data.len()).heads.len() == 0 { fail Error { message: "There is no e-mail in this file." } }
+    mail_letter(data, from, data.len(), 0).told()
+}
+
+// --- MSG ---
+
+pub fn is_msg(d: [u8]) -> bool { if cabinet(d) is .Some(c) { c.has("__properties_version1.0") } else { false } }
+
+/// A text by its number, in either kind of letters.
+priv fn msg_text(c: Cabinet, d: [u8], folder: str, id: str, page: str) -> str {
+    let wide = c.part(d, "${folder}__substg1.0_${id}001f") ?? []
+    if wide.len() > 0 { return text_as(wide, "utf-16le").replace("\0", "") }
+    let old = c.part(d, "${folder}__substg1.0_${id}001e") ?? []
+    if old.len() > 0 { text_as(old, page).replace("\0", "") } else { "" }
+}
+/// A property that fits in its list.
+priv fn msg_word(list: [u8], id: u64, kind: u64) -> Option<(u64, u64)> {
+    let at: u64 = 32
+    while at + 16 <= list.len() { if LOW.u16(list, at) == kind && LOW.u16(list, at + 2) == id { return .Some((LOW.u32(list, at + 8), LOW.u32(list, at + 12))) }; at += 16 }
+    .None
+}
+priv fn two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+/// The name of an alphabet from a property.
+priv fn msg_page(w: Option<(u64, u64)>) -> str { if w is .Some(v) { if v.0 == 65001 { "utf-8" } else if v.0 > 0 { "cp${v.0}" } else { "" } } else { "" } }
+/// A moment counted in tenths of a microsecond from 1601 on.
+priv fn moment_of(low: u64, high: u64) -> str {
+    let seconds = (((high & 0x7fffffff) << 32) | low) / 10000000
+    let (y, m, d) = date_of((seconds / 86400).to_i64() - 134774)
+    "${y}-${two_digits(m.to_u64())}-${two_digits(d.to_u64())} ${two_digits(seconds / 3600 % 24)}:${two_digits(seconds / 60 % 60)} UTC"
+}
+
+pub fn read_msg(data: [u8]) -> str fails { Error } {
+    let bad = Error { message: "This Outlook message is damaged and can't be read." }
+    let .Some(c) = cabinet(data) else { fail bad }
+    let .Some(list) = c.part(data, "__properties_version1.0") else { fail bad }
+    let own = msg_page(msg_word(list, 0x3ffd, 3))
+    if own.len() == 0 { own = msg_page(msg_word(list, 0x3fde, 3)) }
+    let web = msg_page(msg_word(list, 0x3fde, 3))
+    if web.starts_with("cp28") || web.starts_with("cp2") { web = web_page(web) }
+    if own.starts_with("cp2") { own = web_page(own) }
+    let l = Letter { subject: msg_text(c, data, "", "0037", own), plain: msg_text(c, data, "", "1000", own) }
+    // Two letters in front say where the answer signs end.
+    if l.subject.len() > 2 && l.subject.byte(0) == 1 { l.subject = l.subject[2..l.subject.len()].clone() }
+    let name = msg_text(c, data, "", "0c1a", own)
+    if name.len() == 0 { name = msg_text(c, data, "", "0042", own) }
+    let sent = msg_text(c, data, "", "5d01", own)
+    if sent.len() == 0 { sent = msg_text(c, data, "", "0c1f", own) }
+    l.from = msg_person(name, sent)
+    // Everyone it went to, with addresses.
+    let (to, cc): (Vec<str>, Vec<str>) = ([], [])
+    let (folders, seen): (Vec<str>, Vec<str>) = ([], [])
+    for n in c.names { if n.0.starts_with("__recip_version1.0_#") || n.0.starts_with("__attach_version1.0_#") { let end = n.0.find("/") ?? n.0.len(); let f = n.0[0..end].clone(); if !folders.contains(f) { folders.push(f) } } }
+    folders.sort()
+    for f in folders {
+        let place = "${f}/"
+        let words = c.part(data, "${place}__properties_version1.0") ?? []
+        // The lists in folders have a shorter head.
+        let props: Vec<u8> = []
+        for _ in 0..24u64 { props.push(0) }
+        for b in words { props.push(b) }
+        if f.starts_with("__recip") {
+            let mail = msg_text(c, data, place, "39fe", own)
+            if mail.len() == 0 { mail = msg_text(c, data, place, "3003", own) }
+            let who = msg_person(msg_text(c, data, place, "3001", own), mail)
+            let role = if msg_word(props, 0x0c15, 3) is .Some(v) { v.0 } else { 1 }
+            if role == 1 { to.push(who) } else if role == 2 { cc.push(who) }
+        } else {
+            let file = msg_text(c, data, place, "3707", own)
+            if file.len() == 0 { file = msg_text(c, data, place, "3704", own) }
+            if file.len() == 0 { file = msg_text(c, data, place, "3001", own) }
+            // Pictures in the page have a name that the page calls them by.
+            if msg_text(c, data, place, "3712", own).len() > 0 && msg_word(props, 0x7ffe, 11) is .Some(v) { if v.0 & 255 == 1 { continue } }
+            if file.len() > 0 { l.files.push(line_of(file)) }
+        }
+    }
+    l.to = if to.len() > 0 { joined(to, "; ") } else { msg_text(c, data, "", "0e04", own) }
+    l.cc = if cc.len() > 0 { joined(cc, "; ") } else { msg_text(c, data, "", "0e03", own) }
+    let heads = msg_text(c, data, "", "007d", own)
+    if msg_word(list, 0x0039, 0x40) is .Some(v) { l.date = moment_of(v.0, v.1) } else if msg_word(list, 0x0e06, 0x40) is .Some(v) { l.date = moment_of(v.0, v.1) }
+    else if heads.len() > 0 { let raw = std.bytes.of_str(heads); l.date = mail_part(raw, 0, raw.len()).head("date") }
+    l.page = text_as(c.part(data, "__substg1.0_10130102") ?? [], web).replace("\0", "")
+    if l.page.trim().len() == 0 { l.page = msg_text(c, data, "", "1013", own) }
+    if l.page.trim().len() == 0 {
+        let rtf = rtf_loose(c.part(data, "__substg1.0_10090102") ?? [])
+        if rtf.len() > 0 {
+            if has_word(rtf[0..std.num.min<u64>(rtf.len(), 2000)], b"\\fromhtml") { l.page = page_in_rtf(rtf) }
+            else if !has_word(rtf[0..std.num.min<u64>(rtf.len(), 2000)], b"\\fromtext") || l.plain.trim().len() == 0 { if (try read_rtf(rtf)) is .Ok(t) { l.rich = t } }
+        }
+    }
+    l.told()
+}
+priv fn web_page(n: str) -> str { match n { "cp20127" | "cp28591" => "cp1252", "cp28599" => "cp1254", _ => if n.starts_with("cp2859") { "iso-8859-${n[6..n.len()]}" } else if n.starts_with("cp2860") { "iso-8859-1${n[6..n.len()]}" } else { n.clone() } } }
+priv fn msg_person(name: str, mail: str) -> str {
+    let n = line_of(name)
+    // Addresses within an office are long rows of names.
+    let m = if mail.starts_with("/") { "" } else { line_of(mail) }
+    if m.len() == 0 || lower(m) == lower(n) || n.contains(m) { n } else if n.len() == 0 { m } else { "${n} <${m}>" }
+}
+
+/// RTF as messages pack it: what came before can be said again by its place.
+fn rtf_loose(d: [u8]) -> Vec<u8> {
+    if d.len() < 16 { return [] }
+    if LOW.u32(d, 8) == 0x414c454d { return d[16..d.len()].to_vec() }
+    if LOW.u32(d, 8) != 0x75465a4c { return [] }
+    let most = std.num.min<u64>(LOW.u32(d, 4), 200000000)
+    let ring: Vec<u8> = []
+    for b in std.bytes.of_str("{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx") { ring.push(b) }
+    let w = ring.len()
+    while ring.len() < 4096 { ring.push(32) }
+    let out: Vec<u8> = []
+    let i: u64 = 16
+    while i < d.len() && out.len() < most {
+        let flags = d[i]
+        i += 1
+        for bit in 0..8u32 {
+            if i >= d.len() || out.len() >= most { break }
+            if ((flags.to_u32() >> bit) & 1) == 0 { let c = d[i]; i += 1; out.push(c); ring[w] = c; w = (w + 1) % 4096; continue }
+            if i + 1 >= d.len() { return out }
+            let at = d[i].to_u64() * 16 + (d[i + 1] >> 4u8).to_u64()
+            let long = (d[i + 1] & 15u8).to_u64() + 2
+            i += 2
+            if at == w { return out }
+            for k in 0..long { let c = ring[(at + k) % 4096]; out.push(c); ring[w] = c; w = (w + 1) % 4096 }
+        }
+    }
+    out
+}
+
+/// The web page that was wrapped in RTF: tags stand in groups of their own, and what RTF needs is marked.
+fn page_in_rtf(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    // For every open group: whether it is left out, and whether it holds a tag.
+    let stack: Vec<(bool, bool, bool)> = []
+    let (skip, tag, hush): (bool, bool, bool) = (false, false, false)
+    let (page, again): (u64, u64) = (1252, 1)
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '{' { stack.push((skip, tag, hush)); i += 1; continue }
+        if c == '}' { if stack.len() == 0 { break }; let s = stack[stack.len() - 1]; skip = s.0; tag = s.1; hush = s.2; stack.truncate(stack.len() - 1); i += 1; continue }
+        if c == '\r' || c == '\n' { i += 1; continue }
+        let quiet = skip || (hush && !tag)
+        if c != '\\' || i + 1 >= d.len() { if !quiet { if c < 128 { out.push_byte(c) } else { letter_of(mut out, c, page) } }; i += 1; continue }
+        let n = d[i + 1]
+        if n == '\'' {
+            if i + 3 < d.len() && !quiet { if hex_pair(d, i + 2) is .Some(x) { letter_of(mut out, x, page) } }
+            i += 4
+            continue
+        }
+        if !((n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z')) {
+            if n == '*' {
+                // A group for those who know it. Only tags are known here.
+                if starts(d[i + 2..d.len()], b"\\htmltag") { tag = true } else { skip = true }
+            } else if !quiet { if n == '~' { out.push_str("&nbsp;") } else if n == '_' { out.push_byte('-') } else if n == '{' || n == '}' || n == '\\' { out.push_byte(n) } }
+            i += 2
+            continue
+        }
+        let from = i + 1
+        i = from
+        while i < d.len() && ((d[i] >= 'a' && d[i] <= 'z') || (d[i] >= 'A' && d[i] <= 'Z')) && i - from < 32 { i += 1 }
+        let word = str_of(d[from..i])
+        let less = i < d.len() && d[i] == '-'
+        if less { i += 1 }
+        let start = i
+        let v: u64 = 0
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' && i - start < 9 { v = v * 10 + (d[i] - '0').to_u64(); i += 1 }
+        let numbered_ = i > start
+        if i < d.len() && d[i] == ' ' { i += 1 }
+        match word {
+            "htmlrtf" => hush = !numbered_ || v != 0
+            "ansicpg" => if letter_known(v) { page = v }
+            "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "pntext" => skip = true
+            "uc" => again = std.num.min<u64>(v, 8)
+            "par" | "line" => if !quiet { out.push_byte('\n') }
+            "tab" => if !quiet { out.push_byte('\t') }
+            "lquote" => if !quiet { out.push_str("‘") }
+            "rquote" => if !quiet { out.push_str("’") }
+            "ldblquote" => if !quiet { out.push_str("“") }
+            "rdblquote" => if !quiet { out.push_str("”") }
+            "bullet" => if !quiet { out.push_str("•") }
+            "endash" => if !quiet { out.push_str("–") }
+            "emdash" => if !quiet { out.push_str("—") }
+            "u" => {
+                if !quiet { push_rune(mut out, if less { 65536 - std.num.min<u64>(v, 65536).to_u32() } else { std.num.min<u64>(v, 1114112).to_u32() }) }
+                for _ in 0..again { if i + 3 < d.len() && d[i] == '\\' && d[i + 1] == '\'' { i += 4 } else if i < d.len() && d[i] != '\\' && d[i] != '{' && d[i] != '}' { i += 1 } }
+            }
+            _ => {}
+        }
+    }
+    str_of(out.view_of())
+}

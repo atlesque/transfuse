@@ -22,7 +22,18 @@ pub fn read_prose(data: [u8], from: Format) -> str fails { Error } {
         .Odp => read_odf(data, "ODP")?
         .Epub => read_epub(data)?
         .Rtf => read_rtf(data)?
-        .Html | .Xhtml => read_html(utf8(data)?)
+        .Doc => read_word(data)?
+        .Hwp => read_hwp(data)?
+        .Hwpx => read_hwpx(data)?
+        .Pages => read_pages(data)?
+        .Mobi => read_kindle(data)?
+        .Chm => read_chm(data)?
+        .Eml => read_eml(data)?
+        .Msg => read_msg(data)?
+        .Fb2 => read_fb2(data)?
+        .Abw => read_abw(data)?
+        .Ppt => read_ppt(data)?
+        .Html | .Xhtml => read_html(page_letters(data, ""))
         .Rst => read_rst(utf8(data)?)
         .Org => read_org(utf8(data)?)
         .Latex => read_latex(utf8(data)?)
@@ -46,6 +57,7 @@ pub fn write_prose(text: str, to: Format) -> Vec<u8> fails { Error } {
         .Odt => write_odt(text)?
         .Rtf => write_rtf(text)?
         .Epub => write_epub(text)?
+        .Fb2 => std.bytes.of_str(write_fb2(text))
         .Pptx => write_pptx(text)?
         .Odp => write_odp(text)?
         .Pdf => write_pdf(text)?

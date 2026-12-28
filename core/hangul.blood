@@ -1,0 +1,363 @@
+/// The documents of Hangul, Korea's word processor: HWP, records in a compound file, and HWPX, zipped XML.
+namespace transfuse
+
+/// How letters look, by number.
+@derive(Copy)
+priv struct HangulInk { bold: bool = false, slant: bool = false, struck: bool = false, lift: u8 = 0 }
+/// What a paragraph is: 0 is text, 1 a heading, 2 numbered and 3 with a bullet.
+@derive(Copy)
+priv struct HangulWay { kind: u64 = 0, level: u64 = 0, list: u64 = 0 }
+
+priv struct HangulBook { q: Inkwell, inks: Vec<HangulInk>, ways: Vec<HangulWay>, open: Vec<(bool, u64)> = [], tables: u64 = 0, notes: u64 = 0, steps: u64 = 0, titles: Vec<u64> = [] }
+
+/// Starts a paragraph as what it is.
+priv fn HangulBook.begin(mut b: HangulBook, way: HangulWay, style: u64) {
+    if b.notes > 0 { return }
+    b.q.end()
+    let title: u64 = if style < b.titles.len() && b.titles[style] > 0 { b.titles[style] } else if way.kind == 1 { way.level + 1 } else { 0 }
+    if b.tables > 0 { return }
+    if title > 0 || way.kind == 0 || way.kind == 1 {
+        b.lists_end(0)
+        if title > 0 { b.q.heading(std.num.min<u64>(title, 6)) }
+        return
+    }
+    let (level, ordered) = (std.num.min<u64>(way.level, 8), way.kind == 2)
+    b.lists_end(level + 1)
+    if b.open.len() == level + 1 && b.open[level] != (ordered, way.list) { b.lists_end(level) }
+    while b.open.len() < level + 1 { let last = b.open.len() == level; b.q.list_open(ordered && last, 1); if !last { b.q.item() }; b.open.push(if last { (ordered, way.list) } else { (false, 0) }) }
+    b.q.item()
+}
+priv fn HangulBook.lists_end(mut b: HangulBook, to: u64) { while b.open.len() > to { b.q.list_close(); b.open.truncate(b.open.len() - 1) } }
+priv fn HangulBook.say(mut b: HangulBook, text: str, ink: u64) {
+    if text.len() == 0 { return }
+    let k = if ink < b.inks.len() { b.inks[ink] } else { HangulInk {} }
+    b.q.bold = if k.bold { 1 } else { 0 }
+    b.q.slant = if k.slant { 1 } else { 0 }
+    b.q.struck = if k.struck { 1 } else { 0 }
+    b.q.words(if k.lift > 0 { raised(text, k.lift == 1) } else { text })
+    b.q.bold = 0
+    b.q.slant = 0
+    b.q.struck = 0
+}
+
+/// Which level of heading a style with this name is. The names are those of the program, in Korean and English.
+priv fn hangul_title(name: str) -> u64 {
+    let t = lower(name.trim())
+    for lead in ["개요 ", "outline ", "heading "] { if t.starts_with(lead) { return std.num.min<u64>(std.num.parse_u64(t[lead.len()..t.len()]) ?? 0, 6) } }
+    0
+}
+
+/// `http\://example.com;1;0;0;` is where a link goes, and how.
+priv fn hangul_link(command: str) -> str {
+    let out: str = ""
+    let slash = false
+    for c in command.chars() {
+        let code: u32 = c
+        if slash { out.push_char(c); slash = false; continue }
+        if code == 92 { slash = true; continue }
+        if code == 59 { break }
+        out.push_char(c)
+    }
+    if out.contains(":") { out.trim().clone() } else { "" }
+}
+
+// --- HWP ---
+
+@derive(Copy)
+priv struct HangulPart { kind: u64, level: u64, from: u64, to: u64 }
+
+priv fn hangul_parts(d: [u8]) -> Vec<HangulPart> {
+    let out: Vec<HangulPart> = []
+    let at: u64 = 0
+    while at + 4 <= d.len() && out.len() < 4000000 {
+        let head = LOW.u32(d, at)
+        at += 4
+        let long = head >> 20
+        if long == 4095 { long = LOW.u32(d, at); at += 4 }
+        let to = std.num.min<u64>(at + long, d.len())
+        if at > to { break }
+        out.push(HangulPart { kind: head & 1023, level: (head >> 10) & 1023, from: at, to })
+        at = to
+    }
+    out
+}
+
+pub fn is_hwp(d: [u8]) -> bool { if cabinet(d) is .Some(c) { c.has("fileheader") && c.has("docinfo") } else { false } }
+
+priv fn wide_words(d: [u8], at: u64, many: u64) -> str {
+    let from = std.num.min<u64>(at, d.len())
+    text_as(d[from..std.num.min<u64>(from + many * 2, d.len())], "utf-16le")
+}
+
+pub fn read_hwp(data: [u8]) -> str fails { Error } {
+    let bad = Error { message: "This Hangul document is damaged and can't be read." }
+    if starts(data, b"HWP Document File V") { fail Error { message: "This document is from Hangul 97 or older, which can't be read yet." } }
+    let .Some(c) = cabinet(data) else { fail bad }
+    let head = c.part(data, "fileheader") ?? []
+    if head.len() < 40 || !starts(head, b"HWP Document File") { fail bad }
+    let flags = LOW.u32(head, 36)
+    if (flags & 2) != 0 { fail Error { message: "This Hangul document is locked with a password." } }
+    if (flags & 4) != 0 { fail Error { message: "This Hangul document may only be read in Hangul itself: whoever made it locked it against copying." } }
+    let pressed = (flags & 1) != 0
+    let b = HangulBook { q: Inkwell.new(), inks: [], ways: [] }
+    let info = c.hangul(data, "docinfo", pressed)
+    for p in hangul_parts(info) {
+        match p.kind {
+            21 => { let v = LOW.u32(info, p.from + 46); let some = p.from + 50 <= p.to; b.inks.push(HangulInk { bold: some && (v & 2) != 0, slant: some && (v & 1) != 0, struck: some && ((v >> 18) & 7) != 0, lift: if some && (v & 0x8000) != 0 { 1 } else if some && (v & 0x10000) != 0 { 2 } else { 0 } }) }
+            25 => { let v = LOW.u32(info, p.from); b.ways.push(HangulWay { kind: (v >> 23) & 3, level: (v >> 25) & 7, list: LOW.u16(info, p.from + 34) }) }
+            26 => { let n = LOW.u16(info, p.from); let title = hangul_title(wide_words(info, p.from + 2, n)); let e = p.from + 2 + n * 2; if title == 0 { title = hangul_title(wide_words(info, e + 2, LOW.u16(info, e))) }; b.titles.push(title) }
+            _ => {}
+        }
+    }
+    let some = false
+    for i in 0..10000u64 {
+        let name = "bodytext/section${i}"
+        if !c.has(name) { break }
+        some = true
+        let d = c.hangul(data, name, pressed)
+        let parts = hangul_parts(d)
+        b.paras(d, parts, 0, parts.len(), 0)
+        b.lists_end(0)
+    }
+    if !some { fail bad }
+    b.q.finish()
+}
+priv fn Cabinet.hangul(c: Cabinet, data: [u8], name: str, pressed: bool) -> Vec<u8> {
+    let raw = c.part(data, name) ?? []
+    if !pressed { return raw }
+    let out: Vec<u8> = []
+    if (try std.compress.deflate.inflate(raw, std.compress.deflate.Options { max_out: 400000000 })) is .Ok(whole) { return whole }
+    // Dressed as gzip, what was read before any damage still counts.
+    let dressed = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00".to_vec()
+    for x in raw { dressed.push(x) }
+    let i = std.compress.gzip.Decoder.new()
+    let _ = try i.push_bounded(dressed, 200000000, mut out)
+    let _ = try i.push_bounded([], 200000000, mut out)
+    out
+}
+
+priv fn HangulBook.paras(mut b: HangulBook, d: [u8], parts: [HangulPart], from: u64, to: u64, deep: u64) {
+    if deep > 24 { return }
+    let i = from
+    while i < to {
+        if parts[i].kind != 66 { i += 1; continue }
+        let end = i + 1
+        while end < to && parts[end].level > parts[i].level { end += 1 }
+        b.para(d, parts, i, end, deep)
+        i = end
+    }
+}
+
+priv fn HangulBook.para(mut b: HangulBook, d: [u8], parts: [HangulPart], from: u64, to: u64, deep: u64) {
+    let p = parts[from]
+    let way = LOW.u16(d, p.from + 8)
+    let style = LOW.u16(d, p.from + 10) & 255
+    let (text, shapes): (Option<HangulPart>, Option<HangulPart>) = (.None, .None)
+    let things: Vec<(u64, u64)> = []
+    for i in from + 1..to {
+        if parts[i].level != p.level + 1 { continue }
+        if parts[i].kind == 67 { text = .Some(parts[i]) } else if parts[i].kind == 68 { shapes = .Some(parts[i]) }
+        else if parts[i].kind == 71 { let end = i + 1; while end < to && parts[end].level > parts[i].level { end += 1 }; things.push((i, end)) }
+    }
+    let .Some(t) = text else { if b.notes == 0 { b.q.end() }; return }
+    let looks: Vec<(u64, u64)> = []
+    if shapes is .Some(s) { let k = s.from; while k + 8 <= s.to { looks.push((LOW.u32(d, k), LOW.u32(d, k + 4))); k += 8 } }
+    let run = std.bytes.Bytes.new()
+    let (n, look, ink, half): (u64, u64, u64, u32) = (0, 0, 0, 0)
+    let started = false
+    let next: u64 = 0
+    let links: Vec<str> = []
+    let at = t.from
+    while at + 2 <= t.to {
+        while look < looks.len() && looks[look].0 <= n { b.say(str_of(run.view_of()), ink); run.clear(); ink = looks[look].1; look += 1 }
+        let c = LOW.u16(d, at)
+        let long: u64 = if c < 32 && c != 0 && c != 10 && c != 13 && !(c >= 24 && c <= 31) { 8 } else { 1 }
+        at += long * 2
+        n += long
+        if c >= 32 {
+            if !started && c != 32 { started = true; b.begin(if way < b.ways.len() { b.ways[way] } else { HangulWay {} }, style) }
+            if c >= 0xd800 && c < 0xdc00 { half = c.to_u32(); continue }
+            push_rune(mut run, if half > 0 && c >= 0xdc00 && c < 0xe000 { 0x10000 + ((half - 0xd800) << 10) + (c.to_u32() - 0xdc00) } else { c.to_u32() })
+            half = 0
+            continue
+        }
+        if c == 9 || c == 30 || c == 31 { run.push_byte(' '); continue }
+        if c == 24 { run.push_byte('-'); continue }
+        b.say(str_of(run.view_of()), ink)
+        run.clear()
+        if c == 10 && started { b.q.turn(); continue }
+        if c == 4 && links.len() > 0 { let to_ = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to_.len() > 0 { b.q.link_close(to_) }; continue }
+        if long != 8 || (c >= 4 && c <= 9) || c == 19 || c == 20 { continue }
+        if next >= things.len() { continue }
+        let (i, end) = things[next]
+        next += 1
+        let name = LOW.u32(d, parts[i].from)
+        // Names are four letters, the last one first.
+        if c == 3 {
+            let to_: str = ""
+            if name == 0x25686c6b { to_ = hangul_link(wide_words(d, parts[i].from + 11, LOW.u16(d, parts[i].from + 9))) }
+            if to_.len() > 0 { if !started { started = true; b.begin(if way < b.ways.len() { b.ways[way] } else { HangulWay {} }, style) }; b.q.link_open() }
+            links.push(to_)
+        }
+        else if name == 0x74626c20 { b.lists_end(0); b.hangul_table(d, parts, i, end, deep); started = false }
+        else if name == 0x666e2020 || name == 0x656e2020 { if b.notes == 0 { b.q.words(" ("); b.notes += 1; b.paras_inline(d, parts, i, end, deep); b.notes -= 1; b.q.tuck(")") } }
+        else if name == 0x67736f20 { if b.notes == 0 { let was = b.q.at_start(); b.paras(d, parts, i + 1, end, deep + 1); if !was || started { started = false } } }
+        else if name == 0x65716564 { for k in i + 1..end { if parts[k].kind == 88 { b.q.mono(line_of(wide_words(d, parts[k].from + 6, LOW.u16(d, parts[k].from + 4)))) } } }
+    }
+    b.say(str_of(run.view_of()), ink)
+    for l in links { if l.len() > 0 { b.q.link_close(l) } }
+    if b.notes == 0 { b.q.end() } else { b.q.words(" ") }
+}
+priv fn HangulBook.paras_inline(mut b: HangulBook, d: [u8], parts: [HangulPart], from: u64, to: u64, deep: u64) { b.paras(d, parts, from + 1, to, deep + 1) }
+
+priv fn HangulBook.hangul_table(mut b: HangulBook, d: [u8], parts: [HangulPart], from: u64, to: u64, deep: u64) {
+    b.q.table_open()
+    b.tables += 1
+    let level = parts[from].level + 1
+    let i = from + 1
+    let row: u64 = 1000000
+    // What stands before the grid itself is its caption.
+    let grid = false
+    while i < to {
+        if parts[i].kind == 77 { grid = true }
+        if parts[i].kind != 72 || parts[i].level != level { i += 1; continue }
+        let end = i + 1
+        while end < to && !(parts[end].kind == 72 && parts[end].level == level) && parts[end].kind != 77 { end += 1 }
+        let at = parts[i].from + 8
+        if grid && at + 8 <= parts[i].to {
+            let now = LOW.u16(d, at + 2)
+            if now != row { b.q.row_open(); row = now }
+            b.q.cell_open(LOW.u16(d, at + 4), LOW.u16(d, at + 6))
+            b.paras(d, parts, i + 1, end, deep + 1)
+            b.q.cell_close()
+        }
+        i = end
+    }
+    b.tables -= 1
+    b.q.table_close()
+}
+
+// --- HWPX ---
+
+pub fn read_hwpx(data: [u8]) -> str fails { Error } {
+    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken("HWPX") }
+    if has_word(entry(z, "META-INF/manifest.xml"), b"encryption-data") { fail Error { message: "This HWPX is locked with a password." } }
+    let b = HangulBook { q: Inkwell.new(), inks: [], ways: [] }
+    // Looks by their names, which are numbers.
+    let (inks, ways, styles): (Map<str, u64>, Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new(), Map.new())
+    let h = xml_scan(entry(z, "Contents/header.xml"))
+    while xml_next(mut h) is .Some(t) {
+        if !(t.kind is .StartTag | .EmptyTag) { continue }
+        let s = h.buffer()
+        let last = std.num.max<u64>(b.inks.len(), 1) - 1
+        if t.named(s, "charPr") { inks.insert(xml_attr(t, h, "id"), b.inks.len()); b.inks.push(HangulInk {}) }
+        else if t.named(s, "paraPr") { ways.insert(xml_attr(t, h, "id"), b.ways.len()); b.ways.push(HangulWay {}) }
+        else if t.named(s, "style") { styles.insert(xml_attr(t, h, "id"), b.titles.len()); let title = hangul_title(xml_attr(t, h, "name")); b.titles.push(if title > 0 { title } else { hangul_title(xml_attr(t, h, "engName")) }) }
+        else if t.named(s, "heading") && b.ways.len() > 0 {
+            let kind: u64 = match xml_attr(t, h, "type") { "OUTLINE" => 1, "NUMBER" => 2, "BULLET" => 3, _ => 0 }
+            let k = b.ways.len() - 1
+            b.ways[k] = HangulWay { kind, level: std.num.min<u64>(std.num.parse_u64(xml_attr(t, h, "level")) ?? 0, 9), list: std.num.parse_u64(xml_attr(t, h, "idRef")) ?? 0 }
+        }
+        else if b.inks.len() == 0 { continue }
+        else if t.named(s, "bold") { b.inks[last].bold = true }
+        else if t.named(s, "italic") { b.inks[last].slant = true }
+        else if t.named(s, "supscript") { b.inks[last].lift = 1 }
+        else if t.named(s, "subscript") { b.inks[last].lift = 2 }
+        else if t.named(s, "strikeout") { let shape = xml_attr(t, h, "shape"); b.inks[last].struck = shape.len() > 0 && shape != "NONE" && shape != "3D" }
+    }
+    let some = false
+    for i in 0..10000u64 {
+        let d = entry(z, "Contents/section${i}.xml")
+        if d.len() == 0 { break }
+        some = true
+        b.section(d, inks, ways, styles)
+        b.lists_end(0)
+    }
+    if !some { fail broken("HWPX") }
+    b.q.finish()
+}
+
+priv fn HangulBook.section(mut b: HangulBook, d: [u8], inks: Map<str, u64>, ways: Map<str, u64>, styles: Map<str, u64>) {
+    // How wide and tall a cell is comes after what is in it.
+    let spans: Vec<(u64, u64)> = []
+    let cells: Vec<u64> = []
+    let a = xml_scan(d)
+    while xml_next(mut a) is .Some(t) {
+        let s = a.buffer()
+        if t.named(s, "tc") { if t.kind is .StartTag { cells.push(spans.len()); spans.push((1, 1)) } else if t.kind is .EndTag { cells.truncate(std.num.max<u64>(cells.len(), 1) - 1) } }
+        else if t.named(s, "cellSpan") && !(t.kind is .EndTag) && cells.len() > 0 { spans[cells[cells.len() - 1]] = (std.num.parse_u64(xml_attr(t, a, "colSpan")) ?? 1, std.num.parse_u64(xml_attr(t, a, "rowSpan")) ?? 1) }
+    }
+    let (cell, away, ink, texts): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let paras: Vec<(HangulWay, u64, bool)> = []
+    let links: Vec<str> = []
+    let (field, command, script) = (false, false, false)
+    let s = xml_scan(d)
+    while xml_next(mut s) is .Some(t) {
+        let v = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let open = t.kind is .StartTag
+                if away > 0 { if open { away += 1 }; continue }
+                let name = str_of(t.local(v))
+                match name {
+                    "secPr" | "linesegarray" | "header" | "footer" | "hiddenComment" | "caption" | "shapeComment" | "deleteBegin" => if open { away = 1 }
+                    "p" => if open {
+                        let way = ways.get(xml_attr(t, s, "paraPrIDRef")) ?? b.ways.len()
+                        paras.push((if way < b.ways.len() { b.ways[way] } else { HangulWay {} }, styles.get(xml_attr(t, s, "styleIDRef")) ?? 100000, false))
+                        if b.notes == 0 { b.q.end() } else { b.q.words(" ") }
+                    }
+                    "run" => ink = inks.get(xml_attr(t, s, "charPrIDRef")) ?? 100000
+                    "t" => if open { texts += 1 }
+                    "lineBreak" => b.q.turn()
+                    "tab" | "nbSpace" | "fwSpace" => b.q.words(" ")
+                    "tbl" => if open { b.lists_end(0); b.q.table_open(); b.tables += 1 }
+                    "tr" => if open { b.q.row_open() }
+                    "tc" => if open { let w: (u64, u64) = if cell < spans.len() { spans[cell] } else { (1, 1) }; cell += 1; b.q.cell_open(w.0, w.1) }
+                    "footNote" | "endNote" => if open { if b.notes == 0 { b.q.words(" (") }; b.notes += 1 }
+                    "fieldBegin" => { field = xml_attr(t, s, "type") == "HYPERLINK"; if !field { links.push("") } }
+                    "fieldEnd" => if links.len() > 0 { let to = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to.len() > 0 { b.q.link_close(to) } }
+                    "stringParam" => command = field && open && xml_attr(t, s, "name") == "Command"
+                    "script" => script = open
+                    _ => {}
+                }
+            }
+            .EndTag => {
+                if away > 0 { away -= 1; continue }
+                let name = str_of(t.local(v))
+                match name {
+                    "p" => { paras.truncate(std.num.max<u64>(paras.len(), 1) - 1); if b.notes == 0 { b.q.end() } }
+                    "t" => texts -= std.num.min<u64>(texts, 1)
+                    "tbl" => { b.q.table_close(); b.tables -= std.num.min<u64>(b.tables, 1); let k = paras.len(); if k > 0 { paras[k - 1].2 = false } }
+                    "tr" => b.q.row_close()
+                    "tc" => b.q.cell_close()
+                    "footNote" | "endNote" => { if b.notes == 1 { b.q.tuck(")") }; b.notes -= std.num.min<u64>(b.notes, 1) }
+                    "fieldBegin" => if field { field = false; links.push("") }
+                    "stringParam" => command = false
+                    "script" => script = false
+                    _ => {}
+                }
+            }
+            .Text => {
+                if away > 0 { continue }
+                let text = xml.decode(t.content(v))
+                if command {
+                    let to = hangul_link(text)
+                    command = false
+                    if to.len() > 0 { field = false; b.start(mut paras); b.q.link_open(); links.push(to) }
+                }
+                else if script { b.start(mut paras); b.q.mono(line_of(text)) }
+                else if texts > 0 { if text.trim().len() > 0 { b.start(mut paras) }; b.say(text, ink) }
+            }
+            _ => {}
+        }
+    }
+    for l in links { if l.len() > 0 { b.q.link_close(l) } }
+    b.q.end()
+}
+/// The first words of a paragraph make it a heading or an item.
+priv fn HangulBook.start(mut b: HangulBook, mut paras: Vec<(HangulWay, u64, bool)>) {
+    let k = paras.len()
+    if k == 0 || paras[k - 1].2 { return }
+    paras[k - 1].2 = true
+    b.begin(paras[k - 1].0, paras[k - 1].1)
+}

@@ -204,11 +204,12 @@ pub fn encode_ico(src: image.Image) -> Vec<u8> fails { image.Error } {
 // --- PDF ---
 
 /// A JPEG that fills a page.
-struct Sheet { jpeg: Vec<u8>, w: u64, h: u64, gray: bool }
+/// With `ink` it is not a JPEG but a bit for each pixel, black where it is 1, packed with zlib.
+struct Sheet { jpeg: Vec<u8>, w: u64, h: u64, gray: bool, dpi: u64 = 96, ink: bool = false }
 
 pub fn picture_pdf(jpeg: [u8], w: u64, h: u64, gray: bool) -> Vec<u8> { pictures_pdf([Sheet { jpeg: jpeg.to_vec(), w, h, gray }]) }
 
-/// Pages the size of their picture at 96 pixels per inch.
+/// Pages the size of their picture, at 96 pixels per inch when it doesn't say otherwise.
 fn pictures_pdf(sheets: Vec<Sheet>) -> Vec<u8> {
     let size: u64 = 900
     let kids: str = ""
@@ -221,7 +222,7 @@ fn pictures_pdf(sheets: Vec<Sheet>) -> Vec<u8> {
     at.push(out.len())
     out.push_str("2 0 obj\n<</Type/Pages/Kids[${kids}]/Count ${sheets.len()}>>\nendobj\n")
     for s in sheets {
-        let (pw, ph) = (points(s.w), points(s.h))
+        let (pw, ph) = (points(s.w, s.dpi), points(s.h, s.dpi))
         let n = at.len() + 1
         let draw = "q ${pw} 0 0 ${ph} 0 0 cm /P Do Q"
         at.push(out.len())
@@ -230,7 +231,8 @@ fn pictures_pdf(sheets: Vec<Sheet>) -> Vec<u8> {
         out.push_str("${n + 1} 0 obj\n<</Length ${draw.len()}>>\nstream\n${draw}\nendstream\nendobj\n")
         at.push(out.len())
         let colour = if s.gray { "/DeviceGray" } else { "/DeviceRGB" }
-        out.push_str("${n + 2} 0 obj\n<</Type/XObject/Subtype/Image/Width ${s.w}/Height ${s.h}/ColorSpace${colour}/BitsPerComponent 8/Filter/DCTDecode/Length ${s.jpeg.len()}>>\nstream\n")
+        let how = if s.ink { "/BitsPerComponent 1/Decode[1 0]/Filter/FlateDecode" } else { "/BitsPerComponent 8/Filter/DCTDecode" }
+        out.push_str("${n + 2} 0 obj\n<</Type/XObject/Subtype/Image/Width ${s.w}/Height ${s.h}/ColorSpace${colour}${how}/Length ${s.jpeg.len()}>>\nstream\n")
         out.push_bytes(s.jpeg)
         out.push_str("\nendstream\nendobj\n")
     }
@@ -241,9 +243,9 @@ fn pictures_pdf(sheets: Vec<Sheet>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Pixels as points: three quarters, with two decimals.
-priv fn points(px: u64) -> str {
-    let c = px * 75
+/// Pixels as points, with two decimals.
+priv fn points(px: u64, dpi: u64) -> str {
+    let c = px * 7200 / dpi
     let pad = if c % 100 < 10 { "0" } else { "" }
     "${c / 100}.${pad}${c % 100}"
 }

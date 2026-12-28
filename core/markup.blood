@@ -6,20 +6,6 @@ priv const XML_DEEP: u64 = 200
 
 priv struct XmlOpen { name: str, pairs: Vec<Pair>, text: std.bytes.Bytes }
 
-/// Text in the alphabet the file names, for the few that aren't in Unicode.
-fn xml_letters(data: [u8]) -> str {
-    let head = std.text.from_utf8_lossy(data[0..std.num.min<u64>(data.len(), 200)])
-    let page: u64 = 0
-    if (try head.find("encoding=")) is .Ok(at) {
-        let name = lower(head[at + 9..head.len()].clone())
-        for p in [("windows-1250", 1250u64), ("windows-1251", 1251u64), ("windows-1253", 1253u64), ("windows-1254", 1254u64), ("windows-1257", 1257u64)] { if name.starts_with("\"${p.0}") || name.starts_with("'${p.0}") { page = p.1 } }
-    }
-    if page == 0 { return letters_of(data) }
-    let out = std.bytes.Bytes.new()
-    for b in data { letter_of(mut out, b, page) }
-    out.to_str() ?? ""
-}
-
 pub fn read_xml(data: [u8]) -> Node fails { Error } {
     let bad = "This XML is damaged and can't be read."
     let src = std.bytes.of_str(xml_letters(data))

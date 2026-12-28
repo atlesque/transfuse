@@ -48,6 +48,16 @@ pub fn taste(data: [u8], f: Format) -> Taste {
             .Sound { part: flac.Audio { format: a.format, pcm_le: move some }, share, total }
         }
         .Archive => {
+            if f == .Djvu {
+                // Drawing every page takes long. A few of them say how large the rest will be.
+                let .Ok(b) = try open_djvu(data) else { return .Nothing }
+                let n = b.pages.len()
+                if n < 3 { return .Whole }
+                let some: Vec<u8> = []
+                for i in [n / 6, n / 2, n * 5 / 6] { if (try b.packed(i)) is .Ok(p) { some.push_bytes(p.data) } }
+                if some.len() == 0 { return .Nothing }
+                return .Files { part: move some, share: 3.0 / n.to_f64(), total: some.len() * n / 3, heads: n * 13, count: n }
+            }
             let .Ok(files) = try read_bundle(data, f) else { return .Nothing }
             let (total, heads): (u64, u64) = (0, 0)
             for p in files { total += p.data.len(); heads += p.name.len() }
@@ -174,6 +184,7 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64(), exact: false })
         }
         .Files { part, share, total, heads, count } => {
+            if from == .Djvu && to == .Text { return whole(data, from, to, quality) }
             // The curves of TrueType take more room.
             if to == .Ttf || to == .Otf { return .Some(Weight { bytes: if to == .Ttf && count == 1 { total * 5 / 4 } else { total }, exact: false }) }
             if to == .Woff || to == .Woff2 { return .Some(Weight { bytes: ((if to == .Woff { press(part, .Gzip, "") } else { brotli_pack(part) }).len().to_f64() / share).to_u64(), exact: false }) }

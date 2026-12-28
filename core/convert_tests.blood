@@ -196,20 +196,32 @@ test "damaged fax pages and small TIFFs stay within bounds" {
     }
 }
 
-test "every estimate is close to what comes out" {
+/// Weighs every fifth kind of picture, from the `part`th. One test for all of them takes too long on a slow machine.
+priv fn estimates_hold(part: u64) fails { Error, image.Error } {
     // Large enough to be weighed by a piece.
     let src = picture(1200u32, 900u32)
     for i in 0..src.pixels.len() / 4 { src.pixels[i * 4 + 1] = ((i * 2654435761 >> 20) % 23 + 90).to_u8() }
     let png = image.png_encode(src)?
     let t = taste(png, .Png)
-    for to in targets(Format.Png) {
+    let all = targets(Format.Png)
+    for i in 0..all.len() {
+        if i % 5 != part { continue }
+        let to = all[i]
         let .Some(w) = weigh(t, png, .Png, to, .Good) else { fail Error { message: "no estimate" } }
         let real = convert(png, .Png, to)?.len()
         assert w.bytes > real * 80 / 100 && w.bytes < real * 125 / 100
     }
+}
+
+test "every estimate is close to what comes out" {
+    estimates_hold(0)?
     let csv = std.bytes.of_str("a,b\n1,2\n")
     assert weigh(taste(csv, .Csv), csv, .Csv, .Json, .Good) == .Some(Weight { bytes: convert(csv, .Csv, .Json)?.len(), exact: true })
 }
+test "every estimate is close, the second part" { estimates_hold(1)? }
+test "every estimate is close, the third part" { estimates_hold(2)? }
+test "every estimate is close, the fourth part" { estimates_hold(3)? }
+test "every estimate is close, the last part" { estimates_hold(4)? }
 
 test "unknown files are called by their name" {
     assert stranger("disc.iso", b"....") == "iso files"
