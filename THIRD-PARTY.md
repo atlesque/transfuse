@@ -167,6 +167,55 @@ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
 OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+## JPEG XL: jxl-oxide
+
+[`jxl.blood`](core/jxl.blood), [`jxl_codes.blood`](core/jxl_codes.blood), [`jxl_plain.blood`](core/jxl_plain.blood), [`jxl_waves.blood`](core/jxl_waves.blood) and [`jxl_look.blood`](core/jxl_look.blood) are ported in part, from Rust to Blood, from [jxl-oxide](https://github.com/tirr-c/jxl-oxide), which may be used under the MIT License or the Apache License 2.0. The MIT License was chosen here.
+
+MIT License
+
+Copyright (c) Wonwoo Choi and the contributors to jxl-oxide
+
+The same permission and disclaimer as above apply.
+
+## JPEG XR: jxrlib
+
+[`jxr.blood`](core/jxr.blood) is ported from C to Blood from jxrlib, Microsoft's own reader of JPEG XR.
+
+BSD 2-Clause License. Copyright © Microsoft Corp. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## AVIF: dav1d and AV1's specification
+
+[`av1_waves.blood`](core/av1_waves.blood) is ported to Blood from [dav1d](https://code.videolan.org/videolan/dav1d), by way of its translation to Rust, [rav1d](https://github.com/memorysafety/rav1d). [`av1.blood`](core/av1.blood) and the other files for AVIF were written from the specification of AV1 by the Alliance for Open Media. The tables of numbers in [`av1_tables.blood`](core/av1_tables.blood) are the ones in that specification, which every reader of AV1 has to use, dav1d too.
+
+BSD 2-Clause License. Copyright © 2018-2019, VideoLAN and dav1d authors. Copyright © 2023-2024, VideoLAN, dav1d authors, and Internet Security Research Group. All rights reserved.
+
+The same conditions and disclaimer as above, for JPEG XR, apply.
+
+## Camera raw: dcraw
+
+[`rawphoto.blood`](core/rawphoto.blood), [`rawcodes.blood`](core/rawcodes.blood) and [`develop.blood`](core/develop.blood) were written anew, with [dcraw](https://www.dechifro.org/dcraw/) by Dave Coffin (copyright 1997-2018) as the description of how each camera packs its photos. Tables of numbers were taken over from it. None of its restricted functions for Foveon sensors were used; all its other code is free for all uses.
+
 ## Blood's browser host and Plus Jakarta Sans
 
 See [their](web/host/vendor/LICENSE) [licences](web/host/fonts/OFL.txt).

@@ -1,0 +1,862 @@
+namespace transfuse
+
+// JPEG XL: the file, its frames and its colours. The parts are read in the other files whose names begin with jxl. The first picture
+// is shown of a file that moves.
+
+fn is_jxl(d: [u8]) -> bool { starts(d, b"\xff\x0a") || starts(d, b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a") }
+
+/// What the numbers of the finished colours mean. Curves: 0 a power, 1 television, 8 light, 13 sRGB, 16 PQ, 17 cinema, 18 HLG.
+struct Hues { space: u64 = 0, icc: bool = false, curve: u64 = 13, power: f64 = 1.0, white: [f64; 2] = [0.3127, 0.329], inks: [f64; 6] = [0.639998686, 0.330010138, 0.300003784, 0.600003357, 0.150002046, 0.059997204], usual: bool = true }
+
+/// Whole numbers of `bits`, or fractions with `power` bits for the power of two.
+struct Depth { bits: u64 = 8, power: u64 = 0 }
+/// Something else that each dot has. Kinds: 0 how much it covers, 2 a colour of its own, 4 black.
+struct Aside { kind: u64 = 0, depth: Depth = Depth {}, shift: u64 = 0, soaked: bool = false, spot: [f32; 4] = [0.0, 0.0, 0.0, 0.0] }
+
+struct Jxl {
+    q: Reed, w: u64 = 0, h: u64 = 0, way: u64 = 1
+    preview: Option<(u64, u64)> = .None, moves: bool = false, times: bool = false
+    depth: Depth = Depth {}, asides: Vec<Aside> = [], waves: bool = true, tint: Hues = Hues {}, glow: f32 = 255.0
+    back: [f32; 9] = [11.031567, -9.866944, -0.164623, -3.2541473, 4.4187703, -0.164623, -3.6588514, 2.712923, 1.9459282]
+    floor: [f32; 3] = [-0.0037930732, -0.0037930732, -0.0037930732], lean: [f32; 4] = [0.94534993, 0.9299455, 0.9500649, 0.145]
+    growth: Vec<Vec<f32>> = [], profile: Vec<u8> = []
+}
+
+fn read_depth(mut q: Reed) -> Depth fails { Error } {
+    if !q.flag() { let b = q.pick([(8, 0), (10, 0), (12, 0), (1, 6)]); if b > 31 { fail jxl_bad() }; return Depth { bits: b } }
+    let d = Depth { bits: q.pick([(32, 0), (16, 0), (24, 0), (1, 6)]), power: q.take(4) + 1 }
+    if d.power < 2 || d.power > 8 || d.bits < d.power + 3 || d.bits > d.power + 24 { fail jxl_bad() }
+    d
+}
+/// The number as a part of white.
+fn Depth.parts(d: Depth, v: [i32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    if d.power == 0 { let one = 1.0 / ((1u64 << d.bits) - 1).to_f64(); for k in v { out.push((k.to_f64() * one).to_f32()) }; return out }
+    let low = d.bits - d.power - 1
+    let mean = (1i64 << (d.power - 1).to_i64()) - 1
+    let sizes: Vec<f64> = []
+    for e in 0..1u64 << d.power { sizes.push(std.f64.pow(2.0, (if e == 0 { 1i64 - mean } else { e.to_i64() - mean }).to_f64() - low.to_f64())) }
+    for k in v {
+        let u = k.to_i64().to_u64() & 0xffffffff
+        let e = u >> low & ((1u64 << d.power) - 1)
+        let m = (u & ((1u64 << low) - 1)) + (if e == 0 { 0u64 } else { 1u64 << low })
+        // What isn't a number or has no end counts as nothing or as very much.
+        let a = if e == (1u64 << d.power) - 1 && d.power == 8 { if u & ((1u64 << low) - 1) != 0 { 0.0f64 } else { 3.0e38 } } else { m.to_f64() * sizes[e] }
+        out.push((if u >> (d.bits - 1) & 1 == 1 { -a } else { a }).to_f32())
+    }
+    out
+}
+
+fn by_ratio(way: u64, h: u64) -> u64 { match way { 1 => h, 2 => h * 12 / 10, 3 => h * 4 / 3, 4 => h * 3 / 2, 5 => h * 16 / 9, 6 => h * 5 / 4, _ => h * 2 } }
+fn read_size(mut q: Reed) -> (u64, u64) {
+    let ways: [(u64, u64); 4] = [(1, 9), (1, 13), (1, 18), (1, 30)]
+    let small = q.flag()
+    let h = if small { (q.take(5) + 1) * 8 } else { q.pick(ways) }
+    let r = q.take(3)
+    (if r > 0 { by_ratio(r, h) } else if small { (q.take(5) + 1) * 8 } else { q.pick(ways) }, h)
+}
+fn skip_more(mut q: Reed) fails { Error } {
+    let which = q.long()
+    let bits: u64 = 0
+    for i in 0..64u64 { if which >> i & 1 == 1 { bits += std.num.min<u64>(q.long(), 1 << 40) } }
+    if bits > q.d.len() * 8 { fail jxl_bad() }
+    let at = q.place() + bits
+    q.jump(at / 8, q.end)
+    let _ = q.take(at % 8)
+}
+fn skip_name(mut q: Reed) fails { Error } {
+    let n = q.pick([(0, 0), (0, 4), (16, 5), (48, 10)])
+    for _ in 0..n { let _ = q.take(8) }
+    if q.past() { fail jxl_bad() }
+}
+
+fn read_tint(mut q: Reed) -> Hues fails { Error } {
+    let t = Hues {}
+    if q.flag() { return t }
+    t.icc = q.flag()
+    t.space = q.choice()
+    if t.space > 3 { fail jxl_bad() }
+    if t.icc { t.usual = false; return t }
+    let place = [(0u64, 19u64), (524288, 19), (1048576, 20), (2097152, 21)]
+    if t.space != 2 {
+        match q.choice() {
+            1 => {}
+            2 => { t.white = [folded(q.pick(place)).to_f64() / 1.0e6, folded(q.pick(place)).to_f64() / 1.0e6]; t.usual = false }
+            10 => { t.white = [1.0 / 3.0, 1.0 / 3.0]; t.usual = false }
+            11 => { t.white = [0.314, 0.351]; t.usual = false }
+            _ => { fail jxl_bad() }
+        }
+    }
+    if t.space != 2 && t.space != 1 {
+        match q.choice() {
+            1 => {}
+            2 => { for i in 0..6u64 { t.inks[i] = folded(q.pick(place)).to_f64() / 1.0e6 }; t.usual = false }
+            9 => { t.inks = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046]; t.usual = false }
+            11 => { t.inks = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06]; t.usual = false }
+            _ => { fail jxl_bad() }
+        }
+    }
+    if q.flag() { t.curve = 0; t.power = q.take(24).to_f64() / 1.0e7; if t.power < 0.0001 || t.power > 1.0 { fail jxl_bad() } } else { t.curve = q.choice() }
+    if q.choice() > 3 { fail jxl_bad() }
+    t
+}
+
+/// The start of the file: size, depth, colours and what else there is.
+fn read_jxl(move d: Vec<u8>) -> Jxl fails { Error } {
+    let n = Jxl { q: Reed { d: move d } }
+    let end = n.q.d.len()
+    n.q.jump(2, end)
+    let q = std.mem.replace(mut n.q, Reed {})
+    let (w, h) = read_size(mut q)
+    n.w = w
+    n.h = h
+    if !q.flag() {
+        let more = q.flag()
+        if more {
+            n.way = q.take(3) + 1
+            if q.flag() { let _ = read_size(mut q) }
+            if q.flag() {
+                let small = q.flag()
+                let eights: [(u64, u64); 4] = [(16, 0), (32, 0), (1, 5), (33, 9)]
+                let ones: [(u64, u64); 4] = [(1, 6), (65, 8), (321, 10), (1345, 12)]
+                let ph = if small { q.pick(eights) * 8 } else { q.pick(ones) }
+                let r = q.take(3)
+                n.preview = .Some((if r > 0 { by_ratio(r, ph) } else if small { q.pick(eights) * 8 } else { q.pick(ones) }, ph))
+            }
+            n.moves = q.flag()
+            if n.moves { let _ = q.pick([(100, 0), (1000, 0), (1, 10), (1, 30)]); let _ = q.pick([(1, 0), (1001, 0), (1, 8), (1, 10)]); let _ = q.pick([(0, 0), (0, 3), (0, 16), (0, 32)]); n.times = q.flag() }
+        }
+        n.depth = read_depth(mut q)?
+        let _ = q.flag()
+        let count = q.pick([(0, 0), (1, 0), (2, 4), (1, 12)])
+        if count > 256 { fail jxl_bad() }
+        for _ in 0..count {
+            let a = Aside {}
+            if !q.flag() {
+                a.kind = q.choice()
+                a.depth = read_depth(mut q)?
+                a.shift = q.pick([(0, 0), (3, 0), (4, 0), (1, 3)])
+                skip_name(mut q)?
+                match a.kind {
+                    0 => { a.soaked = q.flag() }
+                    2 => { for k in 0..4u64 { a.spot[k] = q.half()? } }
+                    5 => { let _ = q.pick([(1, 0), (0, 2), (3, 4), (19, 8)]) }
+                    1 | 3 | 4 | 6 | 15 | 16 => {}
+                    _ => { fail jxl_bad() }
+                }
+            }
+            if q.past() { fail jxl_bad() }
+            n.asides.push(move a)
+        }
+        n.waves = q.flag()
+        n.tint = read_tint(mut q)?
+        if more && !q.flag() {
+            n.glow = q.half()?
+            if n.glow <= 0.0 { fail jxl_bad() }
+            let _ = q.half()?
+            let _ = q.flag()
+            let _ = q.half()?
+        }
+        skip_more(mut q)?
+    }
+    let own = [false, false, false]
+    if !q.flag() {
+        if n.waves && !q.flag() {
+            for i in 0..9u64 { n.back[i] = q.half()? }
+            for i in 0..3u64 { n.floor[i] = q.half()? }
+            for i in 0..4u64 { n.lean[i] = q.half()? }
+        }
+        for i in 0..3u64 { own[i] = q.flag() }
+    }
+    for i in 0..3u64 {
+        let usual = usual_growth(2u64 << i)
+        if own[i] { for k in 0..usual.len() { usual[k] = q.half()? } }
+        n.growth.push(move usual)
+    }
+    if n.tint.icc { n.profile = read_jxl_profile(mut q)? }
+    q.even()?
+    if q.past() { fail jxl_bad() }
+    n.q = move q
+    n
+}
+
+const PROFILE_TAGS: [u8; 76] = b"rTRCrXYZcprtwtptbkptrXYZgXYZbXYZkXYZrTRCgTRCbTRCkTRCchaddescchrmdmnddmddlumi"
+const PROFILE_KINDS: [u8; 32] = b"XYZ desctextmlucparacurvsf32gbd "
+
+/// Seven bits at a time, lowest first.
+fn seven_by_seven(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let (v, shift): (u64, u64) = (0, 0)
+    while shift < 56 {
+        if at >= d.len() { fail jxl_bad() }
+        let b = d[at].to_u64()
+        at += 1
+        v |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    v
+}
+fn letter_kind(b: u8, first: bool) -> u64 {
+    if (b | 32) >= 'a' && (b | 32) <= 'z' { return 0 }
+    if b >= '0' && b <= '9' || b == '.' || b == ',' { return 1 }
+    if first { if b < 2 { 2 + b.to_u64() } else if b < 16 { 4 } else if b > 240 && b < 255 { 5 } else if b == 255 { 6 } else { 7 } } else if b < 16 { 2 } else if b > 240 { 3 } else { 4 }
+}
+/// Rows of `n` told column by column, back in the usual order.
+fn by_columns(d: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    if n == 1 { for b in d { out.push(b) }; return out }
+    let high = (d.len() + n - 1) / n
+    // The first columns are full; the last ones miss a letter when it doesn't fit.
+    let full = if d.len() % n == 0 { n } else { d.len() % n }
+    for y in 0..high { let at = y; for x in 0..n { if y == high - 1 && x >= full { break }; out.push(d[at]); at += if x < full { high } else { high - 1 } } }
+    out
+}
+
+/// The colour profile, which is packed in a way of its own.
+@overflow(wrap)
+fn read_jxl_profile(mut q: Reed) -> Vec<u8> fails { Error } {
+    let size = q.long()
+    if size > 1 << 24 { fail jxl_bad() }
+    let s = read_cipher(mut q, 41)?
+    let p = s.begin(mut q)
+    let d: Vec<u8> = []
+    let (b1, b2): (u8, u8) = (0, 0)
+    for i in 0..size {
+        let v = s.at(mut q, mut p, if i <= 128 { 0 } else { 1 + letter_kind(b1, true) + 8 * letter_kind(b2, false) })
+        if v > 255 || q.past() { fail jxl_bad() }
+        d.push(v.to_u8())
+        b2 = b1
+        b1 = v.to_u8()
+    }
+    s.finish(q, p)?
+    let at: u64 = 0
+    let most = seven_by_seven(d, mut at)?
+    let told = seven_by_seven(d, mut at)?
+    if most > 1 << 24 || at + told > d.len() { fail jxl_bad() }
+    let end = at + told
+    let c = d[0..end]
+    let body = end
+    let head = std.num.min<u64>(most, 128)
+    if body + head > d.len() { fail jxl_bad() }
+    let out: Vec<u8> = Vec.with_capacity(most)
+    let h = d[body..body + head]
+    for i in 0..head {
+        let guess: u8 = match i {
+            0 | 1 | 2 | 3 => (most >> (24 - i * 8) & 255).to_u8()
+            8 => 4
+            12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => b"mntrRGB XYZ "[i - 12]
+            36 | 37 | 38 | 39 => b"acsp"[i - 36]
+            41 | 42 | 43 => if h[40] == 'A' { b"PPL"[i - 41] } else if h[40] == 'M' { b"SFT"[i - 41] } else if h[40] == 'S' && i > 41 { if h[41] == 'G' { b"I "[i - 42] } else if h[41] == 'U' { b"NW"[i - 42] } else { 0 } } else { 0 }
+            70 => 246
+            71 => 214
+            73 => 1
+            78 => 211
+            79 => 45
+            80 | 81 | 82 | 83 => h[i - 76]
+            _ => 0
+        }
+        out.push(h[i] + guess)
+    }
+    body += head
+    if most <= 128 { return out }
+    let count = seven_by_seven(c, mut at)?
+    if count > 0 {
+        count -= 1
+        if (most - 128) / 12 < count { fail jxl_bad() }
+        push_big(mut out, count)
+        let (from, long): (u64, u64) = (count * 12 + 128, 0)
+        while true {
+            if at >= end { return out }
+            let what = c[at].to_u64()
+            at += 1
+            let k = what & 63
+            if k == 0 { break }
+            if k > 20 { fail jxl_bad() }
+            let tag: Vec<u8> = []
+            if k == 1 { if body + 4 > d.len() { fail jxl_bad() }; for b in d[body..body + 4] { tag.push(b) }; body += 4 } else { for b in PROFILE_TAGS[(k - 2) * 4..(k - 1) * 4] { tag.push(b) } }
+            from = if what & 64 == 0 { from + long } else { seven_by_seven(c, mut at)? }
+            if what & 128 != 0 { long = seven_by_seven(c, mut at)? } else if tag[1] == 'X' && tag[2] == 'Y' || starts(tag, b"wtpt") || starts(tag, b"bkpt") || starts(tag, b"lumi") { long = 20 }
+            if from + long > most { fail jxl_bad() }
+            for b in tag { out.push(b) }
+            push_big(mut out, from)
+            push_big(mut out, long)
+            if k == 2 || k == 3 { for i in 1..3u64 {
+                out.push(if i == 1 { 'g' } else { 'b' })
+                for b in (if k == 2 { b"TRC" } else { b"XYZ" }) { out.push(b) }
+                push_big(mut out, if k == 2 { from } else { from + long * i })
+                push_big(mut out, long)
+            } }
+            if out.len() > most { fail jxl_bad() }
+        }
+    }
+    while at < end {
+        let what = c[at].to_u64()
+        at += 1
+        match what {
+            1 | 2 | 3 => {
+                let n = seven_by_seven(c, mut at)?
+                if body + n > d.len() { fail jxl_bad() }
+                for b in by_columns(d[body..body + n], [1u64, 1, 2, 4][what]) { out.push(b) }
+                body += n
+            }
+            4 => {
+                if at >= end { fail jxl_bad() }
+                let how = c[at].to_u64()
+                at += 1
+                let wide = (how & 3) + 1
+                let order = how >> 2 & 3
+                if wide == 3 || order == 3 { fail jxl_bad() }
+                let stride = if how & 16 == 0 { wide } else { seven_by_seven(c, mut at)? }
+                if stride < wide || stride > out.len() || stride * 4 >= out.len() { fail jxl_bad() }
+                let n = seven_by_seven(c, mut at)?
+                if body + n > d.len() || out.len() + n > most { fail jxl_bad() }
+                let own = by_columns(d[body..body + n], wide)
+                body += n
+                let i: u64 = 0
+                while i < n {
+                    let was: [u32; 3] = [0, 0, 0]
+                    for j in 0..order + 1 { let o = out.len() - stride * (j + 1); for k in 0..wide { was[j] = was[j] << 8 | out[o + k].to_u32() } }
+                    let g: u32 = if order == 0 { was[0] } else if order == 1 { was[0] * 2 - was[1] } else { (was[0] - was[1]) * 3 + was[2] }
+                    for j in 0..std.num.min<u64>(wide, n - i) { out.push(((own[i + j].to_u32() + (g >> (8 * (wide - 1 - j)).to_u32())) & 255).to_u8()) }
+                    i += wide
+                }
+            }
+            10 => { if body + 12 > d.len() { fail jxl_bad() }; for b in b"XYZ \0\0\0\0" { out.push(b) }; for b in d[body..body + 12] { out.push(b) }; body += 12 }
+            _ => {
+                if what < 16 || what > 23 { fail jxl_bad() }
+                for b in PROFILE_KINDS[(what - 16) * 4..(what - 15) * 4] { out.push(b) }
+                for _ in 0..4u64 { out.push(0) }
+            }
+        }
+        if out.len() > most { fail jxl_bad() }
+    }
+    if out.len() != most { fail jxl_bad() }
+    out
+}
+fn push_big(mut out: Vec<u8>, v: u64) { for i in 0..4u64 { out.push((v >> (24 - i * 8) & 255).to_u8()) } }
+
+/// The head of a frame. Kinds: 0 a picture, 1 the averages for another frame, 2 only to take pieces from, 3 a picture that comes in between.
+struct Shot {
+    kind: u64 = 0, plain: bool = false, with: u64 = 0, video: bool = false, thin: [u64; 3] = [0, 0, 0], up: u64 = 1, ups: Vec<u64> = []
+    tile: u64 = 256, x_scale: u64 = 3, b_scale: u64 = 2, passes: u64 = 1, shifts: Vec<u64> = [], spans: Vec<(i64, i64)> = [], level: u64 = 0
+    x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0, melds: Vec<Meld> = [], lasts: u64 = 0, last: bool = true, keep: u64 = 0, whole: bool = true, raw: bool = false
+    soft: bool = true, softness: [f32; 6] = [0.115169525, 0.061248592, 0.115169525, 0.061248592, 0.115169525, 0.061248592], balm: Balm = Balm {}
+}
+fn read_meld(mut q: Reed, more: bool, whole: Option<bool>, covers: bool) -> (Meld, bool) fails { Error } {
+    let way = q.pick([(0, 0), (1, 0), (2, 0), (3, 2)])
+    if way > 4 { fail jxl_bad() }
+    let m = Meld { way: [1u64, 2, 4, 6, 3][way] }
+    if more && (way == 2 || way == 3) { m.cover = q.pick([(0, 0), (1, 0), (2, 0), (3, 3)]) }
+    if more && (way == 2 || way == 3) || way == 4 { m.clamp = q.flag() }
+    let fresh = whole ?? (way == 0 && covers)
+    if !fresh { m.source = q.take(2) }
+    (m, fresh)
+}
+
+fn Jxl.read_shot(n: Jxl, mut q: Reed, w: u64, h: u64) -> Shot fails { Error } {
+    let s = Shot { w, h }
+    let extras = n.asides.len()
+    s.melds = Vec.filled(extras + 1, Meld {})
+    s.ups = Vec.filled(extras, 1u64)
+    if !n.waves { s.x_scale = 2 }
+    if !q.flag() {
+        s.kind = q.take(2)
+        s.plain = q.flag()
+        s.with = q.long()
+        let ones: [(u64, u64); 4] = [(1, 0), (2, 0), (4, 0), (8, 0)]
+        if !n.waves { s.video = q.flag() }
+        if s.with & 32 == 0 {
+            if s.video { for i in 0..3u64 { s.thin[i] = q.take(2) } }
+            s.up = q.pick(ones)
+            for i in 0..extras { s.ups[i] = q.pick(ones) }
+        }
+        if s.plain { s.tile = 128u64 << q.take(2); s.x_scale = 2 }
+        if n.waves && !s.plain { s.x_scale = q.take(3); s.b_scale = q.take(3) }
+        if s.kind != 2 {
+            s.passes = q.pick([(1, 0), (2, 0), (3, 0), (4, 3)])
+            if s.passes > 1 {
+                let k = q.pick([(0, 0), (1, 0), (2, 0), (3, 1)])
+                for _ in 1..s.passes { s.shifts.push(q.take(2)) }
+                let (downs, lasts): (Vec<u64>, Vec<u64>) = ([], [])
+                for _ in 0..k { downs.push(q.take(2)) }
+                for _ in 0..k { lasts.push(q.pick([(0, 0), (1, 0), (2, 0), (0, 3)])) }
+                s.spans = Vec.filled(s.passes, (0i64, 0i64))
+                let most: i64 = 3
+                for i in 0..k { if lasts[i] >= s.passes { fail jxl_bad() }; s.spans[lasts[i]] = (downs[i].to_i64(), most); most = downs[i].to_i64() }
+                s.spans[s.passes - 1] = (0, most)
+            }
+        }
+        if s.kind == 1 { s.level = q.take(2) + 1 }
+        if s.kind != 1 && q.flag() {
+            let place: [(u64, u64); 4] = [(0, 8), (256, 11), (2304, 14), (18688, 30)]
+            if s.kind != 2 { s.x = folded(q.pick(place)); s.y = folded(q.pick(place)) }
+            s.w = q.pick(place)
+            s.h = q.pick(place)
+            s.whole = s.x <= 0 && s.y <= 0 && s.x + s.w.to_i64() >= w.to_i64() && s.y + s.h.to_i64() >= h.to_i64()
+        }
+        let fresh = s.whole
+        s.last = false
+        if s.kind == 0 || s.kind == 3 {
+            let (m, f) = read_meld(mut q, extras > 0, .None, s.whole)?
+            fresh = f
+            s.melds[0] = move m
+            for i in 0..extras { let (m, _) = read_meld(mut q, true, .Some(fresh), s.whole)?; s.melds[i + 1] = move m }
+            if n.moves { s.lasts = q.pick([(0, 0), (1, 0), (0, 8), (0, 32)]) }
+            if n.times { let _ = q.take(32) }
+            s.last = q.flag()
+        }
+        if s.kind != 1 && !s.last { s.keep = q.take(2) }
+        s.raw = if s.kind == 2 || fresh && !s.last && (s.lasts == 0 || s.keep != 0) && s.kind != 1 { q.flag() } else { s.kind == 1 }
+        skip_name(mut q)?
+        if !q.flag() {
+            s.soft = q.flag()
+            if s.soft && q.flag() { for i in 0..6u64 { s.softness[i] = q.half()? }; for i in 0..3u64 { if std.f64.abs(1.0 + (s.softness[i * 2] + s.softness[i * 2 + 1]).to_f64() * 4.0) < 0.000001 { fail jxl_bad() } } }
+            s.balm.rounds = q.take(2)
+            if s.balm.rounds > 0 {
+                if !s.plain && q.flag() { for i in 0..8u64 { s.balm.sharp[i] = q.half()? } }
+                if q.flag() { for i in 0..3u64 { s.balm.scale[i] = q.half()? }; let _ = q.take(32) }
+                if q.flag() { if !s.plain { s.balm.blur = q.half()? }; s.balm.first = q.half()?; s.balm.last = q.half()?; s.balm.edge = q.half()? }
+                if s.plain { s.balm.flat = q.half()? }
+            }
+            skip_more(mut q)?
+        }
+        skip_more(mut q)?
+    }
+    if s.spans.len() == 0 { s.spans = [(0i64, 3i64)] }
+    s.shifts.push(0)
+    if q.past() || s.w == 0 || s.h == 0 { fail jxl_bad() }
+    if s.w > 1 << 24 || s.h > 1 << 24 || s.w * s.h > image.MAX_RASTER_PIXELS * 2 { fail Error { message: "This picture is too large to open." } }
+    for m in s.melds { if (m.way == 4 || m.way == 6) && extras > 0 && (m.cover >= extras || n.asides[m.cover].kind != 0) { fail jxl_bad() } }
+    let own = wave_bits(s.up)
+    for i in 0..extras { let k = wave_bits(s.ups[i]) + n.asides[i].shift; if k < own || k > 6 || k - own > wave_bits(s.tile) { fail jxl_bad() } }
+    s
+}
+
+/// A piece of the parts of a frame that were packed as plain numbers: those with a size between `low` and `high`.
+fn read_piece(mut q: Reed, mut f: Flock, shared: Vec<Thicket>, first: u64, low: i64, high: i64, tx: u64, ty: u64, tile: u64, stream: u64, bits: u64) fails { Error } {
+    let (which, sheets): (Vec<(u64, u64, u64)>, Vec<Ply>) = ([], [])
+    for i in first..f.sheets.len() {
+        let s = f.sheets[i]
+        let k = std.num.min<i64>(s.hs, s.vs)
+        if k < low || k >= high || s.hs < 0 || s.vs < 0 || s.hs > 32 || s.vs > 32 { continue }
+        let (cw, ch) = (tile >> s.hs.to_u64(), tile >> s.vs.to_u64())
+        let (x, y) = (tx * cw, ty * ch)
+        if cw == 0 || ch == 0 || x >= s.w || y >= s.h { continue }
+        which.push((i, x, y))
+        sheets.push(Ply { w: std.num.min<u64>(cw, s.w - x), h: std.num.min<u64>(ch, s.h - y), hs: s.hs, vs: s.vs })
+    }
+    if sheets.len() == 0 { return }
+    let own = read_flock(mut q, sheets, shared)?
+    let n = own.sheets.len()
+    own.read(mut q, shared, 0, n, stream)?
+    own.unfold(bits)
+    if own.sheets.len() != which.len() { fail jxl_bad() }
+    for k in 0..which.len() {
+        let (i, x, y) = which[k]
+        let s = own.sheets[k]
+        let w = f.sheets[i].w
+        for r in 0..s.h { for c in 0..s.w { f.sheets[i].v[(y + r) * w + x + c] = s.v[r * s.w + c] } }
+    }
+}
+
+/// The frame after its head, up to where its colours are changed or it is laid over others.
+fn Jxl.read_frame(n: Jxl, mut q: Reed, s: Shot, lows: Vec<Pane>, kept: Vec<Pane>, shown: u64, hidden: u64) -> Pane fails { Error } {
+    let shrink_ = 1u64 << (3 * s.level)
+    let w = ((s.w + s.up - 1) / s.up + shrink_ - 1) / shrink_
+    let h = ((s.h + s.up - 1) / s.up + shrink_ - 1) / shrink_
+    let tile = s.tile
+    let (across, down) = ((w + tile - 1) / tile, (h + tile - 1) / tile)
+    let (wide, high) = ((w + tile * 8 - 1) / (tile * 8), (h + tile * 8 - 1) / (tile * 8))
+    let (groups, larges) = (across * down, wide * high)
+    let alone = groups == 1 && s.passes == 1
+    let count = if alone { 1u64 } else { 2 + larges + groups * s.passes }
+    if count > 65536 { fail jxl_bad() }
+    // Where the pieces are.
+    let order: Vec<u32> = []
+    if q.flag() { let c = read_cipher(mut q, 8)?; let p = c.begin(mut q); order = read_order(mut q, c, mut p, count, 0)?; c.finish(q, p)? }
+    q.even()?
+    let sizes: Vec<u64> = []
+    for _ in 0..count { sizes.push(q.pick([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])) }
+    q.even()?
+    if q.past() { fail jxl_bad() }
+    let starts_: Vec<u64> = []
+    let at = q.place() / 8
+    for v in sizes { starts_.push(at); at += v }
+    if at > q.d.len() { fail Error { message: "This JPEG XL picture is cut off." } }
+    let after = at
+    let piece = pieces_of(order, starts_, sizes)
+    let bits = n.depth.bits
+    let extras = n.asides.len()
+    q.jump(piece[0].0, piece[0].1)
+
+    // What holds for the whole frame.
+    let covers: Vec<u64> = []
+    for i in 0..extras { if n.asides[i].kind == 0 { covers.push(i) } }
+    let pasted: Vec<Pasted> = if s.with & 2 != 0 { read_stamps(mut q, s.w, s.h, extras, covers)? } else { [] }
+    let curls: Vec<Curl> = if s.with & 16 != 0 { read_curls(mut q, s.w, s.h)? } else { [] }
+    let much: [f32; 8] = [0.0f32; 8]
+    if s.with & 1 != 0 { for i in 0..8u64 { much[i] = q.take(10).to_f32() / 1024.0 } }
+    let t = Tide {}
+    if !q.flag() { for i in 0..3u64 { t.low[i] = q.half()?; if t.low[i] < 0.00000128 { fail jxl_bad() } } }
+    let hs: [u64; 3] = [0, 0, 0]
+    let vs: [u64; 3] = [0, 0, 0]
+    if s.video {
+        let (any_h, any_v) = (false, false)
+        for k in s.thin { if k == 1 || k == 2 { any_h = true }; if k == 1 || k == 3 { any_v = true } }
+        for i in 0..3u64 { hs[i] = if any_h && (s.thin[i] == 0 || s.thin[i] == 3) { 1 } else { 0 }; vs[i] = if any_v && (s.thin[i] == 0 || s.thin[i] == 2) { 1 } else { 0 } }
+    }
+    let thin_x = hs[0] + hs[1] + hs[2] > 0
+    let thin_y = vs[0] + vs[1] + vs[2] > 0
+    let thin = thin_x || thin_y
+    let low_frame = s.with & 32 != 0
+    let (rw, rh) = ((w + 7) / 8, (h + 7) / 8)
+    if !s.plain {
+        t.begin(mut q)?
+        t.bw = if thin_x { (rw + 1) / 2 * 2 } else { rw }
+        t.bh = if thin_y { (rh + 1) / 2 * 2 } else { rh }
+        t.hs = hs
+        t.vs = vs
+        t.spread(true)
+    }
+    let shared: Vec<Thicket> = []
+    let sheets: Vec<Ply> = []
+    let colours: u64 = if !s.plain { 0 } else if !s.video && !n.waves && n.tint.space == 1 { 1 } else { 3 }
+    if q.flag() { shared.push(read_grove(mut q, std.num.min<u64>(1 << 22, 1024 + s.w * s.h * ((if s.plain { colours } else { 3u64 }) + extras) / 16))?) }
+    for i in 0..colours { let (a, b) = if colours == 3 { (hs[i], vs[i]) } else { (0u64, 0u64) }; sheets.push(Ply { w: (w + (1 << a) - 1) >> a, h: (h + (1 << b) - 1) >> b, hs: a.to_i64(), vs: b.to_i64() }) }
+    let steps: Vec<u64> = []
+    for i in 0..extras { let k = wave_bits(s.ups[i]) + n.asides[i].shift - wave_bits(s.up); steps.push(k); sheets.push(Ply { w: (w + (1 << k) - 1) >> k, h: (h + (1 << k) - 1) >> k, hs: k.to_i64(), vs: k.to_i64() }) }
+    let none = sheets.len() == 0
+    let f = read_flock(mut q, sheets, shared)?
+    let first: u64 = 0
+    while first < f.sheets.len() && (first < f.lists || f.sheets[first].w <= tile && f.sheets[first].h <= tile) { first += 1 }
+    if !none { f.read(mut q, shared, 0, first, 0)? }
+    let all: u64 = 0
+    for i in first..f.sheets.len() { let k = f.sheets[i].w * f.sheets[i].h; all += k; if all > image.MAX_RASTER_PIXELS * 8 { fail Error { message: "This picture is too large to open." } }; f.sheets[i].v = Vec.filled(k, 0i32) }
+    if q.past() { fail jxl_bad() }
+
+    // The averages, and the shapes of the blocks.
+    for i in 0..larges {
+        if !alone { q.jump(piece[1 + i].0, piece[1 + i].1) }
+        let (tx, ty) = (i % wide, i / wide)
+        let (bx, by) = (tx * tile, ty * tile)
+        let (bw, bh) = (std.num.min<u64>(tile, rw - std.num.min<u64>(bx, rw)), std.num.min<u64>(tile, rh - std.num.min<u64>(by, rh)))
+        if !s.plain && !low_frame { t.read_low(mut q, shared, bx, by, bw, bh, 1 + i, bits)? }
+        read_piece(mut q, mut f, shared, first, 3, 33, tx, ty, tile * 8, 1 + larges + i, bits)?
+        if !s.plain { t.read_shapes(mut q, shared, bx, by, bw, bh, 1 + larges * 2 + i, bits, if s.balm.rounds > 0 { s.balm.blur * 65536.0 / t.scale.to_f32() } else { 0.0 }, s.balm.sharp)? }
+        if q.past() { fail jxl_bad() }
+    }
+    if !s.plain {
+        if low_frame {
+            let low = lows[s.level]
+            if low.v.len() < 3 || low.w != rw || low.h != rh || thin { fail jxl_bad() }
+            for c in 0..3u64 { t.averages[c] = low.v[c].clone() }
+        } else {
+            if !thin {
+                let (kx, kb) = (t.base_x + t.low_x / t.factor, t.base_b + t.low_b / t.factor)
+                for i in 0..t.bw * t.bh { let y = t.averages[1][i]; t.averages[0][i] = t.averages[0][i] + kx * y; t.averages[2][i] = t.averages[2][i] + kb * y }
+                if s.with & 128 == 0 { t.calm_low() }
+            }
+        }
+        if !alone { q.jump(piece[1 + larges].0, piece[1 + larges].1) }
+        t.read_rules(mut q, shared, groups, s.passes, 1 + larges * 3, bits)?
+        if q.past() { fail jxl_bad() }
+    }
+    for p in 0..s.passes { for g in 0..groups {
+        let k = p * groups + g
+        if !alone { q.jump(piece[2 + larges + k].0, piece[2 + larges + k].1) }
+        let (tx, ty) = (g % across, g / across)
+        if !s.plain { t.read_waves(mut q, p, s.shifts[p], tx * tile / 8, ty * tile / 8, std.num.min<u64>(tile / 8, t.bw - tx * tile / 8), std.num.min<u64>(tile / 8, t.bh - ty * tile / 8), !low_frame)? }
+        let (from, to) = s.spans[p]
+        read_piece(mut q, mut f, shared, first, from, to, tx, ty, tile, 18 + larges * 3 + k, bits)?
+        if q.past() { fail jxl_bad() }
+    } }
+    q.jump(after, q.d.len())
+    if !none { f.unfold(bits) }
+
+    // From numbers to colours.
+    let o = Pane { w, h }
+    if s.plain {
+        if colours == 1 { for _ in 0..3u64 { o.v.push(n.depth.parts(f.sheets[0].v)) } } else if n.waves {
+            let (a, b, c): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.with_capacity(w * h), Vec.with_capacity(w * h), Vec.with_capacity(w * h))
+            let (kx, ky, kb) = (t.low[0] / 128.0, t.low[1] / 128.0, t.low[2] / 128.0)
+            for i in 0..w * h { let y = f.sheets[0].v[i]; a.push(f.sheets[1].v[i].to_f32() * kx); b.push(y.to_f32() * ky); c.push((f.sheets[2].v[i].to_i64() + y.to_i64()).to_f32() * kb) }
+            o.v = [move a, move b, move c]
+        } else { for i in 0..3u64 { o.v.push(n.depth.parts(f.sheets[i].v)) } }
+    } else {
+        t.to_dots([std.f64.pow(0.8, s.x_scale.to_f64() - 2.0).to_f32(), 1.0, std.f64.pow(0.8, s.b_scale.to_f64() - 2.0).to_f32()], n.lean)?
+        for c in 0..3u64 {
+            let own = std.mem.replace(mut t.waves[c], [])
+            let (pw, cw, ch) = ((t.bw >> hs[c]) * 8, (w + (1 << hs[c]) - 1) >> hs[c], (h + (1 << vs[c]) - 1) >> vs[c])
+            if pw == cw { own.truncate(cw * ch); o.v.push(move own); continue }
+            let v: Vec<f32> = Vec.with_capacity(cw * ch)
+            for y in 0..ch { for k in own[y * pw..y * pw + cw] { v.push(k) } }
+            o.v.push(move v)
+        }
+    }
+    if thin { for c in 0..3u64 { if hs[c] + vs[c] > 0 { o.v[c] = refill(o.v[c], (w + (1 << hs[c]) - 1) >> hs[c], (h + (1 << vs[c]) - 1) >> vs[c], hs[c] > 0, vs[c] > 0, w, h) } } }
+    if s.soft { for c in 0..3u64 { o.v[c] = eased_edges(o.v[c], w, h, s.softness[c * 2], s.softness[c * 2 + 1]) } }
+    if s.balm.rounds > 0 {
+        let calm: Vec<f32> = []
+        if !s.plain { for y in 0..rh { for x in 0..rw { calm.push(t.calm[y * t.bw + x]) } } }
+        if s.balm.rounds == 3 { o.balm(s.balm, 0, calm) }
+        o.balm(s.balm, 1, calm)
+        if s.balm.rounds > 1 { o.balm(s.balm, 2, calm) }
+    }
+    // The other parts are made as large as the frame, at the latest together with the colours.
+    let late = s.up > 1
+    for k in steps { if k > 0 { late = false } }
+    for i in 0..extras {
+        let v = n.asides[i].depth.parts(f.sheets[colours + i].v)
+        if steps[i] > 0 || s.up > 1 && !late { v = grown_to(v, f.sheets[colours + i].w, f.sheets[colours + i].h, s.up << steps[i], n.growth, if s.up > 1 { s.w } else { w }, if s.up > 1 { s.h } else { h }) }
+        o.v.push(move v)
+    }
+    if pasted.len() > 0 {
+        if s.up > 1 && !late && extras > 0 { fail Error { message: "This JPEG XL picture mixes sizes in a way that isn't supported." } }
+        let soaked: Vec<bool> = []
+        for a in n.asides { soaked.push(a.soaked) }
+        o.stamp(pasted, kept, soaked)?
+    }
+    if curls.len() > 0 { o.curl(curls, t.base_x.to_f64(), t.base_b.to_f64())? }
+    if s.up > 1 {
+        for c in 0..if late { o.v.len() } else { 3u64 } { o.v[c] = grown_to(std.mem.replace(mut o.v[c], []), w, h, s.up, n.growth, s.w, s.h) }
+        o.w = s.w
+        o.h = s.h
+    }
+    if s.with & 1 != 0 { o.grain(much, shown, hidden, tile, t.base_x, t.base_b) }
+    if s.video { for i in 0..o.w * o.h {
+        let (cb, y, cr) = (o.v[0][i], o.v[1][i] + 0.5019608, o.v[2][i])
+        o.v[0][i] = y + cr * 1.402
+        o.v[1][i] = y - cb * 0.34413627 - cr * 0.7141363
+        o.v[2][i] = y + cb * 1.772
+    } }
+    o
+}
+/// Where each piece starts and ends, in the order in which they are read.
+fn pieces_of(order: Vec<u32>, from: Vec<u64>, sizes: Vec<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..sizes.len() { let k = if order.len() > 0 { order[i].to_u64() } else { i }; out.push((from[k], from[k] + sizes[k])) }
+    out
+}
+
+/// Colours as the eye sees them (XYB) to light, 1 for the brightest that the file speaks of.
+fn Jxl.to_glow(n: Jxl, mut p: Pane) {
+    let k = 255.0 / n.glow
+    let root: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 { let v = n.floor[i].to_f64(); root[i] = (if v < 0.0 { -std.f64.pow(-v, 1.0 / 3.0) } else { std.f64.pow(v, 1.0 / 3.0) }).to_f32() }
+    let m = n.back
+    for i in 0..p.w * p.h {
+        let (x, y, b) = (p.v[0][i], p.v[1][i], p.v[2][i])
+        let (l, g, s) = (y + x - root[0], y - x - root[1], b - root[2])
+        l = (l * l * l + n.floor[0]) * k
+        g = (g * g * g + n.floor[1]) * k
+        s = (s * s * s + n.floor[2]) * k
+        for c in 0..3u64 { p.v[c][i] = m[c * 3] * l + m[c * 3 + 1] * g + m[c * 3 + 2] * s }
+    }
+}
+fn times_3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let o: [f64; 9] = [0.0; 9]
+    for r in 0..3u64 { for c in 0..3u64 { o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] } }
+    o
+}
+fn undone_3(m: [f64; 9]) -> [f64; 9] {
+    let o: [f64; 9] = [0.0; 9]
+    let d = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+    if std.f64.abs(d) < 1.0e-12 { return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+    for r in 0..3u64 { for c in 0..3u64 {
+        let (a, b, e, f) = ((c + 1) % 3, (c + 2) % 3, (r + 1) % 3, (r + 2) % 3)
+        o[r * 3 + c] = (m[a * 3 + e] * m[b * 3 + f] - m[a * 3 + f] * m[b * 3 + e]) / d
+    } }
+    o
+}
+/// Inks and white to light as XYZ, with white where sRGB has it.
+fn ink_table(white: [f64; 2], inks: [f64; 6]) -> [f64; 9] {
+    let safe = no_zero(white[1])
+    let w: [f64; 3] = [white[0] / safe, 1.0, (1.0 - white[0] - white[1]) / safe]
+    let p: [f64; 9] = [0.0; 9]
+    for c in 0..3u64 { let y = no_zero(inks[c * 2 + 1]); p[c] = inks[c * 2] / y; p[3 + c] = 1.0; p[6 + c] = (1.0 - inks[c * 2] - inks[c * 2 + 1]) / y }
+    let b = undone_3(p)
+    for c in 0..3u64 { let k = b[c * 3] * w[0] + b[c * 3 + 1] * w[1] + b[c * 3 + 2] * w[2]; for r in 0..3u64 { p[r * 3 + c] = p[r * 3 + c] * k } }
+    // How the eye gets used to another white (Bradford).
+    let eye: [f64; 9] = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296]
+    let day: [f64; 3] = [0.3127 / 0.329, 1.0, (1.0 - 0.3127 - 0.329) / 0.329]
+    let s: [f64; 9] = [0.0; 9]
+    for r in 0..3u64 { let (a, d) = (eye[r * 3] * w[0] + eye[r * 3 + 1] * w[1] + eye[r * 3 + 2] * w[2], eye[r * 3] * day[0] + eye[r * 3 + 1] * day[1] + eye[r * 3 + 2] * day[2]); s[r * 4] = d / no_zero(a) }
+    times_3(undone_3(eye), times_3(s, times_3(eye, p)))
+}
+fn no_zero(v: f64) -> f64 { if std.f64.abs(v) < 0.0001 { 0.0001 } else { v } }
+
+/// Light to the numbers that the file promises. `nits` is how bright 1 is.
+fn Hues.pack(t: Hues, v: f64, nits: f64) -> f64 {
+    let a = std.f64.abs(v)
+    let o = match t.curve {
+        0 => std.f64.pow(a, t.power)
+        1 => if a < 0.018 { a * 4.5 } else { 1.099 * std.f64.pow(a, 0.45) - 0.099 }
+        16 => { let k = std.f64.pow(a * nits / 10000.0, 0.1593017578125); std.f64.pow((0.8359375 + 18.8515625 * k) / (1.0 + 18.6875 * k), 78.84375) }
+        17 => std.f64.pow(a, 1.0 / 2.6)
+        18 => if a <= 1.0 / 12.0 { std.f64.sqrt(3.0 * a) } else { 0.17883277 * std.f64.ln(12.0 * a - 0.28466892) + 0.55991073 }
+        8 => a
+        _ => if a <= 0.0031308 { a * 12.92 } else { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 }
+    }
+    if v < 0.0 { -o } else { o }
+}
+/// The numbers of the file to light. White is 1, and light that is brighter than paper is more.
+fn Hues.unpack(t: Hues, v: f64) -> f64 {
+    let a = std.f64.abs(v)
+    let o = match t.curve {
+        0 => std.f64.pow(a, 1.0 / t.power)
+        1 => if a < 0.081 { a / 4.5 } else { std.f64.pow((a + 0.099) / 1.099, 1.0 / 0.45) }
+        16 => { let k = std.f64.pow(a, 1.0 / 78.84375); std.f64.pow(std.f64.max(k - 0.8359375, 0.0) / (18.8515625 - 18.6875 * k), 1.0 / 0.1593017578125) * 10000.0 / 203.0 }
+        17 => std.f64.pow(a, 2.6)
+        18 => (if a <= 0.5 { a * a / 3.0 } else { (std.f64.exp((a - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }) * 3.7743
+        8 => a
+        _ => if a <= 0.04045 { a / 12.92 } else { std.f64.pow((a + 0.055) / 1.055, 2.4) }
+    }
+    if v < 0.0 { -o } else { o }
+}
+
+const SCREEN_INKS: [f64; 6] = [0.639998686, 0.330010138, 0.300003784, 0.600003357, 0.150002046, 0.059997204]
+
+/// XYB to the numbers that the file promises.
+fn Jxl.finish(n: Jxl, mut p: Pane) {
+    n.to_glow(mut p)
+    let t = n.tint
+    let m: [f64; 9] = if t.usual || t.space == 1 { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] } else { times_3(undone_3(ink_table(t.white, t.inks)), ink_table([0.3127, 0.329], SCREEN_INKS)) }
+    let plain = t.icc || t.space > 1
+    let screen = Hues {}
+    for i in 0..p.w * p.h {
+        let (r, g, b) = (p.v[0][i].to_f64(), p.v[1][i].to_f64(), p.v[2][i].to_f64())
+        for c in 0..3u64 { let v = m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b; p.v[c][i] = (if plain { screen.pack(v, 0.0) } else { t.pack(v, n.glow.to_f64()) }).to_f32() }
+    }
+}
+
+/// The codestream, out of its box when it is in one.
+fn unboxed(d: [u8]) -> Vec<u8> fails { Error } {
+    if starts(d, b"\xff\x0a") { return d.to_vec() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let size = BIG.u32(d, at)
+        let head: u64 = 8
+        if size == 1 { if at + 16 > d.len() { fail jxl_bad() }; if BIG.u32(d, at + 8) != 0 { fail jxl_bad() }; size = BIG.u32(d, at + 12); head = 16 }
+        let end = if size == 0 { d.len() } else { at + size }
+        if end < at + head || end > d.len() { fail Error { message: "This JPEG XL picture is cut off." } }
+        let name = d[at + 4..at + 8]
+        if starts(name, b"jxlc") { for b in d[at + head..end] { out.push(b) }; break }
+        if starts(name, b"jxlp") {
+            if end < at + head + 4 { fail jxl_bad() }
+            for b in d[at + head + 4..end] { out.push(b) }
+            if BIG.u32(d, at + head) >> 31 == 1 { break }
+        }
+        at = end
+    }
+    if !starts(out, b"\xff\x0a") { fail jxl_bad() }
+    out
+}
+
+/// A JPEG XL picture, the way it should be seen, in sRGB.
+fn decode_jxl(d: [u8]) -> image.Image fails { Error } {
+    let n = read_jxl(unboxed(d)?)?
+    if n.w * n.h > image.MAX_RASTER_PIXELS || n.w * n.h * (3 + n.asides.len()) > image.MAX_RASTER_PIXELS * 8 { fail Error { message: "This picture is too large (${n.w} × ${n.h} pixels)." } }
+    let q = std.mem.replace(mut n.q, Reed {})
+    let lows: Vec<Pane> = Vec.filled(5, Pane {})
+    let kept: Vec<Pane> = Vec.filled(4, Pane {})
+    if n.preview is .Some(size) {
+        // The small picture is stepped over.
+        let s = n.read_shot(mut q, size.0, size.1)?
+        let _ = n.read_frame(mut q, s, lows, kept, 1, 0)?
+    }
+    let (shown, hidden): (u64, u64) = (0, 0)
+    let parts = 3 + n.asides.len()
+    for _ in 0..100000u64 {
+        q.even()?
+        let s = n.read_shot(mut q, n.w, n.h)?
+        let seen = (s.kind == 0 || s.kind == 3) && (s.last || s.lasts != 0)
+        if seen { shown += 1; hidden = 0 } else { hidden += 1 }
+        let p = n.read_frame(mut q, s, lows, kept, shown, hidden)?
+        if s.kind == 1 { lows[s.level - 1] = move p; continue }
+        let simple = s.whole && s.x == 0 && s.y == 0 && s.w == n.w && s.h == n.h
+        for m in s.melds { if m.way != 1 { simple = false } }
+        let spots = false
+        for a in n.asides { if a.kind == 2 || a.kind == 4 || a.kind == 0 && a.soaked { spots = true } }
+        // The usual picture goes from XYB to light and to the screen at once.
+        if seen && simple && n.waves && !spots && (n.tint.usual && n.tint.curve == 13 || n.tint.icc || n.tint.space > 1) { n.to_glow(mut p); return n.shown(p, true) }
+        if s.raw { kept[s.keep] = move p; continue }
+        if n.waves { n.finish(mut p) }
+        let whole = if simple { move p } else {
+            let o = Pane { w: n.w, h: n.h }
+            let (x0, y0) = (std.num.max<i64>(s.x, 0), std.num.max<i64>(s.y, 0))
+            let (x1, y1) = (std.num.min<i64>(s.x + s.w.to_i64(), n.w.to_i64()), std.num.min<i64>(s.y + s.h.to_i64(), n.h.to_i64()))
+            for c in 0..parts {
+                let m = s.melds[if c < 3 { 0 } else { c - 2 }]
+                let base = kept[m.source]
+                if base.v.len() > 0 && (base.w != n.w || base.h != n.h) { fail jxl_bad() }
+                let own = if base.v.len() > 0 { base.v[c].clone() } else { Vec.filled(n.w * n.h, 0.0f32) }
+                let k = m.cover + 3
+                let covers = m.way >= 4 && k < parts && k != c
+                let at = if covers { k } else { 0u64 }
+                if x1 > x0 && y1 > y0 {
+                    let over = p.v[at][0..if covers { p.v[at].len() } else { 0u64 }]
+                    let nothing = Vec.filled(1u64, Vec.filled(0u64, 0.0f32))
+                    if covers && base.v.len() > 0 { meld(mut own, n.w, base.v[k], p.v[c], p.w, over, m, k == c, n.asides[m.cover].soaked, x0.to_u64(), y0.to_u64(), (x0 - s.x).to_u64(), (y0 - s.y).to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64()) } else { meld(mut own, n.w, nothing[0], p.v[c], p.w, over, m, k == c, covers && n.asides[m.cover].soaked, x0.to_u64(), y0.to_u64(), (x0 - s.x).to_u64(), (y0 - s.y).to_u64(), (x1 - x0).to_u64(), (y1 - y0).to_u64()) }
+                }
+                o.v.push(move own)
+            }
+            o
+        }
+        if seen { return n.shown(whole, false) }
+        kept[s.keep] = move whole
+    }
+    fail jxl_bad()
+}
+
+/// The finished parts as a picture for the screen. `light`: they are light in the colours of sRGB, not yet what the file promises.
+fn Jxl.shown(n: Jxl, p0: Pane, light: bool) -> image.Image {
+    let p = p0
+    let (w, h) = (n.w, n.h)
+    let count = w * h
+    let t = n.tint
+    let (cover, black): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..n.asides.len() {
+        let a = n.asides[i]
+        if a.kind == 0 && cover is .None { cover = .Some(i + 3) }
+        if a.kind == 4 && black is .None { black = .Some(i + 3) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(count * 4)
+    let bright = !light && !t.icc && t.space < 2 && (t.curve == 16 || t.curve == 18 || t.curve == 8)
+    let other = !light && !t.icc && t.space < 2 && !bright && (!t.usual && t.space == 0 || t.curve != 13)
+    if bright {
+        // Light in the inks of the file, to that in the inks of the screen.
+        let m: [f64; 9] = if t.usual || t.space == 1 { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] } else { times_3(undone_3(ink_table([0.3127, 0.329], SCREEN_INKS)), ink_table(t.white, t.inks)) }
+        let glow: Vec<f32> = Vec.with_capacity(count * 4)
+        for i in 0..count {
+            let a = if cover is .Some(c) { p.v[c][i] } else { 1.0 }
+            let back = if cover is .Some(c) { if n.asides[c - 3].soaked && a > 0.0 { 1.0 / a } else { 1.0 } } else { 1.0 }
+            let (r, g, b) = (t.unpack((p.v[0][i] * back).to_f64()), t.unpack((p.v[1][i] * back).to_f64()), t.unpack((p.v[2][i] * back).to_f64()))
+            for c in 0..3u64 { glow.push((m[c * 3] * r + m[c * 3 + 1] * g + m[c * 3 + 2] * b).to_f32()) }
+            glow.push(a)
+        }
+        return upright(from_light(w, h, glow), n.way)
+    }
+    let shade: Vec<u8> = Vec.with_capacity(65537)
+    if light || other { for i in 0..65537u64 { shade.push(tone(to_screen(i.to_f64() / 65536.0))) } }
+    let m: [f64; 9] = if t.usual || t.space == 1 { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] } else { times_3(undone_3(ink_table([0.3127, 0.329], SCREEN_INKS)), ink_table(t.white, t.inks)) }
+    for i in 0..count {
+        let (r, g, b, a) = (p.v[0][i], p.v[1][i], p.v[2][i], 1.0f32)
+        for k in 0..n.asides.len() { if n.asides[k].kind == 2 {
+            let s = n.asides[k].spot
+            let much = p.v[k + 3][i] * s[3]
+            r = much * s[0] + (1.0 - much) * r; g = much * s[1] + (1.0 - much) * g; b = much * s[2] + (1.0 - much) * b
+        } }
+        if black is .Some(k) { let v = p.v[k][i]; r *= v; g *= v; b *= v }
+        if cover is .Some(c) { a = p.v[c][i]; if n.asides[c - 3].soaked && a > 0.0 { r = r / a; g = g / a; b = b / a } }
+        if light {
+            for v in [r, g, b] { out.push(shade[std.num.clamp<f32>(v * 65536.0 + 0.5, 0.0, 65536.0).to_u64()]) }
+        } else if other {
+            let (x, y, z) = (t.unpack(r.to_f64()), t.unpack(g.to_f64()), t.unpack(b.to_f64()))
+            for c in 0..3u64 { out.push(shade[std.num.clamp<f64>((m[c * 3] * x + m[c * 3 + 1] * y + m[c * 3 + 2] * z) * 65536.0 + 0.5, 0.0, 65536.0).to_u64()]) }
+        } else { for v in [r, g, b] { out.push(std.num.clamp<f32>(v * 255.0 + 0.5, 0.0, 255.0).to_u8()) } }
+        out.push(std.num.clamp<f32>(a * 255.0 + 0.5, 0.0, 255.0).to_u8())
+    }
+    if n.profile.len() > 0 && !n.waves && black is .None { by_profile(mut out, n.profile, t.space == 1) }
+    upright(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }, n.way)
+}

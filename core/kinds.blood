@@ -17,7 +17,7 @@ pub const FAMILIES: [Family; 8] = [.Image, .Data, .Document, .Audio, .Subtitle, 
 @derive(Copy, Eq, Show)
 pub enum Format {
     Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg, Svgz,
-    Pcx, Farbfeld, Xbm, Xpm, Wbmp, Sgi, Pfm, Hdr, Fits, Cur, Ani, Xcur, Dds, Dicom, Xcf, Kra, Ora, Aseprite, Piskel, Exr, Emf, Wmf, Eps,
+    Pcx, Farbfeld, Xbm, Xpm, Wbmp, Sgi, Pfm, Hdr, Fits, Cur, Ani, Xcur, Dds, Dicom, Xcf, Kra, Ora, Aseprite, Piskel, Exr, Jp2, Jxr, Jxl, Avif, Raw, Emf, Wmf, Eps,
     Csv, Tsv, Xlsx, Xls, Ods, Fods, Json, Jsonl, Json5, Yaml, Toml, Ini, Xml, Toon, Vcf, Ics,
     Bib, Ris, Csljson, EndnoteXml, Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
     Markdown, Html, Docx, Doc, Ppt, Odt, Rtf, Epub, Pptx, Odp, Fb2, Abw, Hwp, Hwpx, Pages, Mobi, Chm, Eml, Msg, Pdf, Text,
@@ -59,7 +59,7 @@ struct Kind {
     single: bool = false
 }
 
-const FORMATS: [Kind; 200] = [
+const FORMATS: [Kind; 205] = [
     Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model) }
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image), and_from: .Some(.Model) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
@@ -88,6 +88,11 @@ const FORMATS: [Kind; 200] = [
     Kind { format: .Ani, family: .Image, code: "ANI", ext: "ani", from: .Some(.Image) }
     Kind { format: .Xcur, family: .Image, code: "XCUR", ext: "xcur", sign: "58637572", from: .Some(.Image) }
     Kind { format: .Hdr, family: .Image, code: "HDR", ext: "hdr", also: "rgbe", sign: "233f52", from: .Some(.Image) }
+    Kind { format: .Jp2, family: .Image, code: "JP2", ext: "jp2", also: "j2k j2c jpc jpx jpf jpm", slow: true }
+    Kind { format: .Jxr, family: .Image, code: "JXR", ext: "jxr", also: "wdp hdp", sign: "4949bc 574d50484f544f00", slow: true }
+    Kind { format: .Avif, family: .Image, code: "AVIF", ext: "avif", also: "avifs", slow: true }
+    Kind { format: .Jxl, family: .Image, code: "JXL", ext: "jxl", also: "", sign: "ff0a 0000000c4a584c200d0a870a", slow: true }
+    Kind { format: .Raw, family: .Image, code: "RAW", ext: "dng", also: "cr2 cr3 crw nef nrw arw sr2 srf arq orf ori rw2 raw rwl raf pef srw 3fr fff erf kdc dcr mrw x3f iiq mef mos", slow: true }
     Kind { format: .Exr, family: .Image, code: "EXR", ext: "exr", sign: "762f3101", slow: true }
     Kind { format: .Pfm, family: .Image, code: "PFM", ext: "pfm", also: "phm", sign: "50460a 50660a 50480a 50680a", from: .Some(.Image) }
     Kind { format: .Fits, family: .Image, code: "FITS", ext: "fits", also: "fit fts", sign: "53494d504c4520", from: .Some(.Image) }

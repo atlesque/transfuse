@@ -12,12 +12,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Names |
 |---|---|
-| Transfuse knows them | 350 |
-| New in stage 1 or 2 below | 64 |
+| Transfuse knows them | 389 |
+| New in stage 1 or 2 below | 24 |
 | Rare, to look at later | 617 |
-| Left out, with a reason | 225 |
+| Left out, with a reason | 226 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, DOC, PPT, Pages, AbiWord, Hangul, Kindle, CHM, e-mail, DjVu, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and so can the sound files AC3, WMA, AMR, APE, WavPack, MP2, Speex, DSD, MIDI and tracker music, PDF gives only its text, and Typst can only be saved. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, DOC, PPT, Pages, AbiWord, Hangul, Kindle, CHM, e-mail, DjVu, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, AVIF, JPEG XL, JPEG XR, JPEG 2000, camera raw, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and so can the sound files AC3, WMA, AMR, APE, WavPack, MP2, Speex, DSD, MIDI and tracker music, PDF gives only its text, and Typst can only be saved. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,9 +28,8 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
-2. Video
-3. X3DB and the rare ones
+1. Video
+2. X3DB and the rare ones
 
 ## Stage 1: what people use every day
 
@@ -52,9 +51,9 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | AVIF | avif avifs | open | L | both |
+| ☑ | AVIF | avif avifs | open | L | both |
 | ☑ | Zipped SVG | svgz | open, save | S | both |
-| ☐ | JPEG XL | jxl | open | L | ConvertX |
+| ☑ | JPEG XL | jxl | open | L | ConvertX |
 
 ### Subtitles (new family)
 
@@ -111,8 +110,8 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | ☑ | OpenEXR | exr | open | L | ConvertX |
 | ☑ | Game textures | dds dxt1 dxt5 | open, save | M | ConvertX |
 | ☑ | PC Paintbrush | pcx dcx | open, save | S | ConvertX |
-| ☐ | JPEG 2000 | jp2 j2k j2c jpc jpx jpf jpt jpm | open | L | ConvertX |
-| ☐ | Camera raw: first the photo inside it, then the sensor data | dng cr2 nef arw orf rw2 raf pef srw cr3 crw nrw 3fr erf kdc dcr dcraw mrw x3f raw iiq rwl sr2 srf mef mos fff k25 | open | L | ConvertX |
+| ☑ | JPEG 2000 | jp2 j2k j2c jpc jpx jpf jpm | open | L | ConvertX |
+| ☑ | Camera raw: first the photo inside it, then the sensor data | dng cr2 nef arw orf rw2 raf pef srw cr3 crw nrw 3fr erf kdc dcr dcraw mrw x3f raw iiq rwl sr2 srf mef mos fff k25 | open | L | ConvertX |
 | ☑ | PostScript picture | eps epsf epsi eps2 eps3 | open | L | ConvertX |
 | ☑ | Windows drawings | emf wmf | open | M | ConvertX |
 | ☑ | Mouse pointers | cur ani xcur | open, save | S | both |
@@ -123,7 +122,7 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 | ☑ | Float maps | pfm phm | open, save | S | ConvertX |
 | ☑ | Astronomy | fits fit fts | open, save | M | ConvertX |
 | ☑ | Medical scans | dcm | open | L | ConvertX |
-| ☐ | JPEG XR | jxr | open | L | convert |
+| ☑ | JPEG XR | jxr | open | L | convert |
 | ☑ | GIMP | xcf | open | M | both |
 | ☑ | Krita, the picture inside | kra | open | S | convert |
 | ☑ | OpenRaster | ora | open | S | ConvertX |
@@ -258,7 +257,7 @@ Everything else that the two projects name. Mostly game files, old recorders, la
 
 ## Left out
 
-- **Test patterns, clipboards, devices and network addresses.** `8bim` `8bimtext` `8bimwtext` `alias_pix` `alsa` `any` `app1` `app1jpeg` `bin` `brender_pix` `canvas` `caption` `cdda` `clipboard` `concat` `dash` `dat` `data` `dpx_pipe` `ept` `ept2` `ept3` `exif` `exr_pipe` `fbdev` `ffmeta` `ffmetadata` `fractal` `ftp` `ftxt` `fxg` `gimppath` `gradient` `hald` `histogram` `hls` `http` `https` `icc` `icm` `identity` `idf` `iec61883` `image` `image2` `image2pipe` `info` `inline` `iptc` `iptctext` `iptcwtext` `j2k_pipe` `jack` `jpeg_pipe` `jpegls_pipe` `kmsgrab` `label` `latm` `lavfi` `loas` `map` `mask` `mat` `matte` `mpc` `mpjpeg` `msl` `msvg` `mvg` `null` `number` `openal` `oss` `pattern` `pdfpage` `plasma` `png_pipe` `pocketmod` `preview` `pulse` `qoi_pipe` `radial` `rawvideo` `rsvg` `rtp` `rtsp` `sap` `screenshot` `sdp` `sgi_pipe` `smjpeg` `sndio` `sparse` `spdif` `stegano` `strimg` `svg_pipe` `thumbnail` `tiff_pipe` `tile` `tim` `tty` `uil` `vid` `video4linux2` `vst` `vt` `webp_pipe` `x` `x11grab` `xmp`
+- **Test patterns, clipboards, devices and network addresses.** `8bim` `8bimtext` `8bimwtext` `alias_pix` `alsa` `any` `app1` `app1jpeg` `bin` `brender_pix` `canvas` `caption` `cdda` `clipboard` `concat` `dash` `dat` `data` `dpx_pipe` `ept` `ept2` `ept3` `exif` `exr_pipe` `fbdev` `ffmeta` `ffmetadata` `fractal` `ftp` `ftxt` `fxg` `gimppath` `gradient` `hald` `histogram` `hls` `http` `https` `icc` `icm` `identity` `idf` `iec61883` `image` `image2` `image2pipe` `info` `inline` `iptc` `iptctext` `iptcwtext` `j2k_pipe` `jack` `jpeg_pipe` `jpegls_pipe` `jpt` `kmsgrab` `label` `latm` `lavfi` `loas` `map` `mask` `mat` `matte` `mpc` `mpjpeg` `msl` `msvg` `mvg` `null` `number` `openal` `oss` `pattern` `pdfpage` `plasma` `png_pipe` `pocketmod` `preview` `pulse` `qoi_pipe` `radial` `rawvideo` `rsvg` `rtp` `rtsp` `sap` `screenshot` `sdp` `sgi_pipe` `smjpeg` `sndio` `sparse` `spdif` `stegano` `strimg` `svg_pipe` `thumbnail` `tiff_pipe` `tile` `tim` `tty` `uil` `vid` `video4linux2` `vst` `vt` `webp_pipe` `x` `x11grab` `xmp`
 - **Bare samples without a header, which nobody can recognise.** `al` `alaw` `aptx` `aptxhd` `b` `bayer` `bayera` `bgr` `bgra` `bgro` `bitpacked` `c` `cmyk` `cmyka` `f32be` `f32le` `f64be` `f64le` `g` `gray` `graya` `k` `m` `mono` `msbc` `mulaw` `o` `pal` `pcm` `pgmyuv` `r` `r16` `r24` `r32` `rgb565` `rgbo` `s16be` `s16le` `s24be` `s24le` `s32be` `s32le` `s8` `sb` `sbc` `sln` `sw` `u16be` `u16le` `u24be` `u24le` `u32be` `u32le` `u8` `ub` `ul` `uw` `uyvy` `v210` `v210x` `v308` `v408` `v410` `y` `y41p` `ycbcr` `ycbcra` `yuv10`
 - **Programs and compilers: that is building software, not converting files.** `als` `asm` `asm-arm-linux` `asm-arm-windows` `asm-arm64-linux` `asm-arm64-windows` `asm-riscv64-linux` `asm-wasm` `asm-x86-64-linux` `asm-x86-64-windows` `asm-x86-linux` `asm-x86-windows` `bat` `batch` `cpp` `cs` `css` `dll` `elf` `elf-arm` `elf-arm64` `elf-riscv64` `elf-x86` `exe` `exe-arm` `exe-arm64` `exe-x86` `go` `grub` `js` `less` `py` `rs` `s` `scss` `sh` `wasm` `wat`
 - **Protected on purpose, or a brand of printer only.** `aa` `aax` `lit` `pcl` `pclm` `pwg` `rpgmvp` `xps`

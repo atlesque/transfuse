@@ -36,6 +36,11 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
         .Dds => return decode_dds(data)?
         .Dicom => return decode_dicom(data)?
         .Exr => return decode_exr(data)?
+        .Jp2 => return decode_jp2(data)?
+        .Jxr => return decode_jxr(data)?
+        .Avif => return decode_heic(data)?
+        .Jxl => return decode_jxl(data)?
+        .Raw => return decode_raw(data)?
         .Emf => return decode_emf(data)?
         .Wmf => return decode_wmf(data)?
         .Eps => return decode_eps(data)?

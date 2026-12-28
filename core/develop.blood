@@ -1,0 +1,409 @@
+/// Develops what a sensor saw: finds the two colours that each dot misses, and brings all of them to sRGB. When a small
+/// photo by the camera is at hand, the colours and the tones are worked out so that the large one looks like it.
+namespace transfuse
+
+/// Bends straight light into the numbers of a picture: places on a curve, both as roots so that shadows get their share.
+priv struct Tone { x: Vec<f64> = [], y: Vec<f64> = [] }
+
+priv fn Tone.at(b: Tone, v: f64) -> f64 { along(b.x, b.y, v) }
+priv fn Tone.back(b: Tone, v: f64) -> f64 { along(b.y, b.x, v) }
+
+/// The line through points, and straight on after the last.
+priv fn along(x: [f64], y: [f64], v: f64) -> f64 {
+    let i: u64 = 1
+    while i + 1 < x.len() && x[i] < v { i += 1 }
+    let wide = x[i] - x[i - 1]
+    if wide < 0.0000001 { return y[i] }
+    y[i - 1] + (y[i] - y[i - 1]) * (v - x[i - 1]) / wide
+}
+
+priv fn to_light(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+priv fn to_shade(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+
+/// How most sensors see the three colours of a screen, turned over.
+const USUAL_INKS: [f64; 9] = [1.75, -0.65, -0.1, -0.2, 1.5, -0.3, 0.0, -0.5, 1.5]
+
+/// How a sensor's colours become those of a picture: a table, a bend, and where white is.
+priv struct Bathed { m: Vec<f64>, bend: Tone, off: f64 = 0.0 }
+
+@overflow(wrap)
+fn develop(move n: Negative, example: Option<image.Image>, way: u64) -> image.Image fails { Error } {
+    if n.wide < 8 || n.high < 8 { fail raw_bad() }
+    let (w, h) = (n.wide, n.high)
+    if n.v.len() < n.w * n.h * n.ways || n.top + h > n.h || n.left + w > n.w { fail raw_bad() }
+    // How often each number occurs in the picture itself.
+    let often: Vec<u32> = Vec.filled(65536, 0u32)
+    for y in 0..h { let o = ((n.top + y) * n.w + n.left) * n.ways; for x in 0..w * n.ways { let k = n.v[o + x].to_u64(); often[k] = often[k] + 1 } }
+    let total = w * h * n.ways
+    let most = rank_of(often, total, 0.99999)
+    if n.black.len() != 4 { let low = std.num.min<f32>(rank_of(often, total, 0.0002), most / 8.0); n.black = [low, low, low, low] }
+    // Numbers that never come near the top say that white is lower than the file claims.
+    if n.white <= 0.0 || n.white > most * 1.05 && n.inks.len() == 0 { n.white = most }
+    if n.white > most && most > n.white * 0.9 { n.white = most }
+    for b in n.black { if b >= n.white { fail raw_bad() } }
+    if n.mono { return grey_photo(n) }
+    let (red, blue) = (false, false)
+    for m in n.mask { if m == 0 { red = true }; if m == 2 { blue = true } }
+    if n.ways == 1 && (n.mask.len() != n.mw * n.mh || !red || !blue) { n.mask = guessed_mask(n); n.mw = 2; n.mh = 2 }
+    // The colours of both pictures in 60 by 40 pieces.
+    let ours = pieces(n)
+    let bath: Option<Bathed> = .None
+    if example is .Some(p) {
+        // The small photo can be upright already while the dots are not: what fits best is right.
+        let shape = w.to_f64() / h.to_f64()
+        bath = fitted(ours, p, shape)
+        let back: u64 = match way { 6 => 8, 8 => 6, 3 => 3, _ => 1 }
+        if back != 1 { if fitted(ours, upright(p.clone(), back), shape) is .Some(b) { if bath is .Some(a) { if b.off < a.off { bath = .Some(b.clone()) } } else { bath = .Some(b.clone()) } } }
+    }
+    if bath is .Some(t) { if !steady(t.m) { bath = .None } }
+    let own = bath is .None
+    let b = bath ?? plain_bath(n, ours)
+    // How the sensor sees white. Every colour is held to where the first of the three is full, or bright spots turn pink.
+    let .Some(back) = turned_over(b.m) else { fail raw_bad() }
+    let calm: Vec<f64> = []
+    for r in 0..3u64 { calm.push(back[r * 3] + back[r * 3 + 1] + back[r * 3 + 2]) }
+    let full: f64 = 1000000.0
+    for v in calm { if v <= 0.0001 { fail raw_bad() }; full = std.num.min<f64>(full, 1.0 / v) }
+    let m: Vec<f32> = []
+    for r in 0..3u64 { for c in 0..3u64 { m.push((b.m[r * 3 + c] * calm[c]).to_f32()) } }
+    // Straight on from the last known place, but so that the brightest there can be is white.
+    let bend = b.bend
+    let last = bend.x[bend.x.len() - 1]
+    if !own && std.f64.sqrt(full) > last * 1.02 { let end = std.num.max<f64>(bend.y[bend.y.len() - 1] / last * std.f64.sqrt(full), 1.0); bend.x.push(std.f64.sqrt(full)); bend.y.push(end) }
+    let shade: Vec<u8> = Vec.with_capacity(65536)
+    for i in 0..65536u64 { shade.push((std.num.clamp<f64>(bend.at(std.f64.sqrt(i.to_f64() / 65535.0 * full)), 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+    // From here on every colour runs from 0 to 65535, and the three are alike where the picture is grey.
+    let gain: Vec<f32> = []
+    for c in 0..3u64 { gain.push((65535.0 / calm[c] / full).to_f32()) }
+    let v: Vec<u16> = Vec.with_capacity(w * h * n.ways)
+    let mask: Vec<u8> = []
+    if n.ways == 1 { for y in 0..n.mh { for x in 0..n.mw { mask.push(n.mask[(n.top + y) % n.mh * n.mw + (n.left + x) % n.mw]) } } }
+    for y in 0..h {
+        let o = ((n.top + y) * n.w + n.left) * n.ways
+        for x in 0..w * n.ways {
+            let (i, c): (u64, u64) = if n.ways == 1 { ((n.top + y) % 2 * 2 + (n.left + x) % 2, mask[y % n.mh * n.mw + x % n.mw].to_u64()) } else { (0, std.num.min<u64>(x % n.ways, 2)) }
+            v.push(std.num.clamp<f32>((n.v[o + x].to_f32() - n.black[i]) / (n.white - n.black[i]) * gain[c] + 0.5, 0.0, 65535.0).to_u16())
+        }
+    }
+    let ways = n.ways
+    n.v = []
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    if ways > 1 {
+        for i in 0..w * h { finish(mut px, v[i * ways].to_f32(), v[i * ways + 1].to_f32(), v[i * ways + 2].to_f32(), m, shade) }
+        return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+    }
+    if n.mw == 2 && n.mh == 2 && greens(mask) == 2 { bayer(v, w, h, mask, m, shade, mut px) } else { any_mask(v, w, h, mask, n.mw, n.mh, m, shade, mut px) }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+}
+
+priv fn greens(mask: [u8]) -> u64 { let k: u64 = 0; for m in mask { if m == 1 { k += 1 } }; if mask.len() == 4 && mask[0] == mask[3] || mask.len() == 4 && mask[1] == mask[2] { k } else { 0 } }
+
+@inline
+@overflow(wrap)
+priv fn finish(mut px: Vec<u8>, r: f32, g: f32, b: f32, m: [f32], shade: [u8]) {
+    px.push(shade[std.num.clamp<f32>(m[0] * r + m[1] * g + m[2] * b, 0.0, 65535.0).to_u64()])
+    px.push(shade[std.num.clamp<f32>(m[3] * r + m[4] * g + m[5] * b, 0.0, 65535.0).to_u64()])
+    px.push(shade[std.num.clamp<f32>(m[6] * r + m[7] * g + m[8] * b, 0.0, 65535.0).to_u64()])
+    px.push(255u8)
+}
+
+/// Whether a table has a grey, and strong enough in every colour.
+priv fn steady(m: [f64]) -> bool {
+    let .Some(back) = turned_over(m) else { return false }
+    let (lo, hi): (f64, f64) = (1000000.0, 0.0)
+    for r in 0..3u64 { let v = back[r * 3] + back[r * 3 + 1] + back[r * 3 + 2]; lo = std.num.min<f64>(lo, v); hi = std.num.max<f64>(hi, v) }
+    lo > 0.0 && hi < lo * 12.0
+}
+
+/// A sensor without colours.
+priv fn grey_photo(n: Negative) -> image.Image {
+    let shade: Vec<u8> = []
+    for i in 0..65536u64 { shade.push((to_shade(std.num.clamp<f64>((i.to_f64() - n.black[0].to_f64()) / (n.white - n.black[0]).to_f64(), 0.0, 1.0)) * 255.0 + 0.5).to_u8()) }
+    let px: Vec<u8> = Vec.with_capacity(n.wide * n.high * 4)
+    for y in 0..n.high { for x in 0..n.wide { let s = shade[n.v[(n.top + y) * n.w + n.left + x].to_u64()]; for _ in 0..3u64 { px.push(s) }; px.push(255u8) } }
+    image.Image { w: n.wide.to_u32(), h: n.high.to_u32(), pixels: move px }
+}
+
+/// Two of every four dots are green, and those two are nearly alike. That says which.
+@overflow(wrap)
+priv fn guessed_mask(n: Negative) -> Vec<u8> {
+    let (a, b): (f64, f64) = (0.0, 0.0)
+    let y = n.top / 2 * 2 + 16
+    while y + 18 < n.top + n.high {
+        let x = n.left / 2 * 2 + 16
+        while x + 18 < n.left + n.wide {
+            let s: [i64; 4] = [0, 0, 0, 0]
+            for j in 0..8u64 { for i in 0..8u64 { let k = j % 2 * 2 + i % 2; s[k] = s[k] + n.v[(y + j) * n.w + x + i].to_i64() } }
+            if std.f64.abs((s[0] - s[3]).to_f64()) < std.f64.abs((s[1] - s[2]).to_f64()) { b += 1.0 } else { a += 1.0 }
+            x += 32
+        }
+        y += 32
+    }
+    if a < b { [1u8, 0, 2, 1] } else { [0u8, 1, 1, 2] }
+}
+
+const PIECES_X: u64 = 60
+const PIECES_Y: u64 = 40
+
+/// The mean of each colour in every piece, from 0 (black) to 1 (white), and whether any of it is too bright to tell.
+@overflow(wrap)
+priv fn pieces(n: Negative) -> Vec<[f64; 4]> {
+    let out: Vec<[f64; 4]> = []
+    let burnt = n.white - (n.white - n.black[0]) * 0.02
+    for j in 0..PIECES_Y { for i in 0..PIECES_X {
+        let (sum, many, hot): ([f64; 3], [f64; 3], f64) = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0)
+        let (y0, y1) = (n.top + j * n.high / PIECES_Y, n.top + (j + 1) * n.high / PIECES_Y)
+        let (x0, x1) = (n.left + i * n.wide / PIECES_X, n.left + (i + 1) * n.wide / PIECES_X)
+        for y in y0..y1 { for x in x0..x1 { for c in 0..n.ways {
+            let k: u64 = if n.ways == 1 { n.mask[y % n.mh * n.mw + x % n.mw].to_u64() } else { std.num.min<u64>(c, 2) }
+            let dark = if n.ways == 1 { n.black[y % 2 * 2 + x % 2] } else { n.black[0] }
+            let v = n.v[(y * n.w + x) * n.ways + c].to_f32()
+            sum[k] = sum[k] + (std.num.max<f32>(v - dark, 0.0) / (n.white - dark)).to_f64()
+            many[k] = many[k] + 1.0
+            if v > burnt { hot += 1.0 }
+        } } }
+        for k in 0..3u64 { sum[k] = sum[k] / std.num.max<f64>(many[k], 1.0) }
+        out.push([sum[0], sum[1], sum[2], hot / std.num.max<f64>(many[0] + many[1] + many[2], 1.0)])
+    } }
+    out
+}
+
+/// Works out the colours from the camera's own small photo: a table of three by three, then a bend that is the same for all three, by turns.
+priv fn fitted(ours: [[f64; 4]], p: image.Image, shape: f64) -> Option<Bathed> {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    // Some cameras put black bars above and below.
+    let (top, end) = (0u64, h)
+    while top < h / 4 && is_bar(p, top) { top += 1 }
+    while end > h * 3 / 4 && is_bar(p, end - 1) { end -= 1 }
+    if top == h / 4 || top < 3 || end + 3 > h { top = 0; end = h }
+    let high = end - top
+    if (w < high) != (shape < 1.0) { return .None }
+    // The one that is wider for its height shows less above and below.
+    let ratio = w.to_f64() / high.to_f64() / shape
+    let (cw, ch): (f64, f64) = if ratio > 1.0 { (1.0, 1.0 / ratio) } else { (ratio, 1.0) }
+    let (cells, theirs): (Vec<[f64; 3]>, Vec<[f64; 3]>) = ([], [])
+    let light: Vec<f64> = []
+    for i in 0..256u64 { light.push(to_light(i.to_f64() / 255.0)) }
+    for j in 0..PIECES_Y { for i in 0..PIECES_X {
+        // Where the piece is in the small photo.
+        let u = [i.to_f64() / PIECES_X.to_f64(), (i + 1).to_f64() / PIECES_X.to_f64()]
+        let t = [j.to_f64() / PIECES_Y.to_f64(), (j + 1).to_f64() / PIECES_Y.to_f64()]
+        let (x0, x1, y0, y1) = (about_middle(u[0], cw) * w.to_f64(), about_middle(u[1], cw) * w.to_f64(), about_middle(t[0], ch) * high.to_f64(), about_middle(t[1], ch) * high.to_f64())
+        if x0 < -0.01 || y0 < -0.01 || x1 > w.to_f64() + 0.01 || y1 > high.to_f64() + 0.01 { continue }
+        let o = ours[j * PIECES_X + i]
+        if o[3] > 0.0 { continue }
+        let (xa, xb) = (std.num.max<f64>(x0 + 0.5, 0.0).to_u64(), std.num.min<u64>(std.num.max<u64>((x1 + 0.5).to_u64(), std.num.max<f64>(x0 + 0.5, 0.0).to_u64() + 1), w))
+        let (ya, yb) = (std.num.max<f64>(y0 + 0.5, 0.0).to_u64(), std.num.min<u64>(std.num.max<u64>((y1 + 0.5).to_u64(), std.num.max<f64>(y0 + 0.5, 0.0).to_u64() + 1), high))
+        let (sum, many, hot): ([f64; 3], f64, bool) = ([0.0, 0.0, 0.0], 0.0, false)
+        for y in ya..yb { for x in xa..xb { let k = ((y + top) * w + x) * 4; for c in 0..3u64 { let v = p.pixels[k + c]; sum[c] = sum[c] + light[v.to_u64()]; if v > 251 { hot = true } }; many += 1.0 } }
+        if many == 0.0 || hot { continue }
+        cells.push([o[0], o[1], o[2]])
+        theirs.push([sum[0] / many, sum[1] / many, sum[2] / many])
+    } }
+    if cells.len() < 200 { return .None }
+    let goal: Vec<[f64; 3]> = theirs.clone()
+    let (m, bend): (Vec<f64>, Tone) = ([], Tone {})
+    let weight: Vec<f64> = Vec.filled(cells.len(), 1.0f64)
+    let start: Vec<f64> = [0.0, 0.0, 0.0]
+    let worst: f64 = 1.0
+    for turn in 0..40u64 {
+        // The table that comes nearest, with the same care for shadows as for light.
+        let (a, b): (Vec<f64>, Vec<f64>) = (Vec.filled(9, 0.0f64), Vec.filled(9, 0.0f64))
+        for i in 0..cells.len() {
+            let (c, g) = (cells[i], goal[i])
+            let k = weight[i] / ((g[0] + g[1] + g[2]) / 3.0 + 0.03)
+            for r in 0..3u64 { for q in 0..3u64 { a[r * 3 + q] = a[r * 3 + q] + k * c[r] * c[q]; b[r * 3 + q] = b[r * 3 + q] + k * c[r] * g[q] } }
+        }
+        // At first only how strong each colour is: with the bend still unknown, a whole table would run off.
+        if turn < 5 { for r in 0..3u64 { if a[r * 4] <= 0.0 { return .None } }; m = [b[0] / a[0], 0.0, 0.0, 0.0, b[4] / a[4], 0.0, 0.0, 0.0, b[8] / a[8]] } else {
+            // And then a table that doesn't move away from the usual one without a reason.
+            for r in 0..3u64 { let hold = a[r * 4] * 0.001; for q in 0..3u64 { b[r * 3 + q] = b[r * 3 + q] + hold * USUAL_INKS[q * 3 + r] * start[r] }; a[r * 4] = a[r * 4] + hold }
+            let .Some(back) = turned_over(a) else { return .None }
+            m = []
+            for r in 0..3u64 { for c in 0..3u64 { let s: f64 = 0.0; for k in 0..3u64 { s += back[c * 3 + k] * b[k * 3 + r] }; m.push(s) } }
+        }
+        if turn == 4 { start = [m[0], m[4], m[8]] }
+        // The bend: all pairs in order of brightness, in 24 heaps.
+        let pairs: Vec<(f64, f64)> = []
+        for i in 0..cells.len() { let c = cells[i]; for r in 0..3u64 { pairs.push((std.f64.sqrt(std.num.max<f64>(m[r * 3] * c[0] + m[r * 3 + 1] * c[1] + m[r * 3 + 2] * c[2], 0.0)), to_shade(theirs[i][r]))) } }
+        pairs.sort_by(|x, y| if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal })
+        let heaps: Vec<(f64, f64, f64)> = []
+        for q in 0..24u64 {
+            let (from, to) = (q * pairs.len() / 24, (q + 1) * pairs.len() / 24)
+            let (x, y): (f64, f64) = (0.0, 0.0)
+            for i in from..to { x += pairs[i].0; y += pairs[i].1 }
+            let many = (to - from).to_f64()
+            heaps.push((x / many, y / many, 1.0))
+            // Never downwards: heaps that go down are put together.
+            while heaps.len() > 1 && (heaps[heaps.len() - 1].1 <= heaps[heaps.len() - 2].1 || heaps[heaps.len() - 1].0 < heaps[heaps.len() - 2].0 + 0.004) {
+                let (p, q) = (heaps[heaps.len() - 2], heaps[heaps.len() - 1])
+                let s = p.2 + q.2
+                heaps.truncate(heaps.len() - 2)
+                heaps.push(((p.0 * p.2 + q.0 * q.2) / s, (p.1 * p.2 + q.1 * q.2) / s, s))
+            }
+        }
+        bend = Tone { x: [0.0], y: [0.0] }
+        for p in heaps { if p.0 > bend.x[bend.x.len() - 1] + 0.002 && p.1 > bend.y[bend.y.len() - 1] { bend.x.push(p.0); bend.y.push(p.1) } }
+        if bend.x.len() < 3 { return .None }
+        // Pieces that stay far off are of something else, such as a corner that the camera has bent straight.
+        let off: Vec<f64> = []
+        for i in 0..cells.len() {
+            let (c, s) = (cells[i], 0.0f64)
+            for r in 0..3u64 {
+                let made = bend.at(std.f64.sqrt(std.num.max<f64>(m[r * 3] * c[0] + m[r * 3 + 1] * c[1] + m[r * 3 + 2] * c[2], 0.0)))
+                s += std.f64.abs(made - to_shade(theirs[i][r]))
+                let g = bend.back(to_shade(theirs[i][r]))
+                goal[i][r] = g * g
+            }
+            off.push(s)
+        }
+        let sorted = off.clone()
+        sorted.sort_by(|x, y| if x < y { .Less } else if x > y { .Greater } else { .Equal })
+        let usual = sorted[sorted.len() / 2]
+        worst = usual
+        if turn == 39 && usual > 0.25 { return .None }
+        if turn > 25 { for i in 0..off.len() { weight[i] = 1.0 / (1.0 + off[i] * off[i] / (usual * usual * 12.0 + 0.0004)) } }
+    }
+    .Some(Bathed { m: move m, bend: move bend, off: worst })
+}
+
+/// Without an example: the colours that the file names, or usual ones with the mean of the picture as grey, and as bright as it can be.
+priv fn plain_bath(n: Negative, ours: [[f64; 4]]) -> Bathed {
+    let calm: Vec<f64> = n.calm.clone()
+    if calm.len() != 3 {
+        let sum: [f64; 3] = [0.0, 0.0, 0.0]
+        for o in ours { if o[3] == 0.0 { for c in 0..3u64 { sum[c] = sum[c] + o[c] } } }
+        calm = []
+        for c in 0..3u64 { calm.push(std.num.max<f64>(sum[c], 0.0001) / std.num.max<f64>(sum[1], 0.0001)) }
+    }
+    let ink: Vec<f64> = if n.inks.len() == 9 { n.inks.clone() } else { USUAL_INKS.to_vec() }
+    let bright: Vec<f64> = []
+    for o in ours { bright.push((o[0] / calm[0] + o[1] / calm[1] * 2.0 + o[2] / calm[2]) / 4.0) }
+    bright.sort_by(|x, y| if x < y { .Less } else if x > y { .Greater } else { .Equal })
+    let up = std.num.clamp<f64>(0.8 / std.num.max<f64>(bright[bright.len() * 98 / 100], 0.0001), 0.3, 30.0)
+    let m: Vec<f64> = []
+    for r in 0..3u64 { for c in 0..3u64 { m.push(ink[r * 3 + c] / calm[c] * up) } }
+    let b = Tone {}
+    for i in 0..65u64 { let x = i.to_f64() / 64.0; let y = to_shade(x * x); b.x.push(x); b.y.push(y * 0.6 + y * y * (3.0 - 2.0 * y) * 0.4) }
+    for x in [1.1f64, 6.0] { b.x.push(x); b.y.push(1.0) }
+    Bathed { m: move m, bend: move b }
+}
+
+/// The usual mask, where every four dots have two greens. Green follows the edges of the picture, and the other two follow green.
+@overflow(wrap)
+priv fn bayer(v: [u16], w: u64, h: u64, mask: [u8], m: [f32], shade: [u8], mut px: Vec<u8>) {
+    // Two dots more on every side, mirrored so that the colours stay in step.
+    let row = w + 4
+    let s: Vec<f32> = Vec.with_capacity(row * (h + 4))
+    for y in 0..h + 4 { let o = edge_fold(y, h) * w; for x in 0..row { s.push(v[o + edge_fold(x, w)].to_f32()) } }
+    let g: Vec<f32> = s.clone()
+    // Which places are green: those where x + y is even, or odd.
+    let odd: u64 = if mask[0] == 1 { 1 } else { 0 }
+    for y in 2..h + 2 {
+        let x = 2 + (y + odd) % 2
+        while x < w + 2 {
+            let o = y * row + x
+            let (l, r, u, d, c) = (s[o - 1], s[o + 1], s[o - row], s[o + row], s[o])
+            let (cx, cy) = (c * 2.0 - s[o - 2] - s[o + 2], c * 2.0 - s[o - 2 * row] - s[o + 2 * row])
+            let (dx, dy) = (std.f32.abs(l - r) + std.f32.abs(cx) + 1.0, std.f32.abs(u - d) + std.f32.abs(cy) + 1.0)
+            let (gx, gy) = ((l + r) * 0.5 + cx * 0.25, (u + d) * 0.5 + cy * 0.25)
+            // The smoother way counts most.
+            let (kx, ky) = (dy * dy, dx * dx)
+            let e = (gx * kx + gy * ky) / (kx + ky)
+            let (lo, hi) = (std.num.min<f32>(std.num.min<f32>(l, r), std.num.min<f32>(u, d)), std.num.max<f32>(std.num.max<f32>(l, r), std.num.max<f32>(u, d)))
+            g[o] = std.num.clamp<f32>(e, lo * 0.5, std.num.min<f32>(hi * 1.5, 65535.0))
+            x += 2
+        }
+    }
+    // The border got no green of its own.
+    for y in 0..h + 4 { for x in 0..row { if y < 2 || y >= h + 2 || x < 2 || x >= w + 2 { g[y * row + x] = g[(edge_fold(y, h) + 2) * row + edge_fold(x, w) + 2] } } }
+    for y in 2..h + 2 { for x in 2..w + 2 {
+        let o = y * row + x
+        let c = mask[y % 2 * 2 + x % 2]
+        let t = g[o]
+        if c == 1 {
+            let side = t + (s[o - 1] - g[o - 1] + s[o + 1] - g[o + 1]) * 0.5
+            let over = t + (s[o - row] - g[o - row] + s[o + row] - g[o + row]) * 0.5
+            if mask[y % 2 * 2 + (x + 1) % 2] == 0 { finish(mut px, side, t, over, m, shade) } else { finish(mut px, over, t, side, m, shade) }
+        } else {
+            let other = t + (s[o - row - 1] - g[o - row - 1] + s[o - row + 1] - g[o - row + 1] + s[o + row - 1] - g[o + row - 1] + s[o + row + 1] - g[o + row + 1]) * 0.25
+            if c == 0 { finish(mut px, s[o], t, other, m, shade) } else { finish(mut px, other, t, s[o], m, shade) }
+        }
+    } }
+}
+
+/// Any other mask, such as Fujifilm's of six by six: green from the nearest greens along both ways, then the other two from their distance to green.
+@overflow(wrap)
+priv fn any_mask(v: [u16], w: u64, h: u64, mask: [u8], mw: u64, mh: u64, m: [f32], shade: [u8], mut px: Vec<u8>) {
+    let g: Vec<f32> = Vec.with_capacity(w * h)
+    // For every place of the mask: the neighbours of each colour within two dots, with how much they count.
+    let near: Vec<Vec<(i64, i64, f32)>> = []
+    for y in 0..mh { for x in 0..mw { for c in 0..3u8 {
+        let list: Vec<(i64, i64, f32)> = []
+        for j in 0..5u64 { for i in 0..5u64 {
+            let (dx, dy) = (i.to_i64() - 2, j.to_i64() - 2)
+            if mask[(y + mh * 2 + j - 2) % mh * mw + (x + mw * 2 + i - 2) % mw] == c && (dx != 0 || dy != 0) { let far = (dx * dx + dy * dy).to_f32(); list.push((dx, dy, 1.0 / (far * far))) }
+        } }
+        near.push(move list)
+    } } }
+    for y in 0..h { for x in 0..w {
+        let k = y % mh * mw + x % mw
+        let own = v[y * w + x].to_f32()
+        if mask[k] == 1 { g.push(own); continue }
+        // Along the row and along the column, each from the nearest green on both sides.
+        let (est, rough): ([f32; 2], [f32; 2]) = ([0.0, 0.0], [0.0, 0.0])
+        for way in 0..2u64 {
+            let (got, far): ([f32; 2], [f32; 2]) = ([0.0, 0.0], [0.0, 0.0])
+            for side in 0..2u64 { for step in 1..4u64 {
+                let (px, py) = (if way == 0 { if side == 0 { x.to_i64() - step.to_i64() } else { (x + step).to_i64() } } else { x.to_i64() }, if way == 1 { if side == 0 { y.to_i64() - step.to_i64() } else { (y + step).to_i64() } } else { y.to_i64() })
+                if px < 0 || py < 0 || px >= w.to_i64() || py >= h.to_i64() { break }
+                let (qx, qy) = (px.to_u64(), py.to_u64())
+                if mask[qy % mh * mw + qx % mw] == 1 { got[side] = v[qy * w + qx].to_f32(); far[side] = 1.0 / step.to_f32(); break }
+            } }
+            let all = far[0] + far[1]
+            if all > 0.0 { est[way] = (got[0] * far[0] + got[1] * far[1]) / all; rough[way] = if far[0] > 0.0 && far[1] > 0.0 { std.f32.abs(got[0] - got[1]) + 64.0 } else { 20000.0 } } else { rough[way] = 1000000.0 }
+        }
+        let (kx, ky) = (1.0 / (rough[0] * rough[0]), 1.0 / (rough[1] * rough[1]))
+        g.push((est[0] * kx + est[1] * ky) / (kx + ky))
+    } }
+    for y in 0..h { for x in 0..w {
+        let k = y % mh * mw + x % mw
+        let o = y * w + x
+        let c = mask[k].to_u64()
+        let t = g[o]
+        let out: [f32; 3] = [t, t, t]
+        for q in [0u64, 2] {
+            if q == c { out[q] = v[o].to_f32(); continue }
+            let (sum, all): (f32, f32) = (0.0, 0.0)
+            for p in near[k * 3 + q] {
+                let (px, py) = (x.to_i64() + p.0, y.to_i64() + p.1)
+                if px < 0 || py < 0 || px >= w.to_i64() || py >= h.to_i64() { continue }
+                let i = py.to_u64() * w + px.to_u64()
+                sum += (v[i].to_f32() - g[i]) * p.2
+                all += p.2
+            }
+            if all > 0.0 { out[q] = t + sum / all }
+        }
+        finish(mut px, out[0], out[1], out[2], m, shade)
+    } }
+}
+
+/// The number that a part of all dots stays below.
+priv fn rank_of(often: [u32], total: u64, part: f64) -> f32 {
+    let (left, i) = ((total.to_f64() * part).to_u64(), 0u64)
+    while i < 65535 && often[i].to_u64() <= left { left -= often[i].to_u64(); i += 1 }
+    i.to_f32()
+}
+
+/// Whether a row of a picture is as good as black.
+priv fn is_bar(p: image.Image, y: u64) -> bool {
+    let (sum, w): (u64, u64) = (0, p.w.to_u64())
+    for x in 0..w { sum += p.pixels[(y * w + x) * 4 + 1].to_u64() }
+    sum < w * 12
+}
+
+priv fn about_middle(v: f64, c: f64) -> f64 { (v - 0.5) / c + 0.5 }
+
+/// A place in a row with two mirrored dots on both sides.
+@inline
+priv fn edge_fold(i: u64, n: u64) -> u64 { if i < 2 { 2 - i } else if i - 2 >= n { 2 * n - 2 - (i - 2) } else { i - 2 } }

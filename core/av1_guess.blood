@@ -1,0 +1,280 @@
+/// AV1's guesses: a block of dots drawn from the finished dots above it and to its left.
+namespace transfuse
+
+/// What to draw and where.
+@derive(Copy)
+struct Plot {
+    x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0,
+    /// The length of a row in memory, and the last dot that counts.
+    wide: u64 = 0, most_x: u64 = 0, most_y: u64 = 0,
+    depth: u64 = 8, up: bool = false, left: bool = false, up_right: bool = false, down_left: bool = false,
+    mode: u64 = 0, filter: u64 = 5, angle: i64 = 0, edges: bool = false, smooth: bool = false
+}
+
+@inline
+priv fn av1_clip(v: i32, most: i32) -> u16 { (if v < 0 { 0 } else if v > most { most } else { v }).to_u16() }
+
+/// Dots straight from a list of colours.
+fn av1_dots(mut d: Vec<u16>, pal: [u16; 24], from: u64, map: [u8], t: Plot, x: u64, y: u64) {
+    for j in 0..t.h { for i in 0..t.w { d[(t.y + j) * t.wide + t.x + i] = pal[from + map[(y + j) * 64 + x + i].to_u64()] } }
+}
+
+/// The edges are kept from place 16 on, so that there is room in front of them.
+@overflow(wrap)
+fn av1_guess(mut d: Vec<u16>, mut up: Vec<i32>, mut side: Vec<i32>, mut spare: Vec<i32>, t: Plot) {
+    let (x, y, w, h, wide) = (t.x, t.y, t.w, t.h, t.wide)
+    let at = y * wide + x
+    let n = w + h
+    let half = 1i32 << (t.depth - 1).to_i32()
+    let most = half * 2 - 1
+    if t.up {
+        let last = std.num.min<u64>(t.most_x, x + (if t.up_right { 2 * w } else { w }) - 1) - x
+        for i in 0..n { up[16 + i] = d[at - wide + std.num.min<u64>(i, last)].to_i32() }
+    } else { let v = if t.left { d[at - 1].to_i32() } else { half - 1 }; for i in 0..n { up[16 + i] = v } }
+    if t.left {
+        let last = std.num.min<u64>(t.most_y, y + (if t.down_left { 2 * h } else { h }) - 1) - y
+        for i in 0..n { side[16 + i] = d[at + std.num.min<u64>(i, last) * wide - 1].to_i32() }
+    } else { let v = if t.up { d[at - wide].to_i32() } else { half + 1 }; for i in 0..n { side[16 + i] = v } }
+    let corner = if t.up { if t.left { d[at - wide - 1].to_i32() } else { d[at - wide].to_i32() } } else if t.left { d[at - 1].to_i32() } else { half }
+    up[15] = corner
+    side[15] = corner
+    if t.filter < 5 { av1_ripple(mut d, up, side, t, most); return }
+    if t.mode >= 1 && t.mode <= 8 { av1_slant(mut d, mut up, mut side, mut spare, t, most); return }
+    if t.mode == 0 {
+        let sum: i32 = 0
+        if t.left { for i in 0..h { sum += side[16 + i] } }
+        if t.up { for i in 0..w { sum += up[16 + i] } }
+        let k = ((if t.left { h } else { 0 }) + (if t.up { w } else { 0 })).to_i32()
+        let v = (if k == 0 { half } else { (sum + (k >> 1)) / k }).to_u16()
+        for j in 0..h { let o = at + j * wide; for i in 0..w { d[o + i] = v } }
+    } else if t.mode < 12 {
+        let (ex, ey) = (w - 4, h - 4)
+        let (right, bottom) = (up[15 + w], side[15 + h])
+        for j in 0..h {
+            let o = at + j * wide
+            let (a, s) = (AV_EASE[ey + j].to_i32(), side[16 + j])
+            for i in 0..w {
+                let b = AV_EASE[ex + i].to_i32()
+                let v = if t.mode == 9 { (a * up[16 + i] + (256 - a) * bottom + b * s + (256 - b) * right + 256) >> 9 }
+                    else if t.mode == 10 { (a * up[16 + i] + (256 - a) * bottom + 128) >> 8 }
+                    else { (b * s + (256 - b) * right + 128) >> 8 }
+                d[o + i] = v.to_u16()
+            }
+        }
+    } else {
+        for j in 0..h {
+            let o = at + j * wide
+            let s = side[16 + j]
+            for i in 0..w {
+                let u = up[16 + i]
+                let (a, b, c) = (std.i32.abs(u - corner), std.i32.abs(s - corner), std.i32.abs(u + s - 2 * corner))
+                d[o + i] = (if a <= b && a <= c { s } else if b <= c { u } else { corner }).to_u16()
+            }
+        }
+    }
+}
+
+/// Groups of four by two dots, each made from the seven dots around it.
+@overflow(wrap)
+priv fn av1_ripple(mut d: Vec<u16>, up: [i32], side: [i32], t: Plot, most: i32) {
+    let p: [i32; 7] = [0i32; 7]
+    let y: u64 = 0
+    while y < t.h {
+        let x: u64 = 0
+        while x < t.w {
+            let o = (t.y + y) * t.wide + t.x + x
+            for i in 0..5u64 { p[i] = if y == 0 { up[15 + x + i] } else if x == 0 && i == 0 { side[15 + y] } else { d[o - t.wide + i - 1].to_i32() } }
+            for i in 0..2u64 { p[5 + i] = if x == 0 { side[16 + y + i] } else { d[o + i * t.wide - 1].to_i32() } }
+            for k in 0..8u64 {
+                let v: i32 = 0
+                for i in 0..7u64 { v += AV_TAPS[t.filter * 56 + k * 7 + i].to_i32() * p[i] }
+                d[o + k / 4 * t.wide + k % 4] = av1_clip(if v < 0 { -((8 - v) >> 4) } else { (v + 8) >> 4 }, most)
+            }
+            x += 4
+        }
+        y += 2
+    }
+}
+
+priv fn av1_softness(n: u64, smooth: bool, d: i64) -> u64 {
+    if smooth {
+        if n <= 8 { if d >= 64 { 2 } else if d >= 40 { 1 } else { 0 } }
+        else if n <= 16 { if d >= 48 { 2 } else if d >= 20 { 1 } else { 0 } }
+        else if n <= 24 { if d >= 4 { 3 } else { 0 } } else { 3 }
+    } else if n <= 8 { if d >= 56 { 1 } else { 0 } }
+    else if n <= 16 { if d >= 40 { 1 } else { 0 } }
+    else if n <= 24 { if d >= 32 { 3 } else if d >= 16 { 2 } else if d >= 8 { 1 } else { 0 } }
+    else if n <= 32 { if d >= 32 { 3 } else if d >= 4 { 2 } else { 1 } }
+    else { 3 }
+}
+
+@overflow(wrap)
+priv fn av1_soften(mut e: Vec<i32>, mut spare: Vec<i32>, n: u64, k: u64) {
+    if k == 0 { return }
+    let (a, b, c) = if k == 1 { (0i32, 4i32, 8i32) } else if k == 2 { (0i32, 5i32, 6i32) } else { (2i32, 4i32, 4i32) }
+    // Two more on each side, so that no place needs checking.
+    for i in 0..n { spare[2 + i] = e[15 + i] }
+    spare[0] = e[15]
+    spare[1] = e[15]
+    spare[n + 2] = e[14 + n]
+    spare[n + 3] = e[14 + n]
+    for i in 1..n { e[15 + i] = (a * (spare[i] + spare[i + 4]) + b * (spare[i + 1] + spare[i + 3]) + c * spare[i + 2] + 8) >> 4 }
+}
+
+/// Twice as many dots along an edge.
+@overflow(wrap)
+priv fn av1_double(mut e: Vec<i32>, mut spare: Vec<i32>, n: u64, most: i32) {
+    spare[0] = e[15]
+    for i in 0..n + 1 { spare[i + 1] = e[15 + i] }
+    spare[n + 2] = e[15 + n]
+    e[14] = spare[0]
+    for i in 0..n {
+        e[15 + 2 * i] = av1_clip((9 * (spare[i + 1] + spare[i + 2]) - spare[i] - spare[i + 3] + 8) >> 4, most).to_i32()
+        e[16 + 2 * i] = spare[i + 2]
+    }
+}
+
+@overflow(wrap)
+priv fn av1_slant(mut d: Vec<u16>, mut up: Vec<i32>, mut side: Vec<i32>, mut spare: Vec<i32>, t: Plot, most: i32) {
+    let (w, h) = (t.w, t.h)
+    let at = t.y * t.wide + t.x
+    let angle = [0i64, 90, 180, 45, 135, 113, 157, 203, 67][t.mode] + t.angle * 3
+    if angle == 90 { for j in 0..h { let o = at + j * t.wide; for i in 0..w { d[o + i] = up[16 + i].to_u16() } } ; return }
+    if angle == 180 { for j in 0..h { let o = at + j * t.wide; let v = side[16 + j].to_u16(); for i in 0..w { d[o + i] = v } } ; return }
+    let (more_up, more_side): (u64, u64) = (0, 0)
+    if t.edges {
+        if angle > 90 && angle < 180 && w + h >= 24 { let v = (side[16] * 5 + up[15] * 6 + up[16] * 5 + 8) >> 4; up[15] = v; side[15] = v }
+        let (du, ds) = (std.i64.abs(angle - 90), std.i64.abs(angle - 180))
+        if t.up { av1_soften(mut up, mut spare, std.num.min<u64>(w, t.most_x + 1 - t.x) + (if angle < 90 { h } else { 0 }) + 1, av1_softness(w + h, t.smooth, du)) }
+        if t.left { av1_soften(mut side, mut spare, std.num.min<u64>(h, t.most_y + 1 - t.y) + (if angle > 180 { w } else { 0 }) + 1, av1_softness(w + h, t.smooth, ds)) }
+        if w + h <= (if t.smooth { 8 } else { 16u64 }) {
+            if du < 40 { more_up = 1; av1_double(mut up, mut spare, w + (if angle < 90 { h } else { 0 }), most) }
+            if ds < 40 { more_side = 1; av1_double(mut side, mut spare, h + (if angle > 180 { w } else { 0 }), most) }
+        }
+    }
+    if angle < 90 {
+        let dx = AV_SLOPE[angle.to_u64()].to_u64()
+        let end = (w + h - 1) << more_up
+        for j in 0..h {
+            let o = at + j * t.wide
+            let idx = (j + 1) * dx
+            let k = (((idx << more_up) >> 1) & 31).to_i32()
+            let base = idx >> (6 - more_up)
+            for i in 0..w {
+                let b = base + (i << more_up)
+                d[o + i] = (if b < end { (up[16 + b] * (32 - k) + up[17 + b] * k + 16) >> 5 } else { up[16 + end] }).to_u16()
+            }
+        }
+    } else if angle > 180 {
+        let dy = AV_SLOPE[(270 - angle).to_u64()].to_u64()
+        for i in 0..w {
+            let idx = (i + 1) * dy
+            let k = (((idx << more_side) >> 1) & 31).to_i32()
+            let base = idx >> (6 - more_side)
+            for j in 0..h {
+                let b = std.num.min<u64>(base + (j << more_side), 300)
+                d[at + j * t.wide + i] = ((side[16 + b] * (32 - k) + side[17 + b] * k + 16) >> 5).to_u16()
+            }
+        }
+    } else {
+        let (dx, dy) = (AV_SLOPE[(180 - angle).to_u64()].to_i64(), AV_SLOPE[(angle - 90).to_u64()].to_i64())
+        let (mu, ms) = (more_up.to_i64(), more_side.to_i64())
+        for j in 0..h {
+            let o = at + j * t.wide
+            for i in 0..w {
+                let idx = (i.to_i64() << 6) - (j.to_i64() + 1) * dx
+                let base = idx >> (6 - mu)
+                if base >= -(1i64 << mu) {
+                    let k = (((idx << mu) >> 1) & 31).to_i32()
+                    let b = (base + 16).to_u64()
+                    d[o + i] = ((up[b] * (32 - k) + up[b + 1] * k + 16) >> 5).to_u16()
+                } else {
+                    let idx = (j.to_i64() << 6) - (i.to_i64() + 1) * dy
+                    let k = (((idx << ms) >> 1) & 31).to_i32()
+                    let b = ((idx >> (6 - ms)) + 16).to_u64()
+                    d[o + i] = ((side[b] * (32 - k) + side[b + 1] * k + 16) >> 5).to_u16()
+                }
+            }
+        }
+    }
+}
+
+/// Colour from brightness: adds a share of how much brighter each dot is than the average.
+@overflow(wrap)
+fn av1_from_luma(mut d: Vec<u16>, y: [u16], wide: u64, mut tmp: Vec<i32>, t: Plot, k: i32, sx: u64, sy: u64, seen_w: u64, seen_h: u64) {
+    if k == 0 { return }
+    let sum: i32 = 0
+    let shift = (3 - sx - sy).to_i32()
+    for j in 0..t.h {
+        let o = std.num.min<u64>((t.y + j) << sy, seen_h - (1u64 << sy)) * wide
+        for i in 0..t.w {
+            let p = o + std.num.min<u64>((t.x + i) << sx, seen_w - (1u64 << sx))
+            let v = y[p].to_i32()
+            if sx == 1 { v += y[p + 1].to_i32() }
+            if sy == 1 { v += y[p + wide].to_i32() + y[p + wide + 1].to_i32() }
+            v = v << shift
+            tmp[j * 64 + i] = v
+            sum += v
+        }
+    }
+    let n = (t.w * t.h).to_i32()
+    let mean = (sum + (n >> 1)) / n
+    let most = (1i32 << t.depth.to_i32()) - 1
+    for j in 0..t.h {
+        let o = (t.y + j) * t.wide + t.x
+        for i in 0..t.w {
+            let v = k * (tmp[j * 64 + i] - mean)
+            d[o + i] = av1_clip(d[o + i].to_i32() + (if v < 0 { -((32 - v) >> 6) } else { (v + 32) >> 6 }), most)
+        }
+    }
+}
+
+const AV_ROW_SHIFT: [u8; 19] = [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+
+/// Turns the strengths of the waves back into dots and adds them to the guess. Leaves `c` empty.
+@overflow(wrap)
+fn av1_add(mut d: Vec<u16>, wide: u64, x: u64, y: u64, mut c: Vec<i32>, mut tmp: Vec<i32>, mut line: Vec<i32>, w: Swell) {
+    let (tw, th) = (AV_TW[w.tx].to_u64(), AV_TH[w.tx].to_u64())
+    let (tall, broad) = (1u64 << th, 1u64 << tw)
+    let across = std.num.min<u64>(broad, 32)
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let shift = AV_ROW_SHIFT[w.tx].to_i32()
+    let round = (1i32 << shift) >> 1
+    let tilted = tw + 1 == th || th + 1 == tw
+    let (hi, hi2) = ((1i32 << (w.depth + 7).to_i32()) - 1, (1i32 << (std.num.max<u64>(w.depth + 6, 16) - 1).to_i32()) - 1)
+    if w.count == 1 && w.kind == 0 && !w.exact {
+        // Only an average.
+        let v = c[0]
+        c[0] = 0
+        if tilted { v = (v * 181 + 128) >> 8 }
+        v = av1_lim((av1_lim(v, -hi - 1, hi) * 181 + 128) >> 8, -hi - 1, hi)
+        v = av1_lim((v + round) >> shift, -hi2 - 1, hi2)
+        v = (((v * 181 + 128) >> 8) + 8) >> 4
+        for j in 0..tall { let o = (y + j) * wide + x; for i in 0..broad { d[o + i] = av1_clip(d[o + i].to_i32() + v, most) } }
+        return
+    }
+    for i in 0..tall * broad { tmp[i] = 0 }
+    for j in 0..w.last_row + 1 {
+        for i in 0..broad { line[i] = 0 }
+        for i in 0..w.last_col + 1 { line[i] = c[j * across + i]; c[j * across + i] = 0 }
+        if w.exact {
+            for i in 0..4u64 { line[i] = line[i] >> 2 }
+            av1_exact(mut line[0..4])
+            for i in 0..4u64 { tmp[i * 4 + j] = line[i] }
+            continue
+        }
+        for i in 0..w.last_col + 1 { line[i] = av1_lim(if tilted { (line[i] * 181 + 128) >> 8 } else { line[i] }, -hi - 1, hi) }
+        av1_wave(mut line[0..broad], tw, AV_ACROSS[w.kind].to_u64(), -hi - 1, hi)
+        for i in 0..broad { tmp[i * tall + j] = av1_lim((line[i] + round) >> shift, -hi2 - 1, hi2) }
+    }
+    for i in 0..broad {
+        if w.exact { av1_exact(mut tmp[i * 4..i * 4 + 4]) } else { av1_wave(mut tmp[i * tall..i * tall + tall], th, AV_DOWN[w.kind].to_u64(), -hi2 - 1, hi2) }
+    }
+    for j in 0..tall {
+        let o = (y + j) * wide + x
+        for i in 0..broad {
+            let v = tmp[i * tall + j]
+            d[o + i] = av1_clip(d[o + i].to_i32() + (if w.exact { v } else { (v + 8) >> 4 }), most)
+        }
+    }
+}

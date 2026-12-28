@@ -1,0 +1,569 @@
+namespace transfuse
+
+// JPEG XL: pictures as whole numbers, by_guess from their neighbours. A tree of questions about the neighbours says how to
+// guess and which codes to use.
+
+/// One question of the tree, or an end of it (`ask` -1), where the rest says how to guess.
+struct Twig { ask: i64 = -1, edge: i64 = 0, yes: u64 = 0, no: u64 = 0, code: u64 = 0, way: u64 = 0, plus: i64 = 0, times: i64 = 1 }
+/// The questions with their codes.
+struct Thicket { twigs: Vec<Twig> = [], s: Lingo = Lingo {} }
+/// One part of the picture. `hs` and `vs` say how often it is halved, or -1 for a list of colours.
+struct Ply { w: u64 = 0, h: u64 = 0, hs: i64 = 0, vs: i64 = 0, v: Vec<i32> = [] }
+/// A step that was done to the parts before they were packed: 0 mixed colours, 1 a list of colours, 2 halves and differences.
+struct Fold { kind: u64 = 0, from: u64 = 0, n: u64 = 0, colours: u64 = 0, deltas: u64 = 0, way: u64 = 0, wise: Wits = Wits {}, halves: Vec<Halve> = [] }
+struct Halve { flat: bool = false, near: bool = false, from: u64 = 0, n: u64 = 0 }
+/// How the guess that learns from its mistakes weighs them.
+struct Wits { p: [i64; 7] = [16, 10, 7, 7, 7, 0, 0], w: [i64; 4] = [13, 12, 12, 12] }
+/// Parts that are read together.
+struct Flock { sheets: Vec<Ply> = [], lists: u64 = 0, folds: Vec<Fold> = [], wise: Wits = Wits {}, own: Vec<Thicket> = [] }
+
+fn read_wits(mut q: Reed) -> Wits {
+    let w = Wits {}
+    if q.flag() { return w }
+    for i in 0..7u64 { w.p[i] = q.take(5).to_i64() }
+    for i in 0..4u64 { w.w[i] = q.take(4).to_i64() }
+    w
+}
+
+fn read_grove(mut q: Reed, most: u64) -> Thicket fails { Error } {
+    let s = read_cipher(mut q, 6)?
+    // A tree that never ends.
+    if s.only[s.maps[1].to_u64()] > 0 && !s.again { fail jxl_bad() }
+    let p = s.begin(mut q)
+    let g = Thicket {}
+    let (left, ends): (u64, u64) = (1, 0)
+    while left > 0 {
+        if g.twigs.len() > most || q.past() { fail jxl_bad() }
+        left -= 1
+        let ask = s.at(mut q, mut p, 1)
+        if ask > 0 {
+            let edge = folded(s.at(mut q, mut p, 0))
+            let at = g.twigs.len() + left
+            if ask > 1048576 { fail jxl_bad() }
+            g.twigs.push(Twig { ask: ask.to_i64() - 1, edge, yes: at + 1, no: at + 2 })
+            left += 2
+        } else {
+            let way = s.at(mut q, mut p, 2)
+            let plus = folded(s.at(mut q, mut p, 3))
+            let up = s.at(mut q, mut p, 4)
+            let more = s.at(mut q, mut p, 5)
+            if way > 13 || up > 30 || more > (1u64 << (31 - up)) - 2 { fail jxl_bad() }
+            g.twigs.push(Twig { code: ends, way, plus, times: ((more + 1) << up).to_i64() })
+            ends += 1
+        }
+    }
+    s.finish(q, p)?
+    g.s = read_cipher(mut q, ends)?
+    for i in 0..g.twigs.len() { if g.twigs[i].ask < 0 { g.twigs[i].code = g.s.maps[g.twigs[i].code].to_u64() } }
+    g
+}
+
+/// The tree for one part: questions with one answer for the whole part are answered.
+fn Thicket.pruned(g: Thicket, part: u64, stream: u64, before: u64) -> Vec<Twig> {
+    let out: Vec<Twig> = []
+    // Where in the old tree a twig comes from, and which twig of the new one points to it.
+    let todo: Vec<(u64, u64, bool)> = [(0, 0, false)]
+    let next: u64 = 0
+    while next < todo.len() {
+        let (at, back, yes) = todo[next]
+        next += 1
+        let t = g.twigs[at].clone()
+        while t.ask == 0 || t.ask == 1 || t.ask >= 16 && ((t.ask - 16) / 4).to_u64() >= before {
+            let v: i64 = if t.ask == 0 { part.to_i64() } else if t.ask == 1 { stream.to_i64() } else { 0 }
+            t = g.twigs[if v > t.edge { t.yes } else { t.no }].clone()
+        }
+        let own = out.len()
+        if own > 0 { if yes { out[back].yes = own } else { out[back].no = own } }
+        if t.ask >= 0 { todo.push((t.yes, own, true)); todo.push((t.no, own, false)) }
+        out.push(t)
+    }
+    out
+}
+
+/// What the guess that learns remembers: its mistakes in the row above.
+struct Hindsight { wise: Wits, w: u64, miss: Vec<i64>, misses: Vec<[u32; 4]>, share: [u32; 65], left: i64, up_left: i64, up: i64, up_right: i64, a: [u32; 4], b: [u32; 4], c: [u32; 4], value: i64, worst: i64, four: [i64; 4] }
+
+fn Hindsight.begin(wise: Wits, w: u64) -> Hindsight {
+    let share: [u32; 65] = [0u32; 65]
+    for i in 1..65u64 { share[i] = (16777216 / i).to_u32() }
+    Hindsight { wise: wise.clone(), w, miss: Vec.filled(w, 0i64), misses: Vec.filled(w, [0u32, 0, 0, 0]), share, left: 0, up_left: 0, up: 0, up_right: 0, a: [0, 0, 0, 0], b: [0, 0, 0, 0], c: [0, 0, 0, 0], value: 0, worst: 0, four: [0, 0, 0, 0] }
+}
+@overflow(wrap)
+fn Hindsight.look(mut g: Hindsight, n0: i64, nw0: i64, ne0: i64, w0: i64, nn0: i64) {
+    let (n, nw, ne, w, nn) = (n0 * 8, nw0 * 8, ne0 * 8, w0 * 8, nn0 * 8)
+    let (tw, tnw, tn, tne) = (g.left, g.up_left, g.up, g.up_right)
+    let k = g.wise.p
+    let s: [i64; 4] = [
+        w + ne - n,
+        n - ((tw + tn + tne) * k[0] >> 5),
+        w - ((tw + tn + tnw) * k[1] >> 5),
+        n - (tnw * k[2] + tn * k[3] + tne * k[4] + (nn - n) * k[5] + (nw - w) * k[6] >> 5),
+    ]
+    let heavy: [i64; 4] = [0, 0, 0, 0]
+    let total: i64 = 0
+    for i in 0..4u64 {
+        let e = (g.a[i] + g.b[i] + g.c[i]).to_u64()
+        let t = e + 1 >> 5
+        let shift: u64 = 0
+        while t > 1 { t = t >> 1; shift += 1 }
+        heavy[i] = 4 + (g.wise.w[i] * g.share[(e >> shift) + 1].to_i64() >> shift.to_i64())
+        total += heavy[i]
+    }
+    let t = total >> 4
+    let shift: i64 = 0
+    while t > 1 { t = t >> 1; shift += 1 }
+    let sum: i64 = 0
+    for i in 0..4u64 { heavy[i] = heavy[i] >> shift; sum += heavy[i] }
+    let v = (sum >> 1) - 1
+    for i in 0..4u64 { v += s[i] * heavy[i] }
+    let guess = v * g.share[sum.to_u64()].to_i64() >> 24
+    if (tn ^ tw) | (tn ^ tnw) <= 0 {
+        guess = std.num.clamp<i64>(guess, std.num.min<i64>(std.num.min<i64>(n, w), ne), std.num.max<i64>(std.num.max<i64>(n, w), ne))
+    }
+    let worst = tw
+    for e in [tn, tnw, tne] { if std.i64.abs(e) > std.i64.abs(worst) { worst = e } }
+    g.value = guess
+    g.worst = worst
+    g.four = s
+}
+@overflow(wrap)
+fn Hindsight.learn(mut g: Hindsight, v: i64, x: u64, first: bool) {
+    let miss = cut32(g.value - v * 8)
+    let own: [u32; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 { own[i] = (std.i64.abs(g.four[i] - v * 8) + 3 >> 3 & 0xffffffff).to_u32() }
+    g.miss[x] = miss
+    g.misses[x] = own
+    let next = x + 1
+    if next >= g.w {
+        g.left = 0
+        g.up = g.miss[0]
+        g.up_left = g.up
+        g.b = g.misses[0]
+        g.a = g.b
+        let k = std.num.min<u64>(1, g.w - 1)
+        g.up_right = g.miss[k]
+        g.c = g.misses[k]
+        return
+    }
+    g.left = miss
+    g.up_left = g.up
+    g.up = g.up_right
+    g.a = g.b
+    g.b = g.c
+    for i in 0..4u64 { g.b[i] = g.b[i] + own[i] }
+    if next + 1 >= g.w { g.up_right = g.up; g.c = g.misses_up(own) } else if !first { g.up_right = g.miss[next + 1]; g.c = g.misses[next + 1] }
+}
+/// Past the right edge the mistakes above count again.
+@inline
+fn Hindsight.misses_up(g: Hindsight, own: [u32; 4]) -> [u32; 4] { let _ = own; g.b }
+
+@inline @overflow(wrap)
+fn by_guess(way: u64, n: i64, w: i64, nw: i64, ne: i64, nn: i64, ww: i64, nee: i64, learnt: i64) -> i64 {
+    match way {
+        0 => 0
+        1 => w
+        2 => n
+        3 => (w + n) / 2
+        4 => { if std.i64.abs(n - nw) < std.i64.abs(w - nw) { w } else { n } }
+        5 => std.num.clamp<i64>(n + w - nw, std.num.min<i64>(w, n), std.num.max<i64>(w, n))
+        6 => learnt + 3 >> 3
+        7 => ne
+        8 => nw
+        9 => ww
+        10 => (w + nw) / 2
+        11 => (n + nw) / 2
+        12 => (n + ne) / 2
+        _ => (6 * n - 2 * nn + 7 * w + ww + nee + 3 * ne + 8) / 16
+    }
+}
+@inline @overflow(wrap)
+fn cut32(v: i64) -> i64 { v << 32 >> 32 }
+
+/// Reads part `at` of the flock. `wide` is the width of the widest part.
+@overflow(wrap)
+fn Flock.read_sheet(mut f: Flock, mut q: Reed, g: Thicket, mut p: Trail, at: u64, stream: u64, wide: u64, from: u64) fails { Error } {
+    let (w, h, hs, vs) = (f.sheets[at].w, f.sheets[at].h, f.sheets[at].hs, f.sheets[at].vs)
+    if w == 0 || h == 0 { return }
+    // The parts before it of the same size, the nearest first.
+    let before: Vec<u64> = []
+    for k in from..at { let i = at - 1 - (k - from); let o = f.sheets[i]; if o.w == w && o.h == h && o.hs == hs && o.vs == vs { before.push(i) } }
+    let tree = g.pruned(at - from, stream, before.len())
+    let v = std.mem.replace(mut f.sheets[at].v, [])
+    if v.len() != w * h { v = Vec.filled(w * h, 0i32) }
+    let one = tree.len() == 1
+    let t = tree[0].clone()
+    let learns = false
+    for k in tree { if k.ask == 15 || k.ask < 0 && k.way == 6 { learns = true } }
+    if one && t.way == 0 {
+        for y in 0..h {
+            for x in 0..w { v[y * w + x] = cut32(folded(g.s.number(mut q, mut p, t.code, wide)) * t.times + t.plus).to_i32() }
+            if q.past() { fail jxl_bad() }
+        }
+        f.sheets[at].v = move v
+        return
+    }
+    // Often the only question is how steep it is, and only the codes differ: a list answers it at once.
+    let list: Vec<u8> = []
+    let plain = !learns
+    for k in tree { if k.ask >= 0 && k.ask != 9 || k.ask < 0 && (k.way != 5 || k.plus != 0 || k.times != 1) || k.ask == 9 && (k.edge > 511 || k.edge < -512) { plain = false } }
+    if plain {
+        for i in 0..1025u64 { let k: u64 = 0; let s = i.to_i64() - 512; while tree[k].ask >= 0 { k = if s > tree[k].edge { tree[k].yes } else { tree[k].no } }; list.push(tree[k].code.to_u8()) }
+        for y in 0..h {
+            let row = y * w
+            let left: i64 = 0
+            for x in 0..w {
+                let n: i64 = if y > 0 { v[row - w + x].to_i64() } else { left }
+                if x == 0 { left = n }
+                let nw: i64 = if x > 0 && y > 0 { v[row - w + x - 1].to_i64() } else { left }
+                let s = cut32(left + n - nw)
+                let code = list[(std.num.clamp<i64>(s, -512, 512) + 512).to_u64()].to_u64()
+                let guess = std.num.clamp<i64>(n + left - nw, std.num.min<i64>(left, n), std.num.max<i64>(left, n))
+                left = cut32(folded(g.s.number(mut q, mut p, code, wide)) + guess)
+                v[row + x] = left.to_i32()
+            }
+            if q.past() { fail jxl_bad() }
+        }
+        f.sheets[at].v = move v
+        return
+    }
+    let e = Hindsight.begin(f.wise, if learns { w } else { 1 })
+    for y in 0..h {
+        let row = y * w
+        let slope: i64 = 0
+        for x in 0..w {
+            let i = row + x
+            let up = y > 0
+            let west: i64 = if x > 0 { v[i - 1].to_i64() } else if up { v[i - w].to_i64() } else { 0 }
+            let n: i64 = if up { v[i - w].to_i64() } else { west }
+            let nw: i64 = if x > 0 && up { v[i - w - 1].to_i64() } else { west }
+            let ne: i64 = if up && x + 1 < w { v[i - w + 1].to_i64() } else { n }
+            let nn: i64 = if y > 1 { v[i - w * 2].to_i64() } else { n }
+            let ww: i64 = if x > 1 { v[i - 2].to_i64() } else { west }
+            if learns { e.look(n, nw, ne, west, nn) }
+            let k: u64 = 0
+            while tree[k].ask >= 0 {
+                let ask = tree[k].ask
+                let a: i64 = match ask {
+                    2 => y.to_i64()
+                    3 => x.to_i64()
+                    4 => std.i64.abs(n)
+                    5 => std.i64.abs(west)
+                    6 => n
+                    7 => west
+                    8 => west - slope
+                    9 => west + n - nw
+                    10 => west - nw
+                    11 => nw - n
+                    12 => n - ne
+                    13 => n - nn
+                    14 => west - ww
+                    15 => e.worst
+                    _ => {
+                        let o = f.sheets[before[((ask - 16) / 4).to_u64()]].v
+                        let c = o[i].to_i64()
+                        let part = ask % 4
+                        if part == 0 { std.i64.abs(c) } else if part == 1 { c } else {
+                            let s: i64 = if x == 0 { if up { o[i - w].to_i64() } else { 0 } } else if !up { o[i - 1].to_i64() } else {
+                                let (a, b, d) = (o[i - 1].to_i64(), o[i - w].to_i64(), o[i - w - 1].to_i64())
+                                std.num.clamp<i64>(a + b - d, std.num.min<i64>(a, b), std.num.max<i64>(a, b))
+                            }
+                            if part == 2 { std.i64.abs(c - s) } else { c - s }
+                        }
+                    }
+                }
+                k = if cut32(a) > tree[k].edge { tree[k].yes } else { tree[k].no }
+            }
+            slope = cut32(west + n - nw)
+            let nee: i64 = if up && x + 2 < w { v[i - w + 2].to_i64() } else { ne }
+            let got = cut32(folded(g.s.number(mut q, mut p, tree[k].code, wide)) * tree[k].times + tree[k].plus + by_guess(tree[k].way, n, west, nw, ne, nn, ww, nee, e.value))
+            v[i] = got.to_i32()
+            if learns { e.learn(got, x, y == 0) }
+        }
+        if q.past() { fail jxl_bad() }
+    }
+    f.sheets[at].v = move v
+}
+
+/// The head of a flock: how its parts were folded before they were packed.
+fn read_flock(mut q: Reed, sheets0: Vec<Ply>, shared: Vec<Thicket>) -> Flock fails { Error } {
+    let f = Flock { sheets: sheets0.clone() }
+    if f.sheets.len() == 0 { return f }
+    let global = q.flag()
+    if global && shared.len() == 0 { fail jxl_bad() }
+    f.wise = read_wits(mut q)
+    let n = q.pick([(0, 0), (1, 0), (2, 4), (18, 8)])
+    let first: u64 = 0
+    for s in f.sheets { first += s.w * s.h }
+    for _ in 0..n {
+        if q.past() { fail jxl_bad() }
+        let t = Fold { kind: q.take(2) }
+        let starts_at: [(u64, u64); 4] = [(0, 3), (8, 6), (72, 10), (1096, 13)]
+        match t.kind {
+            0 => {
+                t.from = q.pick(starts_at)
+                t.way = q.pick([(6, 0), (0, 2), (2, 4), (10, 6)])
+                if t.from + 3 > f.sheets.len() || t.way > 41 { fail jxl_bad() }
+                for i in 1..3u64 { if f.sheets[t.from + i].w != f.sheets[t.from].w || f.sheets[t.from + i].h != f.sheets[t.from].h { fail jxl_bad() } }
+            }
+            1 => {
+                t.from = q.pick(starts_at)
+                t.n = q.pick([(1, 0), (3, 0), (4, 0), (1, 13)])
+                t.colours = q.pick([(0, 8), (256, 10), (1280, 12), (5376, 16)])
+                t.deltas = q.pick([(0, 0), (1, 8), (257, 10), (1281, 16)])
+                t.way = q.take(4)
+                t.wise = f.wise.clone()
+                let end = t.from + t.n
+                if end > f.sheets.len() || t.way > 13 { fail jxl_bad() }
+                if t.from < f.lists { if end > f.lists { fail jxl_bad() }; f.lists = f.lists + 2 - t.n } else { f.lists = f.lists + 1 }
+                for i in t.from + 1..end { if f.sheets[i].w != f.sheets[t.from].w || f.sheets[i].h != f.sheets[t.from].h { fail jxl_bad() } }
+                let kept: Vec<Ply> = [Ply { w: t.colours, h: t.n, hs: -1, vs: -1 }]
+                for i in 0..f.sheets.len() { if i <= t.from || i >= end { kept.push(f.sheets[i].clone()) } }
+                f.sheets = move kept
+            }
+            2 => {
+                let k = q.pick([(0, 0), (1, 4), (9, 6), (41, 8)])
+                for _ in 0..k { t.halves.push(Halve { flat: q.flag(), near: q.flag(), from: q.pick(starts_at), n: q.pick([(1, 0), (2, 0), (3, 0), (4, 4)]) }) }
+                if k == 0 { t.halves = usual_halves(f) }
+                for a in t.halves {
+                    let end = a.from + a.n
+                    if end > f.sheets.len() { fail jxl_bad() }
+                    if a.from < f.lists { if !a.near || end > f.lists { fail jxl_bad() }; f.lists = f.lists + a.n }
+                    let kept: Vec<Ply> = []
+                    let halves: Vec<Ply> = []
+                    for i in a.from..end {
+                        let s = f.sheets[i].clone()
+                        if s.w == 0 || s.h == 0 || s.hs > 30 || s.vs > 30 { fail jxl_bad() }
+                        let o = s.clone()
+                        if a.flat { o.w = s.w / 2; s.w = (s.w + 1) / 2; if s.hs >= 0 { s.hs = s.hs + 1; o.hs = s.hs } } else { o.h = s.h / 2; s.h = (s.h + 1) / 2; if s.vs >= 0 { s.vs = s.vs + 1; o.vs = s.vs } }
+                        f.sheets[i] = s
+                        halves.push(o)
+                    }
+                    for i in 0..f.sheets.len() {
+                        kept.push(f.sheets[i].clone())
+                        if a.near && i + 1 == end { for o in halves { kept.push(o.clone()) } }
+                    }
+                    if !a.near { for o in halves { kept.push(o.clone()) } }
+                    f.sheets = move kept
+                    if f.sheets.len() > 65536 { fail jxl_bad() }
+                }
+            }
+            _ => fail jxl_bad()
+        }
+        f.folds.push(move t)
+    }
+    let all: u64 = 0
+    for s in f.sheets { all += s.w * s.h }
+    if all > first + 67108864 { fail jxl_bad() }
+    if !global { f.own.push(read_grove(mut q, std.num.min<u64>(1024 + all, 1048576))?) }
+    f
+}
+fn usual_halves(f: Flock) -> Vec<Halve> {
+    let out: Vec<Halve> = []
+    let from = f.lists
+    if from >= f.sheets.len() { return out }
+    let (w, h, n) = (f.sheets[from].w, f.sheets[from].h, f.sheets.len() - from)
+    if n >= 3 && f.sheets[from + 1].w == w && f.sheets[from + 1].h == h {
+        out.push(Halve { flat: true, near: false, from: from + 1, n: 2 })
+        out.push(Halve { flat: false, near: false, from: from + 1, n: 2 })
+    }
+    if h >= w && h > 8 { out.push(Halve { flat: false, near: true, from, n }); h = (h + 1) / 2 }
+    while w > 8 || h > 8 {
+        if w > 8 { out.push(Halve { flat: true, near: true, from, n }); w = (w + 1) / 2 }
+        if h > 8 { out.push(Halve { flat: false, near: true, from, n }); h = (h + 1) / 2 }
+    }
+    out
+}
+
+/// Reads parts `from` to `to`.
+fn Flock.read(mut f: Flock, mut q: Reed, shared: Vec<Thicket>, from: u64, to: u64, stream: u64) fails { Error } {
+    let wide: u64 = 0
+    for i in from..to { wide = std.num.max<u64>(wide, f.sheets[i].w) }
+    let own = std.mem.replace(mut f.own, [])
+    if own.len() > 0 { f.read_with(mut q, own[0], from, to, stream, wide)? } else if shared.len() > 0 { f.read_with(mut q, shared[0], from, to, stream, wide)? } else { fail jxl_bad() }
+}
+fn Flock.read_with(mut f: Flock, mut q: Reed, g: Thicket, from: u64, to: u64, stream: u64, wide: u64) fails { Error } {
+    let p = g.s.begin(mut q)
+    for i in from..to { f.read_sheet(mut q, g, mut p, i, stream, wide, from)? }
+    g.s.finish(q, p)?
+}
+
+/// Takes the folds back, the last one first.
+fn Flock.unfold(mut f: Flock, bits: u64) {
+    for s in f.sheets_empty() { f.sheets[s].v = Vec.filled(f.sheets[s].w * f.sheets[s].h, 0i32) }
+    let folds = std.mem.replace(mut f.folds, [])
+    for k in 0..folds.len() {
+        let t = folds[folds.len() - 1 - k]
+        match t.kind {
+            0 => f.unmix(t.from, t.way)
+            1 => f.unlist(t, bits)
+            _ => {
+                for j in 0..t.halves.len() {
+                    let a = t.halves[t.halves.len() - 1 - j]
+                    let from = if a.near { a.from + a.n } else { f.sheets.len() - a.n }
+                    for i in 0..a.n {
+                        let o = std.mem.replace(mut f.sheets[from + i], Ply {})
+                        let s = std.mem.replace(mut f.sheets[a.from + i], Ply {})
+                        f.sheets[a.from + i] = whole_again(s, o, a.flat)
+                    }
+                    let kept: Vec<Ply> = Vec.with_capacity(f.sheets.len())
+                    for i in 0..f.sheets.len() { if i < from || i >= from + a.n { kept.push(std.mem.replace(mut f.sheets[i], Ply {})) } }
+                    f.sheets = move kept
+                }
+            }
+        }
+    }
+}
+fn Flock.sheets_empty(f: Flock) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..f.sheets.len() { if f.sheets[i].v.len() != f.sheets[i].w * f.sheets[i].h { out.push(i) } }; out }
+
+@overflow(wrap)
+fn Flock.unmix(mut f: Flock, from: u64, way: u64) {
+    let (kind, order) = (way % 7, way / 7)
+    let a = std.mem.replace(mut f.sheets[from].v, [])
+    let b = std.mem.replace(mut f.sheets[from + 1].v, [])
+    let c = std.mem.replace(mut f.sheets[from + 2].v, [])
+    if kind != 0 { for i in 0..a.len() {
+        let (x, y, z) = (a[i], b[i], c[i])
+        if kind == 6 {
+            let t = x - (z >> 1)
+            let g = z + t
+            let e = t - (y >> 1)
+            a[i] = e + y; b[i] = g; c[i] = e
+        } else {
+            let e = if kind & 1 == 1 { z + x } else { z }
+            b[i] = match kind >> 1 { 1 => y + x, 2 => y + (x + e >> 1), _ => y }
+            c[i] = e
+        }
+    } }
+    let to: [u64; 3] = match order { 0 => [0, 1, 2], 1 => [1, 2, 0], 2 => [2, 0, 1], 3 => [0, 2, 1], 4 => [1, 0, 2], _ => [2, 1, 0] }
+    f.sheets[from + to[0]].v = move a
+    f.sheets[from + to[1]].v = move b
+    f.sheets[from + to[2]].v = move c
+}
+
+/// Colours that every list has: differences from the guess.
+const NUDGES: [i32; 216] = [
+    0, 0, 0, 4, 4, 4, 11, 0, 0, 0, 0, -13, 0, -12, 0, -10, -10, -10,
+    -18, -18, -18, -27, -27, -27, -18, -18, 0, 0, 0, -32, -32, 0, 0, -37, -37, -37,
+    0, -32, -32, 24, 24, 45, 50, 50, 50, -45, -24, -24, -24, -45, -45, 0, -24, -24,
+    -34, -34, 0, -24, 0, -24, -45, -45, -24, 64, 64, 64, -32, 0, -32, 0, -32, 0,
+    -32, 0, 32, -24, -45, -24, 45, 24, 45, 24, -24, -45, -45, -24, 24, 80, 80, 80,
+    64, 0, 0, 0, 0, -64, 0, -64, -64, -24, -24, 45, 96, 96, 96, 64, 64, 0,
+    45, -24, -24, 34, -34, 0, 112, 112, 112, 24, -45, -45, 45, 45, -24, 0, -32, 32,
+    24, -24, 45, 0, 96, 96, 45, -24, 24, 24, -45, -24, -24, -45, 24, 0, -64, 0,
+    96, 0, 0, 128, 128, 128, 64, 0, 64, 144, 144, 144, 96, 96, 0, -36, -36, 36,
+    45, -24, -45, 45, -45, -24, 0, 0, -96, 0, 128, 128, 0, 96, 0, 45, 24, -45,
+    -128, 0, 0, 24, -45, 24, -45, 24, -45, 64, 0, -64, 64, -64, -64, 96, 0, 96,
+    45, -45, 24, 24, 45, -45, 64, 64, -64, 128, 128, 0, 0, 0, -128, -24, 45, -45,
+]
+
+@overflow(wrap)
+fn Flock.unlist(mut f: Flock, t: Fold, bits: u64) {
+    let list = std.mem.replace(mut f.sheets[0], Ply {})
+    let kept: Vec<Ply> = []
+    let at = t.from + 1
+    let index = std.mem.replace(mut f.sheets[at].v, [])
+    let like = f.sheets[at].clone()
+    let (w, h) = (like.w, like.h)
+    for i in 1..f.sheets.len() {
+        if i != at { kept.push(std.mem.replace(mut f.sheets[i], Ply {})); continue }
+        let e = Hindsight.begin(t.wise, if t.way == 6 && w > 0 { w } else { 1 })
+        for c in 0..t.n {
+            let v: Vec<i32> = Vec.with_capacity(index.len())
+            let nudged = false
+            for k in index {
+                let j = k.to_i64()
+                if j < t.deltas.to_i64() { nudged = true }
+                let full: i64 = (1i64 << bits.to_i64()) - 1
+                v.push((if j >= 0 && j < t.colours.to_i64() { list.v[c * list.w + j.to_u64()].to_i64() } else if j >= 0 {
+                    let o = j - t.colours.to_i64()
+                    if o < 64 { (if c < 3 { o >> 2 * c.to_i64() } else { 0 }) % 4 * full / 4 + (1i64 << std.num.max<i64>(bits.to_i64() - 3, 0)) } else {
+                        let k = o - 64
+                        for _ in 0..std.num.min<u64>(c, 20) { k = k / 5 }
+                        k % 5 * full / 4
+                    }
+                } else if c >= 3 { 0 } else {
+                    let o = (-(j + 1)) % 143
+                    let d = NUDGES[((o + 1 >> 1) * 3).to_u64() + c].to_i64()
+                    let d2 = if o & 1 == 0 { -d } else { d }
+                    if bits > 8 { d2 << std.num.min<u64>(bits, 24).to_i64() - 8 } else { d2 }
+                }).to_i32())
+            }
+            if nudged {
+                if t.way == 6 { e = Hindsight.begin(t.wise, w) }
+                for y in 0..h { for x in 0..w {
+                    let i = y * w + x
+                    let up = y > 0
+                    let west: i64 = if x > 0 { v[i - 1].to_i64() } else if up { v[i - w].to_i64() } else { 0 }
+                    let n: i64 = if up { v[i - w].to_i64() } else { west }
+                    let nw: i64 = if x > 0 && up { v[i - w - 1].to_i64() } else { west }
+                    let ne: i64 = if up && x + 1 < w { v[i - w + 1].to_i64() } else { n }
+                    let nn: i64 = if y > 1 { v[i - w * 2].to_i64() } else { n }
+                    let ww: i64 = if x > 1 { v[i - 2].to_i64() } else { west }
+                    let nee: i64 = if up && x + 2 < w { v[i - w + 2].to_i64() } else { ne }
+                    if t.way == 6 { e.look(n, nw, ne, west, nn) }
+                    if index[i].to_i64() < t.deltas.to_i64() { v[i] = cut32(v[i].to_i64() + by_guess(t.way, n, west, nw, ne, nn, ww, nee, e.value)).to_i32() }
+                    if t.way == 6 { e.learn(v[i].to_i64(), x, y == 0) }
+                } }
+            }
+            kept.push(Ply { w, h, hs: like.hs, vs: like.vs, v: move v })
+        }
+    }
+    f.sheets = move kept
+}
+
+@inline @overflow(wrap)
+fn leaning(a: i64, b: i64, c: i64) -> i64 {
+    if a >= b && b >= c {
+        let x = (4 * a - 3 * c - b + 6) / 12
+        if x - (x & 1) > 2 * (a - b) { x = 2 * (a - b) + 1 }
+        if x + (x & 1) > 2 * (b - c) { x = 2 * (b - c) }
+        x
+    } else if a <= b && b <= c {
+        let x = (4 * a - 3 * c - b - 6) / 12
+        if x + (x & 1) < 2 * (a - b) { x = 2 * (a - b) - 1 }
+        if x - (x & 1) < 2 * (b - c) { x = 2 * (b - c) }
+        x
+    } else { 0 }
+}
+/// Puts averages and differences together again.
+@overflow(wrap)
+fn whole_again(s: Ply, o: Ply, flat: bool) -> Ply {
+    let r = Ply { w: if flat { s.w + o.w } else { s.w }, h: if flat { s.h } else { s.h + o.h }, hs: s.hs, vs: s.vs }
+    if flat && r.hs > 0 { r.hs = r.hs - 1 }
+    if !flat && r.vs > 0 { r.vs = r.vs - 1 }
+    if o.v.len() == 0 { r.v = s.v.clone(); return r }
+    let v: Vec<i32> = Vec.filled(r.w * r.h, 0i32)
+    if flat {
+        for y in 0..r.h {
+            let (from, to) = (y * s.w, y * r.w)
+            let left = s.v[from].to_i64()
+            for x in 0..o.w {
+                let a = s.v[from + x].to_i64()
+                let next: i64 = if x + 1 < s.w { s.v[from + x + 1].to_i64() } else { a }
+                let d = cut32(o.v[y * o.w + x].to_i64() + leaning(left, a, next))
+                let b = cut32(a + d / 2)
+                v[to + x * 2] = b.to_i32()
+                left = cut32(b - d)
+                v[to + x * 2 + 1] = left.to_i32()
+            }
+            if r.w % 2 == 1 { v[to + r.w - 1] = s.v[from + s.w - 1] }
+        }
+    } else {
+        let w = r.w
+        for y in 0..o.h {
+            let (to, down) = (y * 2 * w, if y + 1 < s.h { w } else { 0u64 })
+            for x in 0..w {
+                let a = s.v[y * w + x].to_i64()
+                let next = s.v[y * w + x + down].to_i64()
+                let above: i64 = if y > 0 { v[to - w + x].to_i64() } else { a }
+                let d = cut32(o.v[y * w + x].to_i64() + leaning(above, a, next))
+                let b = cut32(a + d / 2)
+                v[to + x] = b.to_i32()
+                v[to + w + x] = cut32(b - d).to_i32()
+            }
+        }
+        if r.h % 2 == 1 { for x in 0..w { v[(r.h - 1) * w + x] = s.v[(s.h - 1) * w + x] } }
+    }
+    r.v = move v
+    r
+}

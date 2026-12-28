@@ -30,7 +30,7 @@ if module("pydicom") and module("numpy") and module("PIL"):
         return np.repeat((255 - a if look == "MONOCHROME1" else a)[..., None], 3, 2)
 
     folder = os.path.join(os.path.dirname(pydicom.__file__), "data", "test_files")
-    seen, bad, later, unjudged = 0, [], 0, []
+    seen, bad, unjudged = 0, [], []
     for path in sorted(glob.glob(os.path.join(folder, "*.dcm"))):
         name = os.path.basename(path)
         try:
@@ -41,10 +41,6 @@ if module("pydicom") and module("numpy") and module("PIL"):
         except Exception:
             continue
         r = subprocess.run([tool, path, name + ".png"], capture_output=True, text=True)
-        if way.startswith("1.2.840.10008.1.2.4.9"):
-            # JPEG 2000 is refused for now, and has to say so.
-            later += "packs its picture" in r.stderr
-            continue
         try:
             want = expected(ds)
         except Exception:
@@ -58,4 +54,4 @@ if module("pydicom") and module("numpy") and module("PIL"):
         seen += off <= 3.5
         if off > 3.5:
             bad.append(f"{name}: {off:.0f} off")
-    check("dcm -> png, the files of pydicom", seen >= 40 and not bad, f"{seen} the same, {later} with JPEG 2000 refused, {len(unjudged)} that pydicom can't read itself" + "".join("\n        " + b for b in bad))
+    check("dcm -> png, the files of pydicom", seen >= 40 and not bad, f"{seen} the same, {len(unjudged)} that pydicom can't read itself" + "".join("\n        " + b for b in bad))
