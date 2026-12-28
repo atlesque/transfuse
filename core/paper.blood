@@ -21,6 +21,7 @@ pub fn read_prose(data: [u8], from: Format) -> str fails { Error } {
         .Odt => read_odf(data, "ODT")?
         .Odp => read_odf(data, "ODP")?
         .Epub => read_epub(data)?
+        .Htmlz => read_htmlz(data)?
         .Rtf => read_rtf(data)?
         .Doc => read_word(data)?
         .Hwp => read_hwp(data)?
@@ -45,6 +46,10 @@ pub fn read_prose(data: [u8], from: Format) -> str fails { Error } {
         .Docbook => read_docbook(utf8(data)?)
         .Opml => read_opml(utf8(data)?)?
         .Textile => read_textile(utf8(data)?)
+        .Creole | .Twiki | .Tikiwiki | .Vimwiki | .T2t => read_small_wiki(utf8(data)?, from)
+        .Bbcode => read_bbcode(utf8(data)?)
+        .Jats => read_scholar(utf8(data)?, false)
+        .Tei => read_scholar(utf8(data)?, true)
         .Ipynb => read_ipynb(utf8(data)?)?
         _ => utf8(data)?
     }

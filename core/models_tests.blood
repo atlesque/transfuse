@@ -14,6 +14,9 @@ const IFC_SAMPLE: str = "ISO-10303-21;\nHEADER;FILE_SCHEMA(('IFC4'));ENDSEC;\nDA
 priv fn swell(text: str) -> Vec<u8> { std.compress.deflate.inflate_zlib(unbase(text), std.compress.deflate.Options { max_out: 100000 }) ?? [] }
 priv fn put_i16(mut b: Vec<u8>, v: u64) { push_low(mut b, v, 2) }
 
+/// A box of 1.5 by 2 by 3, packed by hand after the description of X3DB.
+const X3DB_SAMPLE: str = "4AAAASAQAB51cm46d2ViM2Q6eDNkOmZpLXZvY2FidWxhcnktMy4yYGpArwgCSW50ZXJjaGFuZ2VA+gIzLjLwIFYAAUIcMGgDP4AAAAAAAAAAAAAA8PDwQ0AgADALMhhEAAAAMAR4nF2OiQoAIAhDV3b8//dGh9YEaSAoexsCSABEp+DJ7rxV3Cv9ztv5yyo2dUbIegaBzexPoX8yb1qfL+6TNb/Ffv/vAKvpJCLwSBgwaFcAAAAAAAAAAAAAAAA/wAAAAAAAAAAAAAAAAAAAQAAAAAAAAAA/wAAAQAAAAAAAAAAAAAAAAAAAAEBAAAA/wAAAAAAAAEBAAAAAAAAAQAAAAEBAAAA/wAAAQAAAAEBAAADw8PDw8PDw"
+
 /// Files for the kinds that no writer of ours makes.
 fn model_sample(f: Format) -> Vec<u8> {
     match f {
@@ -23,6 +26,7 @@ fn model_sample(f: Format) -> Vec<u8> {
         .Usdz => zipped([("a.usda", USDA_SAMPLE)])
         .Step => swell(STEP_RING)
         .Ifc => std.bytes.of_str(IFC_SAMPLE)
+        .X3db => unbase(X3DB_SAMPLE)
         .Kmz => {
             let scene = convert(write_model(box_model(), .Stl) ?? [], .Stl, .Dae) ?? []
             write_bundle([Packed { name: "doc.kml", data: std.bytes.of_str("<kml><Placemark><Model><Link><href>files/m.dae</href></Link></Model></Placemark></kml>") }, Packed { name: "files/m.dae", data: move scene }], .Zip) ?? []
@@ -55,13 +59,13 @@ priv fn box_model() -> Model {
     e.skin[0] = 0
     Model { meshes: [e], finishes: [Finish { name: "red", colour: [1.0, 0.0, 0.0, 1.0] }, Finish { name: "grey", colour: [0.5, 0.5, 0.5, 1.0] }] }
 }
-priv fn bulk(m: Model) -> f64 {
+fn bulk(m: Model) -> f64 {
     // From one point for all: a body may come in open parts.
     let v = 0.0
     for e in m.meshes { let list = e.triangles().0; for i in 0..list.len() / 3 { v += e.at[list[i * 3].to_u64()].dot(e.at[list[i * 3 + 1].to_u64()].cross(e.at[list[i * 3 + 2].to_u64()])) } }
     v / 6.0
 }
-priv fn near_part(a: f64, b: f64, part: f64) -> bool { let d = a - b; d <= part * b && d >= 0.0 - part * b }
+fn near_part(a: f64, b: f64, part: f64) -> bool { let d = a - b; d <= part * b && d >= 0.0 - part * b }
 /// Whether every edge has a face on both sides, by where the points are.
 priv fn sealed(e: Mesh) -> bool {
     let f = Finder {}
@@ -112,6 +116,8 @@ test "models of other programs have the right shape" {
     let old = read_model(model_sample(.ThreeDs), .ThreeDs)?
     assert old.triangle_count() == 12 && near_part(bulk(old), 8.0, 0.0001)
     assert near_part(bulk(read_model(model_sample(.Kmz), .Kmz)?), 48.0, 0.0001)
+    let packed = read_model(model_sample(.X3db), .X3db)?
+    assert packed.triangle_count() == 12 && near_part(bulk(packed), 9.0, 0.0001)
     assert near_part(bulk(read_model(model_sample(.Vox), .Vox)?), 2.0, 0.0001)
     assert read_model(model_sample(.Md2), .Md2)?.triangle_count() == 1
     assert read_model(model_sample(.Xyz), .Xyz)?.meshes[0].at.len() == 4
@@ -167,7 +173,7 @@ test "messages name what is not supported" {
 }
 
 priv fn spoil_models(from: u64, to: u64) needs { std.test.Asserts } fails { Error, image.Error } {
-    let kinds = [Format.Glb, Format.Gltf, Format.Stl, Format.Obj, Format.ThreeMf, Format.Ply, Format.Dae, Format.X3d, Format.Wrl, Format.Amf, Format.Off, Format.Usdz, Format.Usd, Format.Fbx, Format.Step, Format.Ifc, Format.ThreeDs, Format.Kmz, Format.Vox, Format.Md2, Format.Xyz, Format.Pcd]
+    let kinds = [Format.Glb, Format.Gltf, Format.Stl, Format.Obj, Format.ThreeMf, Format.Ply, Format.Dae, Format.X3d, Format.Wrl, Format.Amf, Format.Off, Format.Usdz, Format.Usd, Format.Fbx, Format.Step, Format.Ifc, Format.ThreeDs, Format.Kmz, Format.Vox, Format.Md2, Format.Xyz, Format.Pcd, Format.X3db]
     let whole: Vec<(Format, Vec<u8>)> = []
     // The text kind goes in bare: in its ZIP the sum would tell on every change.
     for k in from..to { let f = kinds[k]; whole.push(if f == .Usdz { (Format.Usd, std.bytes.of_str(USDA_SAMPLE)) } else if model_sample(f).len() == 0 { (f, write_model(box_model(), f)?) } else { (f, model_sample(f)) }) }
@@ -184,4 +190,4 @@ priv fn spoil_models(from: u64, to: u64) needs { std.test.Asserts } fails { Erro
 }
 test "damaged models are refused or read, first part" { spoil_models(0, 11)? }
 test "damaged models are refused or read, second part" { spoil_models(11, 14)? }
-test "damaged models are refused or read, third part" { spoil_models(14, 22)? }
+test "damaged models are refused or read, third part" { spoil_models(14, 23)? }

@@ -1,7 +1,7 @@
 /// Maps (GeoJSON and OpenStreetMap) and the web traffic that browsers save (HAR), as rows for a table.
 namespace transfuse
 
-priv fn field(n: Node, key: str) -> Node { if n is .Map(pairs) { for p in pairs { if p.key == key { return p.value.clone() } } }; .Null }
+fn field(n: Node, key: str) -> Node { if n is .Map(pairs) { for p in pairs { if p.key == key { return p.value.clone() } } }; .Null }
 
 /// A row for every place, with what is known about it and where it is.
 fn map_rows(n: Node) -> Node {

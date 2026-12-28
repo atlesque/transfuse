@@ -39,7 +39,7 @@ priv fn org_after(c: u8) -> bool { c <= 32 || c == '-' || c == '.' || c == ',' |
 priv fn thin_before(t: [u8], i: u64) -> bool { i >= 3 && t[i - 3] == 0xe2 && t[i - 2] == 0x80 && t[i - 1] == 0x8b }
 priv fn thin_at(t: [u8], i: u64) -> bool { i + 2 < t.len() && t[i] == 0xe2 && t[i + 1] == 0x80 && t[i + 2] == 0x8b }
 
-priv fn is_picture(to: str) -> bool { let l = lower(to); if l.contains("?") { l = l[0..l.find("?") ?? 0].clone() }; l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".svg") || l.ends_with(".webp") || l.ends_with(".bmp") || l.ends_with(".avif") || l.ends_with(".tif") || l.ends_with(".tiff") }
+fn is_picture(to: str) -> bool { let l = lower(to); if l.contains("?") { l = l[0..l.find("?") ?? 0].clone() }; l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".svg") || l.ends_with(".webp") || l.ends_with(".bmp") || l.ends_with(".avif") || l.ends_with(".tif") || l.ends_with(".tiff") }
 
 priv fn OrgBook.flush(mut b: OrgBook, mut run: std.bytes.Bytes) { if run.len() > 0 { b.p.words(str_of(run.view_of())); run.clear() } }
 

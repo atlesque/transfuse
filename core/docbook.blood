@@ -275,6 +275,8 @@ pub fn read_opml(text: str) -> str fails { Error } {
 pub fn book_kind(data: [u8]) -> Option<Format> {
     let head = data[0..std.num.min<u64>(data.len(), 3000)]
     if has_word(head, b"<opml") { return .Some(.Opml) }
+    if is_jats(data) { return .Some(.Jats) }
+    if is_tei(data) { return .Some(.Tei) }
     if has_word(head, b"docbook.org/ns/docbook") || has_word(head, b"//DTD DocBook") { return .Some(.Docbook) }
     if has_word(head, b"http://www.w3.org/1999/xhtml") && has_word(head, b"<html") { return .Some(.Xhtml) }
     .None

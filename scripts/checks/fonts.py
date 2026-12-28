@@ -125,3 +125,58 @@ if module("fontTools") and module("freetype"):
             return [(g.codepoint, p.x_advance) for g, p in zip(buf.glyph_infos, buf.glyph_positions)]
 
         check("kerning and ligatures stay", set_out("f.otf") == set_out("f-otf.ttf"), repr(set_out("f-otf.ttf"))[:100])
+
+    # PostScript fonts of before, and the fonts of early Macs.
+    from fontTools import agl, t1Lib
+
+    def as_program(name, path):
+        """The letters of a Type 1 font against those that fontTools finds in it."""
+        old = t1Lib.T1Font(path)
+        old.encoding = "latin1"
+        old.parse()
+        mine = TTFont("type1.otf")
+        x, y, cmap, said, seen = old.getGlyphSet(), mine.getGlyphSet(), mine.getBestCmap(), [], 0
+        for g in x.keys():
+            sign = agl.toUnicode(g)
+            if len(sign) != 1 or "." in g:
+                continue
+            if ord(sign) not in cmap:
+                said.append(f"{g} is missing")
+                continue
+            seen += 1
+            h = cmap[ord(sign)]
+            p, q, s, t = BoundsPen(x), BoundsPen(y), AreaPen(x), AreaPen(y)
+            x[g].draw(p), y[h].draw(q), x[g].draw(s), y[h].draw(t)
+            box = zip(p.bounds or (0,) * 4, q.bounds or (0,) * 4)
+            if abs(x[g].width - y[h].width) > 1 or any(abs(i - j) > 1.5 for i, j in box) or abs(s.value - t.value) > max(60, abs(s.value) * 0.01):
+                said.append(f"{g}: {p.bounds} {q.bounds}")
+        check(name, seen > 100 and not said, f"{seen} letters; {said[:3]}")
+
+    old = first_of("/usr/share/fonts/type1/urw-base35/NimbusSans-Bold.pfb", "/usr/share/fonts/type1/*/*.pfb", "/usr/share/fonts/X11/Type1/*.pfb")
+    if not old:
+        skip("PostScript fonts", "there is none here")
+    else:
+        shutil.copy(old, "type1.pfb")
+        if make("type1.pfb", "type1.otf"):
+            sound("pfb -> otf adds up", "type1.otf")
+            as_program("pfb -> otf has the same letters", "type1.pfb")
+            (p, w), (q, v) = look("type1.pfb", "R"), look("type1.otf", "R")
+            off = sum(abs(p.get(k, 0) - q.get(k, 0)) for k in p.keys() | q.keys()) / max(1, sum(p.values()))
+            check("and draws the same", off < 0.03, f"{off:.3f}")
+        # The same in letters and figures only.
+        program = t1Lib.read(old)[0]
+        with open("type1b.pfa", "wb") as f:
+            for locked, part in t1Lib.findEncryptedChunks(program):
+                f.write(b"".join(part[i:i + 32].hex().encode() + b"\n" for i in range(0, len(part), 32)) if locked else part)
+        if make("type1b.pfa", "type1b.otf"):
+            check("pfa gives the same font as pfb", open("type1b.otf", "rb").read() == open("type1.otf", "rb").read())
+    if quad:
+        font = open(quad, "rb").read()
+        body = struct.pack(">I", len(font)) + font
+        rows = struct.pack(">H", 0) + b"sfnt" + struct.pack(">HH", 0, 10) + struct.pack(">HHBBHI", 128, 0xffff, 0, 0, 0, 0)
+        map_ = bytes(24) + struct.pack(">HH", 28, 28 + len(rows)) + rows
+        with open("mac.dfont", "wb") as f:
+            f.write(struct.pack(">IIII", 256, 256 + len(body), len(body), len(map_)).ljust(256, b"\0") + body + map_)
+        check("fontTools takes our suitcase", len(TTFont("mac.dfont", res_name_or_index=1).getGlyphOrder()) > 0)
+        if make("mac.dfont", "mac.ttf"):
+            exact("dfont -> ttf", quad, "mac.ttf")

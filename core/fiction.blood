@@ -275,3 +275,11 @@ pub fn write_fb2(text: str) -> str {
     if body.len() == 0 { body.push("<section>\n<empty-line/>\n</section>") }
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" xmlns:l=\"http://www.w3.org/1999/xlink\">\n<description>\n<title-info>\n<genre>nonfiction</genre>\n<author><nickname>-</nickname></author>\n<book-title>${xml_quiet(name)}</book-title>\n<lang>en</lang>\n</title-info>\n<document-info>\n<author><nickname>-</nickname></author>\n<program-used>Transfuse</program-used>\n<date>-</date>\n<id>${xml_quiet(name)}</id>\n<version>1.0</version>\n</document-info>\n</description>\n<body>\n${top}${std.text.join(body, "\n")}\n</body>\n</FictionBook>\n"
 }
+
+/// Calibre's page in a ZIP, or plain words in one.
+fn read_htmlz(d: [u8]) -> str fails { Error } {
+    let files = read_zip(d)?
+    for f in files { if lower(f.name).ends_with(".html") || lower(f.name).ends_with(".htm") { return read_html(page_letters(f.data, "")) } }
+    for f in files { if lower(f.name).ends_with(".txt") { return utf8(f.data)? } }
+    fail Error { message: "There is no page in this HTMLZ." }
+}

@@ -766,7 +766,7 @@ priv fn read_md2(d: [u8]) -> Model fails { Error } {
 
 fn is_3ds(d: [u8]) -> bool { d.len() > 16 && d[0] == 0x4d && d[1] == 0x4d && LOW.u32(d, 2) <= d.len() + 16 && LOW.u32(d, 2) > 16 && (LOW.u16(d, 6) == 2 || LOW.u16(d, 6) == 0x3d3d) }
 
-priv fn zero_text(d: [u8], mut at: u64, end: u64) -> str { let from = at; while at < end && d[at] != 0 { at += 1 }; let t = letters_of(d[from..at]); at += 1; t }
+fn zero_text(d: [u8], mut at: u64, end: u64) -> str { at = std.num.min<u64>(at, d.len()); let from = at; while at < end && d[at] != 0 { at += 1 }; let t = letters_of(d[from..at]); at += 1; t }
 
 priv fn studio_part(d: [u8], kind: u64, q: u64, i: u64) -> f64 {
     std.f64.clamp(match kind { 0x10 | 0x13 | 0x31 => real4(d, q + i * 4, LOW), 0x30 => LOW.u16(d, q).to_f64() / 100.0, _ => if q + i < d.len() { d[q + i].to_f64() / 255.0 } else { 0.0 } }, 0.0, 1.0)

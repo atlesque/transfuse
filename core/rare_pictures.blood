@@ -1,0 +1,836 @@
+/// Pictures that few programs still write: from workstations (Sun, XWD, Khoros, Alias), film scanners (DPX, Cineon,
+/// Photo CD), laboratories (VICAR, VIPS), terminals (Sixel), early phones and home computers.
+/// Written from their published descriptions.
+namespace transfuse
+
+/// Whether the bit `i` of `d` is set, counted from the high end of every byte.
+priv fn dot_set(d: [u8], i: u64) -> bool { i / 8 < d.len() && ((d[i / 8] >> (7 - i % 8).to_u8()) & 1u8) == 1 }
+priv fn byte_or(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0u8 } }
+/// A number whose highest bit makes it less than zero.
+fn below_zero(v: u64, bits: u64) -> f32 { (if (v >> (bits - 1)) == 1 { v.to_i64() - (1i64 << bits.to_i64()) } else { v.to_i64() }).to_f32() }
+priv fn dot_gray(mut out: Vec<u8>, v: u8) { out.push(v); out.push(v); out.push(v); out.push(255u8) }
+priv fn dot_rgb(mut out: Vec<u8>, r: u8, g: u8, b: u8) { out.push(r); out.push(g); out.push(b); out.push(255u8) }
+
+/// Rows of one-bit dots, `wide` bytes each, from byte `from` on. `black` is what a set bit means.
+priv fn dots_picture(d: [u8], from: u64, w: u64, h: u64, wide: u64, black: bool) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w {
+        dot_gray(mut out, if dot_set(d, (from + y * wide) * 8 + x) == black { 0u8 } else { 255u8 })
+    } }
+    framed(w, h, move out)
+}
+
+// --- Sun raster ---
+
+pub fn decode_sun(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 32 || !starts(d, b"\x59\xa6\x6a\x95") { fail spoiled("Sun raster") }
+    let (w, h, bits, kind, map_kind, map_size) = (HIGH.u32(d, 4), HIGH.u32(d, 8), HIGH.u32(d, 12), HIGH.u32(d, 20), HIGH.u32(d, 24), HIGH.u32(d, 28))
+    sized(w, h, "Sun raster")?
+    if !(bits == 1 || bits == 4 || bits == 8 || bits == 24 || bits == 32) || kind > 3 || map_size > 3 * 256 || 32 + map_size > d.len() { fail spoiled("Sun raster") }
+    let map = d[32..32 + map_size]
+    let colours = if map_kind == 1 { map_size / 3 } else { 0 }
+    let wide = (w * bits + 15) / 16 * 2
+    let px: Vec<u8> = []
+    if kind == 2 {
+        // 128, a count and a byte stand for a run, and 128 with a zero for itself.
+        let at = 32 + map_size
+        px = Vec.with_capacity<u8>(wide * h)
+        while px.len() < wide * h && at < d.len() {
+            let c = d[at]
+            at += 1
+            if c != 128u8 { px.push(c); continue }
+            let n = byte_or(d, at)
+            at += 1
+            if n == 0u8 { px.push(128u8); continue }
+            let v = byte_or(d, at)
+            at += 1
+            for _ in 0..n.to_u64() + 1 { px.push(v) }
+        }
+    } else { px = d[32 + map_size..d.len()].to_vec() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let row = y * wide
+            if bits >= 24 {
+                let at = row + x * bits / 8 + (if bits == 32 { 1u64 } else { 0u64 })
+                let (a, b, c) = (byte_or(px, at), byte_or(px, at + 1), byte_or(px, at + 2))
+                if kind == 3 { dot_rgb(mut out, a, b, c) } else { dot_rgb(mut out, c, b, a) }
+                continue
+            }
+            let k: u64 = if bits == 1 { if dot_set(px, row * 8 + x) { 1u64 } else { 0u64 } } else if bits == 8 { byte_or(px, row + x).to_u64() } else { (byte_or(px, row + x / 2).to_u64() >> (4 - x % 2 * 4)) & 15 }
+            if colours > 0 { if k < colours { dot_rgb(mut out, map[k], map[colours + k], map[colours * 2 + k]) } else { dot_gray(mut out, 0u8) } }
+            else if bits == 1 { dot_gray(mut out, if k == 1 { 0u8 } else { 255u8 }) }
+            else { dot_gray(mut out, if bits == 4 { (k * 17).to_u8() } else { k.to_u8() }) }
+        }
+    }
+    framed(w, h, move out)
+}
+
+/// See-through parts become white: Sun raster has no place for them.
+pub fn encode_sun(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let px = on_white(src)
+    let wide = (w * 3 + 1) / 2 * 2
+    let out: Vec<u8> = Vec.with_capacity<u8>(32 + wide * h)
+    for v in [0x59a66a95u64, w, h, 24, wide * h, 1, 0, 0] { for s in [24u64, 16, 8, 0] { out.push(((v >> s) & 255).to_u8()) } }
+    for y in 0..h {
+        for x in 0..w { let o = (y * w + x) * 4; out.push(px[o + 2]); out.push(px[o + 1]); out.push(px[o]) }
+        if w % 2 == 1 { out.push(0u8) }
+    }
+    out
+}
+
+// --- Sixel, the pictures of terminals ---
+
+/// The sixteen colours of the VT340, in hundredths.
+const SIXEL_COLOURS: [u8; 48] = [0, 0, 0, 20, 20, 80, 80, 13, 13, 20, 80, 20, 80, 20, 80, 20, 80, 80, 80, 80, 20, 53, 53, 53, 26, 26, 26, 33, 33, 60, 60, 26, 26, 33, 60, 33, 60, 33, 60, 33, 60, 60, 60, 60, 33, 80, 80, 80]
+
+/// Where the dots begin, after the words that switch a terminal to pictures.
+priv fn sixel_start(d: [u8]) -> Option<u64> {
+    for i in 0..std.num.min<u64>(d.len(), 4096) {
+        let from: u64 = if d[i] == 0x90u8 { i + 1 } else if d[i] == 0x1bu8 && byte_or(d, i + 1) == 'P' { i + 2 } else { continue }
+        let at = from
+        while at < d.len() && (d[at] >= '0' && d[at] <= '9' || d[at] == ';') { at += 1 }
+        if byte_or(d, at) == 'q' { return .Some(at + 1) }
+    }
+    .None
+}
+fn is_sixel(d: [u8]) -> bool { d.len() > 4 && (d[0] == 0x90u8 || d[0] == 0x1bu8 && d[1] == 'P') && sixel_start(d) is .Some(_) }
+
+priv fn sixel_numbers(d: [u8], mut at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    loop {
+        let (v, any): (u64, bool) = (0, false)
+        while at < d.len() && d[at] >= '0' && d[at] <= '9' { v = std.num.min<u64>(v * 10 + (d[at] - '0').to_u64(), 100000000); at += 1; any = true }
+        if any || out.len() > 0 { out.push(v) }
+        if byte_or(d, at) != ';' || out.len() > 8 { return out }
+        at += 1
+    }
+}
+
+/// The old way of terminals to name a colour: a turn that starts at blue, how light, and how strong.
+priv fn sixel_turn(h: u64, l: u64, s: u64) -> [u8; 3] {
+    let (light, strong) = (std.num.min<u64>(l, 100).to_f64() / 100.0, std.num.min<u64>(s, 100).to_f64() / 100.0)
+    let c = (1.0 - std.f64.abs(2.0 * light - 1.0)) * strong
+    let out: [u8; 3] = [0, 0, 0]
+    // Red is a third of a turn after blue, and green another.
+    for i in 0..3u64 {
+        let k = ((h + [240u64, 120, 0][i]) % 360).to_f64() / 60.0
+        let far = if k > 3.0 { 6.0 - k } else { k }
+        out[i] = tone(light + c * (std.num.clamp<f64>(2.0 - far, 0.0, 1.0) - 0.5))
+    }
+    out
+}
+
+pub fn decode_sixel(d: [u8]) -> image.Image fails { Error } {
+    let .Some(start) = sixel_start(d) else { fail spoiled("Sixel picture") }
+    let (w, h): (u64, u64) = (0, 0)
+    let out: Vec<u8> = []
+    // Once to see how large it is, and once to draw.
+    for turn in 0..2u64 {
+        if turn == 1 { sized(w, h, "Sixel picture")?; out = Vec.filled(w * h * 4, 0u8) }
+        let map: Vec<[u8; 3]> = Vec.filled(1024, [0u8, 0, 0])
+        for i in 0..16u64 { for c in 0..3u64 { map[i][c] = tone(SIXEL_COLOURS[i * 3 + c].to_f64() / 100.0) } }
+        let (at, x, y, pen): (u64, u64, u64, u64) = (start, 0, 0, 0)
+        while at < d.len() {
+            let c = d[at]
+            at += 1
+            let times: u64 = 1
+            if c == 0x1bu8 || c == 0x9cu8 { break }
+            if c == '"' {
+                let n = sixel_numbers(d, mut at)
+                if turn == 0 && n.len() >= 4 { w = std.num.max<u64>(w, n[2]); h = std.num.max<u64>(h, n[3]) }
+                continue
+            }
+            if c == '#' {
+                let n = sixel_numbers(d, mut at)
+                if n.len() == 0 { continue }
+                pen = n[0] % 1024
+                if n.len() >= 5 { map[pen] = if n[1] == 1 { sixel_turn(n[2], n[3], n[4]) } else { [tone(n[2].to_f64() / 100.0), tone(n[3].to_f64() / 100.0), tone(n[4].to_f64() / 100.0)] } }
+                continue
+            }
+            if c == '$' { x = 0; continue }
+            if c == '-' { x = 0; y += 6; continue }
+            if c == '!' { let n = sixel_numbers(d, mut at); times = if n.len() > 0 { std.num.max<u64>(n[0], 1) } else { 1 }; c = byte_or(d, at); at += 1 }
+            if c < 63u8 || c > 126u8 { continue }
+            let v = (c - 63u8).to_u64()
+            if turn == 0 {
+                w = std.num.max<u64>(w, x + times)
+                if v > 0 { let low: u64 = 6; while (v >> (low - 1)) == 0 { low -= 1 }; h = std.num.max<u64>(h, y + low) }
+            } else if v > 0 {
+                for b in 0..6u64 {
+                    if ((v >> b) & 1) == 0 || y + b >= h { continue }
+                    for i in x..std.num.min<u64>(x + times, w) { let o = ((y + b) * w + i) * 4; for k in 0..3u64 { out[o + k] = map[pen][k] }; out[o + 3] = 255u8 }
+                }
+            }
+            x = std.num.min<u64>(x + times, 100000000)
+        }
+    }
+    framed(w, h, move out)
+}
+
+pub fn encode_sixel(src0: image.Image) -> Vec<u8> {
+    let src = quantize(src0)
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let (list, seen): (Vec<u32>, Map<u32, u64>) = ([], Map.new<u32, u64>())
+    // For every dot the number of its colour, and 256 where one looks through.
+    let marks: Vec<u64> = Vec.with_capacity<u64>(w * h)
+    for i in 0..w * h {
+        let o = i * 4
+        if src.pixels[o + 3] < 128u8 { marks.push(256); continue }
+        let c = (src.pixels[o].to_u32() << 16u32) | (src.pixels[o + 1].to_u32() << 8u32) | src.pixels[o + 2].to_u32()
+        if seen.get_cloned(c) is .Some(n) { marks.push(n) } else { let n = std.num.min<u64>(list.len(), 255); if list.len() < 256 { list.push(c); seen.insert(c, n) }; marks.push(n) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1bP0;1q\"1;1;${w};${h}")
+    for i in 0..list.len() {
+        out.push_str("#${i};2")
+        for s in [16u32, 8, 0] { out.push_str(";${(((list[i] >> s) & 255u32).to_u64() * 100 + 127) / 255}") }
+    }
+    let y: u64 = 0
+    while y < h {
+        let used: Vec<bool> = Vec.filled(257, false)
+        for i in y * w..std.num.min<u64>(y + 6, h) * w { used[marks[i]] = true }
+        let first = true
+        for n in 0..list.len() {
+            if !used[n] { continue }
+            if !first { out.push_str("$$") }
+            first = false
+            out.push_str("#${n}")
+            let (last, run): (u8, u64) = (0, 0)
+            for x in 0..w + 1 {
+                let v: u8 = 0
+                if x < w { for b in 0..6u64 { if y + b < h && marks[(y + b) * w + x] == n { v = v | (1u8 << b.to_u8()) } } }
+                if run > 0 && (x == w || v != last) {
+                    // What is left of a row at the end needs no words.
+                    if x < w || last != 0u8 { if run > 3 { out.push_str("!${run}"); out.push_byte(63u8 + last) } else { for _ in 0..run { out.push_byte(63u8 + last) } } }
+                    run = 0
+                }
+                last = v
+                run += 1
+            }
+        }
+        out.push_str("-")
+        y += 6
+    }
+    out.push_str("\x1b\\")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- XWD, a photo of a screen of X ---
+
+fn is_xwd(d: [u8]) -> bool {
+    if d.len() < 100 { return false }
+    let e = if HIGH.u32(d, 4) == 7 { HIGH } else { LOW }
+    e.u32(d, 4) == 7 && e.u32(d, 0) >= 100 && e.u32(d, 0) < 100000 && e.u32(d, 8) <= 2 && e.u32(d, 12) > 0 && e.u32(d, 12) <= 32
+}
+
+/// One part of a colour that sits anywhere in a number.
+priv fn bright_part(v: u64, mask: u64) -> u8 {
+    if mask == 0 { return 0u8 }
+    let low: u64 = 0
+    while ((mask >> low) & 1) == 0 { low += 1 }
+    let most = mask >> low
+    (((v & mask) >> low) * 255 / most).to_u8()
+}
+
+pub fn decode_xwd(d: [u8]) -> image.Image fails { Error } {
+    if !is_xwd(d) { fail spoiled("XWD") }
+    let e = if HIGH.u32(d, 4) == 7 { HIGH } else { LOW }
+    let (head, form, deep, w, h) = (e.u32(d, 0), e.u32(d, 8), e.u32(d, 12), e.u32(d, 16), e.u32(d, 20))
+    let (low_first, low_bit, bits, wide, look) = (e.u32(d, 28) == 0, e.u32(d, 36) == 0, e.u32(d, 44), e.u32(d, 48), e.u32(d, 52))
+    let masks = [e.u32(d, 56), e.u32(d, 60), e.u32(d, 64)]
+    let colours = e.u32(d, 76)
+    sized(w, h, "XWD")?
+    if colours > 65536 || wide > 8000000 || !(bits == 1 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32) || wide * 8 < w * bits { fail spoiled("XWD") }
+    if form < 2 && deep > 1 { fail Error { message: "This kind of XWD isn't supported yet." } }
+    let map = Map.new<u64, [u8; 3]>()
+    for i in 0..colours { let at = head + i * 12; map.insert(e.u32(d, at), [byte_or(d, at + (if e.big { 4u64 } else { 5u64 })), byte_or(d, at + (if e.big { 6u64 } else { 7u64 })), byte_or(d, at + (if e.big { 8u64 } else { 9u64 }))]) }
+    let from = head + colours * 12
+    if from + wide > d.len() { fail spoiled("XWD") }
+    let one = if low_first { LOW } else { HIGH }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    // Direct and true colours carry them in the dot itself.
+    let own = look >= 4 && bits >= 8
+    for y in 0..h {
+        for x in 0..w {
+            let at = from + y * wide + x * bits / 8
+            let v: u64 = if bits == 32 { one.u32(d, at) } else if bits == 16 { one.u16(d, at) }
+                else if bits == 24 { let (a, b, c) = (byte_or(d, at).to_u64(), byte_or(d, at + 1).to_u64(), byte_or(d, at + 2).to_u64()); if low_first { a | (b << 8) | (c << 16) } else { c | (b << 8) | (a << 16) } }
+                else if bits == 8 { byte_or(d, at).to_u64() }
+                else if bits == 4 { let b = byte_or(d, at).to_u64(); if (x % 2 == 0) == low_first { b & 15 } else { b >> 4 } }
+                else { let b = byte_or(d, at).to_u64(); if low_bit { (b >> (x % 8)) & 1 } else { (b >> (7 - x % 8)) & 1 } }
+            if own { dot_rgb(mut out, bright_part(v, masks[0]), bright_part(v, masks[1]), bright_part(v, masks[2])) }
+            else if map.get_cloned(v) is .Some(c) { dot_rgb(mut out, c[0], c[1], c[2]) }
+            else if bits == 1 { dot_gray(mut out, if v == 1 { 0u8 } else { 255u8 }) }
+            else { dot_gray(mut out, (std.num.min<u64>(v, (1u64 << deep) - 1) * 255 / ((1u64 << deep) - 1)).to_u8()) }
+        }
+    }
+    framed(w, h, move out)
+}
+
+// --- Microsoft Paint before Windows 3, and MacPaint ---
+
+pub fn decode_msp(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 32 || !starts(d, b"DanM") && !starts(d, b"LinS") { fail spoiled("MSP") }
+    let (w, h) = (LOW.u16(d, 4), LOW.u16(d, 6))
+    sized(w, h, "MSP")?
+    let wide = (w + 7) / 8
+    if d[0] == 'D' { return dots_picture(d, 32, w, h, wide, false) }
+    let out: Vec<u8> = Vec.filled(wide * h, 255u8)
+    let at = 32 + h * 2
+    for y in 0..h {
+        let end = at + LOW.u16(d, 32 + y * 2)
+        let x: u64 = 0
+        while at < end && at < d.len() {
+            let n = d[at].to_u64()
+            at += 1
+            let same = n == 0
+            if same { n = byte_or(d, at).to_u64(); at += 1 }
+            for _ in 0..n { if x < wide { out[y * wide + x] = byte_or(d, at); x += 1 }; if !same { at += 1 } }
+            if same { at += 1 }
+        }
+        at = end
+    }
+    dots_picture(out, 0, w, h, wide, false)
+}
+
+pub fn decode_macpaint(d: [u8]) -> image.Image fails { Error } {
+    // A Mac file that travelled in one piece has another head before its own.
+    let from: u64 = if d.len() > 128 && d[0] == 0u8 && starts(d[65..69], b"PNTG") { 640 } else { 512 }
+    if d.len() < from + 720 { fail spoiled("MacPaint picture") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(72 * 720)
+    let at = from
+    while out.len() < 72 * 720 && at < d.len() {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 { for _ in 0..n + 1 { out.push(byte_or(d, at)); at += 1 } } else if n > 128 { for _ in 0..257 - n { out.push(byte_or(d, at)) }; at += 1 }
+    }
+    while out.len() < 72 * 720 { out.push(0u8) }
+    dots_picture(out, 0, 576, 720, 72, true)
+}
+
+// --- Plain rows with a small head ---
+
+/// "320 200", and then the dots. From a ray tracer called MTV.
+pub fn decode_mtv(d: [u8]) -> image.Image fails { Error } {
+    let (at, w, h): (u64, u64, u64) = (0, 0, 0)
+    while at < d.len() && at < 9 && d[at] >= '0' && d[at] <= '9' { w = w * 10 + (d[at] - '0').to_u64(); at += 1 }
+    if byte_or(d, at) != ' ' { fail spoiled("MTV") }
+    at += 1
+    while at < d.len() && at < 20 && d[at] >= '0' && d[at] <= '9' { h = h * 10 + (d[at] - '0').to_u64(); at += 1 }
+    if byte_or(d, at) != '\n' { fail spoiled("MTV") }
+    at += 1
+    sized(w, h, "MTV")?
+    if d.len() < at + w * 3 { fail spoiled("MTV") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h { dot_rgb(mut out, byte_or(d, at + i * 3), byte_or(d, at + i * 3 + 1), byte_or(d, at + i * 3 + 2)) }
+    framed(w, h, move out)
+}
+
+pub fn decode_avs(d: [u8]) -> image.Image fails { Error } {
+    let (w, h) = (HIGH.u32(d, 0), HIGH.u32(d, 4))
+    sized(w, h, "AVS")?
+    if d.len() < 8 + w * 4 { fail spoiled("AVS") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h { for k in [1u64, 2, 3, 0] { out.push(byte_or(d, 8 + i * 4 + k)) } }
+    framed(w, h, move out)
+}
+
+/// Dune players count how solid a dot is up to 254.
+pub fn decode_aai(d: [u8]) -> image.Image fails { Error } {
+    let (w, h) = (LOW.u32(d, 0), LOW.u32(d, 4))
+    sized(w, h, "AAI")?
+    if d.len() < 8 + w * 4 { fail spoiled("AAI") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h { for k in [2u64, 1, 0] { out.push(byte_or(d, 8 + i * 4 + k)) }; let a = byte_or(d, 8 + i * 4 + 3); out.push(if a >= 254u8 { 255u8 } else { a }) }
+    framed(w, h, move out)
+}
+
+/// Pictures that radio amateurs send slowly: always 256 by 240, in 64 steps.
+pub fn decode_hrz(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 256 * 240 * 3 { fail spoiled("HRZ") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(256 * 240 * 4)
+    for i in 0..256 * 240u64 { dot_rgb(mut out, bright_part(d[i * 3].to_u64(), 63), bright_part(d[i * 3 + 1].to_u64(), 63), bright_part(d[i * 3 + 2].to_u64(), 63)) }
+    framed(256, 240, move out)
+}
+
+/// The logo that a phone gets over the air.
+pub fn decode_otb(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 5 { fail spoiled("OTB") }
+    let long = ((d[0] >> 4u8) & 1u8) == 1
+    let (w, h, at): (u64, u64, u64) = if long { (HIGH.u16(d, 1), HIGH.u16(d, 3), 6) } else { (d[1].to_u64(), d[2].to_u64(), 4) }
+    sized(w, h, "OTB")?
+    let wide = (w + 7) / 8
+    if d.len() < at + wide { fail spoiled("OTB") }
+    dots_picture(d, at, w, h, wide, true)
+}
+
+/// The screen of a Lego robot. The lowest bit is the dot on the left.
+pub fn decode_rgf(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 3 { fail spoiled("RGF") }
+    let (w, h) = (d[0].to_u64(), d[1].to_u64())
+    sized(w, h, "RGF")?
+    let wide = (w + 7) / 8
+    if d.len() < 2 + wide { fail spoiled("RGF") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w { dot_gray(mut out, if ((byte_or(d, 2 + y * wide + x / 8) >> (x % 8).to_u8()) & 1u8) == 1 { 0u8 } else { 255u8 }) } }
+    framed(w, h, move out)
+}
+
+/// The screen of a ZX Spectrum: dots in three parts of eight rows of letters, and two colours for each letter.
+pub fn decode_zx(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 6912 { fail spoiled("ZX Spectrum screen") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(256 * 192 * 4)
+    for y in 0..192u64 { for x in 0..256u64 {
+        let at = ((y / 64) << 11) | ((y % 8) << 8) | ((y / 8 % 8) << 5) | (x / 8)
+        let look = d[6144 + y / 8 * 32 + x / 8]
+        let c = if dot_set(d, at * 8 + x % 8) { look & 7u8 } else { (look >> 3u8) & 7u8 }
+        let v: u8 = if (look & 64u8) != 0u8 { 255 } else { 205 }
+        dot_rgb(mut out, if (c & 2u8) != 0u8 { v } else { 0u8 }, if (c & 4u8) != 0u8 { v } else { 0u8 }, if (c & 1u8) != 0u8 { v } else { 0u8 })
+    } }
+    framed(256, 192, move out)
+}
+
+/// Alias: runs of one colour within each row.
+pub fn decode_pix(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 14 { fail spoiled("Alias picture") }
+    let (w, h, bits) = (HIGH.u16(d, 0), HIGH.u16(d, 2), HIGH.u16(d, 8))
+    sized(w, h, "Alias picture")?
+    if bits != 8 && bits != 24 { fail spoiled("Alias picture") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    let at: u64 = 10
+    while out.len() < w * h * 4 {
+        if at + 1 + bits / 8 > d.len() || d[at] == 0u8 { fail spoiled("Alias picture") }
+        for _ in 0..d[at].to_u64() { if out.len() < w * h * 4 { if bits == 8 { dot_gray(mut out, d[at + 1]) } else { dot_rgb(mut out, d[at + 3], d[at + 2], d[at + 1]) } } }
+        at += 1 + bits / 8
+    }
+    framed(w, h, move out)
+}
+
+/// A scanned drawing of an office, after a head in words.
+pub fn decode_cals(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 2050 { fail spoiled("CALS drawing") }
+    let (w, h, kind, turn): (u64, u64, u64, u64) = (0, 0, 1, 0)
+    for i in 0..16u64 {
+        let line = lower(std.text.from_utf8_lossy(d[i * 128..i * 128 + 128])).trim().clone()
+        let .Ok(colon) = try line.find(":") else { continue }
+        let n = numbers_in(line[colon + 1..line.len()])
+        if line.starts_with("rtype") && n.len() > 0 { kind = n[0] }
+        if line.starts_with("rorient") && n.len() > 1 { turn = if n[0] == 0 { 0 } else { 1 } }
+        if line.starts_with("rpelcnt") && n.len() > 1 { w = n[0]; h = n[1] }
+    }
+    if w == 0 || h == 0 { fail spoiled("CALS drawing") }
+    if kind != 1 || turn != 0 { fail Error { message: "This kind of CALS drawing isn't supported yet." } }
+    sized(w, h, "CALS drawing")?
+    dots_picture(fax_rows(d[2048..d.len()], w, h, false), 0, w, h, (w + 7) / 8, true)
+}
+
+/// Every number in a line.
+priv fn numbers_in(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (v, any): (u64, bool) = (0, false)
+    for c in std.bytes.of_str("${s} ") {
+        if c >= '0' && c <= '9' { v = std.num.min<u64>(v * 10 + (c - '0').to_u64(), 100000000); any = true } else if any { out.push(v); v = 0; any = false }
+    }
+    out
+}
+
+// --- Laboratories ---
+
+/// Khoros, also what xv keeps.
+pub fn decode_viff(d: [u8]) -> image.Image fails { Error } {
+    if d.len() < 1025 || d[0] != 0xabu8 || d[1] != 1u8 { fail spoiled("VIFF") }
+    let e = if d[4] == 2u8 { HIGH } else { LOW }
+    let (w, h, bands, store, packed) = (e.u32(d, 520), e.u32(d, 524), e.u32(d, 560), e.u32(d, 564), e.u32(d, 568))
+    let (how, map_store, map_wide, map_long) = (e.u32(d, 572), e.u32(d, 576), e.u32(d, 580), e.u32(d, 584))
+    sized(w, h, "VIFF")?
+    if bands == 0 || bands > 4 || packed != 0 || !(store == 0 || store == 1 || store == 2 || store == 4 || store == 5) || how > 1 { fail Error { message: "This kind of VIFF isn't supported yet." } }
+    if how == 1 && (map_store != 1 || map_wide == 0 || map_wide > 4 || map_long == 0 || map_long > 65536 || bands != 1) { fail Error { message: "This kind of VIFF isn't supported yet." } }
+    let map = if how == 1 { map_wide * map_long } else { 0 }
+    let from = 1024 + map
+    let size: u64 = if store == 1 { 1 } else if store == 2 { 2 } else { 4 }
+    if from >= d.len() { fail spoiled("VIFF") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    if store == 0 {
+        let wide = (w + 7) / 8
+        for y in 0..h { for x in 0..w { dot_gray(mut out, if ((byte_or(d, from + y * wide + x / 8) >> (x % 8).to_u8()) & 1u8) == 1 { 0u8 } else { 255u8 }) } }
+        return framed(w, h, move out)
+    }
+    let vals: Vec<f32> = []
+    if store > 1 {
+        for i in 0..w * h * bands { let at = from + i * size; vals.push(if store == 2 { below_zero(e.u16(d, at), 16) } else if store == 4 { below_zero(e.u32(d, at), 32) } else { std.f32.from_bits(e.u32(d, at).to_u32()) }) }
+        return framed(w, h, spread_out(vals, w * h, bands, true))
+    }
+    for i in 0..w * h {
+        let v = byte_or(d, from + i)
+        if how == 1 {
+            let k = std.num.min<u64>(v.to_u64(), map_long - 1)
+            if map_wide >= 3 { dot_rgb(mut out, byte_or(d, 1024 + k), byte_or(d, 1024 + map_long + k), byte_or(d, 1024 + map_long * 2 + k)) } else { dot_gray(mut out, byte_or(d, 1024 + k)) }
+        } else if bands >= 3 {
+            dot_rgb(mut out, v, byte_or(d, from + w * h + i), byte_or(d, from + w * h * 2 + i))
+            if bands == 4 { out[i * 4 + 3] = byte_or(d, from + w * h * 3 + i) }
+        } else { dot_gray(mut out, v); if bands == 2 { out[i * 4 + 3] = byte_or(d, from + w * h + i) } }
+    }
+    framed(w, h, move out)
+}
+
+/// Measured values as a picture, from the least as black to the most as white. `apart`: each colour by itself, one after the other.
+priv fn spread_out(vals: [f32], n: u64, bands: u64, apart: bool) -> Vec<u8> {
+    let (least, most): (f64, f64) = (0.0, 0.0)
+    let any = false
+    for v in vals {
+        let x = v.to_f64()
+        if !std.f64.is_finite(x) { continue }
+        if !any { least = x; most = x; any = true }
+        if x < least { least = x }
+        if x > most { most = x }
+    }
+    let span = if most > least { most - least } else { 1.0 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        for c in 0..3u64 {
+            let b = if bands >= 3 { c } else { 0 }
+            let v = vals[if apart { b * n + i } else { i * bands + b }].to_f64()
+            out.push(if std.f64.is_finite(v) { tone((v - least) / span) } else { 0u8 })
+        }
+        out.push(255u8)
+    }
+    out
+}
+
+/// What a VICAR head says about `name`, or nothing.
+priv fn vicar_word(words: str, name: str) -> str {
+    let .Ok(at) = try words.find(" ${name}=") else { return "" }
+    let rest = words[at + name.len() + 2..words.len()].trim().clone()
+    let mark = if rest.starts_with("'") { "'" } else { " " }
+    let parts = (if mark == "'" { rest[1..rest.len()].clone() } else { rest }).split(mark)
+    if parts.len() > 0 { parts[0].clone() } else { "" }
+}
+priv fn vicar_count(words: str, name: str, other: u64) -> u64 { let n = numbers_in(vicar_word(words, name)); if n.len() > 0 { n[0] } else { other } }
+
+/// What spacecraft send home.
+pub fn decode_vicar(d: [u8]) -> image.Image fails { Error } {
+    if !starts(d, b"LBLSIZE=") { fail spoiled("VICAR") }
+    let head = numbers_in(std.text.from_utf8_lossy(d[8..std.num.min<u64>(d.len(), 40)]))
+    if head.len() == 0 || head[0] > d.len() { fail spoiled("VICAR") }
+    let from = head[0]
+    let words = std.text.from_utf8_lossy(d[0..from]).replace("\0", " ")
+    let (w, h, bands) = (vicar_count(words, "NS", 0), vicar_count(words, "NL", 0), vicar_count(words, "NB", 1))
+    let (before, heads, form, order) = (vicar_count(words, "NBB", 0), vicar_count(words, "NLB", 0), vicar_word(words, "FORMAT"), vicar_word(words, "ORG"))
+    sized(w, h, "VICAR")?
+    let size: u64 = match form { "BYTE" => 1, "HALF" | "WORD" => 2, "FULL" | "LONG" | "REAL" => 4, _ => fail Error { message: "This kind of VICAR isn't supported yet." } }
+    if bands == 0 || bands > 1000 { fail spoiled("VICAR") }
+    let used: u64 = if bands >= 3 { 3 } else { 1 }
+    // How long a record is, and which one holds a row of a band.
+    let long = before + (if order == "BIP" { bands } else { w }) * size
+    let e = if vicar_word(words, if form == "REAL" { "REALFMT" } else { "INTFMT" }) == "HIGH" { HIGH } else if vicar_word(words, "INTFMT") == "" { HIGH } else { LOW }
+    if form == "REAL" && vicar_word(words, "REALFMT") == "VAX" { fail Error { message: "This kind of VICAR isn't supported yet." } }
+    let base = from + heads * long
+    if base >= d.len() { fail spoiled("VICAR") }
+    let vals: Vec<f32> = []
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w { for b in 0..used {
+        let at = if order == "BIP" { base + (y * w + x) * long + before + b * size } else if order == "BIL" { base + (y * bands + b) * long + before + x * size } else { base + (b * h + y) * long + before + x * size }
+        if size == 1 { let v = byte_or(d, at); if used == 1 { dot_gray(mut out, v) } else { out.push(v); if b == 2 { out.push(255u8) } } }
+        else { vals.push(if size == 2 { below_zero(e.u16(d, at), 16) } else if form == "REAL" { std.f32.from_bits(e.u32(d, at).to_u32()) } else { below_zero(e.u32(d, at), 32) }) }
+    } } }
+    if size > 1 { out = spread_out(vals, w * h, used, false) }
+    framed(w, h, move out)
+}
+
+/// VIPS keeps its pictures in memory in this way too.
+pub fn decode_vips(d: [u8]) -> image.Image fails { Error } {
+    let big = starts(d, b"\x08\xf2\xa6\xb6")
+    if d.len() < 65 || !big && !starts(d, b"\xb6\xa6\xf2\x08") { fail spoiled("VIPS picture") }
+    let e = if big { HIGH } else { LOW }
+    let (w, h, bands, form, coded, kind) = (e.u32(d, 4), e.u32(d, 8), e.u32(d, 12), e.u32(d, 20), e.u32(d, 24), e.u32(d, 28))
+    sized(w, h, "VIPS picture")?
+    if bands == 0 || bands > 4 || form > 6 || coded != 0 || kind == 13 || kind == 15 { fail Error { message: "This kind of VIPS picture isn't supported yet." } }
+    let size: u64 = [1u64, 1, 2, 2, 4, 4, 4][form]
+    if d.len() < 64 + w * bands * size { fail spoiled("VIPS picture") }
+    if form > 2 || form == 1 {
+        let vals: Vec<f32> = []
+        for i in 0..w * h * bands { let at = 64 + i * size; vals.push(if form == 1 { below_zero(byte_or(d, at).to_u64(), 8) } else if form == 3 { below_zero(e.u16(d, at), 16) } else if form == 4 { e.u32(d, at).to_f32() } else if form == 5 { below_zero(e.u32(d, at), 32) } else { std.f32.from_bits(e.u32(d, at).to_u32()) }) }
+        return framed(w, h, spread_out(vals, w * h, bands, false))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h {
+        let px: [u8; 4] = [0, 0, 0, 0]
+        for b in 0..bands { let at = 64 + (i * bands + b) * size; px[b] = if form == 2 { ((e.u16(d, at) * 255 + 32767) / 65535).to_u8() } else { byte_or(d, at) } }
+        if bands >= 3 { dot_rgb(mut out, px[0], px[1], px[2]) } else { dot_gray(mut out, px[0]) }
+        if bands % 2 == 0 { out[i * 4 + 3] = px[bands - 1] }
+    }
+    framed(w, h, move out)
+}
+
+priv fn miff_word(told: Map<str, str>, name: str) -> str { told.get_cloned(name) ?? "" }
+priv fn miff_count(told: Map<str, str>, name: str) -> u64 { let n = numbers_in(miff_word(told, name)); if n.len() > 0 { n[0] } else { 0 } }
+
+/// ImageMagick's own.
+pub fn decode_miff(d: [u8]) -> image.Image fails { Error } {
+    let end: u64 = 0
+    for i in 0..std.num.min<u64>(d.len(), 1000000) { if d[i] == ':' && byte_or(d, i + 1) == 0x1au8 { end = i + 2; break } }
+    if end == 0 || !starts(d, b"id=ImageMagick") { fail spoiled("MIFF") }
+    let told = Map.new<str, str>()
+    let at: u64 = 0
+    while at < end {
+        let c = d[at]
+        // Notes stand in braces, and can hold anything.
+        if c == '{' { while at < end && d[at] != '}' { at += 1 }; at += 1; continue }
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') { at += 1; continue }
+        let from = at
+        while at < end && d[at] != '=' && d[at] > 32u8 { at += 1 }
+        if at >= end || d[at] != '=' { continue }
+        let name = lower(std.text.from_utf8_lossy(d[from..at]))
+        at += 1
+        if d[at] == '{' { continue }
+        let value = at
+        while at < end && d[at] > 32u8 { at += 1 }
+        told.insert(name, lower(std.text.from_utf8_lossy(d[value..at])))
+    }
+    let (w, h, deep, colours) = (miff_count(told, "columns"), miff_count(told, "rows"), miff_count(told, "depth"), miff_count(told, "colors"))
+    sized(w, h, "MIFF")?
+    let listed = miff_word(told, "class") == "pseudoclass"
+    if !(deep == 8 || deep == 16 || deep == 32) || listed && (colours == 0 || colours > 65536) || miff_word(told, "quantum:format").len() > 0 && miff_word(told, "quantum:format") != "unsigned" { fail Error { message: "This kind of MIFF isn't supported yet." } }
+    let see = miff_word(told, "matte") == "true" || miff_word(told, "alpha-trait") == "blend" || miff_word(told, "alpha_trait") == "blend"
+    let space = miff_word(told, "colorspace")
+    let gray = space == "gray" || space == "lineargray"
+    if !(gray || space == "srgb" || space == "" || space == "rgb" || space == "cmyk") { fail Error { message: "This kind of MIFF isn't supported yet." } }
+    let size = deep / 8
+    let from = end
+    for name in told.keys() { if name.starts_with("profile:") || name.starts_with("profile-") { from += miff_count(told, name) } }
+    let map: u64 = if listed { from } else { 0 }
+    if listed { from += colours * 3 * size }
+    let ways: u64 = (if listed || gray { 1u64 } else if space == "cmyk" { 4u64 } else { 3u64 }) + (if see { 1u64 } else { 0u64 })
+    let wide = if listed { (if colours > 256 || deep > 8 { 2u64 } else { 1u64 }) + (if see { size } else { 0 }) } else { ways * size }
+    if from >= d.len() { fail spoiled("MIFF") }
+    let how = miff_word(told, "compression")
+    let px: Vec<u8> = []
+    let need = w * h * wide
+    match how {
+        "" | "none" | "undefined" => { px = d[from..d.len()].to_vec() }
+        "zip" | "bzip" => {
+            // Every row on its own: how long it is, and its bytes. They go on from one to the next.
+            let all: Vec<u8> = []
+            let p = from
+            while p + 4 <= d.len() { let n = HIGH.u32(d, p); if n == 0 || p + 4 + n > d.len() { break }; all.push_bytes(d[p + 4..p + 4 + n]); p += 4 + n }
+            if all.len() == 0 { all = d[from..d.len()].to_vec() }
+            // Some end without the mark that says so, so one is added.
+            if how == "zip" && all.len() > 6 { all = all[2..all.len()].to_vec(); all.push_bytes(b"\x01\0\0\xff\xff") }
+            px = if how == "zip" { let .Ok(v) = try std.compress.deflate.inflate(all, std.compress.deflate.Options { max_out: need + 65536 }) else { fail spoiled("MIFF") }; move v } else { bunzip(all, need)? }
+        }
+        "rle" => {
+            let p = from
+            while px.len() < need && p + wide < d.len() { for _ in 0..d[p + wide].to_u64() + 1 { if px.len() < need { px.push_bytes(d[p..p + wide]) } }; p += wide + 1 }
+        }
+        _ => fail Error { message: "This kind of MIFF isn't supported yet." }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for i in 0..w * h {
+        let o = i * wide
+        if listed {
+            let two = colours > 256 || deep > 8
+            let k = std.num.min<u64>(if two { HIGH.u16(px, o) } else { byte_or(px, o).to_u64() }, colours - 1)
+            dot_rgb(mut out, byte_or(d, map + k * 3 * size), byte_or(d, map + (k * 3 + 1) * size), byte_or(d, map + (k * 3 + 2) * size))
+            if see { out[i * 4 + 3] = byte_or(px, o + (if two { 2u64 } else { 1u64 })) }
+            continue
+        }
+        // Of the deep ones, the nearest of 256 steps.
+        let v: [u8; 5] = [0, 0, 0, 0, 0]
+        for c in 0..ways { v[c] = if size == 1 { byte_or(px, o + c) } else { ((HIGH.u16(px, o + c * size) * 255 + 32767) / 65535).to_u8() } }
+        if gray { dot_gray(mut out, v[0]) }
+        else if space == "cmyk" { for c in 0..3u64 { out.push(((255 - v[c].to_u64()) * (255 - v[3].to_u64()) / 255).to_u8()) }; out.push(255u8) }
+        else { dot_rgb(mut out, v[0], v[1], v[2]) }
+        if see { out[i * 4 + 3] = v[ways - 1] }
+    }
+    framed(w, h, move out)
+}
+
+// --- Film ---
+
+/// Film scanners write how dense the film was. This is how bright that looks on a screen.
+priv fn film_steps() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dark = std.f64.pow(10.0, (95.0 - 685.0) * 0.002 / 0.6)
+    for i in 0..1024u64 { out.push(tone(to_screen(std.f64.max(std.f64.pow(10.0, (i.to_f64() - 685.0) * 0.002 / 0.6) - dark, 0.0) / (1.0 - dark)))) }
+    out
+}
+
+/// Three numbers of ten bits in each word of four bytes, or numbers of 8, 12 or 16 bits.
+priv struct FilmRow { bits: u64, filled: bool, e: Ends }
+priv fn FilmRow.at(f: FilmRow, d: [u8], row: u64, i: u64) -> u64 {
+    match f.bits {
+        8 => byte_or(d, row + i).to_u64() * 4 + byte_or(d, row + i).to_u64() / 64
+        10 => { let v = f.e.u32(d, row + i / 3 * 4); (v >> ((2 - i % 3) * 10 + (if f.filled { 2u64 } else { 0u64 }))) & 1023 }
+        12 => f.e.u16(d, row + i * 2) >> 6
+        _ => f.e.u16(d, row + i * 2) >> 6
+    }
+}
+
+pub fn decode_cineon(d: [u8]) -> image.Image fails { Error } {
+    let big = starts(d, b"\x80\x2a\x5f\xd7")
+    if d.len() < 1024 || !big && !starts(d, b"\xd7\x5f\x2a\x80") { fail spoiled("Cineon picture") }
+    let e = if big { HIGH } else { LOW }
+    let (from, ways, bits, w, h) = (e.u32(d, 4), d[193].to_u64(), d[198].to_u64(), e.u32(d, 200), e.u32(d, 204))
+    sized(w, h, "Cineon picture")?
+    if !(ways == 1 || ways == 3) || bits != 10 { fail Error { message: "This kind of Cineon picture isn't supported yet." } }
+    film_picture(d, FilmRow { bits, filled: true, e }, from, w, h, ways, film_steps())?
+}
+
+priv fn film_picture(d: [u8], f: FilmRow, from: u64, w: u64, h: u64, ways: u64, steps: [u8]) -> image.Image fails { Error } {
+    let n = w * ways
+    let wide = match f.bits { 8 => (n + 3) / 4 * 4, 10 => (n + 2) / 3 * 4, _ => (n * 2 + 3) / 4 * 4 }
+    // Not everyone fills the last word of a row.
+    if f.bits != 10 && from + wide * h > d.len() { wide = n * (if f.bits == 8 { 1u64 } else { 2u64 }) }
+    if from + wide > d.len() { fail spoiled("film picture") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h { for x in 0..w {
+        let row = from + y * wide
+        if ways == 1 { dot_gray(mut out, steps[f.at(d, row, x)]) } else {
+            for c in 0..3u64 { out.push(steps[f.at(d, row, x * ways + c)]) }
+            out.push(if ways == 4 { (f.at(d, row, x * 4 + 3) >> 2).to_u8() } else { 255u8 })
+        }
+    } }
+    framed(w, h, move out)
+}
+
+pub fn decode_dpx(d: [u8]) -> image.Image fails { Error } {
+    let big = starts(d, b"SDPX")
+    if d.len() < 1024 || !big && !starts(d, b"XPDS") { fail spoiled("DPX") }
+    let e = if big { HIGH } else { LOW }
+    let (w, h, kind, light, bits, packing, packed) = (e.u32(d, 772), e.u32(d, 776), d[800].to_u64(), d[801].to_u64(), d[803].to_u64(), e.u16(d, 804), e.u16(d, 806))
+    sized(w, h, "DPX")?
+    let from = e.u32(d, 808)
+    if from == 0 || from == 0xffffffff { from = e.u32(d, 4) }
+    let ways: u64 = match kind { 6 => 1, 50 => 3, 51 => 4, _ => 0 }
+    if ways == 0 || packed != 0 || !(bits == 8 || bits == 10 || bits == 12 || bits == 16) || packing > 2 || packing == 0 && (bits == 10 || bits == 12) || packing == 2 && bits == 12 || e.u16(d, 770) != 1 { fail Error { message: "This kind of DPX isn't supported yet." } }
+    let steps: Vec<u8> = []
+    // Scans of film are marked as such. The rest is as a screen wants it.
+    if light == 1 || light == 3 { steps = film_steps() } else { for i in 0..1024u64 { steps.push(((i * 255 + 511) / 1023).to_u8()) } }
+    film_picture(d, FilmRow { bits, filled: packing == 1, e }, from, w, h, ways, steps)?
+}
+
+/// Eight bits for each colour. DPX can keep more, but there isn't more here.
+pub fn encode_dpx(src: image.Image) -> Vec<u8> {
+    let (w, h) = (src.w.to_u64(), src.h.to_u64())
+    let see = false
+    for i in 0..w * h { if src.pixels[i * 4 + 3] != 255u8 { see = true; break } }
+    let ways: u64 = if see { 4 } else { 3 }
+    let wide = (w * ways + 3) / 4 * 4
+    let out: Vec<u8> = Vec.filled(2048, 0u8)
+    put_at(mut out, 0, 0x53445058); put_at(mut out, 4, 2048); put_at(mut out, 16, 2048 + wide * h); put_at(mut out, 20, 1); put_at(mut out, 24, 1664); put_at(mut out, 28, 384)
+    let version = b"V1.0"
+    for i in 0..4u64 { out[8 + i] = version[i] }
+    // Not locked, one element, that starts at the top on the left.
+    put_at(mut out, 660, 0xffffffff)
+    out[771] = 1u8
+    put_at(mut out, 772, w); put_at(mut out, 776, h)
+    put_at(mut out, 792, 255)
+    out[800] = if see { 51u8 } else { 50u8 }
+    out[803] = 8u8
+    put_at(mut out, 808, 2048)
+    for y in 0..h {
+        for x in 0..w { for c in 0..ways { out.push(src.pixels[(y * w + x) * 4 + c]) } }
+        for _ in w * ways..wide { out.push(0u8) }
+    }
+    out
+}
+priv fn put_at(mut out: Vec<u8>, at: u64, v: u64) { for i in 0..4u64 { out[at + i] = ((v >> (24 - i * 8)) & 255).to_u8() } }
+
+priv fn photocd_tint(d: [u8], x: u64, y: u64, k: u64) -> f64 { byte_or(d, 0x30000 + y * 2304 + 1536 + k * 384 + x).to_f64() }
+
+/// A picture from a photo shop's disc, in the size of a television. The larger ones beside it are left.
+pub fn decode_photocd(d: [u8]) -> image.Image fails { Error } {
+    if !is_photocd(d) || d.len() < 0x30000 + 768 * 2 * 3 { fail spoiled("Photo CD picture") }
+    let (w, h): (u64, u64) = (768, 512)
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    // Two rows of light, then half a row of each colour.
+    for y in 0..h { for x in 0..w {
+        let c: [f64; 2] = [0.0, 0.0]
+        for k in 0..2u64 {
+            let (x1, y1) = (std.num.min<u64>(x / 2 + x % 2, 383), std.num.min<u64>(y / 2 + y % 2, 255))
+            c[k] = (photocd_tint(d, x / 2, y / 2, k) + photocd_tint(d, x1, y / 2, k) + photocd_tint(d, x / 2, y1, k) + photocd_tint(d, x1, y1, k)) / 4.0
+        }
+        let l = byte_or(d, 0x30000 + y / 2 * 2304 + y % 2 * 768 + x).to_f64() * 1.3584
+        let (b, r) = ((c[0] - 156.0) * 2.2179, (c[1] - 137.0) * 1.8215)
+        // Light above white is part of the disc; 1.3584 makes its white, 188, a full 255.
+        out.push(tone((l + r) / 255.0))
+        out.push(tone((l - 0.194 * b - 0.509 * r) / 255.0))
+        out.push(tone((l + b) / 255.0))
+        out.push(255u8)
+    } }
+    let turn = d[0xe02] & 3u8
+    upright(framed(w, h, move out), if turn == 1u8 { 8 } else if turn == 2u8 { 3 } else if turn == 3u8 { 6 } else { 1 })
+}
+fn is_photocd(d: [u8]) -> bool { d.len() > 0xe03 && starts(d[2048..2055], b"PCD_IPI") }
+
+// --- More from the family of PNG and JPEG ---
+
+fn is_jng(d: [u8]) -> bool { starts(d, b"\x8bJNG\r\n\x1a\n") }
+
+/// A JPEG, and beside it a second picture that says where one can look through.
+pub fn decode_jng(d: [u8]) -> image.Image fails { Error } {
+    if !is_jng(d) || d.len() < 40 { fail spoiled("JNG") }
+    let (look, holes, holes_kind) = (d[24].to_u64(), d[28], d[29])
+    let (jpeg, mask, shape): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let at: u64 = 8
+    // After a JSEP the same comes again in 12 bits.
+    let more = true
+    while at + 12 <= d.len() && more {
+        let n = HIGH.u32(d, at)
+        let end = at + 8 + n
+        if end + 4 > d.len() { break }
+        let name = d[at + 4..at + 8]
+        let inside = d[at + 8..end]
+        if starts(name, b"JDAT") { jpeg.push_bytes(inside) } else if starts(name, b"JDAA") || starts(name, b"JdAA") { mask.push_bytes(inside) } else if starts(name, b"IDAT") { shape.push_bytes(d[at..end + 4]) } else if starts(name, b"JSEP") { more = false }
+        at = end + 4
+    }
+    let pic = decode_image(jpeg, .Jpeg)?
+    if look < 12 { return move pic }
+    let seen = pic.clone()
+    if holes_kind == 8u8 { seen = decode_image(mask, .Jpeg)? } else {
+        let png = b"\x89PNG\r\n\x1a\n".to_vec()
+        let head: Vec<u8> = b"IHDR".to_vec()
+        head.push_bytes(d[16..24])
+        for v in [holes, 0u8, 0, 0, d[31]] { head.push(v) }
+        for s in [24u64, 16, 8, 0] { png.push(((13u64 >> s) & 255).to_u8()) }
+        png.push_bytes(head)
+        let sum = std.hash.crc32(head).to_u64()
+        for s in [24u64, 16, 8, 0] { png.push(((sum >> s) & 255).to_u8()) }
+        png.push_bytes(shape)
+        png.push_bytes(b"\0\0\0\0IEND\xae\x42\x60\x82")
+        seen = decode_image(png, .Png)?
+    }
+    if seen.w != pic.w || seen.h != pic.h { fail spoiled("JNG") }
+    for i in 0..pic.pixels.len() / 4 { pic.pixels[i * 4 + 3] = seen.pixels[i * 4] }
+    pic
+}
+
+fn is_jls(d: [u8]) -> bool {
+    // As a JPEG, but with frames of a kind that only JPEG-LS has.
+    let at: u64 = 2
+    if !starts(d, b"\xff\xd8\xff") { return false }
+    while at + 4 <= d.len() && d[at] == 255u8 && at < 1000000 {
+        if d[at + 1] == 0xf7u8 { return true }
+        if d[at + 1] >= 0xc0u8 && d[at + 1] <= 0xcfu8 && d[at + 1] != 0xc4u8 || d[at + 1] == 0xdau8 { return false }
+        at += 2 + HIGH.u16(d, at + 2)
+    }
+    false
+}
+
+priv fn of_most(v: i64, most: i64) -> u8 { ((std.num.clamp<i64>(v, 0, most) * 255 + most / 2) / most).to_u8() }
+
+/// JPEG that loses nothing or little, from scanners in hospitals.
+pub fn decode_jls(d: [u8]) -> image.Image fails { Error } {
+    let f = read_jls(d)?
+    sized(f.w, f.h, "JPEG-LS picture")?
+    if !(f.ways == 1 || f.ways == 3 || f.ways == 4) || f.vals.len() < f.w * f.h * f.ways { fail spoiled("JPEG-LS picture") }
+    let most = (1i64 << f.deep.to_i64()) - 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(f.w * f.h * 4)
+    for i in 0..f.w * f.h {
+        let o = i * f.ways
+        if f.ways == 1 { dot_gray(mut out, of_most(f.vals[o], most)) } else { dot_rgb(mut out, of_most(f.vals[o], most), of_most(f.vals[o + 1], most), of_most(f.vals[o + 2], most)); if f.ways == 4 { out[i * 4 + 3] = of_most(f.vals[o + 3], most) } }
+    }
+    framed(f.w, f.h, move out)
+}

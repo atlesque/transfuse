@@ -154,6 +154,7 @@ pub fn read_model(data: [u8], from: Format) -> Model fails { Error } {
         .Dae => read_dae(data, [])?
         .Kmz => read_kmz(data)?
         .X3d => read_x3d(data)?
+        .X3db => read_x3db(data)?
         .Wrl => read_wrl(data)?
         .Glb | .Gltf => read_gltf(data)?
         .Obj => read_obj(data)?
@@ -163,6 +164,14 @@ pub fn read_model(data: [u8], from: Format) -> Model fails { Error } {
         .Pcd => read_pcd(data)?
         .Vox => read_vox(data)?
         .Md2 => read_md2(data)?
+        .Zae => read_zae(data)?
+        .IfcZip => read_ifc(packed_model(data, ".ifc", "IFCZIP")?)?
+        .Smd => read_smd(data)?
+        .Ms3d => read_ms3d(data)?
+        .Md3 => read_md3(data)?
+        .Lwo => read_lwo(data)?
+        .Ac3d => read_ac3d(data)?
+        .Ase => read_ase(data)?
         _ => read_3ds(data)?
     }
     made.tidy()?
@@ -171,7 +180,7 @@ pub fn read_model(data: [u8], from: Format) -> Model fails { Error } {
 
 /// What a kind of file counts in, metres in one step, and which way is up in it. Zero and a space: it doesn't say.
 priv fn customs(f: Format) -> (f64, u8) {
-    match f { .Stl | .ThreeMf | .Amf => (0.001, 'z'), .Glb | .Gltf | .X3d | .Wrl => (1.0, 'y'), _ => (0.0, ' ') }
+    match f { .Stl | .ThreeMf | .Amf => (0.001, 'z'), .Glb | .Gltf | .X3d | .X3db | .Wrl => (1.0, 'y'), _ => (0.0, ' ') }
 }
 
 pub fn write_model(move m: Model, to: Format) -> Vec<u8> fails { Error } {

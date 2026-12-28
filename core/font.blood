@@ -35,6 +35,8 @@ fn font_kind(d: [u8]) -> Option<Format> {
     if starts(d, b"ttcf") { return .Some(.Ttc) }
     let n = HIGH.u16(d, 4)
     if (starts(d, b"\0\x01\0\0") || starts(d, b"true")) && n > 0 && n < 256 && 12 + n * 16 <= d.len() { return .Some(.Ttf) }
+    if is_type_one(d) { return .Some(.Pfb) }
+    if is_suitcase(d) { return .Some(.Dfont) }
     .None
 }
 
@@ -42,6 +44,8 @@ pub fn read_font(d: [u8]) -> Font fails { Error } {
     let f = match font_kind(d) {
         .Some(.Woff) => read_woff(d)?
         .Some(.Woff2) => read_woff2(d)?
+        .Some(.Pfb) => read_type_one(d)?
+        .Some(.Dfont) => read_suitcase(d)?
         .Some(.Ttc) => { let n = HIGH.u32(d, 8); let f = read_sfnt(d, HIGH.u32(d, 12))?; f.count = n; f }
         .Some(_) => read_sfnt(d, 0)?
         .None => fail font_bad()

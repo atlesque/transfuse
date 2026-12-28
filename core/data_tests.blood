@@ -90,7 +90,7 @@ test "maps, traffic and old tables become rows" {
 }
 
 /// Changes a few bytes, and sometimes cuts the end off.
-priv fn hurt(mut t: std.Tape, mut d: Vec<u8>) {
+fn hurt(mut t: std.Tape, mut d: Vec<u8>) {
     if d.len() == 0 { return }
     for _ in 0..t.pick(5) + 1 { let at = t.pick(d.len()); d[at] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { b"<>{}[]\\0:.,&/ \n\""[t.pick(16)] } }
     if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }

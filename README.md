@@ -13,29 +13,32 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | From | To |
 |---|---|
 | PNG, JPG, HEIC (iPhone photos), WEBP, GIF, TIFF, ICO, ICNS (Mac icons), BMP, TGA, QOI, PPM (and PGM, PBM, PAM) | any of the others, or PDF |
-| MP4, MOV, MKV, WEBM, AVI, FLV, 3GP, MPG (also VOB), TS (also MTS and M2TS), Y4M and YUV (raw video), IVF, H264, H265, AV1, and moving GIF and PNG (APNG) | MP4, MOV, MKV, AVI, Y4M, YUV, a moving GIF or APNG, any of the sounds below, or the first picture |
-| WMV and OGV | any of the sounds below |
-| CUR, ANI and XCUR (mouse pointers), HDR (Radiance), PFM (float maps), FITS (astronomy), DDS (game textures), SGI, PCX, FF (Farbfeld), XPM, XBM, WBMP | any of the pictures above and each other, or PDF |
-| EPS, EMF and WMF (drawings), EXR (OpenEXR), DCM (medical scans), XCF (GIMP), KRA (Krita), ORA (OpenRaster), ASEPRITE and PISKEL (pixel art) | any of the pictures above, or PDF |
+| MP4, MOV, MKV, WEBM, AVI, FLV, 3GP, MPG (also VOB), TS (also MTS and M2TS), Y4M and YUV (raw video), IVF, H264, H265, AV1, MJPEG, OGV (Theora), and moving GIF and PNG (APNG) | MP4, MOV, MKV, AVI, Y4M, YUV, a moving GIF or APNG, any of the sounds below, or the first picture |
+| WMV | any of the sounds below |
+| CUR, ANI and XCUR (mouse pointers), HDR (Radiance), PFM (float maps), FITS (astronomy), DDS (game textures), SGI, PCX, FF (Farbfeld), XPM, XBM, WBMP, RAS (Sun), DPX (film), SIX (Sixel, for terminals) | any of the pictures above and each other, or PDF |
+| EPS and PS, EMF and WMF (drawings), EXR (OpenEXR), DCM (medical scans), XCF (GIMP), KRA (Krita), ORA (OpenRaster), ASEPRITE and PISKEL (pixel art) | any of the pictures above, or PDF |
 | AVIF, JXL (JPEG XL), JXR (JPEG XR), JP2 (JPEG 2000), and the raw photos of cameras: DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF and about 20 more | any of the pictures above, or PDF |
+| CIN (Cineon), PCD (Photo CD), PICT and MAC (early Macs), JNG, JLS (JPEG-LS), XWD, MIFF, VICAR, VIFF, VIPS, CALS, MSP, PIX, AVS, AAI, MTV, HRZ, OTB, RGF, SCR (ZX Spectrum), MPO | any of the pictures above, or PDF |
 | SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
 | XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, a PDF, or a Markdown table |
 | BIB (BibTeX and BibLaTeX), RIS, CSL JSON, EndNote XML (references) | any of the others, or any of the tables above. A table with titles or authors also becomes references |
 | XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, a PDF, or a Markdown table |
-| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis or FLAC), OPUS, FLAC, WAV, AIFF, AU, QOA, CAF (Apple), W64 and RF64 (large WAV), TTA (True Audio), VOC, 8SVX, GSM | any of the others, or a ringtone |
+| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis or FLAC), OPUS, FLAC, WAV, AIFF, AU, QOA, CAF (Apple), W64 and RF64 (large WAV), TTA (True Audio), VOC, 8SVX, GSM, SPH (speech research) | any of the others, or a ringtone |
 | RTTTL and Nokia ringtones | any of the sounds above |
 | AC3 and EAC3 (Dolby), WMA, AMR (phone recordings), APE (Monkey's Audio), WV (WavPack), MP2, SPX (Speex), DSF and DFF (DSD) | any of the sounds above |
+| SF (IRCAM), AVR, PAF, PVF, SOX, HCOM, G722, ADX, VAG, AST, BRSTM, BCSTM, BFSTM, AUD (Westwood), DFPWM (old computers and consoles) | any of the sounds above |
 | MOD, S3M, XM, IT, MPTM, MTM, MED, 669, STM, ULT, OKT, FAR (tracker music), MID (MIDI) | any of the sounds above |
 | DOCX, ODT, RTF, EPUB, FB2 (FictionBook), PPTX, ODP, HTML, XHTML, Markdown, RST (reStructuredText), TEX (LaTeX), ORG, ADOC (AsciiDoc), IPYNB (Jupyter notebooks), MediaWiki, DokuWiki, Jira and Textile (wikis), DBK (DocBook), OPML (outlines), MAN and MS (Unix manuals) | any of the others, TYP (Typst), PDF or plain text |
-| DOC and PPT (Word and PowerPoint before 2007), PAGES (Apple), ABW (AbiWord), HWP and HWPX (Hangul), MOBI and AZW3 (Kindle), CHM (Windows help), EML and MSG (e-mail) | any of the documents above, PDF or plain text |
+| DOC and PPT (Word and PowerPoint before 2007), PAGES (Apple), ABW (AbiWord), HWP and HWPX (Hangul), MOBI and AZW3 (Kindle), CHM (Windows help), EML and MSG (e-mail), HTMLZ and TXTZ, JATS (scientific papers), TEI (editions), BBCode, and the wikis Creole, TWiki, Tiki, Vimwiki and txt2tags | any of the documents above, PDF or plain text |
 | PDF | plain text |
 | SRT, VTT, ASS, SSA, SUB (MicroDVD, SubViewer and MPsub), MPL2, LRC (song words), SBV, SAMI, TTML, SCC (American TV captions) | any of the others, or plain text |
+| JSS (JACOsub), RT (RealText), AQT, PJS, VPlayer, STL (Spruce), SubViewer 1, and TED's captions | any of the subtitles above, or plain text |
 | ZIP (also JAR, APK, IPA and XPI), TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, 7Z, RAR, LZH | ZIP, TAR, TGZ, TBZ2, TXZ or TZST. One file by itself also GZ, BZ2, XZ or ZST |
 | CBZ, CBR, CB7, CBT (comic books) | PDF, or any of the archives above |
 | DJVU (scanned books) | PDF, CBZ, or the words as plain text |
-| TTF, OTF, WOFF, WOFF2, TTC (font collections) | TTF, OTF, WOFF or WOFF2 |
+| TTF, OTF, WOFF, WOFF2, TTC (font collections), PFB and PFA (PostScript Type 1), DFONT (early Mac OS X) | TTF, OTF, WOFF or WOFF2 |
 | GLB and GLTF, STL, OBJ, 3MF, PLY, DAE (Collada), X3D, WRL (VRML), AMF, OFF | any of the others, or a PNG or JPG of the model |
-| STEP (CAD), IFC (buildings), FBX, USD and USDZ, 3DS, KMZ (Google Earth), VOX (MagicaVoxel), MD2 (Quake II) | any of the 3D models above, or a PNG or JPG |
+| STEP (CAD), IFC (buildings), FBX, USD and USDZ, 3DS, KMZ (Google Earth), X3DB, VOX (MagicaVoxel), MD2 and MD3 (Quake II and III), SMD (Half-Life), MS3D (MilkShape), LWO (LightWave), AC (AC3D), ASE and ASK (3D Studio), ZAE and IFCZIP | any of the 3D models above, or a PNG or JPG |
 | XYZ, PCD (loose points) | PLY, GLB, GLTF, OBJ, OFF, or a PNG or JPG |
 
 HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. A GIF that moves keeps all its pictures as a film, and only the first as another picture. TIFFs keep their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
@@ -64,14 +67,20 @@ In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song
 
 A film is opened, taken apart and put together again without any outside program. Where the pictures already fit the new file, they are copied and lose nothing: H.264 and H.265 go into MP4, MOV and MKV as they are, and VP8, VP9, AV1 and MPEG-2 into MKV. Otherwise they are packed anew as H.264.
 
-- **Files** ([`film_mov.blood`](core/film_mov.blood), [`film_mkv.blood`](core/film_mkv.blood), [`film_avi.blood`](core/film_avi.blood), [`film_mpg.blood`](core/film_mpg.blood), [`film_write.blood`](core/film_write.blood), [`film_lay.blood`](core/film_lay.blood)): 40 kinds of film made with ffmpeg open, and the MP4, MOV and MKV made of them play in ffmpeg without a warning, with every picture at its own time and the sound in step.
-- **Reading pictures**: compared dot by dot with ffmpeg, dav1d and the checksums that come with the official test films. H.264 ([`avc.blood`](core/avc.blood)): 186 of 195 test films are exact, up to 14 bits and with fields. H.265 ([`hevc_film.blood`](core/hevc_film.blood)): 170 of 188. VP8 ([`vp8.blood`](core/vp8.blood)): all 17. VP9 ([`vp9.blood`](core/vp9.blood)): all 226. AV1 ([`av1_film.blood`](core/av1_film.blood)): all 67. MPEG-1 and MPEG-2 ([`mpeg.blood`](core/mpeg.blood)): the same as ffmpeg but for a few pictures, where a film is cut off or uses an old way of motion that ffmpeg reads otherwise. The others use rare extensions, listed under [Limits](#limits), or are damaged on purpose.
+- **Files** ([`film_mov.blood`](core/film_mov.blood), [`film_mkv.blood`](core/film_mkv.blood), [`film_avi.blood`](core/film_avi.blood), [`film_mpg.blood`](core/film_mpg.blood), [`film_write.blood`](core/film_write.blood), [`film_lay.blood`](core/film_lay.blood)): 46 kinds of film made with ffmpeg open, and the MP4, MOV and MKV made of them play in ffmpeg without a warning, with every picture at its own time and the sound in step.
+- **Reading pictures**: compared dot by dot with ffmpeg, dav1d and the checksums that come with the official test films. H.264 ([`avc.blood`](core/avc.blood)): 186 of 195 test films are exact, up to 14 bits and with fields. H.265 ([`hevc_film.blood`](core/hevc_film.blood)): 170 of 188. VP8 ([`vp8.blood`](core/vp8.blood)): all 17. VP9 ([`vp9.blood`](core/vp9.blood)): all 226. AV1 ([`av1_film.blood`](core/av1_film.blood)): all 67. MPEG-1 and MPEG-2 ([`mpeg.blood`](core/mpeg.blood)): the same as ffmpeg but for a few pictures, where a film is cut off or uses an old way of motion that ffmpeg reads otherwise. MPEG-4 as in DivX and Xvid, H.263 and Sorenson ([`mp4v.blood`](core/mp4v.blood)) and Theora ([`theora.blood`](core/theora.blood)): the same as ffmpeg, or off by a step where it rounds in its own way. The others use rare extensions, listed under [Limits](#limits), or are damaged on purpose.
 - **Writing H.264** ([`avc_make.blood`](core/avc_make.blood)): the simplest kind of H.264, which every player knows. On four test clips the files were 20% smaller to 19% larger than x264's with the same tools and step size, with a slightly larger error. Next to x264 at its best they are much larger.
 
 ## Its own archives and fonts
 
 - **Archives** ([`lzma.blood`](core/lzma.blood), [`ppmd.blood`](core/ppmd.blood), [`packing.blood`](core/packing.blood), [`lha.blood`](core/lha.blood), [`sevenzip.blood`](core/sevenzip.blood), [`rar.blood`](core/rar.blood)): 7Z from 7-Zip in 17 ways of packing, RAR from versions 3 to 7 and LZH from jLHA in 9 ways give back the same files, names and dates. What Transfuse saves, 7-Zip, unzip, tar and bsdtar open.
 - **Fonts** ([`font.blood`](core/font.blood), [`outlines.blood`](core/outlines.blood), [`brotli_write.blood`](core/brotli_write.blood)): between TTF or OTF and the web fonts, every table stays the same. A WOFF2 is 7 to 10% larger than with Google's packer, a WOFF about 5% smaller than with fontTools. From TTF to OTF or back the curves are drawn anew, and FreeType shows both the same to within 3% of the ink.
+
+- **Type 1 and early Macs** ([`type_one.blood`](core/type_one.blood)): a PostScript font is a small program, so it is run. In about 180 fonts from a Linux system every letter has the shape and width that fontTools finds in it.
+
+## Its own rare formats
+
+About 70 formats of laboratories, consoles, games and forgotten programs open too: pictures ([`rare_pictures.blood`](core/rare_pictures.blood), [`quickdraw.blood`](core/quickdraw.blood)), sound ([`rare_sound.blood`](core/rare_sound.blood)), subtitles ([`old_subtitles.blood`](core/old_subtitles.blood)), markup ([`small_wikis.blood`](core/small_wikis.blood)) and 3D ([`old_worlds.blood`](core/old_worlds.blood), [`infoset.blood`](core/infoset.blood)). Files made by ImageMagick, Pillow, SoX, ffmpeg and pandoc come out the same as in those programs, and about 90 models from the test collection of Assimp have the same shape as there. Where nobody makes such files any more, they were packed by hand after the description.
 
 ## Its own old documents and books
 
@@ -175,10 +184,13 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Archives with a password or in several parts are refused, and so are RAR files from before version 3 or with RAR 7's method for very large files, ZIP with Deflate64, and the LHA methods lh2 and lh3. At most 1 GB is unpacked. A TAR in another form keeps names, dates, links and whether a file is a program, not its owner.
 - Old LZH files don't say in which alphabet their names are. Transfuse reads those as DOS did in Western Europe.
 - A font turned from TTF into OTF or back loses its hinting, the fine-tuning for small sizes on old screens. A variable font keeps only its normal weight then. Of a font collection only the first font is taken.
-- Of a film, one picture strand and one sound strand go along. Subtitles, chapters, covers and further languages are left out. The pictures of WMV, OGV (Theora), DivX and Xvid, Sorenson and On2 VP6 can't be read yet; their sound can. WEBM can be opened but not saved.
+- Of a film, one picture strand and one sound strand go along. Subtitles, chapters, covers and further languages are left out. The pictures of WMV, On2 VP6 and the DivX from before version 4 can't be read yet; their sound can. MPEG-4 with shapes cut out, a still background, several layers or partitions that read backwards is refused, and so is H.263 with its rarer additions. WEBM can be opened but not saved.
 - Films packed anew are H.264 in 8 bits with colour at half size, which suits films from a camera. Films for very bright screens are not brought down to ordinary light, and come out pale. Packing takes time: about 150 small pictures (320 by 240) a second in the app, and fewer in the browser, where the page shows how far it is and can stop.
 - H.264 with separate colour planes, with several layers or for two eyes gives only its base picture or is refused, and so do such films in H.265. Films with copy protection are refused.
+- Bare MJPEG doesn't say how fast it runs. Transfuse takes 25 pictures a second.
 - Of raw YUV the file doesn't say how large the pictures are. Transfuse guesses among the usual sizes, and takes 25 pictures a second.
+- G722 and DFPWM hold only sound, not how fast it runs. Transfuse takes the pace they are always made with: 16,000 and 48,000 samples a second. AUD opens with the usual packing, not the oldest one of Westwood.
+- Subtitles in Spruce STL and AQTitle count pictures, and Transfuse takes 25 of them for a second. Of a wiki page in the rare kinds, plugins and macros are left out.
 - AU and QOA have no place for song titles or covers.
 - There is no Windows version yet. The code compiles for Windows, but Blood 0.0.19 has no Windows download to build it with.
 - Blood has no file dialogs on Linux yet. Start the app with a file, and it saves into the folder you started it from.
@@ -192,7 +204,10 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - JPEG XL files made for printing (CMYK) come out in slightly other colours, and a few that mix sizes of extra layers are refused. Noise that a JPEG XL asks for is drawn, but was only checked without enlarging.
 - JPEG XR in 5 or 6 bits per colour, with shared exponents, or from the earliest version of the format should work but are untested: no program here makes them.
 - A raw photo is developed with the camera's own white balance and colours, close to dcraw's. Where Transfuse doesn't know how a camera packs its photos, you get the smaller finished photo that the camera put in the file. That goes for sRAW and mRAW from Canon, compressed and Super CCD files from Fujifilm, the newest Panasonics, and Sigma. Files without such a photo are refused: Kodak and Canon models from around 1999, GoPro's GPR, and DNG packed with loss in 12 bits.
+- PICT files open when they hold a picture made of dots. One that only holds a drawing is refused. A Photo CD opens at the size of a television picture (768 by 512), not at its larger ones, which are packed in another way.
 - An EPS is run as the little program it is, and only its first page is drawn. CMYK colours follow PostScript's own simple rule, not a printer's profile. Letters whose font isn't in the file are drawn with a plain font of ours, at the widths of Times when they ask for that. Fonts in the CFF form and Asian fonts named by an outside table are refused or left out.
+- A Type 1 font loses its hinting and its table of letter pairs, which stands in a second file (AFM or PFM). A DFONT opens when it holds a TrueType font, and then the first one.
+- Models of games open in their first pose. Pictures on them stand in files of their own, and are left out. Rounded surfaces of LightWave and AC3D stay as angular as they were drawn.
 - 3D models keep their shape, names, colours and plain finishes. Pictures on them are kept between GLB, GLTF, USDZ and FBX when they are inside the file, and saved only in GLB and GLTF. Movement, bones, cameras and lamps are left out. Of something that moves you get one moment.
 - STL, 3MF and AMF count in millimetres and GLB, GLTF, X3D and WRL in metres, and Transfuse converts between those. OBJ, PLY, OFF and the loose points don't say what they count in, or which way is up, so their numbers stay as they are.
 - Bodies in STEP and IFC are cut into flat pieces that are off by about a thousandth of their size at most. Sketches, dimensions, layers and the properties of a building are left out. Where a hole is cut out of an IFC wall, the triangles around it fit but don't share all their corners.

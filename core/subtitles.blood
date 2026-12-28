@@ -25,6 +25,14 @@ pub fn read_cues(data: [u8], from: Format) -> Vec<Cue> fails { Error } {
         .Smi => read_smi(text)
         .Ttml => read_ttml(text)
         .Scc => read_scc(text)?
+        .Pjs => read_pjs(text)
+        .Vplayer => read_vplayer(text)
+        .Aqtitle => read_aqtitle(text)
+        .SubViewer1 => read_subviewer1(text)
+        .Jacosub => read_jacosub(text)
+        .RealText => read_realtext(text)
+        .Spruce => read_spruce(text)
+        .Ted => read_ted(data)
         _ => cues_with_commas(text)
     }
     if out.len() == 0 { fail Error { message: "There are no subtitles in this ${from.code()} that can be read." } }
@@ -83,14 +91,17 @@ pub fn write_cues(cues: [Cue], to: Format) -> Vec<u8> fails { Error } {
 /// Which of the kinds that share `.sub` this is.
 fn sub_kind(data: [u8]) -> Format {
     let text = letters_of(data[0..std.num.min<u64>(data.len(), 4096)])
+    let new = false
     for line in text.lines() {
         let l = line.trim()
         if l.starts_with("{") { return .Sub }
-        if l.starts_with("[INFORMATION]") || l.starts_with("[SUBTITLE]") || comma_times(l) is .Some(_) { return .SubViewer }
+        if l.starts_with("[INFORMATION]") { new = true }
+        if l.starts_with("[SUBTITLE]") || comma_times(l) is .Some(_) { return .SubViewer }
         if l.starts_with("FORMAT=") || l.starts_with("TITLE=") { return .Mpsub }
         if square_pair(l) is .Some(_) { return .Mpl2 }
+        if l.starts_with("[") && l.ends_with("]") && l.split(":").len() == 3 { return .SubViewer1 }
     }
-    .Sub
+    if new { .SubViewer } else { .Sub }
 }
 
 /// Text in whatever alphabet: Unicode in its usual forms, or else that of Western Windows.
@@ -193,7 +204,7 @@ priv fn CueInk.snip(mut k: CueInk) {
 fn CueInk.brk(mut k: CueInk) { k.snip(); k.runs.push(Run { text: "", brk: true }) }
 
 /// Whether this is the start of a line.
-priv fn CueInk.fresh(k: CueInk) -> bool { k.text.len() == 0 && (k.runs.len() == 0 || k.runs[k.runs.len() - 1].brk) }
+fn CueInk.fresh(k: CueInk) -> bool { k.text.len() == 0 && (k.runs.len() == 0 || k.runs[k.runs.len() - 1].brk) }
 
 /// Turns a look on or off. Returns whether the tag is one of these.
 fn CueInk.look(mut k: CueInk, tag: str, on: bool) -> bool {

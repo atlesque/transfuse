@@ -21,14 +21,22 @@ if shutil.which("ffmpeg") and module("numpy"):
         film("vp8.webm", "libvpx", "-b:v", "300k", "-auto-alt-ref", "1", sound="libvorbis"), film("vp8.ivf", "libvpx", "-b:v", "150k", "-slices", "4", "-error-resilient", "1"), film("vp8-profile3.webm", "libvpx", "-b:v", "150k", "-profile:v", "3"),
         film("vp9.webm", "libvpx-vp9", "-b:v", "300k", sound="libopus"), film("vp9-444.webm", "libvpx-vp9", "-b:v", "300k", "-profile:v", "1", dots="yuv444p"), film("vp9-10.mkv", "libvpx-vp9", "-b:v", "300k", "-profile:v", "2", dots="yuv420p10le"), film("vp9-exact.ivf", "libvpx-vp9", "-lossless", "1"),
         film("av1.mp4", "libaom-av1", "-cpu-used", "5", "-crf", "35", sound="aac"), film("av1-10.webm", "libaom-av1", "-cpu-used", "6", "-crf", "30", dots="yuv420p10le"), film("av1-444.mkv", "libaom-av1", "-cpu-used", "6", "-crf", "40", dots="yuv444p"), film("av1-bare.obu", "libsvtav1", "-preset", "8", "-crf", "35"),
-        film("av1-grain.ivf", "libaom-av1", "-cpu-used", "6", "-crf", "40", "-aom-params", "film-grain-test=3"), film("mpeg1.mpg", "mpeg1video", "-q:v", "4", "-bf", "2", sound="mp2"), film("mpeg2.vob", "mpeg2video", "-q:v", "4", "-bf", "2", sound="ac3"), film("mpeg2-fields.ts", "mpeg2video", "-q:v", "4", "-bf", "2", "-flags", "+ildct+ilme", "-alternate_scan", "1", "-intra_vlc", "1", sound="ac3"),
+        film("av1-grain.ivf", "libaom-av1", "-cpu-used", "6", "-crf", "40", "-aom-params", "film-grain-test=3"), film("jpegs.mjpeg", "mjpeg", "-q:v", "3", dots="yuvj420p"), film("mpeg1.mpg", "mpeg1video", "-q:v", "4", "-bf", "2", sound="mp2"), film("mpeg2.vob", "mpeg2video", "-q:v", "4", "-bf", "2", sound="ac3"), film("mpeg2-fields.ts", "mpeg2video", "-q:v", "4", "-bf", "2", "-flags", "+ildct+ilme", "-alternate_scan", "1", "-intra_vlc", "1", sound="ac3"),
         film("mpeg2-422.mkv", "mpeg2video", "-q:v", "4", dots="yuv422p"), film("raw.y4m", "rawvideo"), film("photos.avi", "mjpeg", "-q:v", "3", dots="yuvj420p", sound="pcm_s16le"), film("moving.apng", "apng", dots="rgb24"), film("moving.gif", "gif", dots="rgb8"),
     ]
+    films += [
+        film("divx.mkv", "mpeg4", "-q:v", "5", sound="libmp3lame"), film("divx-between.mp4", "mpeg4", "-q:v", "5", "-bf", "2", "-flags", "+mv4+qpel", "-mpeg_quant", "1", sound="aac"), film("divx-fields.mkv", "mpeg4", "-q:v", "6", "-flags", "+ildct+ilme"),
+        film("divx-parts.mp4", "mpeg4", "-q:v", "6", "-ps", "200", "-data_partitioning", "1"), film("xvid.avi", "libxvid", "-q:v", "5", "-gmc", "1", "-mpeg_quant", "1"), film("phone.3gp", "h263", "-q:v", "6", "-vf", "scale=176:144"),
+        film("flash.flv", "flv", "-q:v", "5", sound="libmp3lame"), film("theora.ogv", "libtheora", "-q:v", "5", sound="libvorbis"), film("theora-422.ogv", "libtheora", "-q:v", "8", dots="yuv422p"), film("theora-444.mkv", "libtheora", "-q:v", "3", dots="yuv444p"),
+    ]
     # Their pictures can't be read, but their sound can.
-    voices = [film("theora.ogv", "libtheora", "-q:v", "5", sound="libvorbis"), film("windows.wmv", "wmv2", "-q:v", "5", sound="wmav2"), film("divx.avi", "mpeg4", "-q:v", "5", sound="libmp3lame"), film("flash.flv", "flv", "-q:v", "5", sound="libmp3lame")]
+    voices = [film("windows.wmv", "wmv2", "-q:v", "5", sound="wmav2")]
+    # Without this ffmpeg takes short cuts with MPEG-4: other rounding, and no vectors of fields in between.
+    exact = ["-threads", "1", "-flags", "bitexact", "-idct", "simple"]
 
     def raw(f, *more):
-        return np.frombuffer(ffmpeg("-i", f, "-map", "0:v:0", "-fps_mode", "passthrough", *more, "-f", "rawvideo", "-"), np.uint8)
+        old = f.startswith(("film-divx", "film-xvid", "film-phone", "film-flash"))
+        return np.frombuffer(ffmpeg(*(exact if old else []), "-i", f, "-map", "0:v:0", "-fps_mode", "passthrough", *more, "-f", "rawvideo", "-"), np.uint8)
 
     def probe(f, *what):
         return subprocess.run(["ffprobe", "-v", "error", *what, "-of", "csv=p=0", f], capture_output=True, text=True, check=True).stdout
@@ -39,7 +47,7 @@ if shutil.which("ffmpeg") and module("numpy"):
 
     def heard(f):
         """The sound at 16000 Hz, counted from the first picture."""
-        starts = [float(re.search(r"-?\d+\.\d+", probe(f, "-select_streams", k + ":0", "-show_entries", "frame=pts_time"))[0]) for k in "va"]
+        starts = [float(re.search(r"-?\d+\.\d+", probe(f, "-select_streams", k + ":0", "-show_entries", "frame=pts_time") or "0.0")[0]) for k in "va"]
         s = np.frombuffer(ffmpeg("-i", f, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"), "<i2").astype(float)
         off = round((starts[1] - starts[0]) * 16000)
         return s[-off:] if off < 0 else np.concatenate([np.zeros(off), s])
@@ -57,7 +65,7 @@ if shutil.which("ffmpeg") and module("numpy"):
             return name, None
         stem = "film-" + name.replace(".", "-")
         f = f"film-{name}"
-        bare = name.endswith((".h264", ".h265", ".ivf", ".y4m", ".obu", ".apng", ".gif"))
+        bare = name.endswith((".h264", ".mjpeg", ".h265", ".ivf", ".y4m", ".obu", ".apng", ".gif"))
         try:
             ffmpeg("-y", *scene, *([] if bare or not sound else tune + sound), *looks, *(["-f", "vob"] if name.endswith((".mpg", ".vob")) else []), f)
             want = raw(f, *(["-pix_fmt", "rgb24"] if coder in ("apng", "gif") else []))
@@ -72,10 +80,10 @@ if shutil.which("ffmpeg") and module("numpy"):
             r = run(f, stem + ".y4m") if not name.endswith(".y4m") else run(f, stem + ".yuv")
             if r.returncode:
                 return name, r.stderr.strip()
-            if name == "photos.avi":
+            if coder == "mjpeg":
                 want = raw(f, "-pix_fmt", "yuv420p")
             got = np.fromfile(stem + ".yuv", np.uint8) if name.endswith(".y4m") else raw(stem + ".y4m")
-            if name == "photos.avi":
+            if coder == "mjpeg":
                 # These go through red, green and blue, which softens the colours of this noise.
                 if len(got) != len(want) or np.mean((got.astype(float) - want) ** 2) > 30:
                     return name, "pictures differ"
@@ -95,7 +103,7 @@ if shutil.which("ffmpeg") and module("numpy"):
                 now = times(new)
                 if len(now) != (len(steps) or 15) or len(steps) and name != "av1-bare.obu" and np.max(np.abs(now - steps)) > 0.0021:
                     return name, f"{to}: {len(now)} pictures for {len(steps)}, or at other times"
-                same = coder in ("libx264", "libx265") or to == "mkv" and coder not in ("rawvideo", "mjpeg")
+                same = coder in ("libx264", "libx265") or to == "mkv" and coder not in ("rawvideo", "mjpeg", "flv", "h263")
                 a = raw(new) if same else raw(new, "-pix_fmt", "yuv420p")
                 b = want if same else raw(f, "-pix_fmt", "yuv420p")
                 if same and not np.array_equal(a, b):
@@ -104,7 +112,8 @@ if shutil.which("ffmpeg") and module("numpy"):
                     return name, f"{to}: packed pictures differ"
                 if sound and not bare:
                     lag, close = apart(heard(new), heard(f))
-                    if abs(lag) > 16 or close < 20:
+                    # Vorbis in OGV may start with a short block, which isn't counted here.
+                    if abs(lag) > (48 if name.endswith(".ogv") else 16) or close < 20:
                         return name, f"{to}: sound is {lag / 16:.1f} ms late, {close:.0f} dB"
             return name, ""
         except subprocess.CalledProcessError as e:

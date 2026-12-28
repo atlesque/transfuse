@@ -1,0 +1,587 @@
+/// Smaller kinds of markup, turned into a web page first and read as one: Creole, TWiki, TikiWiki, Vimwiki, txt2tags
+/// and the BBCode of forums. And two kinds of XML for journals and old books, JATS and TEI, read as DocBook.
+namespace transfuse
+
+/// What stands between two signs, and the tag it becomes. Single signs only count at the edge of a word.
+priv struct Paired { open: str, close: str, tag: str }
+priv fn paired(open: str, tag: str) -> Paired { Paired { open: open.clone(), close: open.clone(), tag: tag.clone() } }
+
+priv fn pairs_of(kind: Format) -> Vec<Paired> {
+    match kind {
+        .Creole => [paired("**", "strong"), paired("//", "em"), paired("##", "code"), paired("^^", "sup"), paired(",,", "sub"), paired("__", "u")]
+        .Twiki => [paired("__", "b-i"), paired("==", "code"), paired("*", "strong"), paired("_", "em"), paired("=", "code")]
+        .Tikiwiki => [paired("__", "strong"), paired("''", "em"), Paired { open: "-+", close: "+-", tag: "code" }, paired("===", "u"), paired("--", "del")]
+        .Vimwiki => [paired("~~", "del"), paired(",,", "sub"), paired("*", "strong"), paired("_", "em"), paired("^", "sup"), paired("`", "code")]
+        _ => [paired("``", "code"), paired("**", "strong"), paired("//", "em"), paired("__", "u"), paired("--", "del")]
+    }
+}
+
+priv struct SmallWiki { kind: Format, pairs: Vec<Paired>, kept: Vec<str> = [], out: std.bytes.Bytes, marks: str = "", para: bool = false }
+
+/// Puts a finished piece of the page aside, and leaves a number in the text.
+priv fn SmallWiki.keep(mut w: SmallWiki, mut out: std.bytes.Bytes, html: str) { out.push_byte(1); out.push_u64(w.kept.len()); out.push_byte(2); w.kept.push(html.clone()) }
+priv fn code_page(lang: str, text: str) -> str { "\n<pre><code${if lang.len() > 0 { " class=\"language-${xml_quiet(lang)}\"" } else { "" }}>${xml_quiet(text)}</code></pre>\n" }
+
+/// Takes code out of the text before the rest is read. `block` is whether the opening sign stands on a line of its own.
+priv fn SmallWiki.clean(mut w: SmallWiki, text: str) -> str {
+    let t = std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n"))
+    let out = std.bytes.Bytes.new()
+    let signs: Vec<(str, str, bool)> = match w.kind {
+        .Creole | .Vimwiki => [("{{{", "}}}", true)]
+        .Twiki => [("<verbatim>", "</verbatim>", true), ("<noautolink>", ">", false), ("</noautolink", ">", false), ("<!--", "-->", false), ("%TOC", "%", false)]
+        .Tikiwiki => [("{CODE", "{CODE}", true), ("~np~", "~/np~", true), ("~pp~", "~/pp~", true), ("~tc~", "~/tc~", false)]
+        _ => []
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == 1 || t[i] == 2 { i += 1; continue }
+        let fresh = i == 0 || t[i - 1] == '\n'
+        let found = false
+        for s in signs {
+            if t[i] != s.0.byte(0) || !starts(t[i..t.len()], std.bytes.of_str(s.0)) { continue }
+            let from = i + s.0.len()
+            let end = sign_from(t, from, std.bytes.of_str(s.1))
+            if end >= t.len() { continue }
+            found = true
+            i = end + s.1.len()
+            if !s.2 { break }
+            let inside = str_of(t[from..end])
+            if s.0 == "{CODE" {
+                let cut = inside.find("}") ?? 0
+                let look = std.bytes.of_str(" ${inside[0..cut].clone().replace("(", " ").replace(")", "").replace("=>", "=").replace(",", " ")}")
+                let lang = html_attr(look, "colors")
+                w.keep(mut out, code_page(lang, unlined(inside[std.num.min<u64>(cut + 1, inside.len())..inside.len()])))
+            } else if s.0 == "{{{" {
+                if !fresh && !(inside.contains("\n") && str_of(t[0..from - 3]).ends_with(" ")) { while starts(t[i..t.len()], b"}") { inside.push("}"); i += 1 }; w.keep(mut out, "<code>${xml_quiet(inside)}</code>"); break }
+                // The rest of the first line says which language, in Vimwiki.
+                let cut = inside.find("\n") ?? 0
+                let lang = inside[0..cut].trim().clone()
+                w.keep(mut out, code_page(if lang.contains(" ") || lang.contains("=") { "" } else { lang }, unlined(inside[std.num.min<u64>(cut + 1, inside.len())..inside.len()])))
+            } else if s.0 == "<verbatim>" || s.0 == "~pp~" { w.keep(mut out, if inside.contains("\n") { code_page("", unlined(inside)) } else { "<code>${xml_quiet(inside)}</code>" }) }
+            else { w.keep(mut out, xml_quiet(inside)) }
+            break
+        }
+        if found { continue }
+        out.push_byte(t[i])
+        i += 1
+    }
+    str_of(out.view_of())
+}
+
+/// The same without the empty lines around it.
+priv fn unlined(s: str) -> str { let (a, b): (u64, u64) = (0, s.len()); while a < b && s.byte(a) == '\n' { a += 1 }; while b > a && s.byte(b - 1) == '\n' { b -= 1 }; s[a..b].clone() }
+
+/// Marks inside a line.
+priv fn SmallWiki.ink(w: SmallWiki, text: str, deep: u64) -> str {
+    let t = std.bytes.of_str(text)
+    if deep > 12 { return xml_quiet(text) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let next = sign_at(t, i + 1)
+        let rest = t[i..t.len()]
+        if c == 1 {
+            let n: u64 = 0
+            i += 1
+            while i < t.len() && t[i] >= '0' && t[i] <= '9' && n < 100000000 { n = n * 10 + (t[i] - '0').to_u64(); i += 1 }
+            i += 1
+            if n < w.kept.len() { out.push_str(w.kept[n]) }
+            continue
+        }
+        if web_at(t, i) && (i == 0 || !word_before(t, i)) { let end = link_end(t, i); let to = xml_quiet(str_of(t[i..end])); out.push_str("<a href=\"${to}\">${to}</a>"); i = end; continue }
+        // Signs that take away the meaning of the next one.
+        if w.kind == .Creole && c == '~' && next > 32 { out.push_str(xml_quiet(str_of([next]))); i += 2; continue }
+        if w.kind == .Twiki && c == '!' && (letter(next) || next == '[' || next == '*' || next == '=' || next == '_') && (i == 0 || t[i - 1] <= 32) { out.push_str(if letter(next) { "" } else { xml_quiet(str_of([next])) }); i += if letter(next) { 1 } else { 2 }; continue }
+        if w.kind == .Creole && c == '\\' && next == '\\' { out.push_str("<br>"); i += 2; continue }
+        if starts(rest, b"%BR%") { out.push_str("<br>"); i += 4; continue }
+        if w.kind == .Tikiwiki && starts(rest, b"%%%") { out.push_str("<br>"); i += 3; continue }
+        if w.kind == .Vimwiki && starts(rest, b"<br") || w.kind == .Twiki && c == '<' && (letter(next) || next == '/') { let end = tag_end(t, i); out.push_str(str_of(t[i..end])); i = std.num.max<u64>(end, i + 1); continue }
+        if w.kind == .Vimwiki && c == '$' && next > 32 { let end = sign_from(t, i + 1, b"$"); if end < t.len() && end > i + 1 { out.push_str("<math>${xml_quiet(str_of(t[i + 1..end]))}</math>"); i = end + 1; continue } }
+        if w.kind == .T2t && c == next && (c == '"' || c == '\'') { let end = sign_from(t, i + 2, [c, c]); if end < t.len() && end > i + 2 { if c == '"' { out.push_str(xml_quiet(str_of(t[i + 2..end]))) }; i = end + 2; continue } }
+        if w.kind == .Tikiwiki && c == '~' && next == '~' { let end = sign_from(t, i + 2, b"~~"); let cut = sign_from(t, i + 2, b":"); if end < t.len() && cut < end { out.push_str(w.ink(str_of(t[cut + 1..end]), deep + 1)); i = end + 2; continue } }
+        if w.linked(t, mut i, mut out, deep) { continue }
+        let done = false
+        for p in w.pairs {
+            if p.open.byte(0) != c || !starts(rest, std.bytes.of_str(p.open)) { continue }
+            let from = i + p.open.len()
+            let single = p.open.len() == 1 || w.kind == .Twiki
+            if from >= t.len() || t[from] <= 32 || single && word_before(t, i) { continue }
+            let end = from
+            let shut = std.bytes.of_str(p.close)
+            loop {
+                end = sign_from(t, end + 1, shut)
+                if end >= t.len() { break }
+                // `//` in an address isn't a sign, and a single one ends where a word does.
+                if p.open == "//" && t[end - 1] == ':' { continue }
+                if single && (t[end - 1] <= 32 || end + p.close.len() < t.len() && (letter(t[end + p.close.len()]) || t[end + p.close.len()] >= '0' && t[end + p.close.len()] <= '9')) { continue }
+                break
+            }
+            if end >= t.len() { continue }
+            let inside = str_of(t[from..end])
+            if p.tag == "code" { out.push_str("<code>${xml_quiet(inside)}</code>") }
+            else if p.tag == "b-i" { out.push_str("<strong><em>${w.ink(inside, deep + 1)}</em></strong>") }
+            else { out.push_str("<${p.tag}>${w.ink(inside, deep + 1)}</${p.tag}>") }
+            i = end + p.close.len()
+            done = true
+            break
+        }
+        if done { continue }
+        if c == '&' && w.kind == .Twiki { out.push_byte(c) } else { out.push_str(match c { '<' => "&lt;", '>' => "&gt;", '&' => "&amp;", '"' => "&quot;", _ => { out.push_byte(c); "" } }) }
+        i += 1
+    }
+    str_of(out.view_of())
+}
+
+/// Links and pictures. Whether there was one at `i`, which then goes on behind it.
+priv fn SmallWiki.linked(w: SmallWiki, t: [u8], mut i: u64, mut out: std.bytes.Bytes, deep: u64) -> bool {
+    let two = [t[i], sign_at(t, i + 1)]
+    let (open, shut): (u64, str) = if two == [91u8, 91] { (2, "]]") } else if two == [123u8, 123] && (w.kind == .Creole || w.kind == .Vimwiki) { (2, "}}") }
+        else if two == [40u8, 40] && w.kind == .Tikiwiki { (2, "))") } else if two[0] == '[' && (w.kind == .Tikiwiki || w.kind == .T2t) { (1, "]") }
+        else if starts(t[i..t.len()], b"{img ") || starts(t[i..t.len()], b"{IMG(") { (5, "}") } else { return false }
+    let end = sign_from(t, i + open, std.bytes.of_str(shut))
+    if end >= t.len() || end == i + open { return false }
+    let inside = str_of(t[i + open..end])
+    if inside.contains("\n") { return false }
+    let (to, said): (str, str) = (inside.clone(), "")
+    let after_it = end + shut.len()
+    if open == 5 {
+        let tag = std.bytes.of_str(" ${inside.replace(")", "").replace(",", " ")}")
+        out.push_str("<img src=\"${xml_quiet(html_attr(tag, "src"))}\" alt=\"${xml_quiet(html_attr(tag, "alt"))}\">")
+        i = after_it
+        return true
+    }
+    if w.kind == .Twiki { if inside.contains("][") { let cut = inside.find("][") ?? 0; to = inside[0..cut].clone(); said = inside[cut + 2..inside.len()].clone() } }
+    else if w.kind == .T2t {
+        // The words come first, and a picture alone is one.
+        if inside.contains(" ") { let cut = inside.rfind(" ") ?? 0; said = inside[0..cut].clone(); to = inside[cut + 1..inside.len()].clone() }
+        if said.starts_with("[") && said.ends_with("]") { let p = said[1..said.len() - 1].clone(); if is_picture(p) { said = ""; out.push_str("<a href=\"${xml_quiet(to)}\"><img src=\"${xml_quiet(p)}\"></a>"); i = after_it; return true } }
+        if said.len() == 0 { if is_picture(to) { out.push_str("<img src=\"${xml_quiet(to)}\" alt=\"\">"); i = after_it; return true }; if !to.contains(".") && !to.contains("/") && !to.starts_with("#") { return false } }
+    }
+    else if inside.contains("|") { let cut = inside.find("|") ?? 0; to = inside[0..cut].clone(); said = inside[cut + 1..inside.len()].clone(); if w.kind == .Tikiwiki && said.contains("|") { said = said[0..said.find("|") ?? 0].clone() } }
+    to = to.trim().clone()
+    said = said.trim().clone()
+    i = after_it
+    if two[0] == '{' {
+        if said.contains("|") { said = said[0..said.find("|") ?? 0].clone() }
+        out.push_str("<img src=\"${xml_quiet(to)}\" alt=\"${xml_quiet(said)}\">")
+        return true
+    }
+    let words = if said.len() > 0 { w.ink(said, deep + 1) } else { xml_quiet(to) }
+    if w.kind == .Creole && said.starts_with("{{") { words = w.ink(said, deep + 1) }
+    // Pages of the same wiki aren't here, so only their names are.
+    if to.contains("://") || to.starts_with("mailto:") { out.push_str("<a href=\"${xml_quiet(to)}\">${words}</a>") }
+    else if to.contains("@") && !to.contains(" ") { out.push_str("<a href=\"mailto:${xml_quiet(to)}\">${words}</a>") }
+    else if w.kind == .T2t && (to.contains(".") || to.starts_with("#")) { out.push_str("<a href=\"${xml_quiet(to)}\">${words}</a>") }
+    else { out.push_str(words) }
+    true
+}
+
+priv fn SmallWiki.shut_para(mut w: SmallWiki) { if w.para { w.out.push_str("</p>\n"); w.para = false } }
+/// Opens and closes lists until they are as deep as `signs`, and starts an item.
+priv fn SmallWiki.item(mut w: SmallWiki, signs: str) {
+    w.shut_para()
+    let same: u64 = 0
+    while same < w.marks.len() && same < signs.len() && w.marks.byte(same) == signs.byte(same) { same += 1 }
+    while w.marks.len() > same { w.shut_list() }
+    if signs.len() == same && same > 0 { w.out.push_str("</li>\n") }
+    while w.marks.len() < signs.len() && w.marks.len() < 20 {
+        let c = signs.byte(w.marks.len())
+        w.out.push_str(if c == '#' { "<ol>" } else { "<ul>" })
+        if w.marks.len() + 1 < signs.len() { w.out.push_str("<li>") }
+        w.marks.push(if c == '#' { "#" } else { "*" })
+    }
+    w.out.push_str("<li>")
+}
+priv fn SmallWiki.shut_list(mut w: SmallWiki) {
+    let n = w.marks.len() - 1
+    w.out.push_str(if w.marks.byte(n) == '#' { "</li></ol>" } else { "</li></ul>" })
+    w.marks = w.marks[0..n].clone()
+}
+priv fn SmallWiki.shut(mut w: SmallWiki) { w.shut_para(); while w.marks.len() > 0 { w.shut_list() }; w.out.push_byte('\n') }
+
+priv fn sign_count(l: str, c: u8) -> u64 { let n: u64 = 0; while n < l.len() && l.byte(n) == c { n += 1 }; n }
+
+/// How high a heading is, and its words.
+priv fn SmallWiki.titled(w: SmallWiki, l: str) -> Option<(u64, str)> {
+    if l.len() == 0 { return .None }
+    if w.kind == .Twiki {
+        if !l.starts_with("---+") { return .None }
+        let n = sign_count(l[3..l.len()], '+')
+        return .Some((std.num.min<u64>(n, 6), l[3 + n..l.len()].clone().replace("!!", "").trim().clone()))
+    }
+    if w.kind == .Tikiwiki { let n = sign_count(l, '!'); return if n > 0 && n < l.len() { let more = l[n..l.len()].clone(); if more.starts_with("+") || more.starts_with("-") || more.starts_with("#") { more = more[1..more.len()].clone() }; .Some((std.num.min<u64>(n, 6), more.trim().clone())) } else { .None } }
+    let c = l.byte(0)
+    if c != '=' && !(w.kind == .T2t && c == '+') { return .None }
+    let n = sign_count(l, c)
+    let words = l[n..l.len()].trim().clone()
+    if words.len() == 0 { return .None }
+    if w.kind == .T2t && words.contains("]") && words.ends_with("]") { words = words[0..words.rfind("[") ?? words.len()].trim().clone() }
+    let back: u64 = 0
+    while back < words.len() && words.byte(words.len() - 1 - back) == c { back += 1 }
+    // Creole lets the signs at the end away, the others need them.
+    if w.kind != .Creole && back != n { return .None }
+    words = words[0..words.len() - back].trim().clone()
+    if words.len() == 0 { .None } else { .Some((std.num.min<u64>(n, 6), move words)) }
+}
+
+/// The signs of the lists that an item is in, and its words.
+priv fn SmallWiki.listed(w: SmallWiki, l: str) -> Option<(str, str)> {
+    let far = indent_of(l.replace("\t", "   "))
+    let bare = l.trim().clone()
+    if bare.len() < 2 { return .None }
+    if w.kind == .Creole || w.kind == .Tikiwiki {
+        let n: u64 = 0
+        while n < bare.len() && (bare.byte(n) == '*' || bare.byte(n) == '#') { n += 1 }
+        if n == 0 || n >= bare.len() || (far > 0 && w.kind == .Tikiwiki) { return .None }
+        // Two stars and no list yet are a word in bold.
+        if w.kind == .Creole && bare.starts_with("**") && w.marks.len() == 0 { return .None }
+        return .Some((bare[0..n].clone(), bare[n..bare.len()].trim().clone()))
+    }
+    let digits: u64 = 0
+    while digits < bare.len() && bare.byte(digits) >= '0' && bare.byte(digits) <= '9' { digits += 1 }
+    let c = bare.byte(0)
+    let (order, cut): (bool, u64) = if digits > 0 && digits < bare.len() && (bare.byte(digits) == '.' || bare.byte(digits) == ')' && w.kind == .Vimwiki) && w.kind != .T2t { (true, digits + 1) }
+        else if w.kind == .Twiki { if c == '*' { (false, 1) } else if (c == '1' || c == 'A' || c == 'a' || c == 'I' || c == 'i') && bare.byte(1) == '.' { (true, 2) } else { return .None } }
+        else if w.kind == .Vimwiki { if c == '*' || c == '-' { (false, 1) } else if c == '#' { (true, 1) } else { return .None } }
+        else if c == '-' { (false, 1) } else if c == '+' { (true, 1) } else { return .None }
+    if cut >= bare.len() || bare.byte(cut) != ' ' || w.kind == .Twiki && far < 2 { return .None }
+    let words = bare[cut..bare.len()].trim().clone()
+    if w.kind == .Vimwiki { if words.starts_with("[ ] ") { words = "<input type=\"checkbox\"> ${words[4..words.len()]}" } else if words.starts_with("[X] ") { words = "<input type=\"checkbox\" checked> ${words[4..words.len()]}" } }
+    // Every kind has its own idea of how far a list goes in.
+    let level: u64 = 1
+    if w.kind == .Twiki { level = std.num.max<u64>(far / 3, 1) }
+    else { level = 1; for f in w.steps(far) { let _ = f; level += 1 } }
+    let signs = w.marks[0..std.num.min<u64>(w.marks.len(), level - 1)].clone()
+    while signs.len() + 1 < level { signs.push("*") }
+    signs.push(if order { "#" } else { "*" })
+    .Some((move signs, move words))
+}
+/// One entry for each list around an item that starts `far` in. Lists go in by one to four spaces, so what counts is the one before.
+priv fn SmallWiki.steps(w: SmallWiki, far: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in w.fars_of() { if f < far { out.push(f) } }
+    out
+}
+/// How far in the open lists stand, as the page itself remembers it.
+priv fn SmallWiki.fars_of(w: SmallWiki) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if w.kept.len() == 0 { return out }
+    let last = w.kept[0].clone()
+    for p in last.split(" ") { let v: Option<u64> = try std.num.parse_u64(p); if v is .Some(n) { out.push(n) } }
+    out
+}
+priv fn SmallWiki.far_in(mut w: SmallWiki, far: u64, level: u64) {
+    let all = w.fars_of()
+    let text: str = ""
+    for i in 0..std.num.min<u64>(all.len(), level - 1) { text.push("${all[i]} ") }
+    text.push("${far}")
+    w.kept[0] = text
+}
+
+/// Rows of cells between bars.
+priv fn SmallWiki.table(mut w: SmallWiki, lines: [str]) {
+    w.shut()
+    w.out.push_str("<table>\n")
+    for r in 0..lines.len() {
+        let l = lines[r].trim().clone()
+        let bare = l.replace("|", "").replace("-", "").replace(":", "").trim().clone()
+        if bare.len() == 0 && l.contains("-") { continue }
+        let heads = w.kind == .T2t && l.starts_with("||") || w.kind == .Vimwiki && r == 0 && lines.len() > 1 && lines[1].contains("--")
+        if heads && l.starts_with("||") { l = l[1..l.len()].clone() }
+        if l.starts_with("|") { l = l[1..l.len()].clone() }
+        if l.ends_with("|") { l = l[0..l.len() - 1].clone() }
+        w.out.push_str("<tr>")
+        // A bar within a link isn't the end of a cell.
+        let (from, open): (u64, u64) = (0, 0)
+        for i in 0..l.len() + 1 {
+            if i < l.len() {
+                if (l.byte(i) == '[' || l.byte(i) == '{' || l.byte(i) == '(') && i + 1 < l.len() && l.byte(i + 1) == l.byte(i) { open += 1 }
+                if (l.byte(i) == ']' || l.byte(i) == '}' || l.byte(i) == ')') && i + 1 < l.len() && l.byte(i + 1) == l.byte(i) && open > 0 { open -= 1 }
+                if l.byte(i) != '|' || open > 0 { continue }
+            }
+            let cell = l[from..i].trim().clone()
+            from = i + 1
+            let head = heads
+            if w.kind == .Creole && cell.starts_with("=") { head = true; cell = cell[1..cell.len()].trim().clone() }
+            if w.kind == .Twiki && r == 0 && cell.starts_with("*") && cell.ends_with("*") && cell.len() > 2 { head = true; cell = cell[1..cell.len() - 1].trim().clone() }
+            let tag = if head { "th" } else { "td" }
+            w.out.push_str("<${tag}>${w.ink(cell, 0)}</${tag}>")
+        }
+        w.out.push_str("</tr>\n")
+    }
+    w.out.push_str("</table>\n")
+}
+
+fn read_small_wiki(text: str, kind: Format) -> str {
+    let w = SmallWiki { kind, pairs: pairs_of(kind), kept: [""], out: std.bytes.Bytes.new() }
+    let lines = w.clean(text).split("\n")
+    let i: u64 = 0
+    // The first three lines of txt2tags are the title, who, and when, unless the first is empty.
+    if kind == .T2t && lines.len() > 0 { if lines[0].trim().len() > 0 && !lines[0].starts_with("%") && w.titled(lines[0]) is .None { w.out.push_str("<h1>${w.ink(lines[0].trim(), 0)}</h1>\n"); i = 1; while i < 3 && i < lines.len() { if lines[i].trim().len() > 0 && !lines[i].starts_with("%") { w.out.push_str("<p>${w.ink(lines[i].trim(), 0)}</p>\n") }; i += 1 } } else if lines[0].trim().len() == 0 { i = 1 } }
+    while i < lines.len() {
+        let l = lines[i].trim_end().clone()
+        let bare = l.trim().clone()
+        i += 1
+        if bare.len() == 0 {
+            // In txt2tags two empty lines end a list, in the others one does.
+            if kind == .T2t && w.marks.len() > 0 && i < lines.len() && lines[i].trim().len() > 0 { w.shut_para(); continue }
+            w.shut()
+            continue
+        }
+        if kind == .Vimwiki && (l.starts_with("%%") || l.starts_with("%title") || l.starts_with("%toc") || l.starts_with("%nohtml") || l.starts_with("%template") || l.starts_with("%date")) { if l.starts_with("%title ") { w.shut(); w.out.push_str("<h1>${w.ink(l[7..l.len()].trim(), 0)}</h1>\n") }; continue }
+        if kind == .T2t && l.starts_with("%") { continue }
+        if kind == .Twiki && bare.starts_with("%META:") { continue }
+        if w.titled(if kind == .Vimwiki || kind == .T2t || kind == .Creole { bare.clone() } else { l.clone() }) is .Some(h) { w.shut(); w.out.push_str("<h${h.0}>${w.ink(h.1, 0)}</h${h.0}>\n"); continue }
+        let ruler = (kind == .T2t && bare.len() >= 20 && (sign_count(bare, '-') == bare.len() || sign_count(bare, '=') == bare.len() || sign_count(bare, '_') == bare.len())) || kind != .T2t && sign_count(bare, '-') == bare.len() && bare.len() >= (if kind == .Twiki { 3u64 } else { 4u64 })
+        if ruler { w.shut(); w.out.push_str("<hr>\n"); continue }
+        if kind == .T2t && (l.starts_with("```") || l.starts_with("\"\"\"")) {
+            let sign = l[0..3].clone()
+            w.shut()
+            if l.len() > 3 { w.out.push_str(if sign == "```" { code_page("", l[3..l.len()].trim()) } else { "<p>${xml_quiet(l[3..l.len()].trim())}</p>\n" }); continue }
+            let inside: Vec<str> = []
+            while i < lines.len() && !lines[i].starts_with(sign) { inside.push(lines[i].clone()); i += 1 }
+            i += 1
+            w.out.push_str(if sign == "```" { code_page("", joined(inside, "\n")) } else { "<p>${xml_quiet(joined(inside, "\n"))}</p>\n" })
+            continue
+        }
+        if kind == .T2t && l.starts_with("\t") { w.shut(); w.out.push_str("<blockquote><p>${w.ink(bare, 0)}"); while i < lines.len() && lines[i].starts_with("\t") { w.out.push_str("\n${w.ink(lines[i].trim(), 0)}"); i += 1 }; w.out.push_str("</p></blockquote>\n"); continue }
+        if kind == .Tikiwiki && bare.starts_with("||") {
+            // Two bars around the whole table, and a line for every row.
+            let rows: Vec<str> = [bare[2..bare.len()].clone()]
+            while !rows[rows.len() - 1].ends_with("||") && i < lines.len() { rows.push(lines[i].trim().clone()); i += 1 }
+            let k = rows.len() - 1
+            if rows[k].ends_with("||") { rows[k] = rows[k][0..rows[k].len() - 2].clone() }
+            w.table(rows)
+            continue
+        }
+        if kind != .Tikiwiki && bare.starts_with("|") && (kind == .Creole || kind == .T2t || bare.ends_with("|") && bare.len() > 1) {
+            let from = i - 1
+            while i < lines.len() && lines[i].trim_start().starts_with("|") { i += 1 }
+            w.table(lines[from..i])
+            continue
+        }
+        if w.listed(if kind == .Tikiwiki { l.clone() } else { lines[i - 1].clone() }) is .Some(x) {
+            let signs = x.0.clone()
+            w.item(signs)
+            if kind == .Vimwiki || kind == .T2t { w.far_in(indent_of(lines[i - 1].replace("\t", "    ")), signs.len()) }
+            // A box to tick is a tag already.
+            let box = if x.1.starts_with("<input") { (x.1.find("> ") ?? 0) + 2 } else { 0 }
+            w.out.push_str(x.1[0..box])
+            w.out.push_str(w.ink(x.1[box..x.1.len()].clone(), 0))
+            continue
+        }
+        if w.marks.len() > 0 {
+            // What goes in as far as the words of an item belongs to it.
+            if kind == .Creole || indent_of(l) > 0 { w.out.push_byte('\n'); w.out.push_str(w.ink(bare, 0)); continue }
+            w.shut()
+        }
+        if bare.starts_with("\x01") && bare.ends_with("\x02") && bare.split("\x01").len() == 2 {
+            let n: u64 = std.num.parse_u64(bare[1..bare.len() - 1]) ?? 0
+            if n < w.kept.len() { if w.kept[n].contains("<pre>") { w.shut(); w.out.push_str(w.kept[n]); continue } }
+        }
+        if !w.para { w.out.push_str("<p>"); w.para = true } else { w.out.push_byte('\n') }
+        w.out.push_str(w.ink(bare, 0))
+        // Every line of TikiWiki ends as it stands.
+        if kind == .Tikiwiki && i < lines.len() && lines[i].trim().len() > 0 { w.out.push_str("<br>") }
+    }
+    w.shut()
+    read_html("<html><body>${str_of(w.out.view_of())}</body></html>")
+}
+
+// --- Forums ---
+
+/// [b]bold[/b] and its family.
+fn read_bbcode(text: str) -> str {
+    let t = std.bytes.of_str(text.replace("\r\n", "\n").replace("\r", "\n"))
+    let out = std.bytes.Bytes.new()
+    let open: Vec<str> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '\n' {
+            let n: u64 = 0
+            while i < t.len() && t[i] == '\n' { n += 1; i += 1 }
+            let inner = open.len() > 0 && (open[open.len() - 1] == "ul" || open[open.len() - 1] == "ol" || open[open.len() - 1] == "table" || open[open.len() - 1] == "tr")
+            if !inner { out.push_str(if n > 1 { "\n<p>" } else { "<br>\n" }) }
+            continue
+        }
+        if t[i] != '[' { out.push_str(xml_quiet(str_of([t[i]]).clone())); if t[i] >= 128 { out.truncate(out.len() - xml_quiet(str_of([t[i]])).len()); out.push_byte(t[i]) }; i += 1; continue }
+        let end = sign_from(t, i, b"]")
+        if end >= t.len() || end > i + 2000 { out.push_byte('['); i += 1; continue }
+        let inside = str_of(t[i + 1..end])
+        let shut = inside.starts_with("/")
+        let body = if shut { inside[1..inside.len()].clone() } else { inside.clone() }
+        let cut = body.find("=") ?? body.len()
+        let space = body.find(" ") ?? body.len()
+        let name = lower(body[0..std.num.min<u64>(cut, space)].clone())
+        let value = if cut < body.len() && cut < space { body[cut + 1..body.len()].clone().replace("\"", "").trim().clone() } else { "" }
+        let done = end + 1
+        match name.clone() {
+            "code" | "pre" | "img" | "icode" | "c" => if !shut {
+                let close = after_bb(t, done, name)
+                let words = str_of(t[done..close.0])
+                if name == "img" { out.push_str("<img src=\"${xml_quiet(words.trim())}\" alt=\"\">") } else if name == "icode" || name == "c" { out.push_str("<code>${xml_quiet(words)}</code>") } else { out.push_str(code_page(value, unlined(words))) }
+                done = close.1
+                if name == "code" || name == "pre" { while done < t.len() && t[done] == '\n' { done += 1 } }
+            }
+            "url" | "email" | "link" => if !shut {
+                let close = after_bb(t, done, name)
+                let to = if value.len() > 0 { value } else { str_of(t[done..close.0]).trim().clone() }
+                if name == "email" { to = "mailto:${to}" }
+                out.push_str("<a href=\"${xml_quiet(to)}\">")
+                open.push("a")
+            } else { bb_shut(mut open, mut out, "a") }
+            "*" | "li" => { while open.len() > 0 && open[open.len() - 1] != "ul" && open[open.len() - 1] != "ol" { let last = open[open.len() - 1].clone(); bb_shut(mut open, mut out, last) }; if !shut { if open.len() == 0 { out.push_str("<ul>"); open.push("ul") }; out.push_str("<li>") } }
+            "hr" => out.push_str("<hr>")
+            "br" => out.push_str("<br>")
+            "color" | "size" | "font" | "center" | "left" | "right" | "justify" | "align" | "indent" | "spoiler" | "highlight" | "style" => {}
+            _ => {
+                let tag = match name.clone() { "b" => "strong", "i" => "em", "u" => "u", "s" | "strike" | "del" => "del", "sub" => "sub", "sup" => "sup", "quote" => "blockquote", "table" => "table", "tr" => "tr", "td" => "td", "th" => "th", "h1" => "h1", "h2" => "h2", "h3" => "h3", "h4" => "h4", "h5" => "h5", "h6" => "h6", "list" | "ul" | "ol" => if name == "ol" || value.len() > 0 { "ol" } else { "ul" }, _ => "" }
+                if tag.len() == 0 { out.push_str("[") ; i += 1; continue }
+                if shut { if name == "list" { bb_shut(mut open, mut out, if open.contains("ol") && !open.contains("ul") { "ol" } else { last_of(open, "ul", "ol") }) } else { bb_shut(mut open, mut out, tag) } }
+                else { out.push_str("<${tag}>"); open.push(tag.clone()); if tag == "blockquote" && value.len() > 0 { out.push_str("<p><strong>${xml_quiet(value)}:</strong><p>") } }
+                if tag == "blockquote" || tag.starts_with("h") || tag == "ul" || tag == "ol" || tag == "table" { while done < t.len() && t[done] == '\n' { done += 1 } }
+            }
+        }
+        i = done
+    }
+    while open.len() > 0 { let last = open[open.len() - 1].clone(); bb_shut(mut open, mut out, last) }
+    read_html("<html><body><p>${str_of(out.view_of())}</body></html>")
+}
+/// Where `[/name]` stands after `at`, and where the text goes on behind it.
+priv fn after_bb(t: [u8], at: u64, name: str) -> (u64, u64) {
+    let i = at
+    while i < t.len() { if t[i] == '[' && i + name.len() + 3 <= t.len() { if lower(str_of(t[i..i + name.len() + 3])) == "[/${name}]" { return (i, i + name.len() + 3) } }; i += 1 }
+    (t.len(), t.len())
+}
+priv fn last_of(open: Vec<str>, a: str, b: str) -> str { let i = open.len(); while i > 0 { i -= 1; if open[i] == a || open[i] == b { return open[i].clone() } }; a.clone() }
+/// Closes a tag and the ones that were left open in it. One that isn't open stays away.
+priv fn bb_shut(mut open: Vec<str>, mut out: std.bytes.Bytes, tag: str) {
+    if !open.contains(tag) { return }
+    while open.len() > 0 { let last = open[open.len() - 1].clone(); open.truncate(open.len() - 1); out.push_str("</${last}>"); if last == tag { return } }
+}
+
+// --- Journals and old books ---
+
+/// Reads JATS or TEI by giving its tags the names that DocBook has for them.
+fn read_scholar(text: str, tei: bool) -> str {
+    let d = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<article>")
+    let (mute, i): (str, u64) = ("", 0)
+    let names: Vec<(str, str)> = []
+    while i < d.len() {
+        if d[i] != '<' { if mute.len() == 0 { out.push_byte(d[i]) }; i += 1; continue }
+        if starts(d[i..d.len()], b"<!--") { i = std.num.max<u64>(after(d, i, b"-->"), i + 1); continue }
+        if starts(d[i..d.len()], b"<![CDATA[") { let to = std.num.min<u64>(sign_from(d, i, b"]]>") + 3, d.len()); if mute.len() == 0 { out.push_bytes(d[i..to]) }; i = to; continue }
+        let end = std.num.max<u64>(tag_end(d, i), i + 1)
+        let shut = sign_at(d, i + 1) == '/'
+        let from = i + (if shut { 2 } else { 1 })
+        let to = from
+        while to < end && d[to] > 32 && d[to] != '>' && d[to] != '/' { to += 1 }
+        let name = str_of(d[from..std.num.max<u64>(from, to)])
+        if name.contains(":") { name = name[(name.find(":") ?? 0) + 1..name.len()].clone() }
+        let tag = d[to..end]
+        let empty = !shut && end >= 2 && d[end - 2] == '/'
+        i = end
+        if name.starts_with("?") || name.starts_with("!") { continue }
+        if mute.len() > 0 { if shut && name == mute { mute = "" }; continue }
+        if shut {
+            let k = names.len()
+            while k > 0 && names[k - 1].0 != name { k -= 1 }
+            if k == 0 { continue }
+            while names.len() >= k { let n = names[names.len() - 1].1.clone(); names.truncate(names.len() - 1); if n.len() > 0 { let parts = n.split(" "); let j = parts.len(); while j > 0 { j -= 1; out.push_str("</${parts[j]}>") } } }
+            continue
+        }
+        let above = if names.len() > 0 { names[names.len() - 1].0.clone() } else { "" }
+        let new = if tei { tei_name(name, above, tag) } else { jats_name(name, above, tag) }
+        if new == "-" { if !empty { mute = name.clone() }; continue }
+        // The tag itself with what belongs to it, or words that stand in its place.
+        let bare = new.clone()
+        if new.starts_with("<") { out.push_str(new); if !empty { names.push((name.clone(), "")) }; continue }
+        if new.len() > 0 {
+            let first = true
+            bare = ""
+            for part in new.split("\n") { out.push_str("<${part}>"); if !first { bare.push(" ") }; first = false; bare.push(part.split(" ")[0]) }
+        }
+        if empty { let parts = bare.split(" "); let j = parts.len(); while j > 0 { j -= 1; if parts[j].len() > 0 { out.push_str("</${parts[j]}>") } } } else { names.push((name.clone(), bare)) }
+    }
+    out.push_str("</article>")
+    read_docbook(str_of(out.view_of()))
+}
+
+/// What DocBook calls a tag of JATS. Nothing for one that only holds others, `-` for one to leave out.
+priv fn jats_name(name: str, above: str, tag: [u8]) -> str {
+    let to = xml_quiet(html_attr(tag, "href"))
+    match name {
+        "journal-meta" | "article-id" | "article-categories" | "pub-date" | "history" | "permissions" | "kwd-group" | "counts" | "custom-meta-group" | "volume" | "issue" | "fpage" | "lpage" | "elocation-id" | "aff" | "author-notes" | "funding-group" | "self-uri" | "contrib-id" | "object-id" | "tex-math-id" | "alternate-form" | "pub-id" | "issue-title" | "trans-title-group" | "alt-title" | "role" | "email-id" => "-"
+        "label" => if above == "fn" { "superscript" } else { "-" }
+        "xref" => if html_attr(tag, "ref-type") == "fn" { "superscript" } else { "" }
+        "article-title" => if above == "title-group" { "title" } else { "" }
+        "subtitle" => "para"
+        "sec" | "app" | "ack" | "ref-list" | "glossary" | "app-group" => "section"
+        "abstract" => "section\npara"
+        "title" => if above == "caption" { "emphasis role=\"strong\"" } else if above == "abstract" { "emphasis role=\"strong\"" } else { "title" }
+        "p" | "ref" | "attrib" | "verse-line" | "contrib-group" | "speech" => if above == "fn" { "" } else { "para" }
+        "bold" => "emphasis role=\"strong\""
+        "italic" => "emphasis"
+        "strike" => "emphasis role=\"strikethrough\""
+        "monospace" => "literal"
+        "sup" => "superscript"
+        "sub" => "subscript"
+        "preformat" | "code" => { let lang = xml_quiet(html_attr(tag, "language")); if above == "p" && name == "code" { "literal" } else { "programlisting language=\"${lang}\"" } }
+        "ext-link" | "uri" => "link href=\"${to}\""
+        "list" => { let kind = html_attr(tag, "list-type"); if kind == "order" || kind == "ordered" || kind.starts_with("roman") || kind.starts_with("alpha") { "orderedlist" } else { "itemizedlist" } }
+        "list-item" => "listitem"
+        "def-list" => "variablelist"
+        "def-item" => "varlistentry"
+        "term" => "term"
+        "def" => "listitem"
+        "disp-quote" | "verse-group" => "blockquote"
+        "boxed-text" => "sidebar"
+        "break" => "sbr"
+        "graphic" | "inline-graphic" => "imagedata fileref=\"${to}\""
+        "table" => "tgroup"
+        "tr" => "row"
+        "td" | "th" => { let wide = html_attr(tag, "colspan"); if wide.len() > 0 { "entry colspan=\"${xml_quiet(wide)}\"" } else { "entry" } }
+        "fn" => "para"
+        "tex-math" => "mathphrase"
+        "surname" | "given-names" | "year" | "source" | "string-name" | "name" => "<phrase> </phrase>"
+        _ => ""
+    }
+}
+
+/// The same for TEI.
+priv fn tei_name(name: str, above: str, tag: [u8]) -> str {
+    let look = html_attr(tag, "rend")
+    if look.len() == 0 { look = html_attr(tag, "rendition") }
+    match name {
+        "publicationStmt" | "sourceDesc" | "encodingDesc" | "profileDesc" | "revisionDesc" | "editionStmt" | "respStmt" | "extent" | "fw" | "notesStmt" | "seriesStmt" => "-"
+        "div" | "div1" | "div2" | "div3" | "div4" | "div5" | "div6" => "section"
+        "head" => if above == "table" || above == "figure" || above == "list" { "emphasis role=\"strong\"" } else { "title" }
+        "title" => if above == "titleStmt" { "title" } else { "emphasis" }
+        "p" | "ab" | "l" | "byline" | "docAuthor" | "salute" | "signed" | "dateline" | "speaker" | "stage" | "bibl" | "author" | "docTitle" | "closer" | "opener" => if html_attr(tag, "type").starts_with("codeblock") { "programlisting language=\"${xml_quiet(html_attr(tag, "type").replace("codeblock", "").trim())}\"" } else if above == "p" || above == "bibl" || above == "note" { "" } else { "para" }
+        "hi" | "emph" | "foreign" | "mentioned" | "term" => if look.contains("bold") || look == "b" { "emphasis role=\"strong\"" } else if look.contains("mono") || look.contains("typewriter") { "literal" } else if look.contains("sup") { "superscript" } else if look.contains("sub") { "subscript" } else if look.contains("strike") { "emphasis role=\"strikethrough\"" } else { "emphasis" }
+        "seg" => if html_attr(tag, "type") == "code" { "literal" } else { "" }
+        "del" => "emphasis role=\"strikethrough\""
+        "code" | "gi" | "att" | "ident" => "literal"
+        "eg" | "egXML" => "programlisting"
+        "ref" | "ptr" => "link href=\"${xml_quiet(html_attr(tag, "target"))}\""
+        "list" => { let kind = html_attr(tag, "type"); if look.contains("ordered") || look.contains("numbered") || kind.starts_with("ordered") || kind == "numbered" { "orderedlist" } else { "itemizedlist" } }
+        "item" => "listitem"
+        "label" => "emphasis role=\"strong\""
+        "quote" | "cit" | "epigraph" | "lg" => if above == "p" { "quote" } else if above == "cit" { "" } else { "blockquote" }
+        "q" | "said" => "quote"
+        "note" => "footnote"
+        "lb" => "sbr"
+        "milestone" | "pb" | "cb" | "gb" => ""
+        "graphic" => "imagedata fileref=\"${xml_quiet(html_attr(tag, "url"))}\""
+        "table" => "tgroup"
+        "row" => "row"
+        "cell" => "entry"
+        "formula" => "mathphrase"
+        _ => ""
+    }
+}
+fn is_jats(d: [u8]) -> bool { let head = d[0..std.num.min<u64>(d.len(), 3000)]; has_word(head, b"<article") && (has_word(head, b"JATS") || has_word(head, b"NLM//DTD") || has_word(head, b"<journal-meta") || has_word(head, b"<article-meta") || has_word(head, b"<front")) }
+fn is_tei(d: [u8]) -> bool { let head = d[0..std.num.min<u64>(d.len(), 3000)]; has_word(head, b"<TEI") || has_word(head, b"<teiHeader") }

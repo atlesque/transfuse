@@ -1,0 +1,302 @@
+/// X3DB: X3D as Fast Infoset, a packed way to write XML (ITU-T X.891 and ISO/IEC 19776-3). It is unpacked into ordinary X3D.
+/// The reader and the lists of names are ported from Assimp, see THIRD-PARTY.md.
+namespace transfuse
+
+/// Names that every X3DB knows without spelling them, for version 3.3 and for 3.2, which has them in another order.
+priv const X3DB_PARTS: str = "Shape Appearance Material IndexedFaceSet ProtoInstance Transform ImageTexture TextureTransform Coordinate Normal Color ColorRGBA TextureCoordinate ROUTE fieldValue Group LOD Switch Script IndexedTriangleFanSet IndexedTriangleSet IndexedTriangleStripSet MultiTexture MultiTextureCoordinate MultiTextureTransform IndexedLineSet PointSet StaticGroup Sphere Box Cone Anchor Arc2D ArcClose2D AudioClip Background Billboard BooleanFilter BooleanSequencer BooleanToggle BooleanTrigger Circle2D Collision ColorInterpolator Contour2D ContourPolyline2D CoordinateDouble CoordinateInterpolator CoordinateInterpolator2D Cylinder CylinderSensor DirectionalLight Disk2D EXPORT ElevationGrid EspduTransform ExternProtoDeclare Extrusion FillProperties Fog FontStyle GeoCoordinate GeoElevationGrid GeoLOD GeoLocation GeoMetadata GeoOrigin GeoPositionInterpolator GeoTouchSensor GeoViewpoint HAnimDisplacer HAnimHumanoid HAnimJoint HAnimSegment HAnimSite IMPORT IS Inline IntegerSequencer IntegerTrigger KeySensor LineProperties LineSet LoadSensor MetadataDouble MetadataFloat MetadataInteger MetadataSet MetadataString MovieTexture NavigationInfo NormalInterpolator NurbsCurve NurbsCurve2D NurbsOrientationInterpolator NurbsPatchSurface NurbsPositionInterpolator NurbsSet NurbsSurfaceInterpolator NurbsSweptSurface NurbsSwungSurface NurbsTextureCoordinate NurbsTrimmedSurface OrientationInterpolator PixelTexture PlaneSensor PointLight Polyline2D Polypoint2D PositionInterpolator PositionInterpolator2D ProtoBody ProtoDeclare ProtoInterface ProximitySensor ReceiverPdu Rectangle2D ScalarInterpolator Scene SignalPdu Sound SphereSensor SpotLight StringSensor Text TextureBackground TextureCoordinateGenerator TimeSensor TimeTrigger TouchSensor TransmitterPdu TriangleFanSet TriangleSet TriangleSet2D TriangleStripSet Viewpoint VisibilitySensor WorldInfo X3D component connect field head humanoidBodyType meta CADAssembly CADFace CADLayer CADPart ComposedCubeMapTexture ComposedShader ComposedTexture3D FloatVertexAttribute FogCoordinate GeneratedCubeMapTexture ImageCubeMapTexture ImageTexture3D IndexedQuadSet LocalFog Matrix3VertexAttribute Matrix4VertexAttribute PackagedShader PixelTexture3D ProgramShader QuadSet ShaderPart ShaderProgram TextureCoordinate3D TextureCoordinate4D TextureTransform3D TextureTransformMatrix3D BallJoint BoundedPhysicsModel ClipPlane CollidableOffset CollidableShape CollisionCollection CollisionSensor CollisionSpace ColorDamper ConeEmitter Contact CoordinateDamper DISEntityManager DISEntityTypeMapping DoubleAxisHingeJoint EaseInEaseOut ExplosionEmitter ForcePhysicsModel GeoProximitySensor GeoTransform Layer LayerSet Layout LayoutGroup LayoutLayer LinePickSensor MotorJoint OrientationChaser OrientationDamper OrthoViewpoint ParticleSystem PickableGroup PointEmitter PointPickSensor PolylineEmitter PositionChaser PositionChaser2D PositionDamper PositionDamper2D PrimitivePickSensor RigidBody RigidBodyCollection ScalarChaser ScreenFontStyle ScreenGroup SingleAxisHingeJoint SliderJoint SplinePositionInterpolator SplinePositionInterpolator2D SplineScalarInterpolator SquadOrientationInterpolator SurfaceEmitter TexCoordDamper2D TextureProperties TransformSensor TwoSidedMaterial UniversalJoint ViewpointGroup Viewport VolumeEmitter VolumePickSensor WindPhysicsModel BlendedVolumeStyle BoundaryEnhancementVolumeStyle CartoonVolumeStyle ComposedVolumeStyle EdgeEnhancementVolumeStyle IsoSurfaceVolumeData MetadataBoolean OpacityMapVolumeStyle ProjectionVolumeStyle SegmentedVolumeData ShadedVolumeStyle SilhouetteEnhancementVolumeStyle ToneMappedVolumeStyle VolumeData ColorChaser CoordinateChaser ScalarDamper TexCoordChaser2D unit"
+priv const X3DB_FIELDS: str = "DEF USE containerField fromNode fromField toNode toField name value color colorIndex coordIndex texCoordIndex normalIndex colorPerVertex normalPerVertex rotation scale center scaleOrientation translation url repeatS repeatT point vector range ambientIntensity diffuseColor emissiveColor shininess specularColor transparency whichChoice index mode source function alpha vertexCount radius size height solid ccw key keyValue enabled direction position orientation bboxCenter bboxSize AS InlineDEF accessType actionKeyPress actionKeyRelease address altKey antennaLocation antennaPatternLength antennaPatternType applicationID articulationParameterArray articulationParameterChangeIndicatorArray articulationParameterCount articulationParameterDesignatorArray articulationParameterIdPartAttachedArray articulationParameterTypeArray attenuation autoOffset avatarSize axisOfRotation backUrl beamWidth beginCap bindTime bottom bottomRadius bottomUrl centerOfMass centerOfRotation child1Url child2Url child3Url child4Url class closureType collideTime content controlKey controlPoint convex coordinateSystem copyright creaseAngle crossSection cryptoKeyID cryptoSystem cutOffAngle cycleInterval cycleTime data dataFormat dataLength dataUrl date deadReckoning deletionAllowed description detonateTime dir directOutput diskAngle displacements documentation elapsedTime ellipsoid encodingScheme endAngle endCap enterTime enteredText entityCategory entityCountry entityDomain entityExtra entityID entityKind entitySpecific entitySubCategory exitTime extent family fanCount fieldOfView filled finalText fireMissionIndex fired1 fired2 firedTime firingRange firingRate fogType forceID frequency frontUrl fuse geoCoords geoGridOrigin geoSystem groundAngle groundColor hatchColor hatchStyle hatched headlight horizontal horizontalDatum http-equiv image importedDEF info innerRadius inputFalse inputNegate inputSource inputTrue integerKey intensity jump justify keyPress keyRelease knot lang language leftToRight leftUrl length lengthOfModulationParameters level limitOrientation lineSegments linearAcceleration linearVelocity linetype linewidthScaleFactor llimit load loadTime localDEF location loop marking mass maxAngle maxBack maxExtent maxFront maxPosition metadataFormat minAngle minBack minFront minPosition modulationTypeDetail modulationTypeMajor modulationTypeSpreadSpectrum modulationTypeSystem momentsOfInertia multicastRelayHost multicastRelayPort munitionApplicationID munitionEndPoint munitionEntityID munitionQuantity munitionSiteID munitionStartPoint mustEvaluate navType networkMode next nodeField offset on order originator outerRadius parameter pauseTime pitch points port power previous priority profile progress protoField radioEntityTypeCategory radioEntityTypeCountry radioEntityTypeDomain radioEntityTypeKind radioEntityTypeNomenclature radioEntityTypeNomenclatureVersion radioID readInterval receivedPower receiverState reference relativeAntennaLocation resolution resumeTime rightUrl rootUrl rotateYUp rtpHeaderExpected sampleRate samples shiftKey side siteID skinCoordIndex skinCoordWeight skyAngle skyColor spacing spatialize speed speedFactor spine startAngle startTime stiffness stopTime string stripCount style summary tdlType tessellation tessellationScale time timeOut timestamp title toggle top topToBottom topUrl touchTime transmitFrequencyBandwidth transmitState transmitterApplicationID transmitterEntityID transmitterRadioID transmitterSiteID transparent triggerTime triggerTrue triggerValue type uDimension uKnot uOrder uTessellation ulimit vDimension vKnot vOrder vTessellation version verticalDatum vertices visibilityLimit visibilityRange warhead weight whichGeometry writeInterval xDimension xSpacing yScale zDimension zSpacing visible repeatR texture back front left right parts isSelected isValid numComponents depth update fogCoord texCoord activate programs matrix anchorPoint body1 body2 forceOutput body1AnchorPoint body2AnchorPoint plane appliedParameters bounce frictionCoefficients minBounceSpeed slipFactors softnessConstantForceMix softnessErrorCorrection surfaceSpeed isActive useGeometry set_destination set_value tau tolerance value_changed initialDestination initialValue angle variation surfaceArea frictionDirection slipCoefficients category country domain extra kind specific subcategory axis1 axis2 desiredAngularVelocity1 desiredAngularVelocity2 maxAngle1 maxTorque1 maxTorque2 minAngle1 stopBounce1 stopConstantForceMix1 stopErrorCorrection1 suspensionErrorCorrection suspensionForce body1Axis body2Axis hinge1Angle hinge1AngleRate hinge2Angle hinge2AngleRate set_fraction easeInEaseOut modifiedFraction_changed force geoCenter centerOfRotation_changed geoCoord_changed orientation_changed position_changed isPickable viewport activeLayer align offsetUnits scaleMode sizeUnits layout objectType pickedNormal pickedPoint pickedTextureCoordinate intersectionType sortOrder axis1Angle axis1Torque axis2Angle axis2Torque axis3Angle axis3Torque enabledAxies motor1Axis motor2Axis motor3Axis stop1Bounce stop1ErrorCorrection stop2Bounce stop2ErrorCorrection stop3Bounce stop3ErrorCorrection motor1Angle motor1AngleRate motor2Angle motor2AngleRate motor3Angle motor3AngleRate autoCalc duration retainUserOffsets isBound appearance createParticles lifetimeVariation maxParticles particleLifetime particleSize colorKey geometryType texCoordKey pickable angularDampingFactor angularVelocity autoDamp autoDisable disableAngularSpeed disableLinearSpeed disableTime finiteRotationAxis fixed forces inertia linearDampingFactor torques useFiniteRotation useGlobalForce constantForceMix constantSurfaceThickness errorCorrection iterations maxCorrectionSpeed preferAccuracy pointSize stopBounce stopErrorCorrection angleRate maxSeparation minSeparation separation separationRate closed keyVelocity normalizeVelocity surface anisotropicDegree borderColor borderWidth boundaryModeS boundaryModeT boundaryModeR magnificationFilter minificationFilter textureCompression texturePriority generateMipMaps targetObject backAmbientIntensity backDiffuseColor backEmissiveColor backShininess backSpecularColor separateBackColor displayed clipBoundary internal gustiness turbulence unitCategory unitName unitConversionFactor weightConstant1 weightConstant2 weightFunction1 weightFunction2 boundaryOpacity opacityFactor retainedOpacity colorSteps orthogonalColor parallelColor ordered edgeColor gradientThreshold contourStepSize dimensions surfaceTolerance surfaceValues intensityThreshold segmentEnabled lighting shadows phaseFunction silhouetteBoundaryOpacity silhouetteRetainedOpacity silhouetteSharpness coolColor warmColor"
+priv const X3DB_OLD_PARTS: str = "Shape Appearance Material IndexedFaceSet ProtoInstance Transform ImageTexture TextureTransform Coordinate Normal Color ColorRGBA TextureCoordinate ROUTE fieldValue Group LOD Switch Script IndexedTriangleFanSet IndexedTriangleSet IndexedTriangleStripSet MultiTexture MultiTextureCoordinate MultiTextureTransform IndexedLineSet PointSet StaticGroup Sphere Box Cone Anchor Arc2D ArcClose2D AudioClip Background Billboard BooleanFilter BooleanSequencer BooleanToggle BooleanTrigger Circle2D Collision ColorInterpolator Contour2D ContourPolyline2D CoordinateDouble CoordinateInterpolator CoordinateInterpolator2D Cylinder CylinderSensor DirectionalLight Disk2D EXPORT ElevationGrid EspduTransform ExternProtoDeclare Extrusion FillProperties Fog FontStyle GeoCoordinate GeoElevationGrid GeoLOD GeoLocation GeoMetadata GeoOrigin GeoPositionInterpolator GeoTouchSensor GeoViewpoint HAnimDisplacer HAnimHumanoid HAnimJoint HAnimSegment HAnimSite IMPORT IS Inline IntegerSequencer IntegerTrigger KeySensor LineProperties LineSet LoadSensor MetadataDouble MetadataFloat MetadataInteger MetadataSet MetadataString MovieTexture NavigationInfo NormalInterpolator NurbsCurve NurbsCurve2D NurbsOrientationInterpolator NurbsPatchSurface NurbsPositionInterpolator NurbsSet NurbsSurfaceInterpolator NurbsSweptSurface NurbsSwungSurface NurbsTextureCoordinate NurbsTrimmedSurface OrientationInterpolator PixelTexture PlaneSensor PointLight Polyline2D Polypoint2D PositionInterpolator PositionInterpolator2D ProtoBody ProtoDeclare ProtoInterface ProximitySensor ReceiverPdu Rectangle2D ScalarInterpolator Scene SignalPdu Sound SphereSensor SpotLight StringSensor Text TextureBackground TextureCoordinateGenerator TimeSensor TimeTrigger TouchSensor TransmitterPdu TriangleFanSet TriangleSet TriangleSet2D TriangleStripSet Viewpoint VisibilitySensor WorldInfo X3D component connect field head humanoidBodyType meta CADAssembly CADFace CADLayer CADPart ComposedCubeMapTexture ComposedShader ComposedTexture3D FloatVertexAttribute FogCoordinate GeneratedCubeMapTexture ImageCubeMapTexture ImageTexture3D IndexedQuadSet LocalFog Matrix3VertexAttribute Matrix4VertexAttribute PackagedShader PixelTexture3D ProgramShader QuadSet ShaderPart ShaderProgram TextureCoordinate3D TextureCoordinate4D TextureTransform3D TextureTransformMatrix3D BallJoint BoundedPhysicsModel ClipPlane CollidableOffset CollidableShape CollisionCollection CollisionSensor CollisionSpace ColorDamper ConeEmitter Contact CoordinateDamper DISEntityManager DISEntityTypeMapping DoubleAxisHingeJoint EaseInEaseOut ExplosionEmitter ForcePhysicsModel GeoProximitySensor GeoTransform Layer LayerSet Layout LayoutGroup LayoutLayer LinePickSensor MotorJoint OrientationChaser OrientationDamper OrthoViewpoint ParticleSystem PickableGroup PointEmitter PointPickSensor PolylineEmitter PositionChaser PositionChaser2D PositionDamper PositionDamper2D PrimitivePickSensor RigidBody RigidBodyCollection ScalarChaser ScreenFontStyle ScreenGroup SingleAxisHingeJoint SliderJoint SplinePositionInterpolator SplinePositionInterpolator2D SplineScalarInterpolator SquadOrientationInterpolator SurfaceEmitter TexCoordDamper TextureProperties TransformSensor TwoSidedMaterial UniversalJoint ViewpointGroup Viewport VolumeEmitter VolumePickSensor WindPhysicsModel"
+priv const X3DB_OLD_FIELDS: str = "DEF USE containerField fromNode fromField toNode toField name value color colorIndex coordIndex texCoordIndex normalIndex colorPerVertex normalPerVertex rotation scale center scaleOrientation translation url repeatS repeatT point vector range ambientIntensity diffuseColor emissiveColor shininess specularColor transparency whichChoice index mode source function alpha vertexCount radius size height solid ccw key keyValue enabled direction position orientation bboxCenter bboxSize AS InlineDEF accessType actionKeyPress actionKeyRelease address altKey antennaLocation antennaPatternLength antennaPatternType applicationID articulationParameterArray articulationParameterChangeIndicatorArray articulationParameterCount articulationParameterDesignatorArray articulationParameterIdPartAttachedArray articulationParameterTypeArray attenuation autoOffset avatarSize axisOfRotation backUrl beamWidth beginCap bindTime bottom bottomRadius bottomUrl centerOfMass centerOfRotation child1Url child2Url child3Url child4Url class closureType collideTime content controlKey controlPoint convex coordinateSystem copyright creaseAngle crossSection cryptoKeyID cryptoSystem cutOffAngle cycleInterval cycleTime data dataFormat dataLength dataUrl date deadReckoning deletionAllowed description detonateTime dir directOutput diskAngle displacements documentation elapsedTime ellipsoid encodingScheme endAngle endCap enterTime enteredText entityCategory entityCountry entityDomain entityExtra entityID entityKind entitySpecific entitySubCategory exitTime extent family fanCount fieldOfView filled finalText fireMissionIndex fired1 fired2 firedTime firingRange firingRate fogType forceID frequency frontUrl fuse geoCoords geoGridOrigin geoSystem groundAngle groundColor hatchColor hatchStyle hatched headlight horizontal horizontalDatum http-equiv image importedDEF info innerRadius inputFalse inputNegate inputSource inputTrue integerKey intensity jump justify keyPress keyRelease knot lang language leftToRight leftUrl length lengthOfModulationParameters level limitOrientation lineSegments linearAcceleration linearVelocity linetype linewidthScaleFactor llimit load loadTime localDEF location loop marking mass maxAngle maxBack maxExtent maxFront maxPosition metadataFormat minAngle minBack minFront minPosition modulationTypeDetail modulationTypeMajor modulationTypeSpreadSpectrum modulationTypeSystem momentsOfInertia multicastRelayHost multicastRelayPort munitionApplicationID munitionEndPoint munitionEntityID munitionQuantity munitionSiteID munitionStartPoint mustEvaluate navType networkMode next nodeField offset on order originator outerRadius parameter pauseTime pitch points port power previous priority profile progress protoField radioEntityTypeCategory radioEntityTypeCountry radioEntityTypeDomain radioEntityTypeKind radioEntityTypeNomenclature radioEntityTypeNomenclatureVersion radioID readInterval receivedPower receiverState reference relativeAntennaLocation resolution resumeTime rightUrl rootUrl rotateYUp rtpHeaderExpected sampleRate samples shiftKey side siteID skinCoordIndex skinCoordWeight skyAngle skyColor spacing spatialize speed speedFactor spine startAngle startTime stiffness stopTime string stripCount style summary tdlType tessellation tessellationScale time timeOut timestamp title toggle top topToBottom topUrl touchTime transmitFrequencyBandwidth transmitState transmitterApplicationID transmitterEntityID transmitterRadioID transmitterSiteID transparent triggerTime triggerTrue triggerValue type uDimension uKnot uOrder uTessellation ulimit vDimension vKnot vOrder vTessellation version verticalDatum vertices visibilityLimit visibilityRange warhead weight whichGeometry writeInterval xDimension xSpacing yScale zDimension zSpacing visible repeatR texture back front left right parts isSelected isValid numComponents depth update fogCoord texCoord activate programs matrix anchorPoint body1 body2 mustOutput body1AnchorPoint body2AnchorPoint plane appliedParameters bounce frictionCoefficients minBounceSpeed slipFactors softnessConstantForceMix softnessErrorCorrection surfaceSpeed isActive useGeometry set_destination set_value tau tolerance value_changed initialDestination initialValue angle variation surfaceArea frictionDirection slipCoefficients category country domain extra kind specific subcategory axis1 axis2 desiredAngularVelocity1 desiredAngularVelocity2 maxAngle1 maxTorque1 maxTorque2 minAngle1 stopBounce1 stopConstantForceMix1 stopErrorCorrection1 suspensionErrorCorrection suspensionForce body1Axis body2Axis hinge1Angle hinge1AngleRate hinge2Angle hinge2AngleRate set_fraction easeInEaseOut modifiedFraction_changed force geoCenter centerOfRotation_changed geoCoord_changed orientation_changed position_changed isPickable viewport activeLayer align offsetUnits scaleMode sizeUnits layout objectType pickedNormal pickedPoint pickedTextureCoordinate intersectionType sortOrder axis1Angle axis1Torque axis2Angle axis2Torque axis3Angle axis3Torque enabledAxies motor1Axis motor2Axis motor3Axis stop1Bounce stop1ErrorCorrection stop2Bounce stop2ErrorCorrection stop3Bounce stop3ErrorCorrection motor1Angle motor1AngleRate motor2Angle motor2AngleRate motor3Angle motor3AngleRate autoCalc duration retainUserOffsets isBound appearance createParticles lifetimeVariation maxParticles particleLifetime particleSize colorKey geometryType texCoordKey pickable angularDampingFactor angularVelocity autoDamp autoDisable disableAngularSpeed disableLinearSpeed disableTime finiteRotationAxis fixed forces inertia linearDampingFactor torques useFiniteRotation useGlobalForce constantForceMix constantSurfaceThickness errorCorrection iterations maxCorrectionSpeed preferAccuracy pointSize stopBounce stopErrorCorrection angleRate maxSeparation minSeparation separation separationRate closed keyVelocity normalizeVelocity surface anisotropicDegree borderColor borderWidth boundaryModeS boundaryModeT boundaryModeR magnificationFilter minificationFilter textureCompression texturePriority generateMipMaps targetObject backAmbientIntensity backDiffuseColor backEmissiveColor backShininess backSpecularColor separateBackColor displayed clipBoundary internal gustiness turbulence"
+
+priv struct Infoset {
+    d: Vec<u8>, at: u64 = 0, out: Vec<u8> = [], letters: Vec<Vec<u8>> = []
+    /// 1 prefixes, 2 name spaces, 3 names, 4 other names, 5 addresses, 6 values of fields, 7 running text, 8 notes, 9 names of parts, 10 names of fields.
+    lists: Vec<Vec<Vec<u8>>> = []
+}
+
+fn is_infoset(d: [u8]) -> bool { starts(d, b"\xe0\x00\x00\x01") || starts(d, b"<?xml") && has_word(d[0..std.num.min<u64>(d.len(), 80)], b"finf") }
+
+/// The X3D that an X3DB stands for.
+fn read_x3db(d: [u8]) -> Model fails { Error } { read_x3d(infoset_xml(d)?)? }
+
+fn infoset_xml(d: [u8]) -> Vec<u8> fails { Error } {
+    let r = Infoset { d: d.to_vec() }
+    let at: u64 = 0
+    while at + 4 <= d.len() && at < 100 && !(d[at] == 0xe0 && d[at + 1] == 0) { at += 1 }
+    if at + 5 > d.len() || at >= 100 { fail shape_bad("X3DB") }
+    r.at = at + 4
+    for _ in 0..11u64 { r.lists.push([]) }
+    r.lists[1].push(b"xml".to_vec()); r.lists[2].push(b"http://www.w3.org/XML/1998/namespace".to_vec())
+    r.head()?
+    let open: Vec<Vec<u8>> = []
+    while r.at < r.d.len() {
+        let b = r.d[r.at]
+        if b < 0x80 {
+            let (name, over) = r.part()?
+            // Two ends in one byte: that of the fields and that of the part itself.
+            if over { r.close(name) } else { open.push(name); if open.len() > 500 { fail shape_bad("X3DB") } }
+        } else if b < 0xc0 {
+            let t = r.text_or(7)?
+            r.words(t)
+        } else if b >= 0xf0 {
+            r.at += 1
+            for _ in 0..(if b == 0xff { 2u64 } else { 1u64 }) { if (try open.pop()) is .Ok(n) { r.close(n) } else { return std.mem.replace(mut r.out, []) } }
+        } else if (b & 0xfc) == 0xc4 || (b & 0xfc) == 0xc8 {
+            r.at += 1
+            if (b & 0xfc) == 0xc8 { let _ = r.name_or(4)? }
+            if (b & 2) != 0 { let _ = r.name_or(5)? }
+            if (b & 1) != 0 { let _ = r.name_or(5)? }
+            // The kind of document ends with a sign of its own.
+            if (b & 0xfc) == 0xc4 && r.see() == 0xf0 { r.at += 1 }
+        } else if b == 0xe1 { r.at += 1; let _ = r.name_or(4)?; let _ = r.text_or(8)? }
+        else if b == 0xe2 { r.at += 1; let _ = r.text_or(8)? }
+        else { fail shape_bad("X3DB") }
+        if r.out.len() > 400000000 { fail Error { message: "This X3DB unpacks to more than 400 MB." } }
+    }
+    std.mem.replace(mut r.out, [])
+}
+
+priv fn Infoset.see(r: Infoset) -> u8 { if r.at < r.d.len() { r.d[r.at] } else { 0u8 } }
+priv fn Infoset.byte(mut r: Infoset) -> u64 fails { Error } {
+    if r.at >= r.d.len() { fail shape_bad("X3DB") }
+    r.at += 1
+    r.d[r.at - 1].to_u64()
+}
+priv fn Infoset.many(mut r: Infoset, n: u64) -> u64 fails { Error } { let v: u64 = 0; for _ in 0..n { v = (v << 8) | r.byte()? }; v }
+priv fn Infoset.take(mut r: Infoset, n: u64) -> Vec<u8> fails { Error } {
+    if n > r.d.len() - r.at { fail shape_bad("X3DB") }
+    r.at += n
+    r.d[r.at - n..r.at].to_vec()
+}
+
+/// A place in a list, from the second, third or fourth bit of a byte.
+priv fn Infoset.place(mut r: Infoset, from: u64) -> u64 fails { Error } {
+    let b = r.byte()?
+    if from == 2 {
+        if (b & 0x40) == 0 { return b & 0x3f }
+        if (b & 0x60) == 0x40 { return (((b & 0x1f) << 8) | r.byte()?) + 0x40 }
+        if (b & 0x70) == 0x60 { return (((b & 0x0f) << 16) | r.many(2)?) + 0x2040 }
+    } else if from == 3 {
+        if (b & 0x20) == 0 { return b & 0x1f }
+        if (b & 0x38) == 0x20 { return (((b & 7) << 8) | r.byte()?) + 0x20 }
+        if (b & 0x38) == 0x28 { return (((b & 7) << 16) | r.many(2)?) + 0x820 }
+        if (b & 0x3f) == 0x30 { return (r.many(3)? & 0xfffff) + 0x80820 }
+    } else {
+        if (b & 0x10) == 0 { return b & 0x0f }
+        if (b & 0x1c) == 0x10 { return (((b & 3) << 8) | r.byte()?) + 0x10 }
+        if (b & 0x1c) == 0x14 { return (((b & 3) << 16) | r.many(2)?) + 0x410 }
+        if (b & 0x1f) == 0x18 { return (r.many(3)? & 0xfffff) + 0x40410 }
+    }
+    fail shape_bad("X3DB")
+}
+priv fn Infoset.count(mut r: Infoset) -> u64 fails { Error } {
+    let b = r.byte()?
+    if b < 0x80 { return b }
+    if (b & 0xf0) != 0x80 { fail shape_bad("X3DB") }
+    (((b & 15) << 16) | r.many(2)?) + 0x80
+}
+priv fn Infoset.word(mut r: Infoset) -> Vec<u8> fails { Error } {
+    let b = r.byte()? & 0x7f
+    let n = b + 1
+    if (b & 0x40) != 0 { if b == 0x40 { n = r.byte()? + 0x41 } else if b == 0x60 { n = r.many(4)? + 0x141 } else { fail shape_bad("X3DB") } }
+    r.take(n)?
+}
+priv fn Infoset.listed(r: Infoset, list: u64, k: u64) -> Vec<u8> fails { Error } {
+    if k >= r.lists[list].len() { fail shape_bad("X3DB") }
+    r.lists[list][k].clone()
+}
+
+/// A name, spelled out or from the list.
+priv fn Infoset.name_or(mut r: Infoset, list: u64) -> Vec<u8> fails { Error } {
+    if r.see() >= 0x80 { let k = r.place(2)?; return r.listed(list, k)? }
+    let v = r.word()?
+    r.lists[list].push(v.clone())
+    v
+}
+
+/// The name of a part (9) or a field (10) with its prefix.
+priv fn Infoset.full_name(mut r: Infoset, list: u64) -> Vec<u8> fails { Error } {
+    let b = r.see()
+    let spelled = if list == 10 { (b & 0x7c) == 0x78 } else { (b & 0x3c) == 0x3c }
+    if !spelled { let k = r.place(if list == 10 { 2 } else { 3 })?; return r.listed(list, k)? }
+    r.at += 1
+    let v: Vec<u8> = []
+    if (b & 2) != 0 { v = r.name_or(1)?; v.push(':') }
+    if (b & 1) != 0 { let _ = r.name_or(2)? }
+    v.push_bytes(r.name_or(3)?)
+    r.lists[list].push(v.clone())
+    v
+}
+
+/// A value of a field, running text or a note, spelled out or from the list.
+priv fn Infoset.text_or(mut r: Infoset, list: u64) -> Vec<u8> fails { Error } {
+    let b = r.see()
+    let running = list == 7
+    if !running && b == 0xff { r.at += 1; return [] }
+    if if running { (b & 0x20) != 0 } else { b >= 0x80 } { let k = r.place(if running { 4 } else { 2 })?; return r.listed(list, k)? }
+    let v = r.packed(running)?
+    if (b & (if running { 0x10u8 } else { 0x40u8 })) != 0 { r.lists[list].push(v.clone()) }
+    v
+}
+
+/// A string in one of four ways: UTF-8, UTF-16, from few letters, or numbers in binary.
+priv fn Infoset.packed(mut r: Infoset, running: bool) -> Vec<u8> fails { Error } {
+    let b = r.byte()?
+    let way = if running { (b >> 2) & 3 } else { (b >> 4) & 3 }
+    let how: u64 = 0
+    if way >= 2 { let c = r.byte()?; how = if running { ((b & 3) << 6) | (c >> 2) } else { ((b & 15) << 4) | (c >> 4) }; b = c }
+    let n: u64 = 0
+    if running {
+        let k = b & 3
+        n = if k < 2 { k + 1 } else if k == 2 { r.byte()? + 3 } else { r.many(4)? + 0x103 }
+    } else {
+        let k = b & 15
+        if k < 8 { n = k + 1 } else if k == 8 { n = r.byte()? + 9 } else if k == 12 { n = r.many(4)? + 0x109 } else { fail shape_bad("X3DB") }
+    }
+    let v = r.take(n)?
+    if way == 0 { return v }
+    if way == 1 { return infoset_wide(v) }
+    if way == 3 { return infoset_numbers(v, how)? }
+    let set: Vec<u8> = []
+    if how == 0 { set = b"0123456789-+.e ".to_vec() } else if how == 1 { set = b"0123456789-:TZ ".to_vec() } else if how >= 16 && how - 16 < r.letters.len() { set = r.letters[how - 16].clone() } else { fail shape_bad("X3DB") }
+    few_letters(v, set)
+}
+
+priv fn infoset_wide(d: [u8]) -> Vec<u8> {
+    let units: Vec<u16> = []
+    for i in 0..d.len() / 2 { units.push(HIGH.u16(d, i * 2).to_u16()) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let v = units[i].to_u32()
+        i += 1
+        if v >= 0xd800 && v < 0xdc00 && i < units.len() { v = 0x10000 + ((v - 0xd800) << 10) + (units[i].to_u32() & 0x3ff); i += 1 }
+        push_rune(mut out, v)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn few_letters(d: [u8], set: [u8]) -> Vec<u8> {
+    let bits: u64 = 1
+    while (1u64 << bits) <= set.len() { bits += 1 }
+    let out: Vec<u8> = []
+    let (held, have): (u64, u64) = (0, 0)
+    for b in d {
+        held = ((held << 8) | b.to_u64()) & 0xffffffff
+        have += 8
+        while have >= bits { have -= bits; let k = (held >> have) & ((1u64 << bits) - 1); if k < set.len() { out.push(set[k]) } }
+    }
+    out
+}
+
+/// Numbers as they would be typed.
+priv fn infoset_numbers(d: [u8], how: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    match how {
+        1 => out = std.bytes.of_str(std.enc.base64_str(d, .Standard))
+        2 => { for i in 0..d.len() / 2 { let v = HIGH.u16(d, i * 2).to_i64(); put_words(mut out, "${if v > 32767 { v - 65536 } else { v }} ") } }
+        3 => { for i in 0..d.len() / 4 { let v = HIGH.u32(d, i * 4).to_i64(); put_words(mut out, "${if v > 0x7fffffff { v - 0x100000000 } else { v }} ") } }
+        5 => { if d.len() > 0 { let n = std.num.max<u64>(d.len() * 8 - 4, (d[0] >> 4).to_u64()) - (d[0] >> 4).to_u64(); for i in 0..n { put_words(mut out, if ((d[(i + 4) / 8] >> (7 - (i + 4) % 8).to_u8()) & 1) == 1 { "true " } else { "false " }) } } }
+        6 => { for i in 0..d.len() / 4 { put_real(mut out, std.f32.from_bits(HIGH.u32(d, i * 4).to_u32()).to_f64()); out.push(' ') } }
+        7 => { for i in 0..d.len() / 8 { put_real(mut out, std.f64.from_bits((HIGH.u32(d, i * 8) << 32) | HIGH.u32(d, i * 8 + 4))); out.push(' ') } }
+        9 => out = d.to_vec()
+        33 => {
+            // Whole numbers as steps from the one that stands a row back, all of them one higher.
+            if d.len() < 5 { fail shape_bad("X3DB") }
+            let back = d[4].to_u64()
+            let raw = std.compress.deflate.inflate_zlib(d[5..d.len()], std.compress.deflate.Options { max_out: 100000000 }) ?? []
+            let seen: Vec<i64> = []
+            for i in 0..std.num.min<u64>(raw.len() / 4, HIGH.u32(d, 0)) {
+                let v = HIGH.u32(raw, i * 4).to_i64()
+                if v > 0x7fffffff { v -= 0x100000000 }
+                v -= 1
+                if back > 0 && i >= back { v += seen[i - back] }
+                if v > 0x7fffffff || v < -0x80000001 { fail shape_bad("X3DB") }
+                seen.push(v)
+                put_words(mut out, "${v} ")
+            }
+        }
+        _ => fail Error { message: "This X3DB packs its numbers in a way (${how}) that isn't supported yet." }
+    }
+    if out.len() > 0 && out[out.len() - 1] == ' ' { let _ = try out.pop() }
+    out
+}
+
+/// A part with its fields, and whether it ends right behind them.
+priv fn Infoset.part(mut r: Infoset) -> (Vec<u8>, bool) fails { Error } {
+    let has = (r.see() & 0x40) != 0
+    let spaces: Vec<(Vec<u8>, Vec<u8>)> = []
+    if (r.see() & 0x3f) == 0x38 {
+        r.at += 1
+        loop {
+            let b = r.byte()?
+            if b == 0xf0 { break }
+            if (b & 0xfc) != 0xcc { fail shape_bad("X3DB") }
+            let (prefix, space): (Vec<u8>, Vec<u8>) = ([], [])
+            if (b & 2) != 0 { prefix = r.name_or(1)? }
+            if (b & 1) != 0 { space = r.name_or(2)? }
+            spaces.push((prefix, space))
+        }
+    }
+    let name = r.full_name(9)?
+    r.out.push('<'); r.out.push_bytes(name)
+    for s in spaces { r.out.push_bytes(b" xmlns"); if s.0.len() > 0 { r.out.push(':'); r.out.push_bytes(s.0) }; r.out.push_bytes(b"=\""); r.words(s.1); r.out.push('"') }
+    let over = false
+    while has {
+        if r.see() >= 0x80 { let b = r.byte()?; if b < 0xf0 { fail shape_bad("X3DB") }; over = b == 0xff; break }
+        let field = r.full_name(10)?
+        // The usual program for these files has a name more early in its list, so all behind it stand one place off.
+        // That shows in the first part, which can't have progress or a vertical datum.
+        if r.out.len() < 400 && name == b"X3D" && (field == b"progress" || field == b"verticalDatum") {
+            field = if field == b"progress" { b"profile".to_vec() } else { b"version".to_vec() }
+            let _ = try r.lists[10].insert(53, [])
+        }
+        let v = r.text_or(6)?
+        r.out.push(' '); r.out.push_bytes(field); r.out.push_bytes(b"=\""); r.words(v); r.out.push('"')
+        if r.out.len() > 400000000 { fail Error { message: "This X3DB unpacks to more than 400 MB." } }
+    }
+    r.out.push('>')
+    (name, over)
+}
+priv fn Infoset.close(mut r: Infoset, name: Vec<u8>) { r.out.push_bytes(b"</"); r.out.push_bytes(name); r.out.push('>') }
+priv fn Infoset.words(mut r: Infoset, t: Vec<u8>) {
+    for b in t { match b { '<' => r.out.push_bytes(b"&lt;"), '&' => r.out.push_bytes(b"&amp;"), '"' => r.out.push_bytes(b"&quot;"), _ => r.out.push(b) } }
+}
+
+/// What stands before the document: lists of names that the rest points into.
+priv fn Infoset.head(mut r: Infoset) fails { Error } {
+    let b = r.byte()?
+    if (b & 0x40) != 0 { for _ in 0..r.count()? { let _ = r.word()?; let _ = r.word()? } }
+    if (b & 0x20) != 0 {
+        let has = r.many(2)?
+        if (has & 0x1000) != 0 {
+            let which = r.word()?
+            if !has_word(which, b"x3d:fi-vocabulary") { fail Error { message: "This X3DB uses a list of names that Transfuse doesn't know." } }
+            let new = has_word(which, b"3.3")
+            for w in (if new { X3DB_PARTS } else { X3DB_OLD_PARTS }).split(" ") { r.lists[9].push(std.bytes.of_str(w)) }
+            for w in (if new { X3DB_FIELDS } else { X3DB_OLD_FIELDS }).split(" ") { r.lists[10].push(std.bytes.of_str(w)) }
+            r.lists[6].push(b"false".to_vec()); r.lists[6].push(b"true".to_vec())
+        }
+        for k in 0..12u64 {
+            if ((has >> (11 - k)) & 1) == 0 { continue }
+            for _ in 0..r.count()? {
+                if k < 7 { let w = r.word()?; if k == 0 { r.letters.push(w) } else if k > 1 { r.lists[k - 1].push(w) } }
+                else if k < 10 { let w = r.packed(false)?; r.lists[k - 1].push(w) }
+                else {
+                    let c = r.byte()?
+                    let v: Vec<u8> = []
+                    if (c & 2) != 0 { let i = r.place(2)?; v = r.listed(1, i)?; v.push(':') }
+                    if (c & 1) != 0 { let _ = r.place(2)? }
+                    let i = r.place(2)?
+                    v.push_bytes(r.listed(3, i)?)
+                    r.lists[k - 1].push(v)
+                }
+            }
+        }
+    }
+    if (b & 0x10) != 0 { loop { let c = r.byte()?; if c == 0xf0 { break }; let _ = r.name_or(4)?; if (c & 2) != 0 { let _ = r.name_or(5)? }; if (c & 1) != 0 { let _ = r.name_or(5)? } } }
+    if (b & 8) != 0 { loop { let c = r.byte()?; if c == 0xf0 { break }; let _ = r.name_or(4)?; let _ = r.name_or(5)?; if (c & 1) != 0 { let _ = r.name_or(5)? }; let _ = r.name_or(4)? } }
+    if (b & 4) != 0 { let _ = r.word()? }
+    if (b & 2) != 0 { let _ = r.byte()? }
+    if (b & 1) != 0 { let _ = r.text_or(8)? }
+}

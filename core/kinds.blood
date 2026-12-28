@@ -17,17 +17,18 @@ pub const FAMILIES: [Family; 9] = [.Image, .Video, .Audio, .Document, .Data, .Su
 @derive(Copy, Eq, Show)
 pub enum Format {
     Png, Jpeg, Heic, WebP, Gif, Tiff, Ico, Icns, Bmp, Tga, Qoi, Ppm, Psd, Svg, Svgz,
-    Pcx, Farbfeld, Xbm, Xpm, Wbmp, Sgi, Pfm, Hdr, Fits, Cur, Ani, Xcur, Dds, Dicom, Xcf, Kra, Ora, Aseprite, Piskel, Exr, Jp2, Jxr, Jxl, Avif, Raw, Emf, Wmf, Eps,
+    Pcx, Farbfeld, Xbm, Xpm, Wbmp, Sgi, Pfm, Hdr, Fits, Cur, Ani, Xcur, Dds, Dicom, Sun, Sixel, Dpx, Cineon, Xwd, Pict, Jng, Jls, PhotoCd, Miff, Vicar, Viff, Vips, Cals, Msp, MacPaint, Pix, Avs, Aai, Mtv, Hrz, Otb, Rgf, Zx, Xcf, Kra, Ora, Aseprite, Piskel, Exr, Jp2, Jxr, Jxl, Avif, Raw, Emf, Wmf, Eps,
     Csv, Tsv, Xlsx, Xls, Ods, Fods, Json, Jsonl, Json5, Yaml, Toml, Ini, Xml, Toon, Vcf, Ics,
     Bib, Ris, Csljson, EndnoteXml, Bson, Nbt, Snbt, Sqlite, GeoJson, Osm, Har, Dbf, Dif, Wk1,
-    Markdown, Html, Docx, Doc, Ppt, Odt, Rtf, Epub, Pptx, Odp, Fb2, Abw, Hwp, Hwpx, Pages, Mobi, Chm, Eml, Msg, Pdf, Text,
-    Latex, Typst, Rst, Org, Asciidoc, Ipynb, MediaWiki, Dokuwiki, Jira, Textile, Docbook, Opml, Man, Ms, Xhtml,
-    Wav, Flac, Aiff, Au, Mp3, M4a, Ogg, Opus, Qoa, W64, Rf64, Caf, Voc, Svx, Gsm, Tta, Mp2, Ring, Midi, Med, Stm, Okt, Ult, Far, Mtm, Composer, It, Xm, S3m, Mod, Dff, Dsf, Wma, Dolby, Spx, Amr, Ape, Wavpack,
-    Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc,
+    Markdown, Html, Docx, Doc, Ppt, Odt, Rtf, Epub, Pptx, Odp, Fb2, Htmlz, Abw, Hwp, Hwpx, Pages, Mobi, Chm, Eml, Msg, Pdf, Text,
+    Latex, Typst, Rst, Org, Asciidoc, Ipynb, MediaWiki, Dokuwiki, Jira, Textile, Docbook, Opml, Man, Ms, Xhtml, Creole, Twiki, Tikiwiki, Vimwiki, T2t, Bbcode, Jats, Tei,
+    Wav, Flac, Aiff, Au, Mp3, M4a, Ogg, Opus, Qoa, W64, Rf64, Caf, Voc, Svx, Gsm, Tta, Mp2, Ring, Midi, Med, Stm, Okt, Ult, Far, Mtm, Composer, It, Xm, S3m, Mod, Dff, Dsf, Wma, Dolby, Spx, Amr, Ape, Wavpack, Sphere, Ircam, Avr, Paf, Pvf, Sox, Hcom, Adx, Vag, Ast, Brstm, Westwood, Dfpwm, G722,
+    Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc, Pjs, Vplayer, Aqtitle, SubViewer1, Jacosub, RealText, Spruce, Ted,
     Zip, SevenZip, Rar, Tar, Tgz, Tbz, Txz, Tzst, Gz, Bz2, Xz, Zst, Lha, Cbz, Cbr, Cb7, Cbt, Djvu,
-    Ttf, Otf, Woff, Woff2, Ttc,
-    Mp4, Mov, Mkv, Webm, Avi, ThreeGp, Wmv, Flv, Mpg, Ts, Ogv, Y4m, Yuv, Ivf, H264, H265, Obu, Apng,
-    Glb, Gltf, Stl, Obj, ThreeMf, Ply, Dae, X3d, Wrl, Off, Amf, ThreeDs, Usdz, Usd, Fbx, Step, Ifc, Kmz, Vox, Md2, Xyz, Pcd,
+    Ttf, Otf, Woff, Woff2, Ttc, Pfb, Dfont,
+    Zae, IfcZip, Smd, Ms3d, Md3, Lwo, Ac3d, Ase,
+    Mp4, Mov, Mkv, Webm, Avi, ThreeGp, Wmv, Flv, Mpg, Ts, Ogv, Y4m, Yuv, Ivf, H264, H265, Obu, Mjpeg, Apng,
+    Glb, Gltf, Stl, Obj, ThreeMf, Ply, Dae, X3d, X3db, Wrl, Off, Amf, ThreeDs, Usdz, Usd, Fbx, Step, Ifc, Kmz, Vox, Md2, Xyz, Pcd,
 }
 
 struct Kind {
@@ -60,8 +61,8 @@ struct Kind {
     single: bool = false
 }
 
-const FORMATS: [Kind; 223] = [
-    Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model), or_from: .Some(.Video) }
+const FORMATS: [Kind; 290] = [
+    Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif jif jps mpo", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model), or_from: .Some(.Video) }
     Kind { format: .Png, family: .Image, code: "PNG", ext: "png", sign: "89504e47", from: .Some(.Image), and_from: .Some(.Model), or_from: .Some(.Video) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
     Kind { format: .WebP, family: .Image, code: "WEBP", ext: "webp", sign: "57454250", at: 8, from: .Some(.Image), and_from: .Some(.Video) }
@@ -70,7 +71,7 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Svgz, family: .Image, code: "SVGZ", ext: "svgz" }
     Kind { format: .Emf, family: .Image, code: "EMF", ext: "emf" }
     Kind { format: .Wmf, family: .Image, code: "WMF", ext: "wmf" }
-    Kind { format: .Eps, family: .Image, code: "EPS", ext: "eps", also: "epsf epsi eps2 eps3" }
+    Kind { format: .Eps, family: .Image, code: "EPS", ext: "eps", also: "epsf epsi eps2 eps3 ps ps2 ps3" }
     Kind { format: .Psd, family: .Image, code: "PSD", ext: "psd", also: "psb", sign: "38425053", slow: true }
     Kind { format: .Xcf, family: .Image, code: "XCF", ext: "xcf", sign: "67696d702078636620", slow: true }
     Kind { format: .Kra, family: .Image, code: "KRA", ext: "kra", also: "krz" }
@@ -82,7 +83,7 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Ico, family: .Image, code: "ICO", ext: "ico", sign: "00000100", from: .Some(.Image) }
     Kind { format: .Icns, family: .Image, code: "ICNS", ext: "icns", sign: "69636e73", from: .Some(.Image) }
     Kind { format: .Bmp, family: .Image, code: "BMP", ext: "bmp", also: "dib", sign: "424d", from: .Some(.Image) }
-    Kind { format: .Tga, family: .Image, code: "TGA", ext: "tga", from: .Some(.Image), by_name: true }
+    Kind { format: .Tga, family: .Image, code: "TGA", ext: "tga", also: "icb vda vst", from: .Some(.Image), by_name: true }
     Kind { format: .Qoi, family: .Image, code: "QOI", ext: "qoi", sign: "716f6966", from: .Some(.Image) }
     Kind { format: .Ppm, family: .Image, code: "PPM", ext: "ppm", also: "pnm pgm pbm pam", from: .Some(.Image) }
     Kind { format: .Cur, family: .Image, code: "CUR", ext: "cur", from: .Some(.Image) }
@@ -105,6 +106,30 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Xpm, family: .Image, code: "XPM", ext: "xpm", also: "picon", from: .Some(.Image) }
     Kind { format: .Xbm, family: .Image, code: "XBM", ext: "xbm", from: .Some(.Image) }
     Kind { format: .Wbmp, family: .Image, code: "WBMP", ext: "wbmp", from: .Some(.Image), by_name: true }
+    Kind { format: .Sun, family: .Image, code: "SUN", ext: "ras", also: "sun sunras rast im1 im8 im24 im32", sign: "59a66a95", from: .Some(.Image) }
+    Kind { format: .Dpx, family: .Image, code: "DPX", ext: "dpx", sign: "53445058 58504453", from: .Some(.Image) }
+    Kind { format: .Sixel, family: .Image, code: "SIXEL", ext: "six", also: "sixel", from: .Some(.Image) }
+    Kind { format: .Cineon, family: .Image, code: "CIN", ext: "cin", also: "cineon", sign: "802a5fd7 d75f2a80" }
+    Kind { format: .PhotoCd, family: .Image, code: "PCD", ext: "photocd", also: "pcds", dot: "pcd" }
+    Kind { format: .Pict, family: .Image, code: "PICT", ext: "pict", also: "pct pic qdraw" }
+    Kind { format: .MacPaint, family: .Image, code: "MAC", ext: "mac", also: "pntg macp", by_name: true }
+    Kind { format: .Jng, family: .Image, code: "JNG", ext: "jng", sign: "8b4a4e470d0a1a0a" }
+    Kind { format: .Jls, family: .Image, code: "JLS", ext: "jls", also: "jpegls" }
+    Kind { format: .Xwd, family: .Image, code: "XWD", ext: "xwd" }
+    Kind { format: .Miff, family: .Image, code: "MIFF", ext: "miff", also: "mif", sign: "69643d496d6167654d616769636b" }
+    Kind { format: .Vicar, family: .Image, code: "VICAR", ext: "vicar", also: "vic", sign: "4c424c53495a453d" }
+    Kind { format: .Viff, family: .Image, code: "VIFF", ext: "viff", also: "xv", sign: "ab010100 ab010103" }
+    Kind { format: .Vips, family: .Image, code: "VIPS", ext: "vips", also: "v", sign: "b6a6f208 08f2a6b6" }
+    Kind { format: .Cals, family: .Image, code: "CALS", ext: "cals", also: "cal", sign: "737263646f6369643a" }
+    Kind { format: .Msp, family: .Image, code: "MSP", ext: "msp", sign: "44616e4d 4c696e53" }
+    Kind { format: .Pix, family: .Image, code: "PIX", ext: "pix", also: "als", by_name: true }
+    Kind { format: .Avs, family: .Image, code: "AVS", ext: "avs", also: "mbfavs", by_name: true }
+    Kind { format: .Aai, family: .Image, code: "AAI", ext: "aai", by_name: true }
+    Kind { format: .Mtv, family: .Image, code: "MTV", ext: "mtv", by_name: true }
+    Kind { format: .Hrz, family: .Image, code: "HRZ", ext: "hrz", by_name: true }
+    Kind { format: .Otb, family: .Image, code: "OTB", ext: "otb", by_name: true }
+    Kind { format: .Rgf, family: .Image, code: "RGF", ext: "rgf", by_name: true }
+    Kind { format: .Zx, family: .Image, code: "ZX", ext: "scr", by_name: true }
     Kind { format: .Xlsx, family: .Data, code: "XLSX", ext: "xlsx", also: "xlsm xltx xltm", from: .Some(.Data) }
     Kind { format: .Xls, family: .Data, code: "XLS", ext: "xls", also: "xlt" }
     Kind { format: .Ods, family: .Data, code: "ODS", ext: "ods", also: "ots sxc stc", from: .Some(.Data) }
@@ -157,6 +182,7 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Jira, family: .Document, code: "JIRA", ext: "jira", from: .Some(.Document), by_name: true }
     Kind { format: .Textile, family: .Document, code: "TEXTILE", ext: "textile", from: .Some(.Document), by_name: true }
     Kind { format: .Docbook, family: .Document, code: "DBK", ext: "dbk", also: "docbook docbook4 docbook5", from: .Some(.Document), by_name: true }
+    Kind { format: .Htmlz, family: .Document, code: "HTMLZ", ext: "htmlz", also: "txtz", by_name: true }
     Kind { format: .Fb2, family: .Document, code: "FB2", ext: "fb2", also: "fbz fb2z", from: .Some(.Document) }
     Kind { format: .Opml, family: .Document, code: "OPML", ext: "opml", from: .Some(.Document), by_name: true }
     Kind { format: .Man, family: .Document, code: "MAN", ext: "man", also: "roff", from: .Some(.Document), by_name: true }
@@ -170,6 +196,14 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Eml, family: .Document, code: "EML", ext: "eml", also: "emlx", by_name: true }
     Kind { format: .Msg, family: .Document, code: "MSG", ext: "msg", also: "oft" }
     Kind { format: .Xhtml, family: .Document, code: "XHTML", ext: "xhtml", also: "xht", from: .Some(.Document), by_name: true }
+    Kind { format: .Creole, family: .Document, code: "CREOLE", ext: "creole", by_name: true }
+    Kind { format: .Twiki, family: .Document, code: "TWIKI", ext: "twiki", also: "foswiki", by_name: true }
+    Kind { format: .Tikiwiki, family: .Document, code: "TIKI", ext: "tikiwiki", also: "tiki", by_name: true }
+    Kind { format: .Vimwiki, family: .Document, code: "VIMWIKI", ext: "vimwiki", by_name: true }
+    Kind { format: .T2t, family: .Document, code: "T2T", ext: "t2t", also: "txt2tags", by_name: true }
+    Kind { format: .Bbcode, family: .Document, code: "BBCODE", ext: "bbcode", also: "bb", by_name: true }
+    Kind { format: .Jats, family: .Document, code: "JATS", ext: "jats", also: "nxml jats_archiving jats_publishing jats_articleauthoring", by_name: true }
+    Kind { format: .Tei, family: .Document, code: "TEI", ext: "tei", by_name: true }
     Kind { format: .Mp4, family: .Video, code: "MP4", ext: "mp4", also: "m4v mp4v f4v", from: .Some(.Video), graded: true }
     Kind { format: .Mov, family: .Video, code: "MOV", ext: "mov", also: "qt", from: .Some(.Video), graded: true }
     Kind { format: .Mkv, family: .Video, code: "MKV", ext: "mkv", also: "mka mk3d mks", from: .Some(.Video), graded: true }
@@ -187,6 +221,7 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Ivf, family: .Video, code: "IVF", ext: "ivf", also: "vp8 vp9", sign: "444b4946" }
     Kind { format: .H264, family: .Video, code: "H264", ext: "h264", also: "264 avc", by_name: true }
     Kind { format: .H265, family: .Video, code: "H265", ext: "h265", also: "265 hevc", by_name: true }
+    Kind { format: .Mjpeg, family: .Video, code: "MJPEG", ext: "mjpeg", also: "mjpg", by_name: true }
     Kind { format: .Obu, family: .Video, code: "AV1", ext: "av1", also: "obu", by_name: true }
     Kind { format: .Mp3, family: .Audio, code: "MP3", ext: "mp3", from: .Some(.Audio), and_from: .Some(.Video), graded: true, slow: true }
     Kind { format: .M4a, family: .Audio, code: "M4A", ext: "m4a", also: "m4b qta 3ga", from: .Some(.Audio), and_from: .Some(.Video), graded: true, slow: true }
@@ -226,6 +261,20 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Gsm, family: .Audio, code: "GSM", ext: "gsm", from: .Some(.Audio), by_name: true }
     Kind { format: .Voc, family: .Audio, code: "VOC", ext: "voc", sign: "437265617469766520566f6963652046696c65", from: .Some(.Audio) }
     Kind { format: .Svx, family: .Audio, code: "8SVX", ext: "8svx", also: "iff 16sv", sign: "38535658 31365356", at: 8, from: .Some(.Audio) }
+    Kind { format: .Sphere, family: .Audio, code: "SPH", ext: "sph", also: "nist sphere nistsphere", sign: "4e4953545f3141", from: .Some(.Audio) }
+    Kind { format: .Ircam, family: .Audio, code: "SF", ext: "sf", also: "ircam" }
+    Kind { format: .Avr, family: .Audio, code: "AVR", ext: "avr", sign: "32424954" }
+    Kind { format: .Paf, family: .Audio, code: "PAF", ext: "paf", also: "fap", sign: "20706166 66617020" }
+    Kind { format: .Pvf, family: .Audio, code: "PVF", ext: "pvf", sign: "505646310a 505646320a" }
+    Kind { format: .Sox, family: .Audio, code: "SOX", ext: "sox", sign: "2e536f58 586f532e" }
+    Kind { format: .Hcom, family: .Audio, code: "HCOM", ext: "hcom" }
+    Kind { format: .G722, family: .Audio, code: "G722", ext: "g722", also: "722", by_name: true }
+    Kind { format: .Adx, family: .Audio, code: "ADX", ext: "adx" }
+    Kind { format: .Vag, family: .Audio, code: "VAG", ext: "vag", sign: "56414770" }
+    Kind { format: .Ast, family: .Audio, code: "AST", ext: "ast", sign: "5354524d" }
+    Kind { format: .Brstm, family: .Audio, code: "BRSTM", ext: "brstm", also: "bcstm bfstm" }
+    Kind { format: .Westwood, family: .Audio, code: "AUD", ext: "aud", also: "wsaud", by_name: true }
+    Kind { format: .Dfpwm, family: .Audio, code: "DFPWM", ext: "dfpwm", by_name: true }
     Kind { format: .Srt, family: .Subtitle, code: "SRT", ext: "srt", from: .Some(.Subtitle), by_name: true }
     Kind { format: .Vtt, family: .Subtitle, code: "VTT", ext: "vtt", also: "webvtt", sign: "574542565454", from: .Some(.Subtitle), by_name: true }
     Kind { format: .Ass, family: .Subtitle, code: "ASS", ext: "ass", from: .Some(.Subtitle), by_name: true }
@@ -239,6 +288,14 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Smi, family: .Subtitle, code: "SAMI", ext: "smi", also: "sami", from: .Some(.Subtitle), by_name: true }
     Kind { format: .Ttml, family: .Subtitle, code: "TTML", ext: "ttml", also: "dfxp", from: .Some(.Subtitle), by_name: true }
     Kind { format: .Scc, family: .Subtitle, code: "SCC", ext: "scc", sign: "5363656e6172697374", from: .Some(.Subtitle), by_name: true }
+    Kind { format: .Jacosub, family: .Subtitle, code: "JSS", ext: "jss", also: "jacosub js", by_name: true }
+    Kind { format: .RealText, family: .Subtitle, code: "RT", ext: "rt", also: "realtext", by_name: true }
+    Kind { format: .Aqtitle, family: .Subtitle, code: "AQT", ext: "aqt", also: "aqtitle", by_name: true }
+    Kind { format: .Pjs, family: .Subtitle, code: "PJS", ext: "pjs", by_name: true }
+    Kind { format: .Vplayer, family: .Subtitle, code: "VPL", ext: "vplayer", dot: "txt", by_name: true }
+    Kind { format: .SubViewer1, family: .Subtitle, code: "SUB1", ext: "subviewer1", dot: "sub", by_name: true }
+    Kind { format: .Spruce, family: .Subtitle, code: "SPRUCE", ext: "spruce", dot: "stl", by_name: true }
+    Kind { format: .Ted, family: .Subtitle, code: "TED", ext: "tedcaptions", dot: "json", by_name: true }
     Kind { format: .Zip, family: .Archive, code: "ZIP", ext: "zip", also: "jar apk ipa xpi", from: .Some(.Archive) }
     Kind { format: .Tgz, family: .Archive, code: "TGZ", ext: "tgz", dot: "tar.gz", also: "tar.gz", from: .Some(.Archive) }
     Kind { format: .Tar, family: .Archive, code: "TAR", ext: "tar", from: .Some(.Archive) }
@@ -262,6 +319,8 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Woff2, family: .Font, code: "WOFF2", ext: "woff2", from: .Some(.Font) }
     Kind { format: .Woff, family: .Font, code: "WOFF", ext: "woff", from: .Some(.Font) }
     Kind { format: .Ttc, family: .Font, code: "TTC", ext: "ttc", also: "otc" }
+    Kind { format: .Pfb, family: .Font, code: "PFB", ext: "pfb", also: "pfa t1" }
+    Kind { format: .Dfont, family: .Font, code: "DFONT", ext: "dfont", also: "suit" }
     Kind { format: .Glb, family: .Model, code: "GLB", ext: "glb", also: "glb2", from: .Some(.Model) }
     Kind { format: .Gltf, family: .Model, code: "GLTF", ext: "gltf", also: "gltf2", from: .Some(.Model) }
     Kind { format: .Stl, family: .Model, code: "STL", ext: "stl", also: "stlb", from: .Some(.Model) }
@@ -270,6 +329,7 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Ply, family: .Model, code: "PLY", ext: "ply", also: "plyb", sign: "706c790a 706c790d", from: .Some(.Model) }
     Kind { format: .Dae, family: .Model, code: "DAE", ext: "dae", also: "collada", from: .Some(.Model) }
     Kind { format: .X3d, family: .Model, code: "X3D", ext: "x3d", from: .Some(.Model) }
+    Kind { format: .X3db, family: .Model, code: "X3DB", ext: "x3db" }
     Kind { format: .Wrl, family: .Model, code: "WRL", ext: "wrl", also: "vrml", sign: "2356524d4c", from: .Some(.Model) }
     Kind { format: .Amf, family: .Model, code: "AMF", ext: "amf", from: .Some(.Model) }
     Kind { format: .Off, family: .Model, code: "OFF", ext: "off", from: .Some(.Model) }
@@ -282,6 +342,14 @@ const FORMATS: [Kind; 223] = [
     Kind { format: .Kmz, family: .Model, code: "KMZ", ext: "kmz" }
     Kind { format: .Vox, family: .Model, code: "VOX", ext: "vox", sign: "564f5820" }
     Kind { format: .Md2, family: .Model, code: "MD2", ext: "md2", sign: "49445032" }
+    Kind { format: .Md3, family: .Model, code: "MD3", ext: "md3", sign: "49445033" }
+    Kind { format: .Ms3d, family: .Model, code: "MS3D", ext: "ms3d", sign: "4d533344303030303030" }
+    Kind { format: .Smd, family: .Model, code: "SMD", ext: "smd" }
+    Kind { format: .Lwo, family: .Model, code: "LWO", ext: "lwo" }
+    Kind { format: .Ac3d, family: .Model, code: "AC3D", ext: "ac", also: "ac3d acc", sign: "41433344" }
+    Kind { format: .Ase, family: .Model, code: "ASK", ext: "ask" }
+    Kind { format: .Zae, family: .Model, code: "ZAE", ext: "zae", by_name: true }
+    Kind { format: .IfcZip, family: .Model, code: "IFCZIP", ext: "ifczip", slow: true }
     Kind { format: .Xyz, family: .Model, code: "XYZ", ext: "xyz", by_name: true }
     Kind { format: .Pcd, family: .Model, code: "PCD", ext: "pcd" }
 ]

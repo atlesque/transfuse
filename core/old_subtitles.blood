@@ -1,0 +1,278 @@
+/// Subtitles of players and discs from around the year 2000, and of TED talks. They can be read, not saved.
+/// Written from their published descriptions.
+namespace transfuse
+
+priv fn whole_number(s: str) -> Option<u64> { let v: Option<u64> = try std.num.parse_u64(s); v }
+
+/// Text with | between the lines, and / before one that leans.
+priv fn barred(text: str) -> Vec<Run> {
+    let k = CueInk.new()
+    let row: u64 = 0
+    for part in text.split("|") {
+        if row > 0 { k.brk() }
+        row += 1
+        let slant = part.starts_with("/")
+        k.look("i", slant)
+        k.text.push_str(if slant { part[1..part.len()].clone() } else { part.clone() })
+    }
+    k.done()
+}
+
+/// Gives every piece the start of the next one as its end, and takes out the empty ones, which only end the one before.
+priv fn until_next(move all: Vec<Cue>, most: u64) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    for i in 0..all.len() {
+        if all[i].runs.len() == 0 { continue }
+        let c = all[i].clone()
+        let next = if i + 1 < all.len() { all[i + 1].from } else { c.from + 5000 }
+        c.to = std.num.min<u64>(std.num.max<u64>(next, c.from), c.from + most)
+        out.push(move c)
+    }
+    out
+}
+
+/// PJS: tenths of a second, and the words in quotes.
+fn read_pjs(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    for one in text.lines() {
+        let line = one.trim()
+        let p = line.splitn(",", 3)
+        if p.len() < 3 { continue }
+        let (.Some(from), .Some(to)) = (whole_number(p[0].trim()), whole_number(p[1].trim())) else { continue }
+        let words = p[2].trim().clone()
+        if words.starts_with("\"") { words = words[1..words.len()].clone() }
+        if words.ends_with("\"") { words = words[0..words.len() - 1].clone() }
+        let runs = barred(words)
+        if runs.len() > 0 && to >= from && to < 100000000 { out.push(Cue { from: from * 100, to: to * 100, runs: move runs }) }
+    }
+    out
+}
+
+/// How long the time at the start of a line is, in bytes: 0:00:00 with or without a part of a second.
+priv fn time_length(line: str) -> u64 {
+    let (i, colons): (u64, u64) = (0, 0)
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == ':' { if colons == 2 { break }; colons += 1 } else if !(c >= '0' && c <= '9' || c == '.' && colons == 2) { break }
+        i += 1
+    }
+    if colons == 2 { i } else { 0 }
+}
+
+/// VPlayer: a time, one of a few signs, and the words, which stay until the next.
+fn read_vplayer(text: str) -> Vec<Cue> {
+    let all: Vec<Cue> = []
+    for one in text.lines() {
+        let line = one.trim()
+        let n = time_length(line)
+        if n == 0 || n >= line.len() { continue }
+        let sign = line.byte(n)
+        if sign != ':' && sign != ' ' && sign != '=' && sign != ',' { continue }
+        let .Some(from) = clock(line[0..n]) else { continue }
+        all.push(Cue { from, to: from, runs: barred(line[n + 1..line.len()].trim()) })
+    }
+    until_next(move all, 8000)
+}
+
+/// AQTitle: the number of a picture, and under it the words, until a number without any. For films of 25 pictures a second.
+fn read_aqtitle(text: str) -> Vec<Cue> {
+    let all: Vec<Cue> = []
+    let words: str = ""
+    let at: Option<u64> = .None
+    for one in "${text}\n-->> 0".lines() {
+        let line = one.trim()
+        if line.starts_with("-->>") {
+            if at is .Some(t) { all.push(Cue { from: t * 40, to: 0, runs: barred(words) }) }
+            words = ""
+            at = whole_number(line[4..line.len()].trim())
+            if at is .Some(t) { if t > 100000000 { at = .None } }
+            continue
+        }
+        if line.len() > 0 { if words.len() > 0 { words.push("|") }; words.push(line) }
+    }
+    until_next(move all, 60000)
+}
+
+/// The first SubViewer: times in square brackets between the words.
+fn read_subviewer1(text: str) -> Vec<Cue> {
+    let all: Vec<Cue> = []
+    for one in text.lines() {
+        let line = one.trim()
+        if line.starts_with("[") && line.ends_with("]") && line.len() > 2 {
+            if time_length(line[1..line.len() - 1]) == line.len() - 2 { if clock(line[1..line.len() - 1]) is .Some(from) { all.push(Cue { from, to: from }); continue } }
+            if all.len() == 0 || lower(line).starts_with("[end") { continue }
+        }
+        if all.len() > 0 && line.len() > 0 && all[all.len() - 1].runs.len() == 0 { all[all.len() - 1].runs = barred(line) }
+    }
+    until_next(move all, 60000)
+}
+
+/// JACOsub, from the Amiga. Behind the times stands a word of signs that say where and how, and then the words.
+fn read_jacosub(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let (rate, shift): (f64, f64) = (30.0, 0.0)
+    let held: str = ""
+    for one in text.lines() {
+        let line = "${held}${one.trim()}"
+        held = ""
+        // A line that ends so goes on in the next.
+        if line.ends_with("\\") { held = line[0..line.len() - 1].clone(); continue }
+        if line.starts_with("#") {
+            if line.len() < 3 || line.byte(1) > 127 { continue }
+            let rest = line[2..line.len()].trim().clone()
+            let parts = rest.split(" ")
+            let last = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
+            if line.byte(1) == 'T' || line.byte(1) == 't' { if (try std.num.parse_f64(last)) is .Ok(v) { if v >= 1.0 && v <= 1000.0 { rate = v } } }
+            if line.byte(1) == 'S' || line.byte(1) == 's' { if jaco_time(last.replace("-", ""), rate) is .Some(v) { shift = if last.starts_with("-") { -v } else { v } } }
+            continue
+        }
+        let w = line.replace("\t", " ").splitn(" ", 3)
+        if w.len() < 3 { continue }
+        let (.Some(a), .Some(b)) = (jaco_time(w[0], rate), jaco_time(w[1], rate)) else { continue }
+        let (from, to) = (std.num.max<f64>(a + shift, 0.0), std.num.max<f64>(b + shift, 0.0))
+        let said = std.bytes.of_str(w[2].trim())
+        let i: u64 = 0
+        if said.len() > 0 && (said[0] >= 'A' && said[0] <= 'Z' || said[0] >= 'a' && said[0] <= 'z' || said[0] == '[') { while i < said.len() && said[i] != ' ' { i += 1 } }
+        while i < said.len() && said[i] == ' ' { i += 1 }
+        let k = CueInk.new()
+        while i < said.len() {
+            let c = said[i]
+            i += 1
+            if c == '~' { k.text.push_byte(' '); continue }
+            if c == '{' { while i < said.len() && said[i] != '}' { i += 1 }; i += 1; continue }
+            if c != '\\' || i >= said.len() { k.text.push_byte(c); continue }
+            let s = said[i]
+            i += 1
+            if s == 'n' { k.brk() }
+            else if s == 'I' || s == 'B' || s == 'U' { k.look(lower(std.text.from_utf8_lossy([s])), true) }
+            else if s == 'i' || s == 'b' || s == 'u' { k.look(std.text.from_utf8_lossy([s]), false) }
+            else if s == 'N' { for t in ["b", "i", "u"] { k.look(t, false) } }
+            else if s == 'C' || s == 'F' { i += 1 }
+            else if s == '\\' || s == '~' || s == '{' { k.text.push_byte(s) }
+        }
+        let runs = k.done()
+        if runs.len() > 0 && to >= from { out.push(Cue { from: (from + 0.5).to_u64(), to: (to + 0.5).to_u64(), runs: move runs }) }
+    }
+    out
+}
+/// 0:00:01.15 where the last number counts pictures, or @45 for pictures alone. In milliseconds.
+priv fn jaco_time(s: str, rate: f64) -> Option<f64> {
+    if s.starts_with("@") { let .Some(n) = whole_number(s[1..s.len()]) else { return .None }; return if n < 100000000 { .Some(n.to_f64() * 1000.0 / rate) } else { .None } }
+    let v: f64 = 0.0
+    let parts = s.replace(".", ":").split(":")
+    if parts.len() < 2 || parts.len() > 4 { return .None }
+    for i in 0..parts.len() {
+        let .Some(n) = whole_number(parts[i]) else { return .None }
+        if n > 1000000 { return .None }
+        v = if i + 1 < parts.len() { v * 60.0 + n.to_f64() } else { v * 1000.0 + n.to_f64() * 1000.0 / rate }
+    }
+    .Some(v)
+}
+
+/// RealText: a small web page with times between the words.
+fn read_realtext(text: str) -> Vec<Cue> {
+    let d = std.bytes.of_str(text)
+    let all: Vec<Cue> = []
+    let ends: Vec<Option<u64>> = []
+    let k = CueInk.new()
+    let (i, gap): (u64, bool) = (0, false)
+    while i < d.len() {
+        if d[i] == '<' {
+            let end = i
+            while end < d.len() && d[end] != '>' { end += 1 }
+            let low = lower(std.text.from_utf8_lossy(d[i + 1..std.num.max<u64>(end, i + 1)]))
+            i = end + 1
+            if low.starts_with("time") {
+                if all.len() > 0 { all[all.len() - 1].runs = k.done() } else { let _ = k.done() }
+                if quoted_time(low, "begin") is .Some(from) { all.push(Cue { from, to: from }); ends.push(quoted_time(low, "end")) }
+                gap = false
+            }
+            else if low.starts_with("br") || low == "p" || low.starts_with("p ") { k.brk(); gap = false }
+            else if low.starts_with("/window") { break }
+            else { if gap && !k.fresh() { k.text.push_byte(' '); gap = false }; let _ = k.look(if low.starts_with("/") { low[1..low.len()].clone() } else { low }, !low.starts_with("/")) }
+            continue
+        }
+        let end = i
+        while end < d.len() && d[end] != '<' { end += 1 }
+        for c in std.bytes.of_str(entities(std.text.from_utf8_lossy(d[i..end]))) {
+            if c == ' ' || c == '\n' || c == '\r' || c == '\t' { gap = true; continue }
+            if gap && !k.fresh() { k.text.push_byte(' ') }
+            gap = false
+            k.text.push_byte(c)
+        }
+        i = end
+    }
+    if all.len() > 0 { all[all.len() - 1].runs = k.done() }
+    let out: Vec<Cue> = []
+    for i in 0..all.len() {
+        if all[i].runs.len() == 0 { continue }
+        let c = all[i].clone()
+        c.to = std.num.max<u64>(c.from, ends[i] ?? (if i + 1 < all.len() { all[i + 1].from } else { c.from + 5000 }))
+        out.push(move c)
+    }
+    out
+}
+priv fn quoted_time(tag: str, name: str) -> Option<u64> {
+    let .Ok(at) = try tag.find("${name}=") else { return .None }
+    let rest = tag[at + name.len() + 1..tag.len()].clone().replace("'", "\"")
+    let parts = rest.split("\"")
+    clock(if rest.starts_with("\"") && parts.len() > 1 { parts[1].trim().clone() } else { rest.split(" ")[0].trim().clone() })
+}
+
+/// Spruce and DVD Maestro: both times end in a number of pictures, 25 for a second. ^I, ^B and ^U switch a look on and off.
+fn read_spruce(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    for one in text.lines() {
+        let line = one.trim()
+        let p = line.splitn(",", 3)
+        if p.len() < 3 { continue }
+        let (.Some(from), .Some(to)) = (disc_time(p[0].trim()), disc_time(p[1].trim())) else { continue }
+        let k = CueInk.new()
+        let d = std.bytes.of_str(p[2].trim())
+        let on: [bool; 3] = [false, false, false]
+        let i: u64 = 0
+        while i < d.len() {
+            if d[i] == '|' { k.brk(); i += 1; continue }
+            let c: u64 = if d[i] == '^' && i + 1 < d.len() { if d[i + 1] == 'I' { 0u64 } else if d[i + 1] == 'B' { 1u64 } else if d[i + 1] == 'U' { 2u64 } else { 3u64 } } else { 3u64 }
+            if c < 3 { on[c] = !on[c]; k.look(["i", "b", "u"][c], on[c]); i += 2; continue }
+            k.text.push_byte(d[i])
+            i += 1
+        }
+        let runs = k.done()
+        if runs.len() > 0 && to >= from { out.push(Cue { from, to, runs: move runs }) }
+    }
+    out
+}
+priv fn disc_time(s: str) -> Option<u64> {
+    let p = s.split(":")
+    if p.len() != 4 { return .None }
+    let n: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 { let .Some(v) = whole_number(p[i]) else { return .None }; if v > 1000 { return .None }; n[i] = v }
+    .Some((n[0] * 3600 + n[1] * 60 + n[2]) * 1000 + n[3] * 40)
+}
+/// This name belongs to 3D models too.
+fn is_spruce(d: [u8]) -> bool { for line in letters_of(d[0..std.num.min<u64>(d.len(), 4096)]).lines() { let p = line.trim().split(","); if p.len() >= 3 && disc_time(p[0].trim()) is .Some(_) { return true } }; false }
+
+/// What the site of TED gives for a talk.
+fn read_ted(data: [u8]) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let .Ok(top) = try read_data(data, .Json) else { return out }
+    let .List(all) = field(top, "captions") else { return out }
+    for c in all {
+        let (from, long) = (node_time(field(c, "startTime")), node_time(field(c, "duration")))
+        let .Str(words) = field(c, "content") else { continue }
+        let k = CueInk.new()
+        let row: u64 = 0
+        for line in words.lines() { if row > 0 { k.brk() }; row += 1; k.text.push_str(line.trim()) }
+        let runs = k.done()
+        if runs.len() > 0 { out.push(Cue { from, to: from + long, runs: move runs }) }
+    }
+    out
+}
+/// Whole thousandths of a second, up to a day.
+priv fn node_time(n: Node) -> u64 {
+    let .Num(s) = n else { return 0 }
+    let .Ok(v) = try std.num.parse_f64(s) else { return 0 }
+    if v >= 0.0 && v < 86400000.0 { v.to_u64() } else { 0 }
+}
+fn is_ted(d: [u8]) -> bool { let t = std.text.from_utf8_lossy(d[0..std.num.min<u64>(d.len(), 4096)]); t.contains("\"captions\"") && t.contains("\"startTime\"") }

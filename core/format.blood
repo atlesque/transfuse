@@ -13,7 +13,9 @@ pub struct Error { message: str }
 
 /// The row of a format. The test makes sure that every format has one.
 fn Format.row(f: Format) -> u64 {
-    for i in 0..FORMATS.len() { if FORMATS[i].format == f { return i } }
+    // All at once: taking one row out of the table costs as much as going through all of it.
+    let i: u64 = 0
+    for k in FORMATS { if k.format == f { return i }; i += 1 }
     0
 }
 
@@ -34,7 +36,7 @@ pub fn Format.from_name(name: str) -> Option<Format> {
     let low = lower(name)
     for k in FORMATS {
         if k.ext == low { return .Some(k.format) }
-        for other in k.also.split(" ") { if other == low { return .Some(k.format) } }
+        if k.also.contains(low) { for other in k.also.split(" ") { if other == low { return .Some(k.format) } } }
     }
     .None
 }
@@ -106,13 +108,18 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     let zipped = starts(data, b"PK\x03\x04") || starts(data, b"PK\x05\x06")
     let packed = zipped || starts(data, SEVEN) || starts(data, b"Rar!\x1a\x07") || is_tar(data)
     if packed { if named is .Some(f) { if f.is_comic() { return .Some(f) } } }
-    if zipped && (named == .Some(.ThreeMf) || named == .Some(.Kmz) || named == .Some(.Usdz) || named == .Some(.Amf)) { return named }
+    if zipped && (named == .Some(.Htmlz) || named == .Some(.ThreeMf) || named == .Some(.Kmz) || named == .Some(.Usdz) || named == .Some(.Amf)) { return named }
     if zipped && is_3mf(data) { return .Some(.ThreeMf) }
     if zipped && named != .Some(.Zip) {
         let first = lower(std.text.from_utf8_lossy(data[std.num.min<u64>(30, data.len())..std.num.min<u64>(30 + LOW.u16(data, 26), data.len())]))
         if first.ends_with(".usdc") || first.ends_with(".usda") || first.ends_with(".usd") { return .Some(.Usdz) }
+        if named == .Some(.Zae) || first.ends_with(".dae") { return .Some(.Zae) }
+        if named == .Some(.IfcZip) || first.ends_with(".ifc") { return .Some(.IfcZip) }
         if first.ends_with(".kml") { return .Some(.Kmz) }
     }
+    // These two have no sign, only a size that fits.
+    if named == .Some(.Avs) && data.len() == 8 + HIGH.u32(data, 0) * HIGH.u32(data, 4) * 4 || named == .Some(.Hrz) && data.len() == 256 * 240 * 3 { return named }
+    if named == .Some(.Mjpeg) && starts(data, b"\xff\xd8\xff") { return named }
     if zipped { return .Some(office_kind(data) ?? .Zip) }
     if is_tar(data) { return .Some(.Tar) }
     if is_djvu(data) { return .Some(.Djvu) }
@@ -161,11 +168,24 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if is_fbx(data) { return .Some(.Fbx) }
     if is_glb(data) { return .Some(.Glb) }
     if is_gltf(data) { return .Some(.Gltf) }
+    if is_infoset(data) { return .Some(.X3db) }
     if xml_top(data) is .Some(f) { return .Some(f) }
     if is_stl(data) { return .Some(.Stl) }
     if is_off(data) { return .Some(.Off) }
     if is_pcd(data) { return .Some(.Pcd) }
+    if is_smd(data) { return .Some(.Smd) }
+    if is_lwo(data) { return .Some(.Lwo) }
+    if is_ase(data) { return .Some(.Ase) }
     if is_3ds(data) { return .Some(.ThreeDs) }
+    if is_pict(data) && !(named == .Some(.MacPaint)) { return .Some(.Pict) }
+    if is_sixel(data) { return .Some(.Sixel) }
+    if is_xwd(data) { return .Some(.Xwd) }
+    if is_ircam_sound(data) { return .Some(.Ircam) }
+    if is_hcom(data) { return .Some(.Hcom) }
+    if is_adx(data) { return .Some(.Adx) }
+    if is_brstm(data) { return .Some(.Brstm) }
+    if is_photocd(data) { return .Some(.PhotoCd) }
+    if is_jls(data) { return .Some(.Jls) }
     if is_xbm(data) { return .Some(.Xbm) }
     if is_xpm(data) { return .Some(.Xpm) }
     for k in FORMATS {
@@ -177,6 +197,8 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     // An archive that is one shows it.
     if f.family() == .Archive { return .None }
     if f == .Sub { return .Some(sub_kind(data)) }
+    if f == .Stl && is_spruce(data) { return .Some(.Spruce) }
+    if f == .Json && is_ted(data) { return .Some(.Ted) }
     // Many things hide behind these two names.
     if f == .Xml { return .Some(if is_endnote(data) { .EndnoteXml } else { book_kind(data) ?? .Xml }) }
     if f == .Json && is_csl(data) { return .Some(.Csljson) }

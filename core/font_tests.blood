@@ -14,7 +14,7 @@ test "Brotli gives back what went in" {
 }
 
 /// Where the ink of a sign lies, and how many pieces its outline has.
-priv fn traits(f: Font, c: u64) -> str fails { Error } {
+fn traits(f: Font, c: u64) -> str fails { Error } {
     let o = f.shapes()?.outline(f.letter(c))?
     let b = [1.0e9f64, 1.0e9, -1.0e9, -1.0e9]
     for e in o { b[0] = std.num.min<f64>(b[0], e.x); b[1] = std.num.min<f64>(b[1], e.y); b[2] = std.num.max<f64>(b[2], e.x); b[3] = std.num.max<f64>(b[3], e.y) }

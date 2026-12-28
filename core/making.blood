@@ -214,7 +214,7 @@ priv fn Making.close(mut m: Making, file: [u8]) fails { Error } {
         .Gif => m.out = m.gifs[0].finish((ends * 100.0 + 0.5).to_i64())
         .Apng => m.out = m.apngs[0].finish((ends * 1000.0 + 0.5).to_i64())
         .Y4m | .Yuv => {}
-        .Avi => m.out = m.avis[0].finish(if m.movie.first(.Sound) is .Some(_) { film_sound_or_none(m.movie, file) } else { .None })
+        .Avi => m.out = m.avis[0].finish(if m.from == .Ogv { if ogg_sings(file) { film_sound_or_none(m.movie, m.from, file) } else { .None } } else if m.movie.first(.Sound) is .Some(_) { film_sound_or_none(m.movie, m.from, file) } else { .None })
         _ => m.still()?
     }
 }
@@ -240,7 +240,7 @@ priv fn Making.bind(mut m: Making, file: [u8]) fails { Error } {
     // Every sound that fits goes along; if none does, the first is packed anew.
     let sounds: Vec<Laid> = []
     for s in m.movie.strands { if s.kind == .Sound { if lay_sound(s, m.movie.bytes(file), m.to) is .Some(l) { sounds.push(move l) } } }
-    if sounds.len() == 0 { if packed_sound(m.movie, file, m.quality) is .Some(l) { sounds.push(move l) } }
+    if sounds.len() == 0 { if packed_sound(m.movie, file, m.from, m.quality) is .Some(l) { sounds.push(move l) } }
     let apart = false
     for l in sounds { if l.own.len() > 0 { apart = true } }
     let heard: Vec<u8> = []
@@ -260,7 +260,7 @@ priv fn Making.bind(mut m: Making, file: [u8]) fails { Error } {
 }
 
 /// The sound for a new film. One that can't be read leaves the film silent.
-fn film_sound_or_none(m: Movie, file: [u8]) -> Option<flac.Audio> { try { .Some(reel_sound(m, file)?) } catch { _ => .None } }
+fn film_sound_or_none(m: Movie, from: Format, file: [u8]) -> Option<flac.Audio> { try { .Some(if from == .Ogv { read_ogg(file)? } else { reel_sound(m, file)? }) } catch { _ => .None } }
 
 fn Shown.twin(p: Shown) -> Shown {
     let q = Shown { show: p.show }
