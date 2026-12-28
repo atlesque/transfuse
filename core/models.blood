@@ -1,0 +1,522 @@
+/// 3D models: every reader builds a `Model`, every writer prints one.
+namespace transfuse
+
+@derive(Copy, Eq, Show)
+pub struct Dot3 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+
+fn Dot3.plus(a: Dot3, b: Dot3) -> Dot3 { Dot3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn Dot3.less(a: Dot3, b: Dot3) -> Dot3 { Dot3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn Dot3.by(a: Dot3, k: f64) -> Dot3 { Dot3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+fn Dot3.dot(a: Dot3, b: Dot3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn Dot3.cross(a: Dot3, b: Dot3) -> Dot3 { Dot3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+fn Dot3.long(a: Dot3) -> f64 { std.f64.sqrt(a.dot(a)) }
+/// The same direction at length one. Nothing stays nothing.
+fn Dot3.unit(a: Dot3) -> Dot3 { let n = a.long(); if n > 1.0e-300 { a.by(1.0 / n) } else { Dot3 {} } }
+
+/// Turns, stretches and shifts. Three rows of four.
+@derive(Copy)
+struct Move3 { m: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+
+fn Move3.on(t: Move3, p: Dot3) -> Dot3 { t.along(p).plus(Dot3 { x: t.m[3], y: t.m[7], z: t.m[11] }) }
+fn Move3.along(t: Move3, p: Dot3) -> Dot3 {
+    let m = t.m
+    Dot3 { x: m[0] * p.x + m[1] * p.y + m[2] * p.z, y: m[4] * p.x + m[5] * p.y + m[6] * p.z, z: m[8] * p.x + m[9] * p.y + m[10] * p.z }
+}
+/// First `inner`, then this one.
+fn Move3.after(t: Move3, inner: Move3) -> Move3 {
+    let (a, b) = (t.m, inner.m)
+    let m: [f64; 12] = [0.0; 12]
+    for r in 0..3u64 { for c in 0..4u64 {
+        m[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + (if c == 3 { a[r * 4 + 3] } else { 0.0 })
+    } }
+    Move3 { m }
+}
+fn Move3.size(t: Move3) -> f64 {
+    let m = t.m
+    m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
+}
+/// Directions that stand on a surface need a move of their own when it is stretched.
+fn Move3.upright(t: Move3) -> Move3 {
+    let m = t.m
+    let k = if t.size() < 0.0 { -1.0 } else { 1.0 }
+    Move3 { m: [
+        (m[5] * m[10] - m[6] * m[9]) * k, (m[6] * m[8] - m[4] * m[10]) * k, (m[4] * m[9] - m[5] * m[8]) * k, 0.0
+        (m[2] * m[9] - m[1] * m[10]) * k, (m[0] * m[10] - m[2] * m[8]) * k, (m[1] * m[8] - m[0] * m[9]) * k, 0.0
+        (m[1] * m[6] - m[2] * m[5]) * k, (m[2] * m[4] - m[0] * m[6]) * k, (m[0] * m[5] - m[1] * m[4]) * k, 0.0
+    ] }
+}
+fn Move3.shift(p: Dot3) -> Move3 { Move3 { m: [1.0, 0.0, 0.0, p.x, 0.0, 1.0, 0.0, p.y, 0.0, 0.0, 1.0, p.z] } }
+fn Move3.stretch(p: Dot3) -> Move3 { Move3 { m: [p.x, 0.0, 0.0, 0.0, 0.0, p.y, 0.0, 0.0, 0.0, 0.0, p.z, 0.0] } }
+/// Around `axis`, by an angle in radians.
+fn Move3.spin(axis: Dot3, angle: f64) -> Move3 {
+    let u = axis.unit()
+    if u == (Dot3 {}) { return Move3 {} }
+    let (s, c) = std.f64.sin_cos(angle)
+    let k = 1.0 - c
+    Move3 { m: [
+        c + u.x * u.x * k, u.x * u.y * k - u.z * s, u.x * u.z * k + u.y * s, 0.0
+        u.y * u.x * k + u.z * s, c + u.y * u.y * k, u.y * u.z * k - u.x * s, 0.0
+        u.z * u.x * k - u.y * s, u.z * u.y * k + u.x * s, c + u.z * u.z * k, 0.0
+    ] }
+}
+fn Move3.quaternion(x: f64, y: f64, z: f64, w: f64) -> Move3 {
+    let n = x * x + y * y + z * z + w * w
+    if n < 1.0e-300 { return Move3 {} }
+    let s = 2.0 / n
+    Move3 { m: [
+        1.0 - s * (y * y + z * z), s * (x * y - z * w), s * (x * z + y * w), 0.0
+        s * (x * y + z * w), 1.0 - s * (x * x + z * z), s * (y * z - x * w), 0.0
+        s * (x * z - y * w), s * (y * z + x * w), 1.0 - s * (x * x + y * y), 0.0
+    ] }
+}
+/// Undoes this move. None when it flattens everything.
+fn Move3.back(t: Move3) -> Option<Move3> {
+    let d = t.size()
+    if !(d > 1.0e-300 || d < -1.0e-300) { return .None }
+    let u = t.upright().m
+    let k = (if d < 0.0 { -1.0 } else { 1.0 }) / d
+    let turn = Move3 { m: [u[0] * k, u[4] * k, u[8] * k, 0.0, u[1] * k, u[5] * k, u[9] * k, 0.0, u[2] * k, u[6] * k, u[10] * k, 0.0] }
+    let p = turn.along(Dot3 { x: t.m[3], y: t.m[7], z: t.m[11] })
+    turn.m[3] = 0.0 - p.x; turn.m[7] = 0.0 - p.y; turn.m[11] = 0.0 - p.z
+    .Some(turn)
+}
+
+/// How a surface looks. Colours are as on a screen, 0 to 1.
+pub struct Finish {
+    name: str = ""
+    colour: [f64; 4] = [0.8, 0.8, 0.8, 1.0]
+    glow: [f64; 3] = [0.0, 0.0, 0.0]
+    metal: f64 = 0.0
+    rough: f64 = 0.8
+    /// The picture on it, by its place in `Model.pictures`.
+    picture: Option<u64> = .None
+    /// Whether the back shows too.
+    both: bool = true
+}
+
+/// One body of points and the faces between them. The lists per point are either empty or as long as `at`.
+pub struct Mesh {
+    name: str = ""
+    at: Vec<Dot3> = []
+    /// Which way the surface looks at each point.
+    lean: Vec<Dot3> = []
+    /// Where each point is on the picture, from its lower left corner.
+    spot: Vec<(f64, f64)> = []
+    /// Red, green, blue and opacity in one number, red lowest.
+    tint: Vec<u32> = []
+    /// The corners of all faces in a row, and where each face ends in it.
+    loops: Vec<u32> = []
+    ends: Vec<u32> = []
+    /// The finish of each face. Empty when none has one.
+    skin: Vec<u32> = []
+}
+
+pub struct Model {
+    meshes: Vec<Mesh> = []
+    finishes: Vec<Finish> = []
+    pictures: Vec<Vec<u8>> = []
+    /// Metres in one step, and which way is up. Zero and a space when the file doesn't say.
+    step: f64 = 0.0
+    up: u8 = 32u8
+}
+
+const NO_SKIN: u32 = 0xffffffffu32
+const MOST_CORNERS: u64 = 60000000
+
+fn shape_bad(kind: str) -> Error { Error { message: "This ${kind} file is damaged and can't be opened." } }
+
+fn Mesh.face(mut m: Mesh, corners: [u32]) { for c in corners { m.loops.push(c) }; m.ends.push(m.loops.len().to_u32()) }
+fn Mesh.face_in(mut m: Mesh, corners: [u32], skin: u32) {
+    while m.skin.len() < m.ends.len() { m.skin.push(NO_SKIN) }
+    m.face(corners)
+    m.skin.push(skin)
+}
+fn Mesh.start(m: Mesh, face: u64) -> u64 { if face == 0 { 0 } else { m.ends[face - 1].to_u64() } }
+fn Mesh.skin_of(m: Mesh, face: u64) -> u32 { if face < m.skin.len() { m.skin[face] } else { NO_SKIN } }
+
+fn packed_tint(r: f64, g: f64, b: f64, a: f64) -> u32 { step255(r) | (step255(g) << 8) | (step255(b) << 16) | (step255(a) << 24) }
+fn step255(v: f64) -> u32 { if !(v > 0.0) { 0u32 } else if v >= 1.0 { 255u32 } else { (v * 255.0 + 0.5).to_u32() } }
+fn tint_part(t: u32, i: u64) -> u8 { ((t >> (i * 8).to_u32()) & 255u32).to_u8() }
+
+/// Light as a screen shows it, and as glTF counts it.
+fn to_straight(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+fn from_straight(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+
+pub fn read_model(data: [u8], from: Format) -> Model fails { Error } {
+    let made = match from {
+        .Stl => read_stl(data)?
+        .Usd | .Usdz => read_usd(data)?
+        .Fbx => read_fbx(data)?
+        .Step => read_step(data)?
+        .Ifc => read_ifc(data)?
+        .ThreeMf => read_3mf(data)?
+        .Amf => read_amf(data)?
+        .Dae => read_dae(data, [])?
+        .Kmz => read_kmz(data)?
+        .X3d => read_x3d(data)?
+        .Wrl => read_wrl(data)?
+        .Glb | .Gltf => read_gltf(data)?
+        .Obj => read_obj(data)?
+        .Ply => read_ply(data)?
+        .Off => read_off(data)?
+        .Xyz => read_xyz(data)?
+        .Pcd => read_pcd(data)?
+        .Vox => read_vox(data)?
+        .Md2 => read_md2(data)?
+        _ => read_3ds(data)?
+    }
+    made.tidy()?
+    made
+}
+
+/// What a kind of file counts in, metres in one step, and which way is up in it. Zero and a space: it doesn't say.
+priv fn customs(f: Format) -> (f64, u8) {
+    match f { .Stl | .ThreeMf | .Amf => (0.001, 'z'), .Glb | .Gltf | .X3d | .Wrl => (1.0, 'y'), _ => (0.0, ' ') }
+}
+
+pub fn write_model(move m: Model, to: Format) -> Vec<u8> fails { Error } {
+    let (step, up) = customs(to)
+    m.stand(step, up)
+    let faces = m.triangle_count()
+    if faces == 0 && (to == .Stl || to == .ThreeMf || to == .Amf || to == .Dae) { fail Error { message: "This file holds loose points without faces, which ${to.code()} can't keep. PLY and GLB can." } }
+    match to {
+        .Stl => write_stl(m)
+        .ThreeMf => write_3mf(m)?
+        .Amf => write_amf(m)
+        .Dae => write_dae(m)
+        .X3d => write_x3d(m)
+        .Wrl => write_wrl(m)
+        .Glb | .Gltf => write_gltf(m, to == .Glb)
+        .Obj => write_obj(m)
+        .Ply => write_ply(m)
+        _ => write_off(m)
+    }
+}
+
+/// Brings a model to the size and the way up of another kind of file, where both are known.
+fn Model.stand(mut m: Model, step: f64, up: u8) {
+    let t = Move3 {}
+    if m.step > 0.0 && step > 0.0 { let k = m.step / step; if k < 0.9999999 || k > 1.0000001 { t = Move3.stretch(Dot3 { x: k, y: k, z: k }) } ; m.step = step }
+    if m.up == 'z' && up == 'y' { t = (Move3 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0] }).after(t) }
+    if m.up == 'y' && up == 'z' { t = (Move3 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }).after(t) }
+    if up != ' ' && m.up != ' ' { m.up = up }
+    if t.m == (Move3 {}).m { return }
+    for i in 0..m.meshes.len() { m.meshes[i].shift(t) }
+}
+
+fn Mesh.shift(mut m: Mesh, t: Move3) {
+    for i in 0..m.at.len() { m.at[i] = t.on(m.at[i]) }
+    let u = t.upright()
+    for i in 0..m.lean.len() { m.lean[i] = u.along(m.lean[i]).unit() }
+    if t.size() < 0.0 { m.turn_over() }
+}
+
+/// Faces show the side from which their corners run against the clock. This makes them show the other.
+fn Mesh.turn_over(mut m: Mesh) {
+    for f in 0..m.ends.len() {
+        let (a, b) = (m.start(f), m.ends[f].to_u64())
+        let (i, k) = (a, b)
+        while i + 1 < k { k -= 1; let v = m.loops[i]; m.loops[i] = m.loops[k]; m.loops[k] = v; i += 1 }
+    }
+}
+
+priv fn sound(v: f64) -> f64 { if v > -1.0e30 && v < 1.0e30 { v } else { 0.0 } }
+priv fn sound3(p: Dot3) -> Dot3 { Dot3 { x: sound(p.x), y: sound(p.y), z: sound(p.z) } }
+
+/// Leaves out what points nowhere, so that no writer has to look.
+fn Model.tidy(mut m: Model) fails { Error } {
+    let kept: Vec<Mesh> = []
+    let all = std.mem.replace(mut m.meshes, [])
+    for old in all {
+        let e = old.clone()
+        let n = e.at.len()
+        if n == 0 { continue }
+        for i in 0..n { e.at[i] = sound3(e.at[i]) }
+        if e.lean.len() != n { e.lean = [] }
+        if e.spot.len() != n { e.spot = [] }
+        if e.tint.len() != n { e.tint = [] }
+        for i in 0..e.lean.len() { e.lean[i] = sound3(e.lean[i]).unit() }
+        for i in 0..e.spot.len() { e.spot[i] = (sound(e.spot[i].0), sound(e.spot[i].1)) }
+        let (loops, ends, skin): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+        let had = e.ends.len()
+        let any = false
+        for f in 0..had {
+            let (a, b) = (e.start(f), std.num.min<u64>(e.ends[f].to_u64(), e.loops.len()))
+            let from = loops.len()
+            for i in a..std.num.max<u64>(a, b) {
+                let c = e.loops[i]
+                // The same corner twice in a row makes no edge.
+                if c.to_u64() < n && (loops.len() == from || loops[loops.len() - 1] != c) { loops.push(c) }
+            }
+            while loops.len() > from + 1 && loops[loops.len() - 1] == loops[from] { let _ = loops.try_pop() }
+            if loops.len() < from + 3 { loops.truncate(from); continue }
+            ends.push(loops.len().to_u32())
+            let s = e.skin_of(f)
+            if s.to_u64() < m.finishes.len() { any = true; skin.push(s) } else { skin.push(NO_SKIN) }
+        }
+        // Lines and broken faces leave points behind that mean nothing by themselves.
+        if had > 0 && ends.len() == 0 { continue }
+        e.loops = move loops
+        e.ends = move ends
+        e.skin = if any { move skin } else { [] }
+        kept.push(move e)
+    }
+    for i in 0..m.finishes.len() { if m.finishes[i].picture is .Some(p) { if p >= m.pictures.len() { m.finishes[i].picture = .None } } }
+    m.meshes = move kept
+    if m.meshes.len() == 0 { fail Error { message: "There is no shape in this file." } }
+}
+
+pub fn Model.triangle_count(m: Model) -> u64 {
+    let n: u64 = 0
+    for e in m.meshes { n += e.loops.len() - std.num.min<u64>(e.ends.len() * 2, e.loops.len()) }
+    n
+}
+
+/// The smallest and the largest place on each axis.
+pub fn Model.box3(m: Model) -> (Dot3, Dot3) {
+    let (lo, hi) = (Dot3 { x: 1.0e300, y: 1.0e300, z: 1.0e300 }, Dot3 { x: -1.0e300, y: -1.0e300, z: -1.0e300 })
+    for e in m.meshes { for p in e.at {
+        lo = Dot3 { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y), z: std.f64.min(lo.z, p.z) }
+        hi = Dot3 { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y), z: std.f64.max(hi.z, p.z) }
+    } }
+    (lo, hi)
+}
+
+/// Every face in triangles, three corners each, and the face that each came from.
+fn Mesh.triangles(m: Mesh) -> (Vec<u32>, Vec<u32>) {
+    let out: Vec<u32> = Vec.with_capacity<u32>(m.loops.len() * 3 - std.num.min<u64>(m.ends.len() * 6, m.loops.len() * 3))
+    let whose: Vec<u32> = []
+    for f in 0..m.ends.len() {
+        let (a, b) = (m.start(f), m.ends[f].to_u64())
+        if b - a == 3 { for i in a..b { out.push(m.loops[i]) } }
+        else {
+            let flat: Vec<Dot3> = []
+            for i in a..b { flat.push(m.at[m.loops[i].to_u64()]) }
+            for i in cut_ears(flat) { out.push(m.loops[a + i.to_u64()]) }
+        }
+        while whose.len() < out.len() / 3 { whose.push(f.to_u32()) }
+    }
+    (move out, move whose)
+}
+
+/// The way a loose ring of points looks, as long as twice the area inside.
+fn ring_way(p: [Dot3]) -> Dot3 {
+    let n = Dot3 {}
+    for i in 0..p.len() {
+        let (a, b) = (p[i].less(p[0]), p[if i + 1 < p.len() { i + 1 } else { 0 }].less(p[0]))
+        n = n.plus(a.cross(b))
+    }
+    n
+}
+
+priv fn around(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) }
+
+/// A ring laid flat, seen from its front.
+priv fn laid_flat(p: [Dot3]) -> Vec<(f64, f64)> {
+    let n = ring_way(p)
+    let (x, y, z) = (std.f64.abs(n.x), std.f64.abs(n.y), std.f64.abs(n.z))
+    let out: Vec<(f64, f64)> = []
+    for q in p {
+        out.push(if z >= x && z >= y { if n.z >= 0.0 { (q.x, q.y) } else { (q.y, q.x) } }
+            else if x >= y { if n.x >= 0.0 { (q.y, q.z) } else { (q.z, q.y) } }
+            else if n.y >= 0.0 { (q.z, q.x) } else { (q.x, q.z) })
+    }
+    out
+}
+
+/// Cuts a flat ring into triangles that stay inside it, also when it has dents.
+fn cut_ears(p: [Dot3]) -> Vec<u32> {
+    let flat = laid_flat(p)
+    cut_flat(flat)
+}
+
+priv fn span2(a: (f64, f64), b: (f64, f64)) -> f64 { (a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1) }
+
+fn cut_flat(q: [(f64, f64)]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = q.len()
+    let left: Vec<u32> = []
+    for i in 0..n { left.push(i.to_u32()) }
+    let round = true
+    for i in 0..n { if around(q[i], q[(i + 1) % n], q[(i + 2) % n]) < 0.0 { round = false; break } }
+    // Round shapes and enormous ones go the quick way.
+    if round || n > 6000 {
+        if n == 4 {
+            // The shorter way across gives the better pair.
+            if span2(q[1], q[3]) < span2(q[0], q[2]) { return [0u32, 1u32, 3u32, 1u32, 2u32, 3u32] }
+        }
+        for i in 1..n - 1 { out.push(0u32); out.push(i.to_u32()); out.push((i + 1).to_u32()) }
+        return out
+    }
+    let (at, tries): (u64, u64) = (0, 0)
+    while left.len() > 3 {
+        let k = left.len()
+        let (i, j, l) = (left[at % k].to_u64(), left[(at + 1) % k].to_u64(), left[(at + 2) % k].to_u64())
+        let (a, b, c) = (q[i], q[j], q[l])
+        let turn = around(a, b, c)
+        let ear = turn > 0.0 || tries > k * 2
+        if ear && tries <= k {
+            for s in left {
+                let t = q[s.to_u64()]
+                if t == a || t == b || t == c { continue }
+                if around(a, b, t) >= 0.0 && around(b, c, t) >= 0.0 && around(c, a, t) >= 0.0 { ear = false; break }
+            }
+        }
+        // Points on one line make no triangle and can go.
+        if !ear && turn == 0.0 && tries > k { ear = true }
+        if ear {
+            out.push(i.to_u32()); out.push(j.to_u32()); out.push(l.to_u32())
+            let _ = try left.remove((at + 1) % k)
+            if (at + 1) % k < at % k { at = left.len() - 1 }
+            tries = 0
+        } else { at += 1; tries += 1 }
+        at = at % left.len()
+    }
+    for i in left { out.push(i) }
+    out
+}
+
+/// Finds equal things quickly: gives each its number in order of first sight.
+struct Finder { slots: Vec<u32> = [], keys: Vec<(u64, u64, u64)> = [] }
+
+fn Finder.place(mut f: Finder, key: (u64, u64, u64)) -> (u32, bool) {
+    if f.keys.len() * 2 >= f.slots.len() {
+        let size = std.num.max<u64>(f.slots.len() * 4, 64)
+        f.slots = Vec.filled(size, NO_SKIN)
+        for i in 0..f.keys.len() { let s = f.seek(f.keys[i]); f.slots[s] = i.to_u32() }
+    }
+    let s = f.seek(key)
+    if f.slots[s] != NO_SKIN { return (f.slots[s], false) }
+    let n = f.keys.len().to_u32()
+    f.slots[s] = n
+    f.keys.push(key)
+    (n, true)
+}
+priv fn stirred(v: u64) -> u64 { let x = v ^ (v >> 32); x = (x & 0xffffffff) * 0x9e3779b1; x = x ^ (x >> 29); (x & 0xffffffff) * 0x85ebca6b }
+priv fn Finder.seek(f: Finder, key: (u64, u64, u64)) -> u64 {
+    let h = stirred(key.0 ^ (stirred(key.1) >> 7) ^ (stirred(key.2 ^ 0x51ed27) >> 13))
+    let i = (h ^ (h >> 31)) % f.slots.len()
+    while f.slots[i] != NO_SKIN && f.keys[f.slots[i].to_u64()] != key { i = if i + 1 == f.slots.len() { 0 } else { i + 1 } }
+    i
+}
+fn dot_key(p: Dot3) -> (u64, u64, u64) { (std.f64.to_bits(p.x + 0.0), std.f64.to_bits(p.y + 0.0), std.f64.to_bits(p.z + 0.0)) }
+
+/// The same body with points at one place made into one, for files in which faces only touch when they share points.
+fn Mesh.welded(m: Mesh) -> Mesh {
+    let out = Mesh { name: m.name.clone(), ends: m.ends.clone(), skin: m.skin.clone() }
+    let f = Finder {}
+    let new: Vec<u32> = []
+    for p in m.at { let (i, first) = f.place(dot_key(p)); if first { out.at.push(p) }; new.push(i) }
+    for c in m.loops { out.loops.push(new[c.to_u64()]) }
+    out
+}
+
+/// The same body with the colours of its faces given to its points. Points between two colours become two.
+fn Mesh.tinted(m: Mesh, finishes: [Finish]) -> Mesh {
+    let out = m.clone()
+    if m.tint.len() > 0 || m.skin.len() == 0 { return out }
+    let f = Finder {}
+    out.at = []; out.lean = []; out.spot = []; out.loops = []; out.skin = []
+    for i in 0..m.ends.len() {
+        let s = m.skin[i]
+        let c = if s == NO_SKIN { (Finish {}).colour } else { finishes[s.to_u64()].colour }
+        let tint = packed_tint(c[0], c[1], c[2], c[3])
+        for k in m.start(i)..m.ends[i].to_u64() {
+            let p = m.loops[k].to_u64()
+            let (at, first) = f.place((p, tint.to_u64(), 0))
+            if first {
+                out.at.push(m.at[p])
+                if m.lean.len() > 0 { out.lean.push(m.lean[p]) }
+                if m.spot.len() > 0 { out.spot.push(m.spot[p]) }
+                out.tint.push(tint)
+            }
+            out.loops.push(at)
+        }
+    }
+    out
+}
+
+// --- Numbers in text ---
+
+fn skip_gap(d: [u8], mut at: u64, over: bool) {
+    while at < d.len() && (d[at] == ' ' || d[at] == 9 || d[at] == ',' || d[at] == 13 || d[at] == 11 || d[at] == 12 || (over && d[at] == 10)) { at += 1 }
+}
+
+/// The next number, or none when something else comes. `over`: a new line is a gap like any other.
+fn real_at(d: [u8], mut at: u64, over: bool) -> Option<f64> {
+    skip_gap(d, mut at, over)
+    let k = at
+    let minus = k < d.len() && d[k] == '-'
+    if minus || (k < d.len() && d[k] == '+') { k += 1 }
+    let (v, digits, power): (u64, u64, i64) = (0, 0, 0)
+    let dot = false
+    while k < d.len() {
+        let c = d[k]
+        if c >= '0' && c <= '9' {
+            digits += 1
+            if v < 100000000000000000 { v = v * 10 + (c - 48).to_u64(); if dot { power -= 1 } } else if !dot { power += 1 }
+        } else if c == '.' && !dot { dot = true } else { break }
+        k += 1
+    }
+    if digits == 0 {
+        // Some programs write the words for no number and for without end.
+        if k < d.len() && (d[k] == 'n' || d[k] == 'N' || d[k] == 'i' || d[k] == 'I') {
+            if k + 3 <= d.len() && (lower_is(d[k..k + 3], "nan") || lower_is(d[k..k + 3], "inf")) { while k < d.len() && d[k] > 32 && d[k] != ',' { k += 1 }; at = k; return .Some(0.0) }
+        }
+        return .None
+    }
+    if k + 1 < d.len() && (d[k] == 'e' || d[k] == 'E' || d[k] == 'd' || d[k] == 'D') {
+        let j = k + 1
+        let down = d[j] == '-'
+        if down || d[j] == '+' { j += 1 }
+        if j < d.len() && d[j] >= '0' && d[j] <= '9' {
+            let e: i64 = 0
+            while j < d.len() && d[j] >= '0' && d[j] <= '9' { if e < 10000 { e = e * 10 + (d[j] - 48).to_i64() }; j += 1 }
+            power += if down { 0 - e } else { e }
+            k = j
+        }
+    }
+    at = k
+    let x = v.to_f64()
+    if v > 0 && power != 0 { x = if power > 0 { x * ten_to(power) } else if power >= -300 { x / ten_to(0 - power) } else { 0.0 } }
+    .Some(if minus { 0.0 - x } else { x })
+}
+const TENS: [f64; 23] = [1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22]
+priv fn ten_to(n: i64) -> f64 { if n < 23 { TENS[n.to_u64()] } else { std.f64.pow(10.0, std.num.min<i64>(n, 300).to_f64()) } }
+priv fn lower_is(d: [u8], word: str) -> bool {
+    if d.len() != word.len() { return false }
+    for i in 0..d.len() { if (d[i] | 32) != word.byte(i) { return false } }
+    true
+}
+
+/// A whole number that fits a list, from a number as read.
+fn whole_from(v: f64) -> i64 { if v > -9.0e15 && v < 9.0e15 { v.to_i64() } else { -1 } }
+
+/// Where the next word stands: from here up to a gap. Empty at the end, and at a new line unless `over`.
+fn word_at(d: [u8], mut at: u64, over: bool) -> (u64, u64) {
+    skip_gap(d, mut at, over)
+    let from = at
+    while at < d.len() && d[at] > 32 && d[at] != ',' { at += 1 }
+    (from, at)
+}
+fn line_end(d: [u8], from: u64) -> u64 { let k = from; while k < d.len() && d[k] != 10 { k += 1 }; k }
+
+/// A number as short as it can be without losing what files keep of it.
+fn put_real(mut out: Vec<u8>, v: f64) {
+    let t = "${v.to_f32()}"
+    let n = t.len()
+    if t == "-0.0" { out.push('0'); return }
+    out.push_bytes(std.bytes.of_str(if n > 2 && t.byte(n - 1) == '0' && t.byte(n - 2) == '.' { t[0..n - 2].clone() } else { t }))
+}
+fn put_reals(mut out: Vec<u8>, p: Dot3) { put_real(mut out, p.x); out.push(' '); put_real(mut out, p.y); out.push(' '); put_real(mut out, p.z) }
+fn put_words(mut out: Vec<u8>, t: str) { out.push_bytes(std.bytes.of_str(t)) }
+fn put_count(mut out: Vec<u8>, v: u64) {
+    let (at, x) = (out.len(), v)
+    loop { out.push((x % 10).to_u8() + 48u8); x /= 10; if x == 0 { break } }
+    let (i, k) = (at, out.len())
+    while i + 1 < k { k -= 1; let t = out[i]; out[i] = out[k]; out[k] = t; i += 1 }
+}
+fn put_f32(mut out: Vec<u8>, v: f64) { let b = std.f32.to_bits(v.to_f32()); for i in 0..4u32 { out.push(((b >> (i * 8)) & 255u32).to_u8()) } }
+/// Four bytes as a number with a point. What is none counts as zero.
+fn real4(d: [u8], at: u64, e: Ends) -> f64 { let v = std.f32.from_bits(e.u32(d, at).to_u32()).to_f64(); if v > -1.0e30 && v < 1.0e30 { v } else { 0.0 } }
+fn real8(d: [u8], at: u64, e: Ends) -> f64 { let v = std.f64.from_bits(e.u64(d, at)); if v > -1.0e30 && v < 1.0e30 { v } else { 0.0 } }

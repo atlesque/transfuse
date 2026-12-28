@@ -53,6 +53,8 @@ pub fn targets(f: Format) -> Vec<Format> {
     if !own.opens { return out }
     // A PDF only gives up its words.
     if f == .Pdf { return [.Text] }
+    // Loose points have no faces for the rest.
+    if f == .Xyz || f == .Pcd { return [.Ply, .Glb, .Gltf, .Obj, .Off, .Png, .Jpeg] }
     if f.is_comic() { out.push(.Pdf); if f != .Cbz { out.push(.Cbz) } }
     if f == .Svg { out.push(.Svgz) }
     if f == .Svgz { out.push(.Svg) }
@@ -76,6 +78,8 @@ pub fn saves(family: Family) -> Vec<Format> {
         // The table has PDF among the pictures. Elsewhere it comes second, after what can still be edited.
         if out.len() == 1 && out[0] == .Pdf { out = [k.format, .Pdf] } else { out.push(k.format) }
     }
+    // Of a model, a picture is only what it looks like from one side.
+    if family == .Model { let own: Vec<Format> = []; for f in out { if f.family() == family { own.push(f) } }; for f in out { if f.family() != family { own.push(f) } }; return own }
     out
 }
 
@@ -106,6 +110,13 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     let zipped = starts(data, b"PK\x03\x04") || starts(data, b"PK\x05\x06")
     let packed = zipped || starts(data, SEVEN) || starts(data, b"Rar!\x1a\x07") || is_tar(data)
     if packed { if named is .Some(f) { if f.is_comic() { return .Some(f) } } }
+    if zipped && (named == .Some(.ThreeMf) || named == .Some(.Kmz) || named == .Some(.Usdz) || named == .Some(.Amf)) { return named }
+    if zipped && is_3mf(data) { return .Some(.ThreeMf) }
+    if zipped && named != .Some(.Zip) {
+        let first = lower(std.text.from_utf8_lossy(data[std.num.min<u64>(30, data.len())..std.num.min<u64>(30 + LOW.u16(data, 26), data.len())]))
+        if first.ends_with(".usdc") || first.ends_with(".usda") || first.ends_with(".usd") { return .Some(.Usdz) }
+        if first.ends_with(".kml") { return .Some(.Kmz) }
+    }
     if zipped { return .Some(office_kind(data) ?? .Zip) }
     if is_tar(data) { return .Some(.Tar) }
     if is_lha(data) { return .Some(.Lha) }
@@ -128,6 +139,17 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if is_piskel(data) { return .Some(.Piskel) }
     // An old TGA can start the same as a pointer, but has a zero where that one counts its pictures.
     if starts(data, b"\0\0\x02\0") && LOW.u16(data, 4) > 0 && LOW.u16(data, 4) < 256 && LOW.u32(data, 18) >= 22 && LOW.u32(data, 18) < data.len() { return .Some(.Cur) }
+    if is_usdc(data) || is_usda(data) { return .Some(.Usd) }
+    if is_ifc(data) { return .Some(.Ifc) }
+    if is_step(data) { return .Some(.Step) }
+    if is_fbx(data) { return .Some(.Fbx) }
+    if is_glb(data) { return .Some(.Glb) }
+    if is_gltf(data) { return .Some(.Gltf) }
+    if xml_top(data) is .Some(f) { return .Some(f) }
+    if is_stl(data) { return .Some(.Stl) }
+    if is_off(data) { return .Some(.Off) }
+    if is_pcd(data) { return .Some(.Pcd) }
+    if is_3ds(data) { return .Some(.ThreeDs) }
     if is_xbm(data) { return .Some(.Xbm) }
     if is_xpm(data) { return .Some(.Xpm) }
     for k in FORMATS {

@@ -13,6 +13,8 @@ pub enum Taste {
     Sound { part: flac.Audio, share: f64, total: u64 }
     /// The start of every file in a large archive. `total` is the size of all of them and `heads` of what stands around them.
     Files { part: Vec<u8>, share: f64, total: u64, heads: u64, count: u64 }
+    /// Some faces out of the middle of every body. `faces` counts all triangles, `pictures` is the size of what is on them.
+    Solid { part: Model, share: f64, faces: u64, pictures: u64 }
     /// Small enough to convert whole.
     Whole
 }
@@ -21,6 +23,7 @@ const BANDS: u64 = 5
 const STRETCHES: u64 = 15
 const MOST_PIXELS: u64 = 600000
 const MOST_SOUND: u64 = 1500000
+const MOST_FACES: u64 = 60000
 
 /// Reads the file once. After this, `weigh` is quick for every target.
 pub fn taste(data: [u8], f: Format) -> Taste {
@@ -73,8 +76,48 @@ pub fn taste(data: [u8], f: Format) -> Taste {
             let share = some.len().to_f64() / total.to_f64()
             .Files { part: move some, share, total, heads: 0, count: if f.otto { 1 } else { 0 } }
         }
+        .Model => {
+            let .Ok(m) = try read_model(data, f) else { return .Nothing }
+            let faces = m.triangle_count()
+            if faces <= MOST_FACES { return .Whole }
+            let share = MOST_FACES.to_f64() / faces.to_f64()
+            let pictures: u64 = 0
+            for p in m.pictures { pictures += p.len() }
+            let part = Model { finishes: m.finishes.clone(), step: m.step, up: m.up }
+            let (some, all): (u64, u64) = (0, 0)
+            for i in 0..part.finishes.len() { part.finishes[i].picture = .None }
+            for b in m.meshes {
+                let n = std.num.max<u64>((b.ends.len().to_f64() * share).to_u64(), 1)
+                if b.ends.len() == 0 { continue }
+                some += n; all += b.ends.len()
+                part.meshes.push(b.middle(n))
+            }
+            .Solid { part: move part, share: some.to_f64() / all.to_f64(), faces, pictures }
+        }
         _ => .Whole
     }
+}
+/// A run of faces from the middle, with only the points they need.
+priv fn Mesh.middle(m: Mesh, n: u64) -> Mesh {
+    let from = (m.ends.len() - n) / 2
+    let e = Mesh { name: m.name.clone() }
+    let seats = Map.new<u32, u32>()
+    for f in from..from + n {
+        let ring: Vec<u32> = []
+        for k in m.start(f)..m.ends[f].to_u64() {
+            let p = m.loops[k]
+            if seats.get_cloned(p) is .Some(to) { ring.push(to); continue }
+            let (to, i) = (e.at.len().to_u32(), p.to_u64())
+            seats.insert(p, to)
+            ring.push(to)
+            e.at.push(m.at[i])
+            if m.lean.len() > 0 { e.lean.push(m.lean[i]) }
+            if m.spot.len() > 0 { e.spot.push(m.spot[i]) }
+            if m.tint.len() > 0 { e.tint.push(m.tint[i]) }
+        }
+        if m.skin.len() > 0 { e.face_in(ring, m.skin_of(f)) } else { e.face(ring) }
+    }
+    e
 }
 
 /// Fades a stretch in and out, so that the joints don't click: a click takes a lot of space.
@@ -141,6 +184,13 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             let how: Packer = to.press() ?? .Gzip
             let around = if zipped { heads * 2 + count * 94 + 22 } else if to.is_single() { 20 } else { heads / 2 + count * 60 }
             .Some(Weight { bytes: (press(part, how, "").len().to_f64() / share).to_u64() + around, exact: false })
+        }
+        .Solid { part, share, faces, pictures } => {
+            if to == .Stl { return .Some(Weight { bytes: 84 + faces * 50, exact: true }) }
+            // A drawing is as large as it is, so make it.
+            if to.family() == .Image { return whole(data, from, to, quality) }
+            let .Ok(made) = try write_model(part.clone(), to) else { return .None }
+            .Some(Weight { bytes: (made.len().to_f64() / share).to_u64() + (if to == .Glb { pictures } else if to == .Gltf { pictures * 4 / 3 } else { 0 }), exact: false })
         }
         .Sound { part, share, total } => {
             let extra = read_notes(data, from).size(to)

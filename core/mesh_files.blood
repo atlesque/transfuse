@@ -1,0 +1,827 @@
+/// The simple 3D files: STL, OBJ, PLY, OFF, loose points in XYZ and PCD, and the models of old games and voxel editors.
+namespace transfuse
+
+// --- STL ---
+
+fn is_stl(d: [u8]) -> bool {
+    if d.len() >= 84 && LOW.u32(d, 80) * 50 + 84 == d.len() && d.len() > 84 { return true }
+    starts(d, b"solid") && has_word(d[0..std.num.min<u64>(d.len(), 4000)], b"facet")
+}
+
+fn has_word(d: [u8], word: [u8]) -> bool { find_word(d, word, 0) is .Some(_) }
+fn find_word(d: [u8], word: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + word.len() <= d.len() { if d[i] == word[0] && starts(d[i..d.len()], word) { return .Some(i) }; i += 1 }
+    .None
+}
+
+priv fn read_stl(d: [u8]) -> Model fails { Error } {
+    let m = Model { step: 0.001, up: 'z' }
+    let told = LOW.u32(d, 80)
+    let text = starts(d, b"solid") && has_word(d[0..std.num.min<u64>(d.len(), 4000)], b"facet")
+    if !text || (d.len() > 84 && told * 50 + 84 == d.len()) {
+        if d.len() < 134 { fail shape_bad("STL") }
+        let e = Mesh {}
+        let count = std.num.min<u64>(told, (d.len() - 84) / 50)
+        if count == 0 { fail shape_bad("STL") }
+        for i in 0..count {
+            let from = e.at.len().to_u32()
+            for k in 0..3u64 { let p = 84 + i * 50 + 12 + k * 12; e.at.push(Dot3 { x: real4(d, p, LOW), y: real4(d, p + 4, LOW), z: real4(d, p + 8, LOW) }) }
+            e.face([from, from + 1, from + 2])
+        }
+        m.meshes.push(e.welded())
+        return m
+    }
+    let e = Mesh {}
+    let at: u64 = 0
+    let ring: Vec<u32> = []
+    while at < d.len() {
+        let (a, b) = word_at(d, mut at, true)
+        if a == b { at += 1; continue }
+        let w = d[a..b]
+        if lower_word(w, "vertex") {
+            let (x, y, z) = (real_at(d, mut at, true) ?? 0.0, real_at(d, mut at, true) ?? 0.0, real_at(d, mut at, true) ?? 0.0)
+            ring.push(e.at.len().to_u32())
+            e.at.push(Dot3 { x, y, z })
+        } else if lower_word(w, "endloop") || lower_word(w, "endfacet") {
+            if ring.len() > 2 { e.face(ring) }
+            ring.clear()
+        } else if lower_word(w, "solid") {
+            if e.ends.len() > 0 { m.meshes.push(e.welded()) }
+            let end = line_end(d, at)
+            e = Mesh { name: letters_of(d[at..end]).trim().clone() }
+            at = end
+        } else if lower_word(w, "endsolid") { at = line_end(d, at) }
+    }
+    if e.ends.len() > 0 { m.meshes.push(e.welded()) }
+    if m.meshes.len() == 0 { fail shape_bad("STL") }
+    m
+}
+
+fn lower_word(d: [u8], word: str) -> bool {
+    if d.len() != word.len() { return false }
+    for i in 0..d.len() { let c = d[i]; if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != word.byte(i) { return false } }
+    true
+}
+
+priv fn write_stl(m: Model) -> Vec<u8> {
+    let count = m.triangle_count()
+    let out: Vec<u8> = Vec.with_capacity<u8>(84 + count * 50)
+    put_words(mut out, "Saved by Transfuse. Units are millimetres.")
+    while out.len() < 80 { out.push(' ') }
+    push_low(mut out, 0, 4)
+    let n: u64 = 0
+    for e in m.meshes {
+        let (tri, _) = e.triangles()
+        for i in 0..tri.len() / 3 {
+            let (a, b, c) = (e.at[tri[i * 3].to_u64()], e.at[tri[i * 3 + 1].to_u64()], e.at[tri[i * 3 + 2].to_u64()])
+            for p in [b.less(a).cross(c.less(a)).unit(), a, b, c] { put_f32(mut out, p.x); put_f32(mut out, p.y); put_f32(mut out, p.z) }
+            push_low(mut out, 0, 2)
+            n += 1
+        }
+    }
+    for i in 0..4u64 { out[80 + i] = ((n >> (i * 8)) & 255).to_u8() }
+    out
+}
+
+// --- OBJ ---
+
+priv fn read_obj(d: [u8]) -> Model fails { Error } {
+    let m = Model {}
+    let (at_, lean, spot, tint): (Vec<Dot3>, Vec<Dot3>, Vec<(f64, f64)>, Vec<u32>) = ([], [], [], [])
+    let skins: Vec<str> = []
+    let skin = NO_SKIN
+    let e = Mesh {}
+    let f = Finder {}
+    let at: u64 = 0
+    let any_face = false
+    while at < d.len() {
+        let end = line_end(d, at)
+        let (a, b) = word_at(d, mut at, false)
+        let w = d[a..std.num.min<u64>(b, end)]
+        if w.len() == 0 || w[0] == '#' { at = end + 1; continue }
+        if w == b"v" {
+            let v: Vec<f64> = []
+            while v.len() < 8 { let .Some(x) = real_at(d, mut at, false) else { break }; v.push(x) }
+            if v.len() < 3 { fail shape_bad("OBJ") }
+            at_.push(Dot3 { x: v[0], y: v[1], z: v[2] })
+            // Colours behind the place are a habit of many programs.
+            let c = if v.len() >= 7 && v.len() < 8 { 4u64 } else { 3 }
+            if v.len() >= 6 {
+                while tint.len() + 1 < at_.len() { tint.push(0xffffffffu32) }
+                tint.push(packed_tint(v[c], v[c + 1], v[std.num.min<u64>(c + 2, v.len() - 1)], 1.0))
+            }
+        } else if w == b"vn" {
+            let (x, y, z) = (real_at(d, mut at, false) ?? 0.0, real_at(d, mut at, false) ?? 0.0, real_at(d, mut at, false) ?? 0.0)
+            lean.push(Dot3 { x, y, z })
+        } else if w == b"vt" {
+            let (x, y) = (real_at(d, mut at, false) ?? 0.0, real_at(d, mut at, false) ?? 0.0)
+            spot.push((x, y))
+        } else if w == b"f" || w == b"fo" {
+            any_face = true
+            let ring: Vec<u32> = []
+            loop {
+                skip_gap(d, mut at, false)
+                // A backslash carries a line on.
+                if at < d.len() && d[at] == '\\' { at = line_end(d, at) + 1; if at > d.len() { at = d.len() }; end = line_end(d, at); continue }
+                let .Some(i) = real_at(d, mut at, false) else { break }
+                let (t, n): (f64, f64) = (0.0, 0.0)
+                if at < d.len() && d[at] == '/' {
+                    at += 1
+                    if at < d.len() && d[at] != '/' && d[at] > 32 { t = real_at(d, mut at, false) ?? 0.0 }
+                    if at < d.len() && d[at] == '/' { at += 1; if at < d.len() && d[at] > 32 { n = real_at(d, mut at, false) ?? 0.0 } }
+                }
+                let (p, q, r) = (count_back(i, at_.len()), count_back(t, spot.len()), count_back(n, lean.len()))
+                if p == 0 { continue }
+                let (k, first) = f.place((p, q, r))
+                if first {
+                    e.at.push(at_[p - 1])
+                    if q > 0 { while e.spot.len() + 1 < e.at.len() { e.spot.push((0.0, 0.0)) }; e.spot.push(spot[q - 1]) } else if e.spot.len() > 0 { e.spot.push((0.0, 0.0)) }
+                    if r > 0 && e.lean.len() + 1 == e.at.len() { e.lean.push(lean[r - 1]) }
+                    if tint.len() > 0 { e.tint.push(if p <= tint.len() { tint[p - 1] } else { 0xffffffffu32 }) }
+                }
+                ring.push(k)
+            }
+            if ring.len() > 2 { if skin == NO_SKIN && e.skin.len() == 0 { e.face(ring) } else { e.face_in(ring, skin) } }
+            if e.loops.len() > MOST_CORNERS { fail shape_bad("OBJ") }
+        } else if w == b"o" || (w == b"g" && e.ends.len() == 0) {
+            let name = letters_of(d[std.num.min<u64>(at, end)..end]).trim().clone()
+            if e.ends.len() > 0 { m.meshes.push(std.mem.replace(mut e, Mesh {})); f = Finder {} }
+            if name.len() > 0 { e.name = name }
+        } else if w == b"usemtl" {
+            let name = letters_of(d[std.num.min<u64>(at, end)..end]).trim().clone()
+            skin = NO_SKIN
+            for i in 0..skins.len() { if skins[i] == name { skin = i.to_u32() } }
+            if skin == NO_SKIN && skins.len() < 60000 { skin = skins.len().to_u32(); skins.push(name.clone()); m.finishes.push(Finish { name }) }
+        }
+        at = std.num.max<u64>(line_end(d, std.num.min<u64>(at, d.len())), at) + 1
+    }
+    m.meshes.push(move e)
+    if !any_face {
+        if at_.len() == 0 { fail shape_bad("OBJ") }
+        m.meshes = [Mesh { at: move at_, tint: move tint }]
+    }
+    m
+}
+/// Numbers from 1, or from the end when below zero. Zero when there is no such thing.
+priv fn count_back(v: f64, have: u64) -> u64 {
+    let i = whole_from(v)
+    if i > 0 && i.to_u64() <= have { i.to_u64() } else if i < 0 && (0 - i).to_u64() <= have { have + 1 - (0 - i).to_u64() } else { 0 }
+}
+
+priv fn one_line(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() { let c = name.byte(i); out.push_byte(if c < 33 { '_' } else { c }) }
+    out.to_str() ?? "part"
+}
+
+priv fn write_obj(m: Model) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_words(mut out, "# Saved by Transfuse\n")
+    let (base, bent, spots): (u64, u64, u64) = (1, 1, 1)
+    for i in 0..m.meshes.len() {
+        let e = m.meshes[i].tinted(m.finishes)
+        put_words(mut out, "o ${if e.name.len() > 0 { one_line(e.name) } else { "part${i + 1}" }}\n")
+        for k in 0..e.at.len() {
+            put_words(mut out, "v "); put_reals(mut out, e.at[k])
+            if e.tint.len() > 0 { for c in 0..3u64 { out.push(' '); put_real(mut out, std.f64.round(tint_part(e.tint[k], c).to_f64() / 255.0 * 10000.0) / 10000.0) } }
+            out.push('\n')
+        }
+        for t in e.spot { put_words(mut out, "vt "); put_real(mut out, t.0); out.push(' '); put_real(mut out, t.1); out.push('\n') }
+        for n in e.lean { put_words(mut out, "vn "); put_reals(mut out, n); out.push('\n') }
+        for f in 0..e.ends.len() {
+            out.push('f')
+            for k in e.start(f)..e.ends[f].to_u64() {
+                let c = e.loops[k].to_u64()
+                out.push(' '); put_count(mut out, base + c)
+                if e.spot.len() > 0 || e.lean.len() > 0 { out.push('/') }
+                if e.spot.len() > 0 { put_count(mut out, spots + c) }
+                if e.lean.len() > 0 { out.push('/'); put_count(mut out, bent + c) }
+            }
+            out.push('\n')
+        }
+        // Loose points are named, or programs drop them.
+        if e.ends.len() == 0 { for k in 0..e.at.len() { put_words(mut out, "p "); put_count(mut out, base + k); out.push('\n') } }
+        base += e.at.len(); bent += e.lean.len(); spots += e.spot.len()
+    }
+    out
+}
+
+// --- PLY ---
+
+struct Column { name: str, size: u64 = 4, real: bool = false, minus: bool = false, many: u64 = 0 }
+struct Stack { name: str, count: u64, columns: Vec<Column> }
+
+priv fn ply_type(t: str) -> Option<(u64, bool, bool)> {
+    match t {
+        "char" | "int8" => .Some((1, false, true)), "uchar" | "uint8" => .Some((1, false, false))
+        "short" | "int16" => .Some((2, false, true)), "ushort" | "uint16" => .Some((2, false, false))
+        "int" | "int32" => .Some((4, false, true)), "uint" | "uint32" => .Some((4, false, false))
+        "float" | "float32" => .Some((4, true, true)), "double" | "float64" => .Some((8, true, true))
+        _ => .None
+    }
+}
+
+priv fn number_from(d: [u8], at: u64, size: u64, real: bool, minus: bool, e: Ends) -> f64 {
+    if at + size > d.len() { return 0.0 }
+    if real { return if size == 8 { real8(d, at, e) } else { real4(d, at, e) } }
+    let v = match size { 1 => d[at].to_u64(), 2 => e.u16(d, at), 4 => e.u32(d, at), _ => e.u64(d, at) & 0x7fffffffffffffff }
+    if minus && size < 8 && v >= (1u64 << (size * 8 - 1)) { v.to_f64() - (1u64 << (size * 8)).to_f64() } else { v.to_f64() }
+}
+
+/// Where a column of one of these names stands. A thousand when there is none.
+priv fn column_at(columns: [Column], names: [str]) -> u64 {
+    for i in 0..columns.len() { for n in names { if columns[i].name == n { return i } } }
+    1000
+}
+
+priv fn read_ply(d: [u8]) -> Model fails { Error } {
+    let .Some(head) = find_word(d[0..std.num.min<u64>(d.len(), 200000)], b"end_header", 0) else { fail shape_bad("PLY") }
+    let at = line_end(d, head) + 1
+    if starts(d[head..d.len()], b"end_header\r") && d.len() > head + 11 && d[head + 11] != 10 { at = head + 11 }
+    let (text, big) = (true, false)
+    let stacks: Vec<Stack> = []
+    for line in std.text.from_utf8_lossy(d[0..head]).replace("\r", "\n").lines() {
+        let w: Vec<str> = []
+        for x in line.split(" ") { if x.trim().len() > 0 { w.push(x.trim().clone()) } }
+        if w.len() < 2 { continue }
+        if w[0] == "format" { text = w[1] == "ascii"; big = w[1] == "binary_big_endian" }
+        if w[0] == "element" && w.len() > 2 { stacks.push(Stack { name: w[1].clone(), count: std.num.parse_u64(w[2]) ?? 0, columns: [] }) }
+        if w[0] == "property" && stacks.len() > 0 && w.len() > 2 {
+            let s = stacks.len() - 1
+            if w[1] == "list" && w.len() > 4 {
+                let (.Some(n), .Some(t)) = (ply_type(w[2]), ply_type(w[3])) else { fail shape_bad("PLY") }
+                stacks[s].columns.push(Column { name: w[4].clone(), size: t.0, real: t.1, minus: t.2, many: n.0 })
+            } else {
+                let .Some(t) = ply_type(w[1]) else { fail shape_bad("PLY") }
+                stacks[s].columns.push(Column { name: w[2].clone(), size: t.0, real: t.1, minus: t.2 })
+            }
+        }
+    }
+    let ends = Ends { big }
+    let e = Mesh {}
+    let strips = false
+    for s in stacks {
+        // Where each thing a point can have is found among its columns.
+        let points = s.name == "vertex"
+        let spots: [u64; 14] = [
+            column_at(s.columns, ["x", "x", "x"]), column_at(s.columns, ["y", "y", "y"]), column_at(s.columns, ["z", "z", "z"]), column_at(s.columns, ["nx", "nx", "normal_x"]), column_at(s.columns, ["ny", "ny", "normal_y"]), column_at(s.columns, ["nz", "nz", "normal_z"])
+            column_at(s.columns, ["red", "r", "diffuse_red"]), column_at(s.columns, ["green", "g", "diffuse_green"]), column_at(s.columns, ["blue", "b", "diffuse_blue"]), column_at(s.columns, ["alpha", "a", "diffuse_alpha"])
+            column_at(s.columns, ["s", "u", "texture_u"]), column_at(s.columns, ["t", "v", "texture_v"]), 1000, 1000
+        ]
+        if points && (spots[0] == 1000 || spots[1] == 1000 || spots[2] == 1000) { fail shape_bad("PLY") }
+        let list: u64 = 1000
+        for i in 0..s.columns.len() { let c = s.columns[i]; if c.many > 0 && (c.name == "vertex_indices" || c.name == "vertex_index") { list = i } }
+        let row: Vec<f64> = []
+        let ring: Vec<i64> = []
+        for _ in 0..s.count {
+            if at >= d.len() { break }
+            row.clear(); ring.clear()
+            for i in 0..s.columns.len() {
+                let c = s.columns[i]
+                let n: u64 = 1
+                if c.many > 0 {
+                    if text { let v = whole_from(real_at(d, mut at, true) ?? 0.0); n = if v > 0 { v.to_u64() } else { 0 } }
+                    else { n = std.num.max<f64>(number_from(d, at, c.many, false, false, ends), 0.0).to_u64(); at += c.many }
+                    if n > d.len() - std.num.min<u64>(at, d.len()) { fail shape_bad("PLY") }
+                }
+                for _ in 0..n {
+                    let v = 0.0
+                    if text { let .Some(x) = real_at(d, mut at, true) else { fail shape_bad("PLY") }; v = x }
+                    else { v = number_from(d, at, c.size, c.real, c.minus, ends); at += c.size }
+                    if c.many == 0 { row.push(v) } else if i == list { ring.push(whole_from(v)) }
+                }
+                if c.many > 0 { row.push(0.0) }
+            }
+            if points {
+                if at > d.len() { break }
+                e.at.push(Dot3 { x: row[spots[0]], y: row[spots[1]], z: row[spots[2]] })
+                if spots[3] < 1000 && spots[4] < 1000 && spots[5] < 1000 { e.lean.push(Dot3 { x: row[spots[3]], y: row[spots[4]], z: row[spots[5]] }) }
+                if spots[6] < 1000 && spots[7] < 1000 && spots[8] < 1000 {
+                    e.tint.push(packed_tint(ply_part(s, row, spots[6]), ply_part(s, row, spots[7]), ply_part(s, row, spots[8]), ply_part(s, row, spots[9])))
+                }
+                if spots[10] < 1000 && spots[11] < 1000 { e.spot.push((row[spots[10]], row[spots[11]])) }
+            } else if s.name == "face" {
+                let some: Vec<u32> = []
+                for v in ring { some.push(if v >= 0 && v < 0xffffffff { v.to_u32() } else { NO_SKIN }) }
+                if some.len() > 2 { e.face(some) }
+            } else if s.name == "tristrips" {
+                strips = true
+                let k: u64 = 0
+                for i in 0..ring.len() {
+                    if ring[i] < 0 { k = 0; continue }
+                    k += 1
+                    if k < 3 { continue }
+                    let (a, b, c) = (ring[i - 2].to_u32(), ring[i - 1].to_u32(), ring[i].to_u32())
+                    if k % 2 == 1 { e.face([a, b, c]) } else { e.face([b, a, c]) }
+                }
+            }
+        }
+    }
+    let _ = strips
+    if e.at.len() == 0 { fail shape_bad("PLY") }
+    Model { meshes: [move e] }
+}
+
+priv fn ply_part(s: Stack, row: [f64], i: u64) -> f64 { if i == 1000 { 1.0 } else if s.columns[i].real { row[i] } else { row[i] / (if s.columns[i].size == 1 { 255.0 } else { 65535.0 }) } }
+
+priv fn write_ply(m: Model) -> Vec<u8> {
+    // One body only: what a point has, all points must have.
+    let (points, faces): (u64, u64) = (0, 0)
+    let (lean, tint, spot) = (true, false, true)
+    let all: Vec<Mesh> = []
+    for e in m.meshes {
+        let t = e.tinted(m.finishes)
+        // Most programs count the corners of a face in one byte.
+        let wide = false
+        for f in 0..t.ends.len() { if t.ends[f].to_u64() - t.start(f) > 255 { wide = true; break } }
+        if wide { let (tri, _) = t.triangles(); t.loops = move tri; t.ends = []; for i in 0..t.loops.len() / 3 { t.ends.push((i * 3 + 3).to_u32()) } }
+        points += t.at.len(); faces += t.ends.len()
+        if t.lean.len() == 0 { lean = false }
+        if t.spot.len() == 0 { spot = false }
+        if t.tint.len() > 0 { tint = true }
+        all.push(move t)
+    }
+    let out: Vec<u8> = []
+    put_words(mut out, "ply\nformat binary_little_endian 1.0\ncomment Saved by Transfuse\nelement vertex ${points}\nproperty float x\nproperty float y\nproperty float z\n")
+    if lean { put_words(mut out, "property float nx\nproperty float ny\nproperty float nz\n") }
+    if spot { put_words(mut out, "property float s\nproperty float t\n") }
+    if tint { put_words(mut out, "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n") }
+    if faces > 0 { put_words(mut out, "element face ${faces}\nproperty list uchar int vertex_indices\n") }
+    put_words(mut out, "end_header\n")
+    for e in all { for i in 0..e.at.len() {
+        let p = e.at[i]
+        put_f32(mut out, p.x); put_f32(mut out, p.y); put_f32(mut out, p.z)
+        if lean { let n = e.lean[i]; put_f32(mut out, n.x); put_f32(mut out, n.y); put_f32(mut out, n.z) }
+        if spot { put_f32(mut out, e.spot[i].0); put_f32(mut out, e.spot[i].1) }
+        if tint { push_low(mut out, (if e.tint.len() > 0 { e.tint[i] } else { 0xffccccccu32 }).to_u64(), 4) }
+    } }
+    let base: u64 = 0
+    for e in all {
+        for f in 0..e.ends.len() {
+            let (a, b) = (e.start(f), e.ends[f].to_u64())
+            push_low(mut out, b - a, 1)
+            for k in a..b { push_low(mut out, base + e.loops[k].to_u64(), 4) }
+        }
+        base += e.at.len()
+    }
+    out
+}
+
+// --- OFF ---
+
+fn is_off(d: [u8]) -> bool {
+    let k: u64 = 0
+    while k < d.len() && k < 6 && d[k] > 32 { k += 1 }
+    k >= 3 && d[k - 3] == 'O' && d[k - 2] == 'F' && d[k - 1] == 'F' && k < d.len() && (k == 3 || starts(d, b"C") || starts(d, b"N") || starts(d, b"ST"))
+}
+
+priv fn skip_notes(d: [u8], mut at: u64) {
+    loop { skip_gap(d, mut at, true); if at < d.len() && d[at] == '#' { at = line_end(d, at) } else { return } }
+}
+
+priv fn read_off(d: [u8]) -> Model fails { Error } {
+    if !is_off(d) { fail shape_bad("OFF") }
+    let at: u64 = 0
+    let (a, b) = word_at(d, mut at, true)
+    let kind = std.text.from_utf8_lossy(d[a..b])
+    let (tints, leans, spots) = (kind.contains("C"), kind.contains("N"), kind.contains("ST"))
+    skip_notes(d, mut at)
+    let binary = starts(d[std.num.min<u64>(at, d.len())..d.len()], b"BINARY")
+    if binary { fail Error { message: "This OFF is written in bytes and not in text, which isn't supported." } }
+    skip_notes(d, mut at)
+    let (.Some(p), .Some(f), .Some(_)) = (real_at(d, mut at, true), real_at(d, mut at, true), real_at(d, mut at, true)) else { fail shape_bad("OFF") }
+    let e = Mesh {}
+    let row: Vec<f64> = []
+    for _ in 0..std.num.max<i64>(whole_from(p), 0) {
+        skip_notes(d, mut at)
+        if at >= d.len() { break }
+        row.clear()
+        while row.len() < 12 { let .Some(v) = real_at(d, mut at, false) else { break }; row.push(v) }
+        if row.len() < 3 { fail shape_bad("OFF") }
+        e.at.push(Dot3 { x: row[0], y: row[1], z: row[2] })
+        let k: u64 = 3
+        if leans && row.len() >= 6 { e.lean.push(Dot3 { x: row[3], y: row[4], z: row[5] }); k = 6 }
+        if tints && row.len() >= k + 3 { e.tint.push(off_tint(row[k..row.len()])); k = std.num.min<u64>(k + 4, row.len()) }
+        if spots && row.len() >= k + 2 { e.spot.push((row[k], row[k + 1])) }
+        at = line_end(d, std.num.min<u64>(at, d.len()))
+    }
+    let m = Model {}
+    let paints: Finder = Finder {}
+    for _ in 0..std.num.max<i64>(whole_from(f), 0) {
+        skip_notes(d, mut at)
+        if at >= d.len() { break }
+        let n = whole_from(real_at(d, mut at, false) ?? -1.0)
+        if n < 0 || n.to_u64() > d.len() { fail shape_bad("OFF") }
+        let ring: Vec<u32> = []
+        for _ in 0..n { let v = whole_from(real_at(d, mut at, false) ?? -1.0); ring.push(if v >= 0 && v < 0xffffffff { v.to_u32() } else { NO_SKIN }) }
+        row.clear()
+        while row.len() < 5 { let .Some(v) = real_at(d, mut at, false) else { break }; row.push(v) }
+        if ring.len() > 2 {
+            if row.len() == 3 || row.len() == 4 {
+                let c = off_tint(row)
+                let (i, first) = paints.place((c.to_u64(), 0, 0))
+                if first { m.finishes.push(Finish { colour: [tint_part(c, 0).to_f64() / 255.0, tint_part(c, 1).to_f64() / 255.0, tint_part(c, 2).to_f64() / 255.0, tint_part(c, 3).to_f64() / 255.0] }) }
+                e.face_in(ring, i)
+            } else if e.skin.len() > 0 { e.face_in(ring, NO_SKIN) } else { e.face(ring) }
+        }
+        at = line_end(d, std.num.min<u64>(at, d.len()))
+    }
+    m.meshes.push(move e)
+    m
+}
+/// Colours stand there as 0 to 255 or as 0 to 1.
+priv fn off_tint(v: [f64]) -> u32 {
+    let k = if v[0] > 1.0 || v[1] > 1.0 || v[2] > 1.0 { 255.0 } else { 1.0 }
+    packed_tint(v[0] / k, v[1] / k, v[2] / k, if v.len() > 3 { v[3] / k } else { 1.0 })
+}
+
+priv fn write_off(m: Model) -> Vec<u8> {
+    let (points, faces): (u64, u64) = (0, 0)
+    let tint = false
+    let all: Vec<Mesh> = []
+    for e in m.meshes {
+        let t = e.tinted(m.finishes)
+        if t.tint.len() == 0 { t = t.welded() }
+        points += t.at.len(); faces += t.ends.len()
+        if t.tint.len() > 0 { tint = true }
+        all.push(move t)
+    }
+    let out: Vec<u8> = []
+    put_words(mut out, "${if tint { "COFF" } else { "OFF" }}\n${points} ${faces} 0\n")
+    for e in all { for i in 0..e.at.len() {
+        put_reals(mut out, e.at[i])
+        if tint { let c = if e.tint.len() > 0 { e.tint[i] } else { 0xffccccccu32 }; for k in 0..4u64 { out.push(' '); put_count(mut out, tint_part(c, k).to_u64()) } }
+        out.push('\n')
+    } }
+    let base: u64 = 0
+    for e in all {
+        for f in 0..e.ends.len() {
+            let (a, b) = (e.start(f), e.ends[f].to_u64())
+            put_count(mut out, b - a)
+            for k in a..b { out.push(' '); put_count(mut out, base + e.loops[k].to_u64()) }
+            out.push('\n')
+        }
+        base += e.at.len()
+    }
+    out
+}
+
+// --- Loose points ---
+
+priv fn read_xyz(d: [u8]) -> Model fails { Error } {
+    let rows: Vec<[f64; 6]> = []
+    let (at, wide): (u64, u64) = (0, 6)
+    let (most, ones, sharp): (f64, bool, bool) = (0.0, true, false)
+    while at < d.len() {
+        let end = line_end(d, at)
+        skip_gap(d, mut at, false)
+        let r: [f64; 6] = [0.0; 6]
+        let n: u64 = 0
+        // Molecules have the name of an atom in front.
+        if at < end && ((d[at] | 32) >= 'a' && (d[at] | 32) <= 'z') && end - at > 5 { let _ = word_at(d, mut at, false) }
+        while n < 6 && at < end { let .Some(v) = real_at(d, mut at, false) else { break }; r[n] = v; n += 1 }
+        if n >= 3 {
+            rows.push(r)
+            wide = std.num.min<u64>(wide, n)
+            if n == 6 {
+                for k in 3..6u64 { most = std.f64.max(most, r[k]); if r[k] < 0.0 { sharp = true } }
+                let long = r[3] * r[3] + r[4] * r[4] + r[5] * r[5]
+                if long < 0.9 || long > 1.1 { ones = false }
+            }
+        } else if n > 0 && rows.len() > 0 { break }
+        at = end + 1
+    }
+    if rows.len() == 0 { fail shape_bad("XYZ") }
+    let e = Mesh {}
+    for r in rows {
+        e.at.push(Dot3 { x: r[0], y: r[1], z: r[2] })
+        // Three more numbers are a direction when they have length one, and otherwise a colour.
+        if wide == 6 { if ones || sharp { e.lean.push(Dot3 { x: r[3], y: r[4], z: r[5] }) } else { let k = if most > 1.0 { 255.0 } else { 1.0 }; e.tint.push(packed_tint(r[3] / k, r[4] / k, r[5] / k, 1.0)) } }
+    }
+    Model { meshes: [move e] }
+}
+
+fn is_pcd(d: [u8]) -> bool { starts(d, b"# .PCD") || starts(d, b"VERSION .7") || starts(d, b"VERSION 0.7") }
+
+priv fn read_pcd(d: [u8]) -> Model fails { Error } {
+    let columns: Vec<Column> = []
+    let (at, count): (u64, u64) = (0, 0)
+    let how: str = ""
+    while at < d.len() && how == "" {
+        let end = line_end(d, at)
+        let w: Vec<str> = []
+        for x in std.text.from_utf8_lossy(d[at..end]).split(" ") { if x.trim().len() > 0 { w.push(x.trim().clone()) } }
+        at = end + 1
+        if w.len() < 2 || w[0].starts_with("#") { continue }
+        for i in 1..w.len() {
+            if w[0] == "FIELDS" { columns.push(Column { name: w[i].clone(), many: 1 }); continue }
+            if i > columns.len() { break }
+            if w[0] == "SIZE" { columns[i - 1].size = std.num.clamp<u64>(std.num.parse_u64(w[i]) ?? 4, 1, 8) }
+            if w[0] == "TYPE" { columns[i - 1].real = w[i] == "F"; columns[i - 1].minus = w[i] == "I" }
+            if w[0] == "COUNT" { columns[i - 1].many = std.num.min<u64>(std.num.parse_u64(w[i]) ?? 1, 100000) }
+        }
+        if w[0] == "POINTS" { count = std.num.parse_u64(w[1]) ?? 0 }
+        if w[0] == "DATA" { how = w[1].clone() }
+    }
+    if at > d.len() || columns.len() == 0 || count == 0 { fail shape_bad("PCD") }
+    let (x, y, z) = (column_at(columns, ["x"]), column_at(columns, ["y"]), column_at(columns, ["z"]))
+    if x == 1000 || y == 1000 || z == 1000 { fail shape_bad("PCD") }
+    let (nx, ny, nz) = (column_at(columns, ["normal_x"]), column_at(columns, ["normal_y"]), column_at(columns, ["normal_z"]))
+    let rgb = if column_at(columns, ["rgb"]) < 1000 { column_at(columns, ["rgb"]) } else { column_at(columns, ["rgba"]) }
+    let wide: u64 = 0
+    let starts_: Vec<u64> = []
+    for c in columns { starts_.push(wide); wide += c.size * c.many }
+    let body: Vec<u8> = []
+    let packed = how == "binary_compressed"
+    if packed {
+        let (small, large) = (LOW.u32(d, at), LOW.u32(d, at + 4))
+        if at + 8 > d.len() || wide * count > large || large > 4000000000 || large > d.len() * 300 { fail shape_bad("PCD") }
+        body = unlzf(d[at + 8..std.num.min<u64>(d.len(), at + 8 + small)], large)
+        if body.len() < wide * count { fail shape_bad("PCD") }
+    }
+    let e = Mesh {}
+    for i in 0..count {
+        let row: Vec<f64> = []
+        let bits: u64 = 0
+        if how == "ascii" {
+            if at >= d.len() { break }
+            for k in 0..columns.len() { for n in 0..columns[k].many {
+                let .Some(v) = real_at(d, mut at, true) else { break }
+                if n == 0 { row.push(v); if k == rgb { bits = if columns[k].real { std.f32.to_bits(v.to_f32()).to_u64() } else { std.num.max<i64>(whole_from(v), 0).to_u64() } } }
+            } }
+            if row.len() < columns.len() { break }
+        } else {
+            if !packed && at + (i + 1) * wide > d.len() { break }
+            for k in 0..columns.len() {
+                let c = columns[k]
+                let v = if packed { let p = starts_[k] * count + i * c.size * c.many; if k == rgb { bits = LOW.u32(body, p) }; number_from(body, p, c.size, c.real, c.minus, LOW) }
+                    else { let p = at + i * wide + starts_[k]; if k == rgb { bits = LOW.u32(d, p) }; number_from(d, p, c.size, c.real, c.minus, LOW) }
+                row.push(v)
+            }
+        }
+        e.at.push(Dot3 { x: row[x], y: row[y], z: row[z] })
+        if nx < 1000 && ny < 1000 && nz < 1000 { e.lean.push(Dot3 { x: row[nx], y: row[ny], z: row[nz] }) }
+        if rgb < 1000 { e.tint.push((((bits >> 16) & 255) | (bits & 0xff00) | ((bits & 255) << 16) | 0xff000000).to_u32()) }
+    }
+    if e.at.len() == 0 { fail shape_bad("PCD") }
+    Model { meshes: [move e] }
+}
+
+/// The packing of the PCD files: pieces as they are, and pieces seen before.
+priv fn unlzf(d: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() && out.len() < most {
+        let c = d[i].to_u64()
+        i += 1
+        if c < 32 { let end = std.num.min<u64>(i + c + 1, d.len()); out.push_bytes(d[i..end]); i = end; continue }
+        let n = c >> 5
+        if n == 7 { if i >= d.len() { break }; n += d[i].to_u64(); i += 1 }
+        if i >= d.len() { break }
+        let back = ((c & 31) << 8) + d[i].to_u64() + 1
+        i += 1
+        if back > out.len() { break }
+        for _ in 0..n + 2 { let b = out[out.len() - back]; out.push(b) }
+    }
+    out
+}
+
+// --- MagicaVoxel ---
+
+priv fn read_vox(d: [u8]) -> Model fails { Error } {
+    if !starts(d, b"VOX ") { fail shape_bad("VOX") }
+    let sizes: Vec<[u64; 3]> = []
+    let blocks: Vec<(u64, u64)> = []
+    let colours: Vec<u32> = []
+    // The nodes of the scene: what kind, what it moves, what hangs below it.
+    let nodes: Map<u64, (u8, Move3, Vec<u64>)> = Map.new<u64, (u8, Move3, Vec<u64>)>()
+    let at: u64 = 20
+    while at + 12 <= d.len() {
+        let size = LOW.u32(d, at + 4)
+        let from = at + 12
+        let end = std.num.min<u64>(from + size, d.len())
+        let tag = d[at..at + 4]
+        if tag == b"SIZE" { sizes.push([LOW.u32(d, from), LOW.u32(d, from + 4), LOW.u32(d, from + 8)]) }
+        if tag == b"XYZI" { blocks.push((from + 4, std.num.min<u64>(LOW.u32(d, from), (end - std.num.min<u64>(end, from + 4)) / 4))) }
+        if tag == b"RGBA" { colours = [0u32]; for i in 0..255u64 { colours.push(LOW.u32(d, from + i * 4).to_u32()) } }
+        if tag == b"nTRN" || tag == b"nGRP" || tag == b"nSHP" {
+            let p = from
+            let id = LOW.u32(d, p); p += 4
+            let _ = vox_words(d, mut p)
+            let below: Vec<u64> = []
+            let t = Move3 {}
+            if tag[1] == 'T' {
+                below.push(LOW.u32(d, p)); p += 12
+                let frames = LOW.u32(d, p); p += 4
+                if frames > 0 { for w in vox_words(d, mut p) {
+                    if w.0 == "_t" { let q: u64 = 0; let s = std.bytes.of_str(w.1); t.m[3] = real_at(s, mut q, true) ?? 0.0; t.m[7] = real_at(s, mut q, true) ?? 0.0; t.m[11] = real_at(s, mut q, true) ?? 0.0 }
+                    if w.0 == "_r" {
+                        let r = std.num.parse_u64(w.1) ?? 4
+                        let (a, b) = (r & 3, (r >> 2) & 3)
+                        if a < 3 && b < 3 && a != b {
+                            for k in [0u64, 1, 2, 4, 5, 6, 8, 9, 10] { t.m[k] = 0.0 }
+                            t.m[a] = if r & 16 != 0 { -1.0 } else { 1.0 }
+                            t.m[4 + b] = if r & 32 != 0 { -1.0 } else { 1.0 }
+                            t.m[8 + 3 - a - b] = if r & 64 != 0 { -1.0 } else { 1.0 }
+                        }
+                    }
+                } }
+            } else {
+                let n = LOW.u32(d, p); p += 4
+                for _ in 0..n { if p + 4 > end { break }; below.push(LOW.u32(d, p)); p += 4; if tag[1] == 'S' { let _ = vox_words(d, mut p) } }
+            }
+            nodes.insert(id, (tag[1], t, move below))
+        }
+        at = if tag == b"MAIN" { from } else { from + size }
+    }
+    if colours.len() == 0 { colours = vox_colours() }
+    let m = Model { up: 'z' }
+    let bodies: Vec<Mesh> = []
+    let left: u64 = 6000000
+    for i in 0..std.num.min<u64>(blocks.len(), sizes.len()) { bodies.push(vox_body(d, blocks[i], sizes[i], colours, mut left)) }
+    let roads: Vec<(u64, Move3, u64)> = [(0, Move3 {}, 0)]
+    let steps: u64 = 0
+    while roads.try_pop() is .Some((id, t, deep)) {
+        steps += 1
+        if steps > 100000 { break }
+        let .Some(n) = nodes.get_cloned(id) else { continue }
+        if n.0 == 'S' {
+            for i in n.2 { if i < bodies.len() {
+                let e = bodies[i].clone()
+                let s = sizes[i]
+                if m.triangle_count() + e.ends.len() * 2 > 20000000 { break }
+                // Bodies turn around their middle, counted in whole blocks.
+                e.shift(t.after(Move3.shift(Dot3 { x: 0.0 - (s[0] / 2).to_f64(), y: 0.0 - (s[1] / 2).to_f64(), z: 0.0 - (s[2] / 2).to_f64() })))
+                m.meshes.push(move e)
+            } }
+        } else if deep < 60 { let k = n.2.len(); while k > 0 { k -= 1; roads.push((n.2[k], t.after(n.1), deep + 1)) } }
+    }
+    if m.meshes.len() == 0 { m.meshes = move bodies }
+    m
+}
+
+priv fn vox_words(d: [u8], mut at: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = LOW.u32(d, at); at += 4
+    for _ in 0..n {
+        if at + 4 > d.len() { break }
+        let a = LOW.u32(d, at); let from = at + 4
+        if from + a + 4 > d.len() { at = d.len(); break }
+        let b = LOW.u32(d, from + a); let next = from + a + 4
+        if next + b > d.len() { at = d.len(); break }
+        out.push((std.text.from_utf8_lossy(d[from..from + a]), std.text.from_utf8_lossy(d[next..next + b])))
+        at = next + b
+    }
+    out
+}
+
+/// The colours a file has when it names none: steps of red, green and blue, then four rows of single colours.
+priv fn vox_colours() -> Vec<u32> {
+    let out: Vec<u32> = [0u32]
+    let s: [u32; 6] = [255, 204, 153, 102, 51, 0]
+    for r in 0..6u64 { for g in 0..6u64 { for b in 0..6u64 { if r + g + b < 15 { out.push(0xff000000u32 | (s[b] << 16) | (s[g] << 8) | s[r]) } } } }
+    for k in 0..4u32 { for v in [238u32, 221, 187, 170, 136, 119, 85, 68, 34, 17] { out.push(0xff000000u32 | (if k == 3u32 { v * 0x10101u32 } else { v << (k * 8) })) } }
+    out
+}
+
+/// The colour of a block when nothing stands against this side of it.
+priv fn vox_seen(on: [u8], i: u64, step: u64, a: u64, size: u64, side: u64) -> u8 {
+    let k = on[i]
+    if side == 1 { if a + 1 < size && on[i + step] != 0 { return 0u8 } } else if a > 0 && on[i - step] != 0 { return 0u8 }
+    k
+}
+
+/// The outside of a body of blocks. Neighbours of one colour share a face as far as they form a strip.
+priv fn vox_body(d: [u8], where_: (u64, u64), size: [u64; 3], colours: [u32], mut left: u64) -> Mesh {
+    let e = Mesh {}
+    let (w, h, t) = (size[0], size[1], size[2])
+    if w == 0 || h == 0 || t == 0 || w > 2048 || h > 2048 || t > 2048 || w * h * t > 64000000 { return e }
+    let on: Vec<u8> = Vec.filled(w * h * t, 0u8)
+    for i in 0..where_.1 {
+        let p = where_.0 + i * 4
+        let (x, y, z) = (d[p].to_u64(), d[p + 1].to_u64(), d[p + 2].to_u64())
+        if x < w && y < h && z < t { on[(z * h + y) * w + x] = d[p + 3] }
+    }
+    let steps: [u64; 3] = [1, w, w * h]
+    for axis in 0..3u64 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        for side in 0..2u64 { for a in 0..size[axis] { for c in 0..size[v] {
+            let b: u64 = 0
+            while b < size[u] {
+                let here = a * steps[axis] + b * steps[u] + c * steps[v]
+                let k = vox_seen(on, here, steps[axis], a, size[axis], side)
+                if k == 0 { b += 1; continue }
+                let n: u64 = 1
+                while b + n < size[u] && vox_seen(on, here + n * steps[u], steps[axis], a, size[axis], side) == k { n += 1 }
+                if left == 0 { return e }
+                left -= 1
+                let from = e.at.len().to_u32()
+                for q in [(0u64, 0u64), (n, 0), (n, 1), (0, 1)] {
+                    let p: [f64; 3] = [0.0; 3]
+                    p[axis] = (a + side).to_f64(); p[u] = (b + q.0).to_f64(); p[v] = (c + q.1).to_f64()
+                    e.at.push(Dot3 { x: p[0], y: p[1], z: p[2] })
+                    e.tint.push(colours[k.to_u64()])
+                }
+                if side == 1 { e.face([from, from + 1, from + 2, from + 3]) } else { e.face([from, from + 3, from + 2, from + 1]) }
+                b += n
+            }
+        } } }
+    }
+    e
+}
+
+// --- Quake II ---
+
+priv fn read_md2(d: [u8]) -> Model fails { Error } {
+    if !starts(d, b"IDP2") || d.len() < 68 { fail shape_bad("MD2") }
+    let n: Vec<u64> = []
+    for i in 0..17u64 { n.push(LOW.u32(d, i * 4)) }
+    let (w, h, points, spots, faces) = (std.num.max<u64>(n[2], 1), std.num.max<u64>(n[3], 1), n[6], n[7], n[8])
+    let (st, tri, frame) = (n[12], n[13], n[14])
+    if points == 0 || points > 100000 || faces > 1000000 || frame + 40 + points * 4 > d.len() || tri + faces * 12 > d.len() || st + spots * 4 > d.len() { fail shape_bad("MD2") }
+    let e = Mesh {}
+    let (s, t) = (Dot3 { x: real4(d, frame, LOW), y: real4(d, frame + 4, LOW), z: real4(d, frame + 8, LOW) }, Dot3 { x: real4(d, frame + 12, LOW), y: real4(d, frame + 16, LOW), z: real4(d, frame + 20, LOW) })
+    let f = Finder {}
+    for i in 0..faces {
+        let ring: Vec<u32> = []
+        // These run with the clock.
+        for k in [0u64, 2, 1] {
+            let (p, q) = (LOW.u16(d, tri + i * 12 + k * 2), LOW.u16(d, tri + i * 12 + 6 + k * 2))
+            if p >= points { continue }
+            let (at, first) = f.place((p, q, 0))
+            if first {
+                let o = frame + 40 + p * 4
+                e.at.push(Dot3 { x: d[o].to_f64() * s.x + t.x, y: d[o + 1].to_f64() * s.y + t.y, z: d[o + 2].to_f64() * s.z + t.z })
+                e.spot.push(if q < spots { (LOW.u16(d, st + q * 4).to_f64() / w.to_f64(), 1.0 - LOW.u16(d, st + q * 4 + 2).to_f64() / h.to_f64()) } else { (0.0, 0.0) })
+            }
+            ring.push(at)
+        }
+        e.face(ring)
+    }
+    Model { meshes: [move e], up: 'z' }
+}
+
+// --- 3D Studio ---
+
+fn is_3ds(d: [u8]) -> bool { d.len() > 16 && d[0] == 0x4d && d[1] == 0x4d && LOW.u32(d, 2) <= d.len() + 16 && LOW.u32(d, 2) > 16 && (LOW.u16(d, 6) == 2 || LOW.u16(d, 6) == 0x3d3d) }
+
+priv fn zero_text(d: [u8], mut at: u64, end: u64) -> str { let from = at; while at < end && d[at] != 0 { at += 1 }; let t = letters_of(d[from..at]); at += 1; t }
+
+priv fn studio_part(d: [u8], kind: u64, q: u64, i: u64) -> f64 {
+    std.f64.clamp(match kind { 0x10 | 0x13 | 0x31 => real4(d, q + i * 4, LOW), 0x30 => LOW.u16(d, q).to_f64() / 100.0, _ => if q + i < d.len() { d[q + i].to_f64() / 255.0 } else { 0.0 } }, 0.0, 1.0)
+}
+
+priv fn read_3ds(d: [u8]) -> Model fails { Error } {
+    if !starts(d, b"MM") { fail shape_bad("3DS") }
+    let m = Model { up: 'z' }
+    let names: Vec<(u64, str, Vec<u32>)> = []
+    // Boxes within boxes. Each road is a stretch still to be read, and what it belongs to.
+    let roads: Vec<(u64, u64, u64)> = [(0, d.len(), 0)]
+    let (e, open) = (Mesh {}, false)
+    while roads.try_pop() is .Some((at, end, _)) {
+        if at + 6 > end { continue }
+        let (id, size) = (LOW.u16(d, at), LOW.u32(d, at + 2))
+        if size < 6 { continue }
+        let (from, stop) = (at + 6, std.num.min<u64>(at + size, end))
+        roads.push((at + size, end, 0))
+        let p = from
+        match id {
+            0x4d4d | 0x3d3d | 0x4100 => { if id == 0x4100 { if open { m.meshes.push(std.mem.replace(mut e, Mesh { name: e.name.clone() })) }; open = true }; roads.push((from, stop, 0)) }
+            0xafff => { m.finishes.push(Finish {}); roads.push((from, stop, 0)) }
+            0xa000 => if m.finishes.len() > 0 { let k = m.finishes.len() - 1; m.finishes[k].name = zero_text(d, mut p, stop) }
+            0xa020 | 0xa050 => if m.finishes.len() > 0 {
+                let k = m.finishes.len() - 1
+                let (kind, q) = (LOW.u16(d, from), from + 6)
+                if id == 0xa020 { for i in 0..3u64 { m.finishes[k].colour[i] = studio_part(d, kind, q, i) } } else { m.finishes[k].colour[3] = 1.0 - studio_part(d, kind, q, 0) }
+            }
+            0x4000 => { if open { m.meshes.push(std.mem.replace(mut e, Mesh {})); open = false }; e = Mesh { name: zero_text(d, mut p, stop) }; roads.push((p, stop, 0)) }
+            0x4110 => { let n = std.num.min<u64>(LOW.u16(d, from), (stop - std.num.min<u64>(stop, from + 2)) / 12); e.at = []; for i in 0..n { let q = from + 2 + i * 12; e.at.push(Dot3 { x: real4(d, q, LOW), y: real4(d, q + 4, LOW), z: real4(d, q + 8, LOW) }) } }
+            0x4140 => { let n = std.num.min<u64>(LOW.u16(d, from), (stop - std.num.min<u64>(stop, from + 2)) / 8); e.spot = []; for i in 0..n { let q = from + 2 + i * 8; e.spot.push((real4(d, q, LOW), real4(d, q + 4, LOW))) } }
+            0x4120 => {
+                let n = std.num.min<u64>(LOW.u16(d, from), (stop - std.num.min<u64>(stop, from + 2)) / 8)
+                e.loops = []; e.ends = []; e.skin = []
+                for i in 0..n { let q = from + 2 + i * 8; e.face([LOW.u16(d, q).to_u32(), LOW.u16(d, q + 2).to_u32(), LOW.u16(d, q + 4).to_u32()]) }
+                roads.push((from + 2 + n * 8, stop, 0))
+            }
+            0x4130 => {
+                let name = zero_text(d, mut p, stop)
+                let list: Vec<u32> = []
+                let n = LOW.u16(d, p)
+                for i in 0..n { if p + 4 + i * 2 <= stop { list.push(LOW.u16(d, p + 2 + i * 2).to_u32()) } }
+                names.push((m.meshes.len(), name, move list))
+            }
+            _ => {}
+        }
+    }
+    if open { m.meshes.push(move e) }
+    // The finishes may come after the bodies that use them.
+    for (i, name, list) in names {
+        if i >= m.meshes.len() { continue }
+        for k in 0..m.finishes.len() { if m.finishes[k].name == name {
+            while m.meshes[i].skin.len() < m.meshes[i].ends.len() { m.meshes[i].skin.push(NO_SKIN) }
+            for f in list { if f.to_u64() < m.meshes[i].skin.len() { m.meshes[i].skin[f.to_u64()] = k.to_u32() } }
+        } }
+    }
+    m
+}

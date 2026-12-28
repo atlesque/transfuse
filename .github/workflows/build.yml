@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 ffmpeg libtiff-tools xvfb x11-apps imagemagick mesa-vulkan-drivers fonts-inter fonts-noto-cjk \
             libreoffice-calc libreoffice-writer libreoffice-impress libreoffice-draw pandoc poppler-utils poppler-data \
-            ghostscript gimp openexr \
+            ghostscript gimp openexr assimp-utils \
             7zip rar jlha-utils zstd zip unzip bzip2 xz-utils libarchive-tools \
             libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev
           mkdir -p ~/llvm && for t in clang wasm-ld ld.lld; do ln -sf /usr/bin/$t-23 ~/llvm/$t; done
@@ -33,7 +33,7 @@ jobs:
       - name: Libraries to judge the output with
         run: |
           python3 -m venv /tmp/judge && /tmp/judge/bin/pip install -q -r scripts/checks/requirements.txt
-          npm install --silent --prefix /tmp/toon @toon-format/toon@4.4.0
+          npm install --silent --prefix /tmp/toon @toon-format/toon@4.4.0 gltf-validator@2.0.0-dev.3.10
       - run: /tmp/judge/bin/python scripts/verify.py build/transfuse
       - name: Open the desktop app and photograph it
         run: |

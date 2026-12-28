@@ -1,0 +1,118 @@
+/// Takes one body away from another, or joins them: what windows do to walls.
+namespace transfuse
+
+/// A flat piece without dents, its direction, and how far that plane is from the middle.
+struct Chip { at: Vec<Dot3>, out: Dot3, far: f64, skin: u32 }
+
+/// Planes that part space: what is before each one, what behind it. Zero: nothing.
+priv struct Fork { out: Dot3, far: f64, before: u32 = 0u32, behind: u32 = 0u32 }
+
+fn chip_of(at: [Dot3], skin: u32) -> Option<Chip> {
+    let n = Dot3 {}
+    if at.len() < 3 { return .None }
+    for i in 1..at.len() - 1 { n = n.plus(at[i].less(at[0]).cross(at[i + 1].less(at[0]))) }
+    let u = n.unit()
+    if u == (Dot3 {}) { return .None }
+    .Some(Chip { at: at.to_vec(), out: u, far: u.dot(at[0]), skin })
+}
+/// All faces of a body. Faces with more than three corners must be flat and without dents.
+fn chips(m: Mesh) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    for f in 0..m.ends.len() {
+        let p: Vec<Dot3> = []
+        for k in m.start(f)..m.ends[f].to_u64() { p.push(m.at[m.loops[k].to_u64()]) }
+        if chip_of(p, m.skin_of(f)) is .Some(c) { out.push(c) }
+    }
+    out
+}
+fn from_chips(list: [Chip], tiny: f64) -> Mesh {
+    let m = Mesh {}
+    let f = Finder {}
+    for c in list {
+        let ring: Vec<u32> = []
+        for p in c.at {
+            let grid = tiny * 4.0
+            let (k, first) = f.place(dot_key(Dot3 { x: std.f64.round(p.x / grid), y: std.f64.round(p.y / grid), z: std.f64.round(p.z / grid) }))
+            if first { m.at.push(p) }
+            if ring.len() == 0 || (ring[ring.len() - 1] != k && ring[0] != k) { ring.push(k) }
+        }
+        if ring.len() > 2 { m.face_in(ring, c.skin) }
+    }
+    m
+}
+
+/// Parts a piece along a plane: before it, behind it, or neither when it lies in it.
+priv fn split(c: Chip, out: Dot3, far: f64, tiny: f64) -> (Option<Chip>, Option<Chip>) {
+    let (some_a, some_b) = (false, false)
+    let d: Vec<f64> = []
+    for p in c.at { let x = out.dot(p) - far; d.push(x); if x > tiny { some_a = true } else if x < 0.0 - tiny { some_b = true } }
+    if !some_b { return if some_a { (.Some(c.clone()), .None) } else { (.None, .None) } }
+    if !some_a { return (.None, .Some(c.clone())) }
+    let (a, b): (Vec<Dot3>, Vec<Dot3>) = ([], [])
+    for i in 0..c.at.len() {
+        let j = (i + 1) % c.at.len()
+        if d[i] >= 0.0 - tiny { a.push(c.at[i]) }
+        if d[i] <= tiny { b.push(c.at[i]) }
+        if (d[i] > tiny && d[j] < 0.0 - tiny) || (d[i] < 0.0 - tiny && d[j] > tiny) { let p = c.at[i].plus(c.at[j].less(c.at[i]).by(d[i] / (d[i] - d[j]))); a.push(p); b.push(p) }
+    }
+    (if a.len() > 2 { .Some(Chip { at: move a, out: c.out, far: c.far, skin: c.skin }) } else { .None }, if b.len() > 2 { .Some(Chip { at: move b, out: c.out, far: c.far, skin: c.skin }) } else { .None })
+}
+
+/// Number zero is not used. None when it would grow without end.
+priv fn plant(list: [Chip], tiny: f64) -> Option<Vec<Fork>> {
+    let t: Vec<Fork> = [Fork { out: Dot3 {}, far: 0.0 }]
+    // Pieces that still need a place: which fork they come from and on which side.
+    let todo: Vec<(Vec<Chip>, u32, bool)> = [(list.to_vec(), 0, false)]
+    let work: u64 = 0
+    while todo.try_pop() is .Some((all, over, before)) {
+        if all.len() == 0 { continue }
+        work += all.len()
+        if work > 3000000 { return .None }
+        // One from the middle keeps the tree lower than the first one would.
+        let c = all[all.len() / 2].clone()
+        let me = t.len().to_u32()
+        t.push(Fork { out: c.out, far: c.far })
+        if over > 0u32 { if before { t[over.to_u64()].before = me } else { t[over.to_u64()].behind = me } }
+        let (a, b): (Vec<Chip>, Vec<Chip>) = ([], [])
+        for i in 0..all.len() { if i != all.len() / 2 { let (x, y) = split(all[i], c.out, c.far, tiny); if x is .Some(q) { a.push(q) }; if y is .Some(q) { b.push(q) } } }
+        todo.push((move a, me, true))
+        todo.push((move b, me, false))
+    }
+    .Some(move t)
+}
+
+/// What of the pieces is within a body, or outside it. `rim`: whether a piece that lies in its skin and looks the same way counts as within.
+priv fn sift(list: [Chip], t: [Fork], within: bool, rim: bool, tiny: f64) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    for c in list {
+        let kept: Vec<Chip> = []
+        let lost = false
+        let todo: Vec<(Chip, u32)> = [(c.clone(), 1)]
+        while todo.try_pop() is .Some((q, k)) {
+            let f = t[k.to_u64()].out
+            let (a, b) = split(q, f, t[k.to_u64()].far, tiny)
+            if a is .None && b is .None { if q.out.dot(f) > 0.0 && rim { b = .Some(q) } else { a = .Some(q) } }
+            if a is .Some(x) { let n = t[k.to_u64()].before; if n > 0u32 { todo.push((x, n)) } else if !within { kept.push(x) } else { lost = true } }
+            if b is .Some(x) { let n = t[k.to_u64()].behind; if n > 0u32 { todo.push((x, n)) } else if within { kept.push(x) } else { lost = true } }
+        }
+        // A piece of which nothing went need not stay in parts.
+        if !lost { out.push(c.clone()) } else { for x in kept { out.push(x.clone()) } }
+    }
+    out
+}
+
+priv fn chips_over(c: [Chip]) -> Vec<Chip> { let out: Vec<Chip> = []; for x in c { let y = x.clone(); y.at.reverse(); y.out = x.out.by(-1.0); y.far = 0.0 - x.far; out.push(move y) }; out }
+
+/// 'd' takes b from a, 'u' joins them, 'i' keeps what they share. Without a clear answer a stays as it is.
+fn carve(a: [Chip], b: [Chip], how: u8, tiny: f64) -> Vec<Chip> {
+    if a.len() == 0 { return if how == 'u' { b.to_vec() } else { [] } }
+    if b.len() == 0 { return if how == 'i' { [] } else { a.to_vec() } }
+    let .Some(ta) = plant(a, tiny) else { return a.to_vec() }
+    let .Some(tb) = plant(b, tiny) else { return a.to_vec() }
+    let out = sift(a, tb, how == 'i', how != 'u', tiny)
+    let more = sift(b, ta, how != 'u', false, tiny)
+    if how == 'd' { more = chips_over(more) }
+    if how == 'u' { more = sift(b, ta, false, true, tiny) }
+    for c in more { out.push(c.clone()) }
+    out
+}

@@ -1,0 +1,308 @@
+/// Cuts a flat shape with holes into well-formed triangles, with extra points inside where a surface bends.
+/// Points go in one by one, and edges flip until every triangle is as round as it can be (Delaunay).
+namespace transfuse
+
+priv struct Net {
+    p: Vec<(f64, f64)> = []
+    /// Three corners per triangle, the triangle across from each corner, and whether that edge must stay.
+    v: Vec<u32> = [], n: Vec<u32> = [], held: Vec<bool> = []
+    /// A triangle at each point.
+    home: Vec<u32> = []
+    last: u32 = 0u32
+}
+
+const NO_SIDE: u32 = 0xffffffffu32
+
+priv fn lies(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) }
+
+/// A net around everything between the two corners.
+priv fn net_over(low: (f64, f64), high: (f64, f64)) -> Net {
+    let w = std.f64.max(std.f64.max(high.0 - low.0, high.1 - low.1), 1.0e-6) * 40.0
+    let (x, y) = ((low.0 + high.0) / 2.0, (low.1 + high.1) / 2.0)
+    Net { p: [(x - w, y - w * 0.7), (x + w, y - w * 0.71), (x + w * 0.013, y + w)], v: [0, 1, 2], n: [NO_SIDE, NO_SIDE, NO_SIDE], held: [false, false, false], home: [0, 0, 0] }
+}
+
+priv fn Net.corner(t: Net, i: u64) -> (f64, f64) { t.p[t.v[i].to_u64()] }
+/// Which of the three corners of `t` is point `a`.
+priv fn Net.place_in(t: Net, k: u64, a: u32) -> u64 { if t.v[k * 3] == a { 0 } else if t.v[k * 3 + 1] == a { 1 } else { 2 } }
+priv fn Net.relink(mut t: Net, over: u32, was: u32, now: u32) { if over != NO_SIDE { let o = over.to_u64() * 3; for i in o..o + 3 { if t.n[i] == was { t.n[i] = now; return } } } }
+priv fn Net.put(mut t: Net, k: u64, v: [u32; 3], n: [u32; 3], held: [bool; 3]) {
+    for i in 0..3u64 {
+        if k * 3 + i < t.v.len() { t.v[k * 3 + i] = v[i]; t.n[k * 3 + i] = n[i]; t.held[k * 3 + i] = held[i] } else { t.v.push(v[i]); t.n.push(n[i]); t.held.push(held[i]) }
+        t.home[v[i].to_u64()] = k.to_u32()
+    }
+}
+
+/// The triangle that holds a point, by walking towards it.
+priv fn Net.find(t: Net, q: (f64, f64)) -> u64 {
+    let k = t.last.to_u64()
+    let most = t.v.len() / 3 + 10
+    let turn: u64 = 0
+    for _ in 0..most {
+        let next = NO_SIDE
+        turn += 1
+        for j in 0..3u64 {
+            // Starting at another side each time keeps the walk from going round.
+            let i = (j + turn) % 3
+            if lies(t.corner(k * 3 + (i + 1) % 3), t.corner(k * 3 + (i + 2) % 3), q) < 0.0 && t.n[k * 3 + i] != NO_SIDE { next = t.n[k * 3 + i]; break }
+        }
+        if next == NO_SIDE { return k }
+        k = next.to_u64()
+    }
+    k
+}
+
+/// Turns the edge across from corner `i` of `k`. Afterwards corner 0 of both is the same as before.
+priv fn Net.flip(mut t: Net, k: u64, i: u64) {
+    let o = t.n[k * 3 + i].to_u64()
+    let (a, b, c) = (t.v[k * 3 + i], t.v[k * 3 + (i + 1) % 3], t.v[k * 3 + (i + 2) % 3])
+    let j: u64 = 0
+    while j < 2 && t.n[o * 3 + j] != k.to_u32() { j += 1 }
+    let d = t.v[o * 3 + j]
+    let (n_ca, n_ab) = (t.n[k * 3 + (i + 1) % 3], t.n[k * 3 + (i + 2) % 3])
+    let (h_ca, h_ab) = (t.held[k * 3 + (i + 1) % 3], t.held[k * 3 + (i + 2) % 3])
+    // In the other one the corners go d, c, b.
+    let (n_bd, n_dc) = (t.n[o * 3 + (j + 1) % 3], t.n[o * 3 + (j + 2) % 3])
+    let (h_bd, h_dc) = (t.held[o * 3 + (j + 1) % 3], t.held[o * 3 + (j + 2) % 3])
+    t.put(k, [a, b, d], [n_bd, o.to_u32(), n_ab], [h_bd, false, h_ab])
+    t.put(o, [a, d, c], [n_dc, n_ca, k.to_u32()], [h_dc, h_ca, false])
+    t.relink(n_bd, o.to_u32(), k.to_u32())
+    t.relink(n_ca, k.to_u32(), o.to_u32())
+}
+
+/// Whether `d` is within the circle through the other three.
+priv fn in_ring(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let (ax, ay, bx, by, cx, cy): (f64, f64, f64, f64, f64, f64) = (a.0 - d.0, a.1 - d.1, b.0 - d.0, b.1 - d.1, c.0 - d.0, c.1 - d.1)
+    let (aa, bb, cc): (f64, f64, f64) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy)
+    let v = ax * (by * cc - bb * cy) - ay * (bx * cc - bb * cx) + aa * (bx * cy - by * cx)
+    v > 1.0e-12 * (aa * bb + bb * cc + cc * aa)
+}
+
+/// Puts a point in. With `apart`, points closer than that to others are left out. Returns its number.
+priv fn Net.point(mut t: Net, q: (f64, f64), apart: f64) -> u32 {
+    let k = t.find(q)
+    t.last = k.to_u32()
+    for i in 0..3u64 {
+        let d = span2(t.corner(k * 3 + i), q)
+        if d <= 1.0e-18 || d < apart * apart { return t.v[k * 3 + i] }
+        if apart > 0.0 && t.held[k * 3 + i] {
+            let (a, b) = (t.corner(k * 3 + (i + 1) % 3), t.corner(k * 3 + (i + 2) % 3))
+            if lies(a, b, q) < apart * std.f64.sqrt(span2(a, b)) * 0.7 { return t.v[k * 3 + i] }
+        }
+    }
+    let me = t.p.len().to_u32()
+    t.p.push(q)
+    t.home.push(0)
+    let (a, b, c) = (t.v[k * 3], t.v[k * 3 + 1], t.v[k * 3 + 2])
+    let (na, nb, nc) = (t.n[k * 3], t.n[k * 3 + 1], t.n[k * 3 + 2])
+    let (ha, hb, hc) = (t.held[k * 3], t.held[k * 3 + 1], t.held[k * 3 + 2])
+    let k1 = t.v.len() / 3
+    let k2 = k1 + 1
+    t.put(k, [me, b, c], [na, k1.to_u32(), k2.to_u32()], [ha, false, false])
+    t.put(k1, [me, c, a], [nb, k2.to_u32(), k.to_u32()], [hb, false, false])
+    t.put(k2, [me, a, b], [nc, k.to_u32(), k1.to_u32()], [hc, false, false])
+    t.relink(nb, k.to_u32(), k1.to_u32())
+    t.relink(nc, k.to_u32(), k2.to_u32())
+    let todo: Vec<u32> = [k.to_u32(), k1.to_u32(), k2.to_u32()]
+    let steps: u64 = 0
+    while todo.try_pop() is .Some(x) {
+        steps += 1
+        if steps > 100000 { break }
+        let f = x.to_u64()
+        let i = t.place_in(f, me)
+        let o = t.n[f * 3 + i]
+        if o == NO_SIDE || t.held[f * 3 + i] { continue }
+        let j: u64 = 0
+        while j < 2 && t.n[o.to_u64() * 3 + j] != x { j += 1 }
+        let d = t.corner(o.to_u64() * 3 + j)
+        let (p1, p2) = (t.corner(f * 3 + (i + 1) % 3), t.corner(f * 3 + (i + 2) % 3))
+        let flat = lies(q, p1, p2) <= 1.0e-14 * span2(p1, p2)
+        // Only a pair that bulges everywhere can take the other edge.
+        if (flat || in_ring(q, p1, p2, d)) && lies(q, p1, d) > 0.0 && lies(q, d, p2) > 0.0 { t.flip(f, i); todo.push(x); todo.push(o) }
+    }
+    me
+}
+
+/// All triangles at a point, as numbers of their corner there.
+priv fn Net.fan(t: Net, a: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let first = t.home[a.to_u64()]
+    let k = first
+    for _ in 0..100000u64 {
+        let i = t.place_in(k.to_u64(), a)
+        out.push(k.to_u64() * 3 + i)
+        k = t.n[k.to_u64() * 3 + (i + 1) % 3]
+        if k == NO_SIDE || k == first { break }
+    }
+    if k == NO_SIDE {
+        // It is at the rim: the other way round too.
+        k = first
+        for _ in 0..100000u64 {
+            let i = t.place_in(k.to_u64(), a)
+            k = t.n[k.to_u64() * 3 + (i + 2) % 3]
+            if k == NO_SIDE || k == first { break }
+            out.push(k.to_u64() * 3 + t.place_in(k.to_u64(), a))
+        }
+    }
+    out
+}
+/// The triangle with the edge from `a` to `b`, as the number of the corner across from it.
+priv fn Net.edge(t: Net, a: u32, b: u32) -> Option<u64> {
+    for c in t.fan(a) {
+        let (k, i) = (c / 3, c % 3)
+        if t.v[k * 3 + (i + 1) % 3] == b { return .Some(k * 3 + (i + 2) % 3) }
+        if t.v[k * 3 + (i + 2) % 3] == b { return .Some(k * 3 + (i + 1) % 3) }
+    }
+    .None
+}
+priv fn Net.hold(mut t: Net, c: u64) {
+    t.held[c] = true
+    let o = t.n[c]
+    if o != NO_SIDE { for i in o.to_u64() * 3..o.to_u64() * 3 + 3 { if t.n[i].to_u64() == c / 3 { t.held[i] = true } } }
+}
+
+/// Makes the line from `a` to `b` an edge that stays. False when another such line is in the way.
+priv fn Net.force(mut t: Net, a: u32, b: u32, deep: u64) -> bool {
+    if a == b { return true }
+    if t.edge(a, b) is .Some(c) { t.hold(c); return true }
+    if deep > 200 { return false }
+    let (pa, pb) = (t.p[a.to_u64()], t.p[b.to_u64()])
+    let long = std.f64.sqrt(span2(pa, pb))
+    // The edges that cross the line, each as its two ends.
+    let across: Vec<(u32, u32)> = []
+    let at: Option<u64> = .None
+    for c in t.fan(a) {
+        let (k, i) = (c / 3, c % 3)
+        let (r, l) = (t.v[k * 3 + (i + 1) % 3], t.v[k * 3 + (i + 2) % 3])
+        let (dr, dl) = (lies(pa, pb, t.p[r.to_u64()]), lies(pa, pb, t.p[l.to_u64()]))
+        let (pr, pl) = (t.p[r.to_u64()], t.p[l.to_u64()])
+        for (x, d) in [(r, dr), (l, dl)] {
+            // A point on the line itself parts it in two.
+            let px = t.p[x.to_u64()]
+            let ahead = (px.0 - pa.0) * (pb.0 - pa.0) + (px.1 - pa.1) * (pb.1 - pa.1)
+            if d <= 1.0e-11 * long * long && d >= -1.0e-11 * long * long && ahead > 0.0 && ahead < long * long { return t.force(a, x, deep + 1) && t.force(x, b, deep + 1) }
+        }
+        if dr < 0.0 && dl > 0.0 && lies(pr, pl, pa) > 0.0 { across.push((r, l)); at = .Some(k * 3 + i); break }
+    }
+    let .Some(c) = at else { return false }
+    let most = t.v.len()
+    for _ in 0..most {
+        if t.held[c] { return false }
+        let o = t.n[c]
+        if o == NO_SIDE { return false }
+        let j = o.to_u64() * 3
+        while j < o.to_u64() * 3 + 2 && t.n[j].to_u64() != c / 3 { j += 1 }
+        let x = t.v[j]
+        if x == b { break }
+        let d = lies(pa, pb, t.p[x.to_u64()])
+        if d <= 1.0e-11 * long * long && d >= -1.0e-11 * long * long { return t.force(a, x, deep + 1) && t.force(x, b, deep + 1) }
+        // On through the side that the line leaves by. Next to x come the left and the right end.
+        let (k, i) = (j / 3, j % 3)
+        let (l, r) = (t.v[k * 3 + (i + 1) % 3], t.v[k * 3 + (i + 2) % 3])
+        if d > 0.0 { across.push((r, x)); c = k * 3 + (i + 1) % 3 } else { across.push((x, l)); c = k * 3 + (i + 2) % 3 }
+    }
+    let (head, tries): (u64, u64) = (0, 0)
+    let limit = across.len() * across.len() * 4 + 100
+    while head < across.len() {
+        let (r, l) = across[head]
+        head += 1
+        tries += 1
+        if tries > limit || across.len() > 5000000 { return false }
+        let .Some(c) = t.edge(r, l) else { continue }
+        let (k, i) = (c / 3, c % 3)
+        let o = t.n[c]
+        if o == NO_SIDE || t.held[c] { return false }
+        let j = o.to_u64() * 3
+        while j < o.to_u64() * 3 + 2 && t.n[j].to_u64() != k { j += 1 }
+        let (x, y) = (t.v[c], t.v[j])
+        let (px, py, p1, p2) = (t.p[x.to_u64()], t.p[y.to_u64()], t.corner(k * 3 + (i + 1) % 3), t.corner(k * 3 + (i + 2) % 3))
+        if lies(px, p1, py) > 0.0 && lies(px, py, p2) > 0.0 {
+            t.flip(k, i)
+            if x != a && x != b && y != a && y != b {
+                let (dx, dy) = (lies(pa, pb, px), lies(pa, pb, py))
+                if dx > 0.0 && dy < 0.0 { across.push((y, x)) } else if dx < 0.0 && dy > 0.0 { across.push((x, y)) }
+            }
+        } else { across.push((r, l)) }
+    }
+    if t.edge(a, b) is .Some(e) { t.hold(e); true } else { false }
+}
+
+/// Where a level line crosses the outlines, from left to right.
+priv fn crossings(loops: [Vec<(f64, f64)>], y: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in loops { for i in 0..r.len() {
+        let (a, b) = (r[i], r[(i + 1) % r.len()])
+        if (a.1 <= y) != (b.1 <= y) { out.push(a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1)) }
+    } }
+    out.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    out
+}
+
+/// Points and triangles, each running to the left. The points of the outlines come first, in order.
+priv struct Cuts { p: Vec<(f64, f64)> = [], v: Vec<u32> = [] }
+
+/// `grid`: whether to put points inside, one step apart.
+priv fn cut_plate(loops: [Vec<(f64, f64)>], grid: bool) -> Option<Cuts> {
+    let (low, high): ((f64, f64), (f64, f64)) = ((1.0e300, 1.0e300), (-1.0e300, -1.0e300))
+    let many: u64 = 0
+    for r in loops { for q in r {
+        if !std.f64.is_finite(q.0) || !std.f64.is_finite(q.1) { return .None }
+        low = (std.f64.min(low.0, q.0), std.f64.min(low.1, q.1)); high = (std.f64.max(high.0, q.0), std.f64.max(high.1, q.1)); many += 1
+    } }
+    if many < 3 || high.0 - low.0 > 1.0e9 || high.1 - low.1 > 1.0e9 { return .None }
+    let t = net_over(low, high)
+    let seats: Vec<u32> = []
+    let out = Cuts {}
+    for r in loops { for q in r { out.p.push(q); seats.push(t.point(q, 0.0)) } }
+    let (from, clean): (u64, bool) = (0, true)
+    for r in loops {
+        for i in 0..r.len() { if !t.force(seats[from + i], seats[from + (i + 1) % r.len()], 0) { clean = false } }
+        from += r.len()
+    }
+    if grid && (high.0 - low.0) * (high.1 - low.1) < 4000000.0 {
+        let rows = std.f64.ceil(high.1 - low.1).to_u64()
+        for j in 1..std.num.max<u64>(rows, 1) {
+            let y = low.1 + (high.1 - low.1) * j.to_f64() / rows.to_f64()
+            let x = crossings(loops, y)
+            for k in 0..x.len() / 2 {
+                let (a, b) = (x[k * 2], x[k * 2 + 1])
+                let q = std.f64.floor(a) + (if j % 2 == 0 { 0.5 } else { 0.0 })
+                while q < b { if q > a { let _ = t.point((q, y), 0.45) }; q += 1.0 }
+            }
+        }
+    }
+    // Points of the net to numbers of ours. New ones go behind.
+    let ours: Vec<u32> = Vec.filled(t.p.len(), NO_SIDE)
+    for i in 0..seats.len() { if ours[seats[i].to_u64()] == NO_SIDE { ours[seats[i].to_u64()] = i.to_u32() } }
+    for i in 3..t.p.len() { if ours[i] == NO_SIDE { ours[i] = out.p.len().to_u32(); out.p.push(t.p[i]) } }
+    // Triangles that hang together without a line between them are all inside or all outside.
+    let n = t.v.len() / 3
+    let known: Vec<u8> = Vec.filled(n, 0u8)
+    for k in 0..n {
+        if known[k] != 0u8 { continue }
+        let group: Vec<u64> = [k]
+        let head: u64 = 0
+        let rim = false
+        known[k] = 3
+        while head < group.len() {
+            let x = group[head]
+            head += 1
+            for i in 0..3u64 {
+                if t.v[x * 3 + i] < 3u32 { rim = true }
+                let o = t.n[x * 3 + i]
+                if clean && o != NO_SIDE && !t.held[x * 3 + i] && known[o.to_u64()] == 0u8 { known[o.to_u64()] = 3; group.push(o.to_u64()) }
+            }
+        }
+        // The biggest one tells best on which side they are.
+        let (best, big): (u64, f64) = (k, -1.0)
+        for x in group { let s = lies(t.corner(x * 3), t.corner(x * 3 + 1), t.corner(x * 3 + 2)); if s > big { big = s; best = x } }
+        let (a, b, c) = (t.corner(best * 3), t.corner(best * 3 + 1), t.corner(best * 3 + 2))
+        let x = (a.0 + b.0 + c.0) / 3.0
+        let left: u64 = 0
+        for q in crossings(loops, (a.1 + b.1 + c.1) / 3.0) { if q < x { left += 1 } }
+        let inside = !rim && left % 2 == 1
+        for x in group { known[x] = if inside { 1 } else { 2 } }
+    }
+    for k in 0..n { if known[k] == 1u8 { for i in 0..3u64 { out.v.push(ours[t.v[k * 3 + i].to_u64()]) } } }
+    .Some(move out)
+}

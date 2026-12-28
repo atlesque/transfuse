@@ -96,6 +96,7 @@ priv fn specimen(f: Format) -> Vec<u8> {
             write_bundle(pages, if f == .Cbt { .Tar } else { .Zip }) ?? []
         }
         .Dicom | .Xcf | .Kra | .Ora | .Aseprite | .Piskel | .Exr | .Emf | .Wmf | .Eps => picture_samples(f)[0].clone()
+        .Usdz | .Usd | .Fbx | .Step | .Ifc | .ThreeDs | .Kmz | .Vox | .Md2 | .Xyz | .Pcd => model_sample(f)
         .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
         _ => []
     }
@@ -138,9 +139,10 @@ priv fn try_row(k: Kind) needs { std.test.Asserts } fails { Error, image.Error }
                 .Subtitle => std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nHello <i>you</i>\n")
                 .Archive => write_bundle([Packed { name: "a/b.txt", data: [65u8, 66], time: 1773565200 }], if source.single { .Gz } else { .Zip })?
                 .Font => specimen(.Ttf)
+                .Model => write_model(Model { meshes: [box_mesh(Dot3 { x: 1.0, y: 2.0, z: 3.0 })] }, .Stl)?
                 .Audio => write_audio(flac.Audio { format: flac.Format { sample_rate: 8000u32, channels: 1u8, bits_per_sample: 16u8 }, pcm_le: Vec.filled(8000, 9u8) }, .Wav, .Good)?
             }
-            let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Font => .Ttf, .Archive => if source.single { .Gz } else { .Zip } }
+            let known: Format = match source.family { .Image => .Png, .Data => .Json, .Document => .Markdown, .Subtitle => .Srt, .Audio => .Wav, .Font => .Ttf, .Model => .Stl, .Archive => if source.single { .Gz } else { .Zip } }
             data = if known == k.format { move start } else { convert(start, known, k.format)? }
         }
     }
@@ -154,12 +156,15 @@ priv fn try_row(k: Kind) needs { std.test.Asserts } fails { Error, image.Error }
     assert portrait(data, k.format).note.len() > 0
 }
 // All rows together would take longer than a test may.
-test "every row of the table does what it says, first part" { for i in 0..FORMATS.len() { if i % 6 == 0 { try_row(FORMATS[i])? } } }
-test "every row of the table does what it says, second part" { for i in 0..FORMATS.len() { if i % 6 == 1 { try_row(FORMATS[i])? } } }
-test "every row of the table does what it says, third part" { for i in 0..FORMATS.len() { if i % 6 == 2 { try_row(FORMATS[i])? } } }
-test "every row of the table does what it says, fourth part" { for i in 0..FORMATS.len() { if i % 6 == 3 { try_row(FORMATS[i])? } } }
-test "every row of the table does what it says, fifth part" { for i in 0..FORMATS.len() { if i % 6 == 4 { try_row(FORMATS[i])? } } }
-test "every row of the table does what it says, sixth part" { for i in 0..FORMATS.len() { if i % 6 == 5 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, first part" { for i in 0..FORMATS.len() { if i % 9 == 0 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, second part" { for i in 0..FORMATS.len() { if i % 9 == 1 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, third part" { for i in 0..FORMATS.len() { if i % 9 == 2 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, fourth part" { for i in 0..FORMATS.len() { if i % 9 == 3 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, fifth part" { for i in 0..FORMATS.len() { if i % 9 == 4 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, sixth part" { for i in 0..FORMATS.len() { if i % 9 == 5 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, seventh part" { for i in 0..FORMATS.len() { if i % 9 == 6 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, eighth part" { for i in 0..FORMATS.len() { if i % 9 == 7 { try_row(FORMATS[i])? } } }
+test "every row of the table does what it says, ninth part" { for i in 0..FORMATS.len() { if i % 9 == 8 { try_row(FORMATS[i])? } } }
 
 test "documents from other programs keep their words and shape" {
     assert words_of(.Odt)? == "## Top\n\nOne **bold** (note)\n\n1. first\n   - deeper\n"
