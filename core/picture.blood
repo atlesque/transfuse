@@ -49,6 +49,30 @@ pub fn decode_image(data: [u8], from: Format) -> image.Image fails { Error } {
         .Ora => return decode_merged(data, "OpenRaster picture")?
         .Aseprite => return decode_aseprite(data)?
         .Piskel => return decode_piskel(data)?
+        .Sun => return decode_sun(data)?
+        .Sixel => return decode_sixel(data)?
+        .Dpx => return decode_dpx(data)?
+        .Cineon => return decode_cineon(data)?
+        .Xwd => return decode_xwd(data)?
+        .Pict => return decode_pict(data)?
+        .Jng => return decode_jng(data)?
+        .Jls => return decode_jls(data)?
+        .PhotoCd => return decode_photocd(data)?
+        .Miff => return decode_miff(data)?
+        .Vicar => return decode_vicar(data)?
+        .Viff => return decode_viff(data)?
+        .Vips => return decode_vips(data)?
+        .Cals => return decode_cals(data)?
+        .Msp => return decode_msp(data)?
+        .MacPaint => return decode_macpaint(data)?
+        .Pix => return decode_pix(data)?
+        .Avs => return decode_avs(data)?
+        .Aai => return decode_aai(data)?
+        .Mtv => return decode_mtv(data)?
+        .Hrz => return decode_hrz(data)?
+        .Otb => return decode_otb(data)?
+        .Rgf => return decode_rgf(data)?
+        .Zx => return decode_zx(data)?
         _ => {}
     }
     let got = try { image.decode(data, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })? } catch {
@@ -76,6 +100,9 @@ pub fn encode_image(move src: image.Image, to: Format, quality: Quality) -> Vec<
         .Hdr => return encode_hdr(src)
         .Fits => return encode_fits(src)
         .Dds => return encode_dds(src)
+        .Sun => return encode_sun(src)
+        .Sixel => return encode_sixel(src)
+        .Dpx => return encode_dpx(src)
         _ => {}
     }
     try {

@@ -182,6 +182,11 @@ fn draw_program(d0: [u8], most: u64) -> image.Image fails { Error } {
     let c = Canvas.new(w, h)
     let k = k0 * 96.0 / 72.0 * c.fine.to_f64()
     let home = Bend { a: k, d: -k, e: -b[0] * k, f: b[3] * k }
+    let e = ran_program(d, move c, home, most)?
+    e.c.done()?
+}
+/// Runs a program to its end.
+fn ran_program(d: [u8], move c: Canvas, home: Bend, most: u64) -> Easel fails { Error } {
     let e = Easel { c: move c, most, home, g: Look { m: home }, ids: Map.new<str, u64>(), bound: Map.new<u64, bool>(), type_: Typesetter { shapes: Map.new<u64, Outline>(), fonts: Map.new<u64, u64>() } }
     e.fences.push(e.c.clip.clone())
     e.furnish()
@@ -194,7 +199,7 @@ fn draw_program(d0: [u8], most: u64) -> image.Image fails { Error } {
     e.pipes.push(Pipe { d: d.to_vec() })
     e.frames.push(.Source(0))
     e.run(0)?
-    e.c.done()?
+    e
 }
 
 /// Which part of the page the picture is on. The end of the file can say it when the start doesn't.

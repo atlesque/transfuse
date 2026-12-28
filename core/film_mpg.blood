@@ -244,6 +244,20 @@ priv fn from_gather(move all: Vec<Gather>, what: str) -> Movie fails { Error } {
 /// Cuts a bare strand where the next picture starts.
 fn cut_beats(d: [u8], p: Pack) -> Vec<Beat> {
     let out: Vec<Beat> = []
+    if p == .Mjpeg {
+        // One JPEG after the other. A small one inside another stands in a part that is stepped over.
+        let at: u64 = 0
+        while at + 4 <= d.len() {
+            if d[at] != 255 || d[at + 1] != 0xd8 { at += 1; continue }
+            let from = at
+            at += 2
+            while at + 4 <= d.len() && d[at] == 255 && d[at + 1] != 0xda { at += 2 + HIGH.u16(d, at + 2) }
+            while at + 2 <= d.len() && !(d[at] == 255 && d[at + 1] == 0xd9) { at += 1 }
+            at = std.num.min<u64>(at + 2, d.len())
+            out.push(Beat { at: from, size: at - from, show: out.len().to_i64(), key: true })
+        }
+        return out
+    }
     if p == .Av1 {
         let (from, at, key): (u64, u64, bool) = (0, 0, false)
         for o in obu_places(d) {

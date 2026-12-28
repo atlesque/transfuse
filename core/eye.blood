@@ -8,7 +8,7 @@ struct Shown { planes: Option<Planes> = .None, dots: Option<image.Image> = .None
 struct Watcher {
     strand: u64
     /// What the reader for this kind of packing keeps between pictures: one of these holds one.
-    sheets: Vec<Sheets> = [], avc: Vec<Avc> = [], hevc: Vec<HevcFilm> = [], vp8: Vec<Vp8> = [], vp9: Vec<Vp9> = [], av1: Vec<Av1Reel> = [], mpeg: Vec<Mpeg> = []
+    sheets: Vec<Sheets> = [], avc: Vec<Avc> = [], hevc: Vec<HevcFilm> = [], vp8: Vec<Vp8> = [], vp9: Vec<Vp9> = [], av1: Vec<Av1Reel> = [], mpeg: Vec<Mpeg> = [], mp4v: Vec<Mp4v> = [], theora: Vec<Theora> = []
     /// How many bytes tell the length of a piece, or 0 for start codes.
     held: u64 = 0
     next: u64 = 0
@@ -25,7 +25,7 @@ struct Watcher {
 }
 
 /// The ways of packing that can be watched here.
-fn can_watch(p: Pack) -> bool { p == .Dots || p == .Mjpeg || p == .Gif || p == .Apng || p == .Avc || p == .Hevc || p == .Vp8 || p == .Vp9 || p == .Av1 || p == .Mpeg2 }
+fn can_watch(p: Pack) -> bool { p == .Dots || p == .Mjpeg || p == .Gif || p == .Apng || p == .Avc || p == .Hevc || p == .Vp8 || p == .Vp9 || p == .Av1 || p == .Mpeg2 || p == .Mpeg4 || p == .H263 || p == .Spark || p == .Theora }
 
 fn Watcher.open(m: Movie, strand: u64) -> Watcher fails { Error } {
     let s = m.strands[strand]
@@ -38,6 +38,11 @@ fn Watcher.open(m: Movie, strand: u64) -> Watcher fails { Error } {
         .Vp9 => w.vp9.push(vp9_open())
         .Av1 => w.av1.push(av1_open())
         .Mpeg2 => { w.mpeg.push(mpeg_open()); if s.setup.len() > 0 { w.mpeg[0].feed(s.setup, NOWHEN, mut w.ready)? } }
+        .Mpeg4 | .H263 | .Spark => {
+            w.mp4v.push(mp4v_open(if s.pack == .Mpeg4 { 0 } else if s.pack == .H263 { 1 } else { 2 }))
+            if s.pack == .Mpeg4 && s.setup.len() > 0 { w.mp4v[0].feed(s.setup, NOWHEN, mut w.ready)? }
+        }
+        .Theora => w.theora.push(theora_open(s.setup)?)
         .Avc => { w.avc.push(avc_open()); w.held = w.avc[0].set_up(s.setup) }
         _ => fail Error { message: "The pictures in this ${m.called}, ${called_well(s)}, can't be read yet." }
     }
@@ -81,8 +86,8 @@ fn pace_of(s: Strand) -> (u64, u64) {
         mean = (times[times.len() - 1] - times[0]).to_f64() / (to - from).to_f64()
         return near_pace(s.scale, if s.every > 0 && std.f64.abs(mean - s.every.to_f64()) < mean * 0.05 { s.every.to_f64() } else { mean })
     }
-    // A film with pauses goes by its usual step.
-    let step = if times.len() == count && std.f64.abs(mean - middle) <= std.f64.max(1.0, middle * 0.02) { mean } else { middle }
+    // A film with pauses goes by its usual step. Fine clocks round every time to a tick, coarse ones count pictures.
+    let step = if times.len() == count && std.f64.abs(mean - middle) <= std.f64.max(if middle < 10.0 { 0.0 } else { 1.0 }, middle * 0.02) { mean } else { middle }
     near_pace(s.scale, step)
 }
 
@@ -135,6 +140,7 @@ priv fn Watcher.flush(mut w: Watcher) fails { Error } {
     if w.avc.len() > 0 { w.avc[0].flush(mut w.ready) }
     if w.hevc.len() > 0 { w.hevc[0].flush(mut w.ready) }
     if w.mpeg.len() > 0 { w.mpeg[0].flush(mut w.ready) }
+    if w.mp4v.len() > 0 { w.mp4v[0].flush(mut w.ready) }
 }
 
 priv fn Watcher.feed(mut w: Watcher, s: Strand, d: [u8], show: i64) fails { Error } {
@@ -149,6 +155,8 @@ priv fn Watcher.feed(mut w: Watcher, s: Strand, d: [u8], show: i64) fails { Erro
         .Vp9 => w.vp9[0].feed(d, show, mut w.ready)?
         .Av1 => w.av1[0].feed(d, show, mut w.ready)?
         .Mpeg2 => w.mpeg[0].feed(d, show, mut w.ready)?
+        .Mpeg4 | .H263 | .Spark => w.mp4v[0].feed(d, show, mut w.ready)?
+        .Theora => w.theora[0].feed(d, show, mut w.ready)?
         .Avc => w.avc[0].feed(d, w.held, show, mut w.ready)?
         .Gif => { w.sheets[0].turn(s.setup, d)?; let q = w.sheets[0].shot(); w.ready.push(Shown { dots: .Some(move q), show }) }
         .Apng => { w.sheets[0].lay(s.setup, d)?; let q = w.sheets[0].shot(); w.ready.push(Shown { dots: .Some(move q), show }) }

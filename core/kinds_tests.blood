@@ -3,7 +3,7 @@ namespace transfuse
 // Samples of the kinds that Transfuse only reads. The others are made on the spot.
 
 /// A zip with these parts.
-priv fn zipped(parts: [(str, str)]) -> Vec<u8> {
+fn zipped(parts: [(str, str)]) -> Vec<u8> {
     let z = zip.Archive.new()
     for p in parts { let _ = try z.put(p.0, std.bytes.of_str(p.1), .Stored) }
     z.to_bytes()
@@ -46,7 +46,7 @@ const LHA_SAMPLE: str = "KgAtbGhkLQAAAAAAAAAAEHW2aSACAAAABQAA0HQDAAEIAAJkb2Nz/wA
 /// A font of four signs, made for this: A, a, an accent, and the two together.
 const DROP_FONT: str = "eNqFU89rE0EYfd/spo3aaqCReBBZmhoEU9ou/mhF1JagF6FYD/ZUXbJpImzMElOM4kE8lYDgQXrXm6AI4qGHHjx51UP/AAuCHsRT9FDQ9c3ugEtL8YOZee/NzJtvvtmFANiPR7DgzF+fcGfPzb0B5ATVW9WmF8pLOUb+jPxqPbi//PjDvTL5d/KHjZrnTx59ERC/YjvToJB5IL+Iv7CNNZqdrvpBBFllNxS0qh4uoEr+WfOm1w0xDIc8S+7c8Zq1scm3VwDVIP8Ytu52sI7XgDVNXobOlW1ps9O7eej8T1jWN+3+9cbEUnpUi+oTBwsKSXCP5UT0UD0yVy3GTumQWMkwG4VcamcSirOW6slTrrDx/7DS5CKDwyy29lzvmMx0+ObExCXPXuLRxnT8UlnOKbp5eIetKIqdDY7eR8+j+ai463bDOI4pVl5MdTa0/5SIlKWsNn5XkvMgfeljEEPAiHs4Xxw9faowmnNy2zrWuLavgf9nU/RL+KqE7cRp5GzB911VWnPjfOjD+pdiz8uwunkHl7ScxbLJTOIqirnpIFmCbZ59wOAB4oK+vb2PShZFgxUO4qTBNo5gxuAB4muVditcqNVXAq+toZPC4wajgjZaCLGAGupYQcDy/VOdPfTxHfqOL2R3ZPQfwO1PcPsvNzeAZg=="
 
-priv fn unbase(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
+fn unbase(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
 priv fn dot_png() -> Vec<u8> { image.png_encode(image.Image { w: 4u32, h: 2u32, pixels: Vec.filled(32, 200u8) }) ?? [] }
 
 /// Two pixels: red, and blue that is half see-through on white.
@@ -102,11 +102,12 @@ priv fn specimen(f: Format) -> Vec<u8> {
         }
         .Dicom | .Xcf | .Kra | .Ora | .Aseprite | .Piskel | .Exr | .Emf | .Wmf | .Eps => picture_samples(f)[0].clone()
         .Wavpack | .Ape | .Amr | .Spx | .Dolby | .Wma | .Dsf | .Dff | .Mod | .S3m | .Xm | .It | .Composer | .Mtm | .Far | .Ult | .Okt | .Stm | .Med | .Midi | .Ring | .Mp2 => sound_sample(f)
-        .Usdz | .Usd | .Fbx | .Step | .Ifc | .ThreeDs | .Kmz | .Vox | .Md2 | .Xyz | .Pcd => model_sample(f)
+        .Usdz | .Usd | .Fbx | .Step | .Ifc | .ThreeDs | .X3db | .Kmz | .Vox | .Md2 | .Xyz | .Pcd => model_sample(f)
+        .Htmlz => zipped([("index.html", "<h1>Top</h1><p>One <b>two</b></p>"), ("metadata.opf", "<package/>")])
         .Doc | .Ppt | .Abw | .Hwp | .Hwpx | .Pages | .Mobi | .Chm | .Eml | .Msg | .Djvu => office_samples(f)[0].clone()
         .Jp2 | .Jxr | .Jxl | .Avif | .Raw => photo_sample(f)
         .Pdf => picture_pdf(b"\xff\xd8\xff\xd9", 4, 4, false)
-        _ => []
+        _ => rare_sample(f)
     }
 }
 
@@ -116,7 +117,7 @@ priv fn unhex(text: str) -> Vec<u8> {
     out
 }
 
-priv fn words_of_file(data: [u8], f: Format) -> str fails { Error } { utf8(convert(data, f, .Markdown)?)? }
+fn words_of_file(data: [u8], f: Format) -> str fails { Error } { utf8(convert(data, f, .Markdown)?)? }
 priv fn words_of(f: Format) -> str fails { Error } { utf8(convert(specimen(f), f, .Markdown)?)? }
 
 test "every kind has one row and names of its own" {

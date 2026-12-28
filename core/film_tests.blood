@@ -23,6 +23,11 @@ fn film_specimen(f: Format) -> Vec<u8> {
     }
     if text.len() > 0 { return std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
     if f == .Yuv { let d = moving_dots(176, 144, 2); return d[d.len() - 38016..d.len()].to_vec() }
+    if f == .Mjpeg {
+        let out: Vec<u8> = []
+        for v in [40u8, 200] { out.push_bytes(convert(image.png_encode(image.Image { w: 48u32, h: 32u32, pixels: Vec.filled(6144, v) }) ?? [], .Png, .Jpeg) ?? []) }
+        return out
+    }
     if f == .Y4m { moving_dots(48, 32, 4) } else { [] }
 }
 
@@ -38,7 +43,7 @@ priv fn moving_dots(w: u64, h: u64, n: u64) -> Vec<u8> {
 }
 
 /// The checksum of all pictures, dot by dot.
-priv fn film_sum(d: [u8], f: Format) -> u64 fails { Error } { let y = convert(d, f, .Yuv)?; std.hash.crc32(y).to_u64() }
+fn film_sum(d: [u8], f: Format) -> u64 fails { Error } { let y = convert(d, f, .Yuv)?; std.hash.crc32(y).to_u64() }
 
 test "every kind of packed picture comes out dot for dot" {
     for t in [(FILM_AVC, Format.H264, 1694233171u64), (FILM_HEVC, Format.H265, 1452569333u64), (FILM_MPEG, Format.Mpg, 1222589552u64), (FILM_AV1, Format.Obu, 3872608040u64), (FILM_VP8, Format.Ivf, 622803193u64), (FILM_VP9, Format.Ivf, 2140982125u64)] {
@@ -136,7 +141,7 @@ test "a film goes step by step and says how far it is" {
 }
 
 /// Changes, cuts and doubles bytes all over a file, and reads what is left. Anything goes but a crash.
-priv fn hurt_film(d: [u8], f: Format, seed: u64, trials: u64) {
+fn hurt_film(d: [u8], f: Format, seed: u64, trials: u64) {
     let r = seed
     for k in 0..trials {
         let e = d.to_vec()

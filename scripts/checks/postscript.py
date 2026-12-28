@@ -118,3 +118,8 @@ if module("numpy") and module("PIL"):
         off = np.abs(a - b)
         # A thin line can fall a little to the side, so single spots may differ, but no surface. Fonts that are only named look a little different.
         check(f"{path} -> png, as Ghostscript draws it", near and off.mean() < 6 and (off.max(-1) > 60).mean() < (0.05 if name == "letters" else 0.01), f"{off.mean() / 2.55:.2f}% off, {(off.max(-1) > 60).mean() * 100:.2f}% of the sheet looks different")
+
+    # A page meant for a printer is the same language.
+    open("page.ps", "w").write("%!PS\n%%BoundingBox: 0 0 300 200\n" + SAMPLES["shapes"].strip() + "\nshowpage\nshowpage\n%%EOF\n")
+    if make("page.ps", "page-ps.png") and make("shapes.eps", "page-eps.png"):
+        check("the first page of a PS file is drawn", open("page-ps.png", "rb").read() == open("page-eps.png", "rb").read())

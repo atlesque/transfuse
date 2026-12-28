@@ -100,7 +100,7 @@ priv fn turned(c: [Curve]) -> Vec<Curve> {
     out
 }
 
-priv fn near(v: f64) -> i64 { std.num.clamp<f64>(std.f64.floor(v + 0.5), -32768.0, 32767.0).to_i64() }
+fn near(v: f64) -> i64 { std.num.clamp<f64>(std.f64.floor(v + 0.5), -32768.0, 32767.0).to_i64() }
 
 // --- PostScript outlines ---
 
@@ -441,7 +441,7 @@ priv fn Font.edges(mut f: Font, lefts: Vec<i64>) {
 }
 
 /// Writes a number as these small programs do.
-priv fn put_number(mut out: Vec<u8>, v: i64) {
+fn put_number(mut out: Vec<u8>, v: i64) {
     if v >= -107 && v <= 107 { out.push((v + 139).to_u8()) }
     else if v >= 108 && v <= 1131 { let u = (v - 108).to_u64(); out.push((247 + u / 256).to_u8()); out.push((u & 255).to_u8()) }
     else if v <= -108 && v >= -1131 { let u = (-v - 108).to_u64(); out.push((251 + u / 256).to_u8()); out.push((u & 255).to_u8()) }
@@ -506,7 +506,7 @@ fn to_cubic(mut f: Font) fails { Error } {
 }
 
 /// A PostScript font whose letters go by number.
-priv fn cff_of(letters: Vec<Vec<u8>>, name: str, em: u64) -> Vec<u8> {
+fn cff_of(letters: Vec<Vec<u8>>, name: str, em: u64) -> Vec<u8> {
     let out: Vec<u8> = [1u8, 0, 4, 4]
     let safe = std.bytes.Bytes.new()
     for i in 0..name.len() { let c = name.byte(i); if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' { if safe.len() < 63 { safe.push_byte(c) } } }

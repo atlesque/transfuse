@@ -46,6 +46,20 @@ pub fn read_audio(data: [u8], from: Format) -> flac.Audio fails { Error } {
         .Amr => return read_amr(data)?
         .Ape => return read_ape(data)?
         .Wavpack => return read_wavpack(data)?
+        .Sphere => return read_sphere(data)?
+        .Ircam => return read_ircam(data)?
+        .Avr => return read_avr(data)?
+        .Paf => return read_paf(data)?
+        .Pvf => return read_pvf(data)?
+        .Sox => return read_sox(data)?
+        .Hcom => return read_hcom(data)?
+        .Adx => return read_adx(data)?
+        .Vag => return read_vag(data)?
+        .Ast => return read_ast(data)?
+        .Brstm => return read_brstm(data)?
+        .Westwood => return read_westwood(data)?
+        .Dfpwm => return read_dfpwm(data)?
+        .G722 => return read_g722(data)?
         _ => {}
     }
     read_wav(data)?
@@ -64,6 +78,7 @@ pub fn write_audio(move a: flac.Audio, to: Format, quality: Quality) -> Vec<u8> 
     if to == .Ogg { return write_ogg(a, quality)? }
     if to == .Opus { return write_opus(a, quality)? }
     if to == .Au { return write_au(a)? }
+    if to == .Sphere { return write_sphere(a) }
     if to == .Qoa { return write_qoa(a)? }
     match to {
         .W64 => return write_w64(a)

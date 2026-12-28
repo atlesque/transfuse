@@ -175,7 +175,7 @@ priv fn Easel.outline(mut e: Easel, font: u64, name: Thing) -> u64 fails { Error
     e.type_.shapes.insert(key, move made)
     key
 }
-priv fn Easel.cast(mut e: Easel, font: u64, name: Thing) -> Outline fails { Error } {
+fn Easel.cast(mut e: Easel, font: u64, name: Thing) -> Outline fails { Error } {
     if e.look(font, "BuiltIn") is .Whole(face) {
         let c = letter_named(mut e.type_, e.named(name)).to_u64()
         let (wide, f, g) = e.type_.faces.width(face.to_u64(), c)

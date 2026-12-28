@@ -1,0 +1,459 @@
+/// 3D files of games and older studios: Half-Life's SMD, MilkShape, Quake III, LightWave, AC3D and 3D Studio's text.
+/// Pictures on them stand in files of their own, which aren't here, so only colours come along.
+namespace transfuse
+
+/// The one model of a packed file that ends like this.
+fn packed_model(d: [u8], end: str, kind: str) -> Vec<u8> fails { Error } {
+    let files = read_zip(d)?
+    for f in files { if lower(f.name).ends_with(end) { return f.data.clone() } }
+    fail shape_bad(kind)
+}
+fn read_zae(d: [u8]) -> Model fails { Error } {
+    let files = read_zip(d)?
+    for i in 0..files.len() { if lower(files[i].name).ends_with(".dae") { let text = files[i].data.clone(); return read_dae(text, files)? } }
+    fail shape_bad("ZAE")
+}
+
+// --- Reading by words ---
+
+/// Walks through a text file: words, texts in quotes and numbers.
+priv struct Stroll { d: Vec<u8>, at: u64 = 0 }
+
+priv fn Stroll.word(mut r: Stroll) -> str {
+    skip_gap(r.d, mut r.at, true)
+    if r.at < r.d.len() && r.d[r.at] == '"' {
+        let from = r.at + 1
+        let k = from
+        while k < r.d.len() && r.d[k] != '"' && r.d[k] != 10u8 { k += 1 }
+        r.at = std.num.min<u64>(k + 1, r.d.len())
+        return letters_of(r.d[from..k])
+    }
+    let (from, to) = word_at(r.d, mut r.at, true)
+    // Other signs that nobody sees are no word, but have to be passed.
+    if from == to && r.at < r.d.len() { r.at += 1 }
+    letters_of(r.d[from..to])
+}
+priv fn Stroll.real(mut r: Stroll) -> f64 { real_at(r.d, mut r.at, true) ?? 0.0 }
+priv fn Stroll.whole(mut r: Stroll) -> u64 { let v = whole_from(r.real()); if v < 0 { NO_SKIN.to_u64() } else { std.num.min<u64>(v.to_u64(), NO_SKIN.to_u64()) } }
+priv fn Stroll.dot(mut r: Stroll) -> Dot3 { let (x, y) = (r.real(), r.real()); Dot3 { x, y, z: r.real() } }
+/// The rest of this line.
+priv fn Stroll.line(mut r: Stroll) -> str { let from = r.at; let to = line_end(r.d, from); r.at = std.num.min<u64>(to + 1, r.d.len()); letters_of(r.d[from..to]).trim().clone() }
+priv fn Stroll.done(r: Stroll) -> bool { r.at >= r.d.len() }
+/// Steps over a group in braces of which the first brace is still to come.
+priv fn Stroll.leap(mut r: Stroll) {
+    let deep: u64 = 0
+    while !r.done() {
+        let w = r.word()
+        if w == "{" { deep += 1 } else if w == "}" { if deep <= 1 { return }; deep -= 1 } else if deep == 0 { return }
+    }
+}
+
+// --- Half-Life ---
+
+fn is_smd(d: [u8]) -> bool { let at: u64 = 0; let n = word_at(d, mut at, true); starts(d[n.0..n.1], b"version") && n.1 - n.0 == 7 && find_word(d[0..std.num.min<u64>(d.len(), 400)], b"nodes", 0) is .Some(_) }
+
+fn read_smd(d: [u8]) -> Model fails { Error } {
+    if !is_smd(d) { fail shape_bad("SMD") }
+    let r = Stroll { d: d.to_vec() }
+    let m = Model { up: 'z' }
+    let names: Vec<str> = []
+    let e = Mesh {}
+    let f = Finder {}
+    while !r.done() { if r.line() == "triangles" { break } }
+    while !r.done() {
+        let skin = r.line()
+        if skin == "end" { break }
+        if skin.len() == 0 { continue }
+        let which = position(names, skin)
+        if which == names.len() {
+            if which >= 10000 { fail shape_bad("SMD") }
+            names.push(skin.clone())
+            m.finishes.push(Finish { name: skin })
+        }
+        let ring: Vec<u32> = []
+        for _ in 0..3u64 {
+            // Which bone it hangs on doesn't matter while nothing moves.
+            let _ = r.whole()
+            let (p, n, s, t) = (r.dot(), r.dot(), r.real(), r.real())
+            let _ = r.line()
+            let (i, first) = f.place(corner_key(p, n, s, t))
+            if first { e.at.push(p); e.lean.push(n); e.spot.push((s, t)) }
+            ring.push(i)
+        }
+        e.face_in(ring, which.to_u32())
+    }
+    if e.ends.len() == 0 { fail Error { message: "This SMD holds only movement. The shape is in another file." } }
+    m.meshes.push(move e)
+    m
+}
+priv fn position(names: [str], name: str) -> u64 { let i = names.len(); while i > 0 { i -= 1; if names[i] == name { return i } }; names.len() }
+/// One key for a point with its direction and place on the picture.
+priv fn corner_key(p: Dot3, n: Dot3, s: f64, t: f64) -> (u64, u64, u64) {
+    let (a, b, c) = dot_key(p)
+    let (i, j, k) = dot_key(n)
+    let (u, v, _) = dot_key(Dot3 { x: s, y: t })
+    (a ^ (i >> 7) ^ (u >> 13), b ^ (j >> 7) ^ (v >> 13), c ^ (k >> 7) ^ (u >> 3) ^ (v >> 9))
+}
+
+// --- MilkShape ---
+
+fn read_ms3d(d: [u8]) -> Model fails { Error } {
+    if !starts(d, b"MS3D000000") || d.len() < 20 { fail shape_bad("MS3D") }
+    let count = LOW.u16(d, 14)
+    let at = 16 + count * 15
+    if at + 2 > d.len() { fail shape_bad("MS3D") }
+    let faces = LOW.u16(d, at)
+    let first = at + 2
+    at = first + faces * 70
+    if at + 2 > d.len() { fail shape_bad("MS3D") }
+    let m = Model { up: 'y' }
+    let groups = LOW.u16(d, at)
+    at += 2
+    for _ in 0..groups {
+        if at + 35 > d.len() { fail shape_bad("MS3D") }
+        let n = LOW.u16(d, at + 33)
+        let skin = at + 35 + n * 2
+        if skin >= d.len() { fail shape_bad("MS3D") }
+        let e = Mesh { name: fixed_text(d, at + 1, 32) }
+        let f = Finder {}
+        for i in 0..n {
+            let face = LOW.u16(d, at + 35 + i * 2)
+            if face >= faces { continue }
+            let o = first + face * 70
+            let ring: Vec<u32> = []
+            for k in 0..3u64 {
+                let p = LOW.u16(d, o + 2 + k * 2)
+                if p >= count { continue }
+                let lean = Dot3 { x: real4(d, o + 8 + k * 12, LOW), y: real4(d, o + 12 + k * 12, LOW), z: real4(d, o + 16 + k * 12, LOW) }
+                let place = Dot3 { x: real4(d, 17 + p * 15, LOW), y: real4(d, 21 + p * 15, LOW), z: real4(d, 25 + p * 15, LOW) }
+                let (s, t) = (real4(d, o + 44 + k * 4, LOW), 1.0 - real4(d, o + 56 + k * 4, LOW))
+                let (j, new) = f.place(corner_key(place, lean, s, t))
+                if new { e.at.push(place); e.lean.push(lean); e.spot.push((s, t)) }
+                ring.push(j)
+            }
+            e.face_in(ring, if d[skin] < 128 { d[skin].to_u32() } else { NO_SKIN })
+        }
+        m.meshes.push(move e)
+        at = skin + 1
+    }
+    let skins = LOW.u16(d, at)
+    at += 2
+    for _ in 0..skins {
+        if at + 361 > d.len() { break }
+        m.finishes.push(Finish { name: fixed_text(d, at, 32), colour: [part4(d, at + 48), part4(d, at + 52), part4(d, at + 56), part4(d, at + 100)], glow: [part4(d, at + 80), part4(d, at + 84), part4(d, at + 88)] })
+        at += 361
+    }
+    m
+}
+priv fn fixed_text(d: [u8], from: u64, long: u64) -> str { let at = from; zero_text(d, mut at, std.num.min<u64>(from + long, d.len())) }
+
+/// A part of a colour.
+priv fn part4(d: [u8], at: u64) -> f64 { std.f64.clamp(real4(d, at, LOW), 0.0, 1.0) }
+priv fn short_low(d: [u8], at: u64) -> f64 { let v = LOW.u16(d, at); if v < 32768 { v.to_f64() } else { v.to_f64() - 65536.0 } }
+
+// --- Quake III ---
+
+fn read_md3(d: [u8]) -> Model fails { Error } {
+    if !starts(d, b"IDP3") || d.len() < 108 { fail shape_bad("MD3") }
+    let m = Model { up: 'z' }
+    let at = LOW.u32(d, 100)
+    for _ in 0..std.num.min<u64>(LOW.u32(d, 84), 1000) {
+        if at + 108 > d.len() { fail shape_bad("MD3") }
+        if !starts(d[at..at + 4], b"IDP3") { fail shape_bad("MD3") }
+        let (skins, points, faces) = (LOW.u32(d, at + 76), LOW.u32(d, at + 80), LOW.u32(d, at + 84))
+        let (tri, skin, st, xyz, end) = (at + LOW.u32(d, at + 88), at + LOW.u32(d, at + 92), at + LOW.u32(d, at + 96), at + LOW.u32(d, at + 100), LOW.u32(d, at + 104))
+        // The first pose: more of them follow.
+        if points > 1000000 || faces > 4000000 || tri + faces * 12 > d.len() || st + points * 8 > d.len() || xyz + points * 8 > d.len() || end < 108 { fail shape_bad("MD3") }
+        let e = Mesh { name: fixed_text(d, at + 4, 64) }
+        for i in 0..points {
+            let o = xyz + i * 8
+            e.at.push(Dot3 { x: short_low(d, o) / 64.0, y: short_low(d, o + 2) / 64.0, z: short_low(d, o + 4) / 64.0 })
+            // Two angles, 256 steps in the round.
+            let (down, round) = (d[o + 6].to_f64() * 3.141592653589793 / 128.0, d[o + 7].to_f64() * 3.141592653589793 / 128.0)
+            e.lean.push(Dot3 { x: std.f64.cos(round) * std.f64.sin(down), y: std.f64.sin(round) * std.f64.sin(down), z: std.f64.cos(down) })
+            e.spot.push((real4(d, st + i * 8, LOW), 1.0 - real4(d, st + i * 8 + 4, LOW)))
+        }
+        let which = NO_SKIN
+        if skins > 0 && skin + 64 <= d.len() { which = m.finishes.len().to_u32(); m.finishes.push(Finish { name: fixed_text(d, skin, 64) }) }
+        // These run with the clock.
+        for i in 0..faces { e.face_in([LOW.u32(d, tri + i * 12).to_u32(), LOW.u32(d, tri + i * 12 + 8).to_u32(), LOW.u32(d, tri + i * 12 + 4).to_u32()], which) }
+        m.meshes.push(move e)
+        at += end
+    }
+    m
+}
+
+// --- LightWave ---
+
+fn is_lwo(d: [u8]) -> bool { d.len() > 20 && starts(d, b"FORM") && (starts(d[8..12], b"LWOB") || starts(d[8..12], b"LWO2") || starts(d[8..12], b"LWLO")) }
+
+/// A number of two bytes, or of four when it is large.
+priv fn lwo_index(d: [u8], mut at: u64) -> u64 {
+    if at < d.len() && d[at] == 255u8 { at += 4; return HIGH.u32(d, at - 4) & 0xffffff }
+    at += 2
+    HIGH.u16(d, at - 2)
+}
+/// A text that is filled up to an even length.
+priv fn lwo_text(d: [u8], mut at: u64, end: u64) -> str { at = std.num.min<u64>(at, d.len()); let from = at; let t = zero_text(d, mut at, end); if (at - from) % 2 == 1 { at += 1 }; t }
+
+fn read_lwo(d: [u8]) -> Model fails { Error } {
+    if !is_lwo(d) { fail shape_bad("LWO") }
+    let old = !starts(d[8..12], b"LWO2")
+    let m = Model { up: 'y', step: 1.0 }
+    let names: Vec<str> = []
+    let e = Mesh {}
+    let map: str = ""
+    // Where a corner has a place on the picture of its own.
+    let own = Map.new<(u64, u64), (f64, f64)>()
+    let (list, from): (u64, u64) = (0, 0)
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let long = HIGH.u32(d, at + 4)
+        let (kind, k, end) = (d[at..at + 4], at + 8, at + 8 + long)
+        if end > d.len() { if at + 8 >= d.len() || m.meshes.len() + e.ends.len() == 0 { fail shape_bad("LWO") }; end = d.len() }
+        at = end + long % 2
+        if starts(kind, b"LAYR") {
+            if e.at.len() > 0 { lwo_seams(mut e, own, list); m.meshes.push(e.clone()); e = Mesh {}; own = Map.new<(u64, u64), (f64, f64)>() }
+            let j = k + 16
+            if j < end { e.name = lwo_text(d, mut j, end) }
+        } else if starts(kind, b"PNTS") {
+            from = e.at.len()
+            // The third axis points the other way than ours.
+            for i in 0..(end - k) / 12 { e.at.push(Dot3 { x: real4(d, k + i * 12, HIGH), y: real4(d, k + i * 12 + 4, HIGH), z: 0.0 - real4(d, k + i * 12 + 8, HIGH) }) }
+        } else if starts(kind, b"TAGS") || starts(kind, b"SRFS") {
+            while k < end { names.push(lwo_text(d, mut k, end)); m.finishes.push(Finish { name: names[names.len() - 1].clone() }) }
+        } else if starts(kind, b"POLS") {
+            if !old { if !(starts(d[k..end], b"FACE") || starts(d[k..end], b"PTCH") || starts(d[k..end], b"SUBD")) { list = NO_SKIN.to_u64(); continue }; k += 4 }
+            list = e.ends.len()
+            // Old files can have small faces that lie on a large one. They follow it.
+            while k + 2 <= end {
+                let n = HIGH.u16(d, k) & 1023
+                k += 2
+                let ring: Vec<u32> = []
+                for _ in 0..n { if k < end { let p = if old { k += 2; HIGH.u16(d, k - 2) } else { lwo_index(d, mut k) }; if from + p < e.at.len() { ring.push((from + p).to_u32()) } else { fail shape_bad("LWO") } } }
+                let skin = NO_SKIN
+                if old {
+                    let s = HIGH.u16(d, k)
+                    k += 2
+                    if s >= 32768 { s = 65536 - s; k += 2 }
+                    if s > 0 { skin = (s - 1).to_u32() }
+                }
+                // Listed with the clock, and turning the third axis over leaves that as it is.
+                ring.reverse()
+                e.face_in(ring, skin)
+            }
+        } else if starts(kind, b"PTAG") && starts(d[k..end], b"SURF") {
+            k += 4
+            while k < end { let (p, tag) = (lwo_index(d, mut k), HIGH.u16(d, k)); k += 2; if list + p < e.skin.len() { e.skin[list + p] = tag.to_u32() } }
+        } else if (starts(kind, b"VMAP") || starts(kind, b"VMAD")) && starts(d[k..end], b"TXUV") {
+            let (each, some) = (starts(kind, b"VMAD"), k + 6)
+            let name = lwo_text(d, mut some, end)
+            // One picture map is enough: the pictures themselves aren't here.
+            if map == "" { map = name.clone() }
+            if name != map { continue }
+            while some + 8 < end {
+                let p = lwo_index(d, mut some)
+                let face = if each { lwo_index(d, mut some) } else { 0 }
+                let spot = (real4(d, some, HIGH), real4(d, some + 4, HIGH))
+                some += 8
+                if from + p >= e.at.len() { continue }
+                if each { own.insert((list + face, from + p), spot) }
+                else { while e.spot.len() < e.at.len() { e.spot.push((0.0, 0.0)) }; e.spot[from + p] = spot }
+            }
+        } else if starts(kind, b"SURF") {
+            let name = lwo_text(d, mut k, end)
+            if !old { let _ = lwo_text(d, mut k, end) }
+            let which = position(names, name)
+            if which == names.len() { continue }
+            while k + 6 <= end {
+                let (part, size, j) = (d[k..k + 4], HIGH.u16(d, k + 4), k + 6)
+                if j + size > d.len() { break }
+                let clear = 0.0
+                if starts(part, b"COLR") {
+                    for i in 0..3u64 { m.finishes[which].colour[i] = if old { d[std.num.min<u64>(j + i, d.len() - 1)].to_f64() / 255.0 } else { std.f64.clamp(real4(d, j + i * 4, HIGH), 0.0, 1.0) } }
+                } else if starts(part, b"TRAN") && !old || starts(part, b"VTRN") { clear = std.f64.clamp(real4(d, j, HIGH), 0.0, 1.0) }
+                else if starts(part, b"TRAN") { clear = HIGH.u16(d, j).to_f64() / 256.0 }
+                if clear > 0.0 { m.finishes[which].colour[3] = std.f64.clamp(1.0 - clear, 0.0, 1.0) }
+                k = j + size + size % 2
+            }
+        }
+    }
+    lwo_seams(mut e, own, list)
+    m.meshes.push(move e)
+    m
+}
+/// Gives a point a twin where a face puts it elsewhere on the picture.
+priv fn lwo_seams(mut e: Mesh, own: Map<(u64, u64), (f64, f64)>, list: u64) {
+    let _ = list
+    if e.spot.len() == 0 && own.len() == 0 { return }
+    while e.spot.len() < e.at.len() { e.spot.push((0.0, 0.0)) }
+    if own.len() == 0 { return }
+    let f = Finder {}
+    let n = e.at.len()
+    for face in 0..e.ends.len() {
+        for i in e.start(face)..e.ends[face].to_u64() {
+            let p = e.loops[i].to_u64()
+            let .Some(spot) = own.get_cloned((face, p)) else { continue }
+            let (twin, new) = f.place((p, std.f64.to_bits(spot.0), std.f64.to_bits(spot.1)))
+            if new { let at = e.at[p]; e.at.push(at); e.spot.push(spot) }
+            e.loops[i] = (n + twin.to_u64()).to_u32()
+        }
+    }
+}
+
+// --- AC3D ---
+
+fn read_ac3d(d: [u8]) -> Model fails { Error } {
+    if !starts(d, b"AC3D") { fail shape_bad("AC3D") }
+    let r = Stroll { d: d.to_vec() }
+    let _ = r.line()
+    let m = Model { up: 'y' }
+    // Objects within objects: how many are still to come, and the move they share.
+    let above: Vec<(u64, Move3)> = []
+    let e = Mesh {}
+    let move_ = Move3 {}
+    while !r.done() {
+        let w = r.word()
+        if w == "MATERIAL" {
+            let name = r.word()
+            let line = Stroll { d: std.bytes.of_str(r.line()) }
+            let f = Finish { name }
+            while !line.done() {
+                let part = line.word()
+                if part == "rgb" { for i in 0..3u64 { f.colour[i] = std.f64.clamp(line.real(), 0.0, 1.0) } }
+                else if part == "emis" { for i in 0..3u64 { f.glow[i] = std.f64.clamp(line.real(), 0.0, 1.0) } }
+                else if part == "trans" { f.colour[3] = std.f64.clamp(1.0 - line.real(), 0.0, 1.0) }
+                else if part == "" { break }
+            }
+            m.finishes.push(move f)
+        } else if w == "OBJECT" { let _ = r.word(); e = Mesh {}; move_ = Move3 {} }
+        else if w == "name" { e.name = r.word() }
+        else if w == "data" { let n = r.whole(); let _ = r.line(); r.at = std.num.min<u64>(r.at + n, r.d.len()) }
+        else if w == "loc" { let p = r.dot(); move_.m[3] = p.x; move_.m[7] = p.y; move_.m[11] = p.z }
+        else if w == "rot" { for i in 0..9u64 { move_.m[i % 3 * 4 + i / 3] = r.real() } }
+        else if w == "numvert" { for _ in 0..std.num.min<u64>(r.whole(), r.d.len()) { if r.done() { fail shape_bad("AC3D") }; e.at.push(r.dot()); let _ = r.line() } }
+        else if w == "numsurf" {
+            let points = e.at.clone()
+            let (f, wide) = (Finder {}, points.len())
+            e.at = []
+            let left = std.num.min<u64>(r.whole(), r.d.len())
+            let (flags, skin): (u64, u32) = (0, NO_SKIN)
+            while left > 0 && !r.done() {
+                let part = r.word()
+                if part == "SURF" { flags = hex_name(r.word().replace("0x", "")).to_u64() }
+                else if part == "mat" { skin = r.whole().to_u32() }
+                else if part == "refs" {
+                    let ring: Vec<u32> = []
+                    for _ in 0..std.num.min<u64>(r.whole(), 100000) {
+                        let (p, s, t) = (r.whole(), r.real(), r.real())
+                        if p >= wide { if r.done() { break }; fail shape_bad("AC3D") }
+                        let (i, new) = f.place((p, std.f64.to_bits(s), std.f64.to_bits(t)))
+                        if new { e.at.push(points[p]); e.spot.push((s, t)) }
+                        ring.push(i)
+                        // Racing games add more places on more pictures.
+                        let _ = r.line()
+                    }
+                    // Racing games also have strips, where each point makes a triangle with the two before it. The others are lines.
+                    if (flags & 15) == 0 { e.face_in(ring, skin) }
+                    if (flags & 15) == 4 { for i in 2..ring.len() { if i % 2 == 0 { e.face_in([ring[i - 2], ring[i - 1], ring[i]], skin) } else { e.face_in([ring[i - 1], ring[i - 2], ring[i]], skin) } } }
+                    left -= 1
+                } else { let _ = r.line() }
+            }
+        } else if w == "kids" {
+            let kids = r.whole()
+            let all = move_
+            if above.len() > 0 { let n = above.len() - 1; all = above[n].1.after(move_); if above[n].0 > 0 { above[n].0 -= 1 } }
+            if e.ends.len() > 0 { e.shift(all); m.meshes.push(e.clone()) }
+            e = Mesh {}
+            if above.len() > 1000 { fail shape_bad("AC3D") }
+            if kids > 0 { above.push((kids, all)) }
+            while above.len() > 0 { if above[above.len() - 1].0 > 0 { break }; let _ = try above.pop() }
+        } else { let _ = r.line() }
+    }
+    m
+}
+
+// --- 3D Studio's text ---
+
+fn is_ase(d: [u8]) -> bool { let at: u64 = 0; let n = word_at(d, mut at, true); starts(d[n.0..n.1], b"*3DSMAX_ASCIIEXPORT") }
+
+fn read_ase(d: [u8]) -> Model fails { Error } {
+    if !is_ase(d) { fail shape_bad("ASE") }
+    let r = Stroll { d: d.to_vec() }
+    let m = Model { up: 'z' }
+    // Each finish can have a list below it, and faces say which of those they take.
+    let below: Vec<(u32, u32)> = []
+    while !r.done() {
+        let w = r.word()
+        if w == "*MATERIAL_LIST" { read_ase_skins(mut r, mut m, mut below) }
+        else if w == "*GEOMOBJECT" { read_ase_body(mut r, mut m, below)? }
+        else if w == "{" { r.at -= 1; r.leap() }
+    }
+    m
+}
+priv fn read_ase_skins(mut r: Stroll, mut m: Model, mut below: Vec<(u32, u32)>) {
+    let deep: u64 = 0
+    // At which depth a finish stands, and which one is being read.
+    let now: Vec<u32> = []
+    while !r.done() {
+        let w = r.word()
+        if w == "{" { deep += 1; continue }
+        if w == "}" { if deep <= 1 { return }; deep -= 1; while now.len() >= deep && now.len() > 0 { let _ = try now.pop() }; continue }
+        if w == "*MATERIAL" || w == "*SUBMATERIAL" {
+            let _ = r.whole()
+            if now.len() >= 2 || m.finishes.len() > 100000 { r.leap(); continue }
+            let i = m.finishes.len().to_u32()
+            m.finishes.push(Finish {})
+            if now.len() == 0 { below.push((i, 0u32)) } else if below.len() > 0 { below[below.len() - 1].1 += 1u32 }
+            now.push(i)
+        } else if now.len() > 0 {
+            let f = now[now.len() - 1].to_u64()
+            if w == "*MATERIAL_NAME" { m.finishes[f].name = r.word() }
+            else if w == "*MATERIAL_DIFFUSE" { for i in 0..3u64 { m.finishes[f].colour[i] = std.f64.clamp(r.real(), 0.0, 1.0) } }
+            else if w == "*MATERIAL_TRANSPARENCY" { m.finishes[f].colour[3] = std.f64.clamp(1.0 - r.real(), 0.0, 1.0) }
+            else if w.starts_with("*MAP_") { r.leap() }
+        }
+    }
+}
+priv fn read_ase_body(mut r: Stroll, mut m: Model, below: [(u32, u32)]) fails { Error } {
+    let (e, deep): (Mesh, u64) = (Mesh {}, 0)
+    let spots: Vec<(f64, f64)> = []
+    let own: Vec<u64> = []
+    let which: Option<u64> = .None
+    while !r.done() {
+        let w = r.word()
+        if w == "{" { deep += 1 }
+        else if w == "}" { if deep <= 1 { break }; deep -= 1 }
+        else if w == "*NODE_NAME" && e.name == "" { e.name = r.word() }
+        else if w == "*MESH_ANIMATION" || w == "*TM_ANIMATION" || w == "*MESH_NORMALS" || w == "*MESH_MAPPINGCHANNEL" { r.leap() }
+        else if w == "*MESH_VERTEX" { let _ = r.whole(); e.at.push(r.dot()) }
+        else if w == "*MESH_TVERT" { let _ = r.whole(); let p = r.dot(); spots.push((p.x, p.y)) }
+        else if w == "*MESH_FACE" {
+            let _ = r.word()
+            let ring: Vec<u32> = []
+            for _ in 0..3u64 { let _ = r.word(); ring.push(r.whole().to_u32()) }
+            e.face_in(ring, 0u32)
+        }
+        else if w == "*MESH_MTLID" { let i = r.whole(); if e.skin.len() > 0 { e.skin[e.skin.len() - 1] = i.to_u32() } }
+        else if w == "*MESH_TFACE" { let _ = r.whole(); for _ in 0..3u64 { own.push(r.whole()) } }
+        else if w == "*MATERIAL_REF" { which = .Some(r.whole()) }
+    }
+    if e.ends.len() == 0 { return }
+    for p in e.loops { if p.to_u64() >= e.at.len() { fail shape_bad("ASE") } }
+    for i in 0..e.skin.len() {
+        let skin = NO_SKIN
+        if which is .Some(k) { if k < below.len() { let b = below[k]; skin = if b.1 == 0u32 { b.0 } else { b.0 + 1u32 + e.skin[i] % b.1 } } }
+        e.skin[i] = skin
+    }
+    if own.len() == e.loops.len() && spots.len() > 0 {
+        let (f, points) = (Finder {}, e.at.clone())
+        e.at = []
+        for i in 0..own.len() {
+            let p = e.loops[i].to_u64()
+            let (j, new) = f.place((p, own[i], 0))
+            if new { e.at.push(points[p]); e.spot.push(if own[i] < spots.len() { spots[own[i]] } else { (0.0, 0.0) }) }
+            e.loops[i] = j
+        }
+    }
+    m.meshes.push(move e)
+}

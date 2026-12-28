@@ -90,6 +90,7 @@ fn read_reel(d: [u8], f: Format) -> Movie fails { Error } {
         .H264 => bare_reel(d, .Avc)?
         .H265 => bare_reel(d, .Hevc)?
         .Obu => bare_reel(d, .Av1)?
+        .Mjpeg => bare_reel(d, .Mjpeg)?
         .Y4m => read_y4m(d)?
         .Yuv => read_yuv(d)?
         .Ogv => read_ogv(d)?

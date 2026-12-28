@@ -1,0 +1,209 @@
+/// Fonts from before TrueType won: PostScript's Type 1 (PFB, PFA), and the suitcases of early Macs.
+/// The first are small programs, so the PostScript here runs them and the letters are taken from what is left.
+namespace transfuse
+
+fn is_type_one(d: [u8]) -> bool {
+    let at: u64 = if d.len() > 8 && d[0] == 0x80u8 && d[1] == 1u8 { 6 } else { 0 }
+    d.len() > at + 20 && (starts(d[at..d.len()], b"%!PS-AdobeFont") || starts(d[at..d.len()], b"%!FontType1"))
+}
+
+/// PFB holds the same as PFA in pieces, each with its length.
+priv fn whole_program(d: [u8]) -> Vec<u8> {
+    if d.len() < 6 || d[0] != 0x80u8 { return d.to_vec() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 6 <= d.len() && d[at] == 0x80u8 && (d[at + 1] == 1u8 || d[at + 1] == 2u8) {
+        let end = std.num.min<u64>(at + 6 + LOW.u32(d, at + 2), d.len())
+        out.push_bytes(d[at + 6..end])
+        at = end
+    }
+    out
+}
+
+fn read_type_one(d: [u8]) -> Font fails { Error } {
+    if !is_type_one(d) { fail font_bad() }
+    let e = try { ran_program(whole_program(d), Canvas.new(8, 8), Bend {}, 20000000)? } catch { _ => fail font_bad() }
+    let font: u64 = 0
+    for i in 0..e.books.len() { if e.look(i, "CharStrings") is .Book(_) { if e.look(i, "Private") is .Book(_) { font = i } } }
+    let .Book(letters) = e.look(font, "CharStrings") else { fail font_bad() }
+    if !(e.look(font, "Private") is .Book(_)) { fail font_bad() }
+    let m = e.numbers(e.look(font, "FontMatrix"))
+    let em: u64 = 1000
+    if m.len() >= 4 { if m[0] > 0.0001 && m[0] < 0.02 { em = std.f64.round(1.0 / m[0]).to_u64() } }
+
+    // The letters by their numbers, after the one that stands for all that are missing.
+    let list: Vec<(u64, u64)> = []
+    let none: Option<u64> = .None
+    for key in e.books[letters].map.keys() {
+        if key < KEY_NAME || key - KEY_NAME >= e.names.len() { continue }
+        let name = e.names[key - KEY_NAME].clone()
+        if name == ".notdef" { none = .Some(key - KEY_NAME); continue }
+        // Without a known sign it comes last.
+        let c = letter_named(mut e.type_, name).to_u64()
+        list.push((if c == 0 { 0x200000 } else { c }, key - KEY_NAME))
+    }
+    if list.len() == 0 || list.len() > 60000 { fail font_bad() }
+    list.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let shapes: Vec<Vec<u8>> = []
+    let steps: Vec<u8> = []
+    let codes: Vec<(u64, u64)> = []
+    let box: [i64; 4] = [32767, 32767, -32768, -32768]
+    let widest: u64 = 0
+    for i in 0..list.len() + 1 {
+        let made = Outline { curves: [], x: em.to_f64() / 2.0, y: 0.0 }
+        if i > 0 { made = try { e.cast(font, .Named(list[i - 1].1))? } catch { _ => fail font_bad() } } else if none is .Some(n) { made = try { e.cast(font, .Named(n))? } catch { _ => fail font_bad() } }
+        let wide = std.num.clamp<i64>(near(made.x), 0, 32767)
+        let (shape, left) = written_shape(made.curves, wide, mut box)
+        shapes.push(move shape)
+        put16(mut steps, wide.to_u64())
+        put16(mut steps, half16(left))
+        widest = std.num.max<u64>(widest, wide.to_u64())
+        if i > 0 { let c = list[i - 1].0; if c < 0xffff { let double = codes.len() > 0; if double { double = codes[codes.len() - 1].0 == c }; if !double { codes.push((c, i)) } } }
+    }
+    if box[0] > box[2] { box = [0, 0, 0, 0] }
+
+    let info: u64 = match e.look(font, "FontInfo") { .Book(b) => b, _ => font }
+    let known = named_text(e, font, "FontName")
+    if known.len() == 0 { known = "Font" }
+    let family = named_text(e, info, "FamilyName")
+    if family.len() == 0 { family = known.clone() }
+    let full = named_text(e, info, "FullName")
+    if full.len() == 0 { full = known.clone() }
+    let weight = lower(named_text(e, info, "Weight"))
+    let heavy = weight.contains("bold") || weight.contains("black") || weight.contains("heavy") || lower(known).contains("bold")
+    let lean: f64 = match e.look(info, "ItalicAngle") { .Whole(i) => i.to_f64(), .Real(v) => v, _ => 0.0 }
+    let even = e.look(info, "isFixedPitch") is .Truth(true)
+    if !(lean > -90.0 && lean < 90.0) { lean = 0.0 }
+    let (up, down) = (std.num.max<i64>(box[3], 0), std.num.min<i64>(box[1], 0))
+
+    let f = Font { otto: true, tables: [] }
+    f.set("CFF ", cff_of(shapes, known, em))
+    f.set("hmtx", move steps)
+    let most: Vec<u8> = []
+    put32(mut most, 0x00005000); put16(mut most, list.len() + 1)
+    f.set("maxp", move most)
+    let head: Vec<u8> = []
+    for v in [0x00010000u64, 0x00010000, 0, 0x5f0f3cf5] { put32(mut head, v) }
+    put16(mut head, 3); put16(mut head, em)
+    // No date: the same font always gives the same file.
+    for _ in 0..4u64 { put32(mut head, 0) }
+    for v in box { put16(mut head, half16(v)) }
+    put16(mut head, (if heavy { 1u64 } else { 0 }) + (if lean != 0.0 { 2u64 } else { 0 })); put16(mut head, 6); put16(mut head, 2); put16(mut head, 0); put16(mut head, 0)
+    f.set("head", move head)
+    let row: Vec<u8> = []
+    put32(mut row, 0x00010000); put16(mut row, half16(up)); put16(mut row, half16(down)); put16(mut row, 0); put16(mut row, widest)
+    for v in [box[0], 0, box[2]] { put16(mut row, half16(v)) }
+    put16(mut row, 1)
+    for _ in 0..7u64 { put16(mut row, 0) }
+    put16(mut row, list.len() + 1)
+    f.set("hhea", move row)
+    let post: Vec<u8> = []
+    put32(mut post, 0x00030000); put32(mut post, (std.f64.round(lean * 65536.0).to_i64() & 0xffffffff).to_u64()); put16(mut post, half16(-(em / 10).to_i64())); put16(mut post, em / 20); put32(mut post, if even { 1 } else { 0 })
+    for _ in 0..4u64 { put32(mut post, 0) }
+    f.set("post", move post)
+    f.set("cmap", written_codes(codes))
+    let style = if heavy && lean != 0.0 { "Bold Italic" } else if heavy { "Bold" } else if lean != 0.0 { "Italic" } else { "Regular" }
+    f.set("name", written_names([(0, named_text(e, info, "Notice")), (1, family), (2, style.clone()), (3, known.clone()), (4, full), (5, "Version ${named_text(e, info, "version")}".trim().clone()), (6, known)]))
+    let os: Vec<u8> = []
+    put16(mut os, 4); put16(mut os, em / 2); put16(mut os, if heavy { 700 } else { 400 }); put16(mut os, 5); put16(mut os, 0)
+    for part in [65u64, 60, 0, 14, 65, 60, 0, 48, 5, 26, 0] { put16(mut os, part * em / 100) }
+    for _ in 0..10u64 { os.push(0u8) }
+    for _ in 0..4u64 { put32(mut os, 0) }
+    os.push_bytes(b"    ")
+    put16(mut os, (if lean != 0.0 { 1u64 } else { 0 }) + (if heavy { 32u64 } else { 0 }) + (if lean == 0.0 && !heavy { 64u64 } else { 0 }))
+    put16(mut os, if codes.len() > 0 { codes[0].0 } else { 0 }); put16(mut os, if codes.len() > 0 { codes[codes.len() - 1].0 } else { 0 })
+    put16(mut os, half16(up)); put16(mut os, half16(down)); put16(mut os, 0); put16(mut os, up.to_u64()); put16(mut os, (-down).to_u64())
+    put32(mut os, 1); put32(mut os, 0)
+    put16(mut os, em * 45 / 100); put16(mut os, em * 7 / 10); put16(mut os, 0); put16(mut os, 32); put16(mut os, 1)
+    f.set("OS/2", move os)
+    f
+}
+
+/// What a program calls something, as text.
+priv fn named_text(e: Easel, book: u64, name: str) -> str { let t = e.look(book, name); if t is .Nought { "" } else { e.named(t) } }
+
+/// The lines of a letter as CFF has them, and where its ink starts on the left.
+priv fn written_shape(curves: [Curve], wide: i64, mut box: [i64; 4]) -> (Vec<u8>, i64) {
+    let out: Vec<u8> = []
+    put_number(mut out, wide)
+    let (x, y): (i64, i64) = (0, 0)
+    let left: i64 = 32767
+    for k in 0..curves.len() {
+        let c = curves[k]
+        // Moves that nothing follows draw nothing.
+        if c.kind == 0 { if k + 1 >= curves.len() { continue }; if curves[k + 1].kind == 0 { continue } }
+        let (nx, ny) = (near(c.x), near(c.y))
+        left = std.num.min<i64>(left, nx)
+        box[0] = std.num.min<i64>(box[0], nx); box[1] = std.num.min<i64>(box[1], ny); box[2] = std.num.max<i64>(box[2], nx); box[3] = std.num.max<i64>(box[3], ny)
+        if c.kind == 3 {
+            let (ax, ay, bx, by) = (near(c.ax), near(c.ay), near(c.bx), near(c.by))
+            for v in [ax - x, ay - y, bx - ax, by - ay, nx - bx, ny - by] { put_number(mut out, v) }
+            out.push(8u8)
+        } else if c.kind == 0 { put_number(mut out, nx - x); put_number(mut out, ny - y); out.push(21u8) }
+        else if nx != x || ny != y { put_number(mut out, nx - x); put_number(mut out, ny - y); out.push(5u8) }
+        x = nx
+        y = ny
+    }
+    out.push(14u8)
+    (move out, if left == 32767 { 0 } else { left })
+}
+
+/// Which sign is which letter: rows of signs whose letters follow each other.
+priv fn written_codes(codes: Vec<(u64, u64)>) -> Vec<u8> {
+    let rows: Vec<(u64, u64, u64)> = []
+    for c in codes {
+        let n = rows.len()
+        if n > 0 { if rows[n - 1].1 + 1 == c.0 && rows[n - 1].2 + (c.0 - rows[n - 1].0) == c.1 { rows[n - 1].1 = c.0; continue } }
+        rows.push((c.0, c.0, c.1))
+    }
+    rows.push((0xffff, 0xffff, 0))
+    let n = rows.len()
+    let (power, log): (u64, u64) = (1, 0)
+    while power * 2 <= n { power *= 2; log += 1 }
+    let out: Vec<u8> = []
+    for v in [0u64, 1, 3, 1, 0, 12, 4, 16 + n * 8, 0, n * 2, power * 2, log, (n - power) * 2] { put16(mut out, v) }
+    for r in rows { put16(mut out, r.1) }
+    put16(mut out, 0)
+    for r in rows { put16(mut out, r.0) }
+    for r in rows { put16(mut out, if r.0 == 0xffff { 1 } else { (r.2 + 65536 - r.0) & 65535 }) }
+    for _ in 0..n { put16(mut out, 0) }
+    out
+}
+
+priv fn written_names(all: [(u64, str)]) -> Vec<u8> {
+    let (out, words): (Vec<u8>, Vec<u8>) = ([], [])
+    let count: u64 = 0
+    for a in all { if a.1.len() > 0 { count += 1 } }
+    put16(mut out, 0); put16(mut out, count); put16(mut out, 6 + count * 12)
+    for a in all {
+        if a.1.len() == 0 { continue }
+        let from = words.len()
+        for c in a.1.chars() { if c < 0x10000u32 { put16(mut words, c.to_u64()) } }
+        for v in [3u64, 1, 0x409, a.0, words.len() - from, from] { put16(mut out, std.num.min<u64>(v, 65535)) }
+    }
+    out.push_bytes(words)
+    out
+}
+
+/// Where the first TrueType font of a Mac suitcase stands, and how long it is.
+priv fn suitcase(d: [u8]) -> Option<(u64, u64)> {
+    let (data, map, data_long, map_long) = (HIGH.u32(d, 0), HIGH.u32(d, 4), HIGH.u32(d, 8), HIGH.u32(d, 12))
+    if d.len() < 64 || data < 16 || map < 16 || data + data_long > d.len() || map + map_long > d.len() || map_long < 30 { return .None }
+    let kinds = map + HIGH.u16(d, map + 24)
+    for i in 0..HIGH.u16(d, kinds) + 1 {
+        let at = kinds + 2 + i * 8
+        if at + 8 > d.len() { return .None }
+        if !starts(d[at..at + 4], b"sfnt") { continue }
+        let one = kinds + HIGH.u16(d, at + 6)
+        let from = data + (HIGH.u32(d, one + 4) & 0xffffff)
+        let long = HIGH.u32(d, from)
+        if from + 4 + long > d.len() { return .None }
+        return .Some((from + 4, long))
+    }
+    .None
+}
+fn is_suitcase(d: [u8]) -> bool { suitcase(d) is .Some(_) }
+fn read_suitcase(d: [u8]) -> Font fails { Error } {
+    let .Some(p) = suitcase(d) else { fail font_bad() }
+    read_sfnt(d[p.0..p.0 + p.1], 0)?
+}

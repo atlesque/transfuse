@@ -1,0 +1,477 @@
+/// Sound from laboratories (NIST, IRCAM), early computers (AVR, HCOM, PVF, PAF), consoles (ADX, VAG, AST, BRSTM and its
+/// younger brothers, Westwood) and telephone lines (G.722). Written from their published descriptions.
+namespace transfuse
+
+priv fn rare_bad(kind: str) -> Error { Error { message: "This ${kind} is damaged and can't be read." } }
+priv fn rare_odd(kind: str) -> Error { Error { message: "This kind of ${kind} isn't supported yet." } }
+/// Four bits, of which the highest makes it less than zero.
+priv fn four_signed(v: u64) -> i64 { if v >= 8 { v.to_i64() - 16 } else { v.to_i64() } }
+priv fn signed_16(v: u64) -> i64 { if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() } }
+
+/// Channels that stand one after the other, as one row in turns.
+priv fn in_turns(ways: Vec<Vec<i16>>, rate: u64, kind: str) -> flac.Audio fails { Error } {
+    let n = ways[0].len()
+    for w in ways { n = std.num.min<u64>(n, w.len()) }
+    if n == 0 { fail Error { message: "This ${kind} holds no sound." } }
+    let all: Vec<i16> = Vec.with_capacity<i16>(n * ways.len())
+    for i in 0..n { for w in ways { all.push(w[i]) } }
+    sound_of_16(ways.len(), rate, all)
+}
+priv fn fits_rare(ways: u64, rate: u64, bytes: u64, kind: str) fails { Error } {
+    if !fits_sound(ways, rate) { fail rare_bad(kind) }
+    // No kind here makes more than eight samples of one byte.
+    if bytes > MAX_PCM / 16 { fail Error { message: "This sound is too long to convert here." } }
+}
+
+// --- Speech laboratories ---
+
+/// "sample_rate -i 16000" and the like, and then plain samples.
+pub fn read_sphere(d: [u8]) -> flac.Audio fails { Error } {
+    if !starts(d, b"NIST_1A\n") || d.len() < 17 { fail rare_bad("SPH") }
+    let long: u64 = std.num.parse_u64(std.text.from_utf8_lossy(d[8..16]).trim()) ?? 0
+    if long < 16 || long > d.len() { fail rare_bad("SPH") }
+    let (ways, rate, size, order, coding): (u64, u64, u64, str, str) = (1, 16000, 2, "01", "pcm")
+    let count: u64 = 0
+    for line in std.text.from_utf8_lossy(d[16..long]).split("\n") {
+        let w = line.trim().split(" ")
+        if w[0] == "end_head" { break }
+        if w.len() < 3 { continue }
+        let n: u64 = std.num.parse_u64(w[2]) ?? 0
+        if w[0] == "channel_count" { ways = n }
+        if w[0] == "sample_rate" { rate = n }
+        if w[0] == "sample_count" { count = n }
+        if w[0] == "sample_n_bytes" { size = n }
+        if w[0] == "sample_byte_format" { order = w[2].clone() }
+        if w[0] == "sample_coding" { coding = w[2].clone() }
+    }
+    fits_rare(ways, rate, d.len(), "SPH")?
+    if size == 0 || size > 4 { fail rare_bad("SPH") }
+    let end = if count > 0 && count < d.len() { std.num.min<u64>(d.len(), long + count * ways * size) } else { d.len() }
+    let raw = d[long..end]
+    if raw.len() == 0 { fail Error { message: "This SPH holds no sound." } }
+    if coding == "ulaw" || coding == "mu-law" { return phone_sound(raw, ways, rate, false)? }
+    if coding == "alaw" { return phone_sound(raw, ways, rate, true)? }
+    if coding != "pcm" && coding != "linear" { fail rare_odd("SPH") }
+    plain_sound(raw, Rough { ways, rate, size, bits: size * 8, big: order.starts_with("1") && size > 1 })?
+}
+
+pub fn write_sphere(a: flac.Audio) -> Vec<u8> {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let ways = a.format.channels.to_u64()
+    let head = "NIST_1A\n   1024\nchannel_count -i ${ways}\nsample_count -i ${a.pcm_le.len() / (size * ways)}\nsample_rate -i ${a.format.sample_rate}\nsample_n_bytes -i ${size}\nsample_byte_format -s${size} ${if size == 1 { "1" } else if size == 2 { "01" } else if size == 3 { "012" } else { "0123" }}\nsample_sig_bits -i ${a.format.bits_per_sample}\nsample_coding -s3 pcm\nend_head\n"
+    let out = std.bytes.of_str(head)
+    while out.len() < 1024 { out.push(' ') }
+    out.push_bytes(a.pcm_le)
+    out
+}
+
+// --- Plain samples behind small heads ---
+
+pub fn read_ircam(d: [u8]) -> flac.Audio fails { Error } {
+    if !is_ircam_sound(d) { fail rare_bad("IRCAM sound") }
+    // The third number of the sign tells which computer wrote it: a VAX, a Sun, a MIPS or a NeXT.
+    let big = if is_ircam(d, LOW) { d[2] % 2 == 0 } else { d[1] % 2 == 1 }
+    let e = if big { HIGH } else { LOW }
+    let pace = std.f32.from_bits(e.u32(d, 4).to_u32()).to_f64()
+    let (ways, form) = (e.u32(d, 8), e.u32(d, 12))
+    if !(pace >= 1.0 && pace < 1000000.0) { fail rare_bad("IRCAM sound") }
+    let rate = std.f64.round(pace).to_u64()
+    fits_rare(ways, rate, d.len(), "IRCAM sound")?
+    let raw = d[1024..d.len()]
+    match form {
+        1 => plain_sound(raw, Rough { ways, rate, size: 1, bits: 8, big })?
+        2 => plain_sound(raw, Rough { ways, rate, size: 2, bits: 16, big })?
+        3 => plain_sound(raw, Rough { ways, rate, size: 3, bits: 24, big })?
+        4 => plain_sound(raw, Rough { ways, rate, size: 4, bits: 32, big, real: true })?
+        8 => plain_sound(raw, Rough { ways, rate, size: 8, bits: 64, big, real: true })?
+        0x40004 => plain_sound(raw, Rough { ways, rate, size: 4, bits: 32, big })?
+        0x10001 => phone_sound(raw, ways, rate, true)?
+        0x20001 => phone_sound(raw, ways, rate, false)?
+        _ => fail rare_odd("IRCAM sound")
+    }
+}
+priv fn is_ircam(d: [u8], e: Ends) -> bool { let v = e.u32(d, 0); (v & 0xffff) == 0xa364 && (v >> 16) >= 1 && (v >> 16) <= 4 }
+fn is_ircam_sound(d: [u8]) -> bool { d.len() > 1024 && (is_ircam(d, HIGH) || is_ircam(d, LOW)) }
+
+/// From the Atari.
+pub fn read_avr(d: [u8]) -> flac.Audio fails { Error } {
+    if d.len() < 130 || !starts(d, b"2BIT") { fail rare_bad("AVR") }
+    let (ways, bits, unsigned): (u64, u64, bool) = (if HIGH.u16(d, 12) == 0 { 1u64 } else { 2u64 }, HIGH.u16(d, 14), HIGH.u16(d, 16) == 0)
+    if bits != 8 && bits != 16 { fail rare_odd("AVR") }
+    let rate = HIGH.u32(d, 22) & 0xffffff
+    fits_rare(ways, rate, d.len(), "AVR")?
+    plain_sound(d[128..d.len()], Rough { ways, rate, size: bits / 8, bits, big: true, unsigned })?
+}
+
+/// From the Ensoniq Paris.
+pub fn read_paf(d: [u8]) -> flac.Audio fails { Error } {
+    let big = starts(d, b" paf")
+    if d.len() < 2050 || !big && !starts(d, b"fap ") { fail rare_bad("PAF") }
+    let e = if big { HIGH } else { LOW }
+    let (rate, form, ways) = (e.u32(d, 12), e.u32(d, 16), e.u32(d, 20))
+    fits_rare(ways, rate, d.len(), "PAF")?
+    if form != 0 && form != 2 { fail rare_odd("PAF") }
+    let size: u64 = if form == 0 { 2 } else { 1 }
+    // Samples have an order of their own.
+    plain_sound(d[2048..d.len()], Rough { ways, rate, size, bits: size * 8, big: e.u32(d, 8) == 0 })?
+}
+
+/// From voice modems.
+pub fn read_pvf(d: [u8]) -> flac.Audio fails { Error } {
+    let words = starts(d, b"PVF2\n")
+    if !words && !starts(d, b"PVF1\n") { fail rare_bad("PVF") }
+    let end: u64 = 5
+    while end < d.len() && end < 100 && d[end] != '\n' { end += 1 }
+    if end + 1 >= d.len() { fail rare_bad("PVF") }
+    let w = std.text.from_utf8_lossy(d[5..end]).trim().split(" ")
+    if w.len() < 3 { fail rare_bad("PVF") }
+    let (ways, rate, bits): (u64, u64, u64) = (std.num.parse_u64(w[0]) ?? 0, std.num.parse_u64(w[1]) ?? 0, std.num.parse_u64(w[2]) ?? 0)
+    fits_rare(ways, rate, d.len(), "PVF")?
+    if words || !(bits == 8 || bits == 16 || bits == 32) { fail rare_odd("PVF") }
+    plain_sound(d[end + 1..d.len()], Rough { ways, rate, size: bits / 8, bits, big: true })?
+}
+
+/// What SoX keeps between two steps.
+pub fn read_sox(d: [u8]) -> flac.Audio fails { Error } {
+    let big = starts(d, b"XoS.")
+    if d.len() < 36 || !big && !starts(d, b".SoX") { fail rare_bad("SOX") }
+    let e = if big { HIGH } else { LOW }
+    let pace = std.f64.from_bits(e.u64(d, 16))
+    if !(pace >= 1.0 && pace < 1000000.0) { fail rare_bad("SOX") }
+    let (from, rate, ways) = (e.u32(d, 4) + 4, std.f64.round(pace).to_u64(), e.u32(d, 24))
+    fits_rare(ways, rate, d.len(), "SOX")?
+    if from < 28 || from >= d.len() { fail rare_bad("SOX") }
+    plain_sound(d[from..d.len()], Rough { ways, rate, size: 4, bits: 32, big })?
+}
+
+/// From early Macs: the steps between samples, packed by how often each comes.
+pub fn read_hcom(d: [u8]) -> flac.Audio fails { Error } {
+    if !is_hcom(d) || d.len() < 160 { fail rare_bad("HCOM") }
+    let (count, steps, slow, size) = (HIGH.u32(d, 132), HIGH.u32(d, 140) != 0, HIGH.u32(d, 144), HIGH.u16(d, 148))
+    if slow == 0 || slow > 4 || size == 0 || count > MAX_PCM / 4 { fail rare_bad("HCOM") }
+    let at = 150 + size * 4 + 1
+    if at >= d.len() { fail rare_bad("HCOM") }
+    let sum = d[at].to_i64()
+    at += 1
+    let out: Vec<u8> = [d[at - 1] ^ 0x80u8]
+    let node: u64 = 0
+    while at < d.len() && out.len() < count {
+        for b in 0..8u64 {
+            let next = HIGH.u16(d, 150 + node * 4 + (if ((d[at].to_u64() >> (7 - b)) & 1) == 1 { 2u64 } else { 0u64 }))
+            if next >= size { fail rare_bad("HCOM") }
+            node = next
+            // A branch without a left side is the end of one.
+            if signed_16(HIGH.u16(d, 150 + node * 4)) < 0 {
+                let v = signed_16(HIGH.u16(d, 152 + node * 4))
+                sum = ((if steps { sum + v } else { v }) + 65536) % 256
+                if out.len() < count { out.push(sum.to_u8() ^ 0x80u8) }
+                node = 0
+            }
+        }
+        at += 1
+    }
+    plain_sound(out, Rough { ways: 1, rate: 22050 / slow, size: 1, bits: 8 })?
+}
+fn is_hcom(d: [u8]) -> bool { d.len() > 150 && starts(d[65..69], b"FSSD") && starts(d[128..132], b"HCOM") }
+
+// --- Consoles ---
+
+/// From games of Sega and many others.
+pub fn read_adx(d: [u8]) -> flac.Audio fails { Error } {
+    if d.len() < 40 || HIGH.u16(d, 0) != 0x8000 { fail rare_bad("ADX") }
+    let (from, coding, block, bits, ways, rate, count, cut) = (HIGH.u16(d, 2) + 4, d[4], d[5], d[6], d[7].to_u64(), HIGH.u32(d, 8), HIGH.u32(d, 12), HIGH.u16(d, 16))
+    fits_rare(ways, rate, d.len(), "ADX")?
+    if coding != 3u8 || block != 18u8 || bits != 4u8 || d[19] != 0u8 { fail rare_odd("ADX") }
+    let a = std.f64.sqrt(2.0) - std.f64.cos(2.0 * 3.141592653589793 * cut.to_f64() / rate.to_f64())
+    let b = std.f64.sqrt(2.0) - 1.0
+    let c = (a - std.f64.sqrt((a + b) * (a - b))) / b
+    let (near, far) = (std.f64.round(c * 8192.0).to_i64(), std.f64.round(c * c * -4096.0).to_i64())
+    let out: Vec<Vec<i16>> = []
+    for w in 0..ways {
+        let one: Vec<i16> = []
+        let (s1, s2): (i64, i64) = (0, 0)
+        let at = from + w * 18
+        while at + 18 <= d.len() && one.len() < count {
+            let scale = HIGH.u16(d, at)
+            if scale >= 0x8000 { break }
+            for i in 0..32u64 {
+                let v = four_signed((d[at + 2 + i / 2].to_u64() >> (4 - i % 2 * 4)) & 15)
+                let s = clip16(v * scale.to_i64() + ((near * s1 + far * s2) >> 12i64))
+                s2 = s1
+                s1 = s
+                if one.len() < count { one.push(s.to_i16()) }
+            }
+            at += 18 * ways
+        }
+        out.push(move one)
+    }
+    in_turns(out, rate, "ADX")?
+}
+fn is_adx(d: [u8]) -> bool { d.len() > 40 && HIGH.u16(d, 0) == 0x8000 && HIGH.u16(d, 2) >= 20 && HIGH.u16(d, 2) + 4 < d.len() && starts(d[HIGH.u16(d, 2) - 2..HIGH.u16(d, 2) + 4], b"(c)CRI") }
+
+const VAG_NEAR: [i64; 5] = [0, 60, 115, 98, 122]
+const VAG_FAR: [i64; 5] = [0, 0, -52, -55, -60]
+
+/// From the PlayStation.
+pub fn read_vag(d: [u8]) -> flac.Audio fails { Error } {
+    if d.len() < 64 || !starts(d, b"VAG") { fail rare_bad("VAG") }
+    if d[3] != 'p' { fail rare_odd("VAG") }
+    let rate = HIGH.u32(d, 16)
+    fits_rare(1, rate, d.len(), "VAG")?
+    let size = HIGH.u32(d, 12)
+    let end = if size > 0 { std.num.min<u64>(d.len(), 48 + size) } else { d.len() }
+    let out: Vec<i16> = []
+    let (s1, s2, at): (i64, i64, u64) = (0, 0, 48)
+    while at + 16 <= end {
+        let (how, shift, mark) = ((d[at] >> 4u8).to_u64(), std.num.min<u64>((d[at] & 15u8).to_u64(), 12), d[at + 1])
+        if how > 4 { fail rare_bad("VAG") }
+        // Seven is the end, and what stands there isn't sound.
+        if mark == 7u8 { break }
+        for i in 0..28u64 {
+            let v = four_signed((d[at + 2 + i / 2].to_u64() >> (i % 2 * 4)) & 15) << (12 - shift).to_i64()
+            let s = clip16(v + (VAG_NEAR[how] * s1 + VAG_FAR[how] * s2) / 64)
+            s2 = s1
+            s1 = s
+            out.push(s.to_i16())
+        }
+        at += 16
+    }
+    if out.len() == 0 { fail Error { message: "This VAG holds no sound." } }
+    sound_of_16(1, rate, out)
+}
+
+const AFC_NEAR: [i64; 16] = [0, 2048, 0, 1024, 4096, 3584, 3072, 4608, 4200, 4800, 5120, 2048, 1024, -1024, -1024, -2048]
+const AFC_FAR: [i64; 16] = [0, 0, 2048, 1024, -2048, -1536, -1024, -2560, -2248, -2300, -3072, -2048, -1024, 1024, 0, 0]
+
+/// From the GameCube and the Wii: blocks that hold a piece of each channel.
+pub fn read_ast(d: [u8]) -> flac.Audio fails { Error } {
+    if d.len() < 64 || !starts(d, b"STRM") { fail rare_bad("AST") }
+    let (coding, ways, rate, count) = (HIGH.u16(d, 8), HIGH.u16(d, 12), HIGH.u32(d, 16), HIGH.u32(d, 20))
+    fits_rare(ways, rate, d.len(), "AST")?
+    if coding > 1 { fail rare_odd("AST") }
+    let out: Vec<Vec<i16>> = []
+    let past: Vec<(i64, i64)> = []
+    for _ in 0..ways { out.push([]); past.push((0, 0)) }
+    let at: u64 = 64
+    while at + 32 < d.len() && starts(d[at..at + 4], b"BLCK") {
+        let size = HIGH.u32(d, at + 4)
+        if size == 0 || at + 32 + size * ways > d.len() { break }
+        for w in 0..ways {
+            let p = at + 32 + size * w
+            if coding == 1 { for i in 0..size / 2 { out[w].push(signed_16(HIGH.u16(d, p + i * 2)).to_i16()) }; continue }
+            let (s1, s2) = past[w]
+            for k in 0..size / 9 {
+                let head = d[p + k * 9].to_u64()
+                for i in 0..16u64 {
+                    let v = four_signed((d[p + k * 9 + 1 + i / 2].to_u64() >> (4 - i % 2 * 4)) & 15) << (head >> 4).to_i64()
+                    let s = clip16(v + ((AFC_NEAR[head & 15] * s1 + AFC_FAR[head & 15] * s2) >> 11i64))
+                    s2 = s1
+                    s1 = s
+                    out[w].push(s.to_i16())
+                }
+            }
+            past[w] = (s1, s2)
+        }
+        at += 32 + size * ways
+    }
+    for w in 0..ways { if count > 0 { while out[w].len() > count { let _ = try out[w].pop() } } }
+    in_turns(out, rate, "AST")?
+}
+
+/// Where a stream of Nintendo keeps what is needed to play it.
+priv struct Streamed { coding: u64 = 0, ways: u64 = 0, rate: u64 = 0, count: u64 = 0, from: u64 = 0, blocks: u64 = 0, size: u64 = 0, each: u64 = 0, last: u64 = 0, last_wide: u64 = 0, last_each: u64 = 0, keys: Vec<Vec<i64>> = [] }
+
+fn is_brstm(d: [u8]) -> bool { d.len() > 64 && (starts(d, b"RSTM") || starts(d, b"CSTM") || starts(d, b"FSTM")) }
+
+/// Music of the Wii (BRSTM), the 3DS (BCSTM), the Wii U and the Switch (BFSTM).
+pub fn read_brstm(d: [u8]) -> flac.Audio fails { Error } {
+    if !is_brstm(d) { fail rare_bad("BRSTM") }
+    let e = if HIGH.u16(d, 4) == 0xfeff { HIGH } else { LOW }
+    let s = Streamed {}
+    let table: u64 = 0
+    let old = d[0] == 'R'
+    if old {
+        let head = e.u32(d, 16) + 8
+        let p = head + e.u32(d, head + 4)
+        if p + 52 > d.len() { fail rare_bad("BRSTM") }
+        s = Streamed { coding: d[p].to_u64(), ways: d[p + 2].to_u64(), rate: e.u16(d, p + 4), count: e.u32(d, p + 12), from: e.u32(d, p + 16), blocks: e.u32(d, p + 20), size: e.u32(d, p + 24), each: e.u32(d, p + 28), last: e.u32(d, p + 32), last_each: e.u32(d, p + 36), last_wide: e.u32(d, p + 40) }
+        table = head + e.u32(d, head + 20)
+        for w in 0..s.ways { let a = head + e.u32(d, table + 8 + w * 8); s.keys.push(stream_keys(d, e, head + e.u32(d, a + 4))) }
+    } else {
+        let (info, data): (u64, u64) = (0, 0)
+        for i in 0..std.num.min<u64>(e.u16(d, 16), 8) { let at = 20 + i * 12; let kind = e.u16(d, at); if kind == 0x4000 { info = e.u32(d, at + 4) + 8 }; if kind == 0x4002 { data = e.u32(d, at + 4) + 8 } }
+        if info == 0 || data == 0 { fail rare_bad("BRSTM") }
+        let p = info + e.u32(d, info + 4)
+        if p + 56 > d.len() { fail rare_bad("BRSTM") }
+        s = Streamed { coding: d[p].to_u64(), ways: d[p + 2].to_u64(), rate: e.u32(d, p + 4), count: e.u32(d, p + 12), from: data + e.u32(d, p + 52), blocks: e.u32(d, p + 16), size: e.u32(d, p + 20), each: e.u32(d, p + 24), last: e.u32(d, p + 28), last_each: e.u32(d, p + 32), last_wide: e.u32(d, p + 36) }
+        table = info + e.u32(d, info + 20)
+        for w in 0..s.ways { let a = table + e.u32(d, table + 8 + w * 8); s.keys.push(stream_keys(d, e, a + e.u32(d, a + 4))) }
+    }
+    fits_rare(s.ways, s.rate, d.len(), "BRSTM")?
+    if s.coding > 2 { fail rare_odd("BRSTM") }
+    if s.blocks == 0 || s.size == 0 || s.from >= d.len() || s.blocks > d.len() { fail rare_bad("BRSTM") }
+    let out: Vec<Vec<i16>> = []
+    for w in 0..s.ways {
+        let one: Vec<i16> = []
+        let (s1, s2): (i64, i64) = (0, 0)
+        for b in 0..s.blocks {
+            let end = b + 1 == s.blocks
+            let p = s.from + b * s.size * s.ways + w * (if end { s.last_wide } else { s.size })
+            let (size, most) = if end { (s.last, one.len() + s.last_each) } else { (s.size, one.len() + s.each) }
+            if p + size > d.len() { break }
+            if s.coding == 0 { for i in 0..size { one.push((below_zero(d[p + i].to_u64(), 8).to_i64() * 256).to_i16()) } }
+            else if s.coding == 1 { for i in 0..size / 2 { one.push(signed_16(e.u16(d, p + i * 2)).to_i16()) } }
+            else {
+                for k in 0..size / 8 {
+                    let head = d[p + k * 8].to_u64()
+                    let how = (head >> 4) & 7
+                    for i in 0..14u64 {
+                        let v = four_signed((d[p + k * 8 + 1 + i / 2].to_u64() >> (4 - i % 2 * 4)) & 15) << (head & 15).to_i64()
+                        let x = clip16(((v << 11i64) + 1024 + s.keys[w][how * 2] * s1 + s.keys[w][how * 2 + 1] * s2) >> 11i64)
+                        s2 = s1
+                        s1 = x
+                        if one.len() < most { one.push(x.to_i16()) }
+                    }
+                }
+            }
+        }
+        out.push(move one)
+    }
+    in_turns(out, s.rate, "BRSTM")?
+}
+priv fn stream_keys(d: [u8], e: Ends, at: u64) -> Vec<i64> { let out: Vec<i64> = []; for i in 0..16u64 { out.push(signed_16(e.u16(d, at + i * 2))) }; out }
+
+/// From Command & Conquer.
+pub fn read_westwood(d: [u8]) -> flac.Audio fails { Error } {
+    if d.len() < 21 { fail rare_bad("AUD") }
+    let (rate, look, coding): (u64, u8, u8) = (LOW.u16(d, 0), d[10], d[11])
+    let ways: u64 = if (look & 1u8) != 0u8 { 2 } else { 1 }
+    if LOW.u32(d, 16) != 0xdeaf { fail rare_bad("AUD") }
+    fits_rare(ways, rate, d.len(), "AUD")?
+    if coding != 99u8 || (look & 2u8) == 0u8 { fail rare_odd("AUD") }
+    let out: Vec<i16> = []
+    let (was, step): ([i64; 2], [i64; 2]) = ([0, 0], [0, 0])
+    let at: u64 = 12
+    while at + 8 <= d.len() && LOW.u32(d, at + 4) == 0xdeaf {
+        let size = std.num.min<u64>(LOW.u16(d, at), d.len() - at - 8)
+        for i in 0..size * 2 {
+            // Two channels take turns a byte at a time.
+            let w = if ways == 2 { i / 2 % 2 } else { 0 }
+            let v = (d[at + 8 + i / 2].to_u64() >> (i % 2 * 4)) & 15
+            let wide = IMA_STEPS[step[w].to_u64()]
+            let far = ((v.to_i64() & 7) * 2 + 1) * wide >> 3i64
+            was[w] = clip16(if v >= 8 { was[w] - far } else { was[w] + far })
+            step[w] = std.num.clamp<i64>(step[w] + (if (v & 7) < 4 { -1i64 } else { ((v.to_i64() & 7) - 3) * 2 }), 0, 88)
+            out.push(was[w].to_i16())
+        }
+        at += 8 + size
+    }
+    if ways == 2 {
+        // Two samples of the left, and two of the right.
+        for i in 0..out.len() / 4 { let k = out[i * 4 + 1]; out[i * 4 + 1] = out[i * 4 + 2]; out[i * 4 + 2] = k }
+        while out.len() % 2 > 0 { let _ = try out.pop() }
+    }
+    if out.len() == 0 { fail Error { message: "This AUD holds no sound." } }
+    sound_of_16(ways, rate, out)
+}
+
+/// One bit for each sample, from a computer inside Minecraft. The file doesn't say how fast; 48000 is what that computer plays.
+pub fn read_dfpwm(d: [u8]) -> flac.Audio fails { Error } {
+    fits_rare(1, 48000, d.len(), "DFPWM")?
+    if d.len() == 0 { fail Error { message: "This DFPWM holds no sound." } }
+    let (q, s, last, soft): (i64, i64, i64, i64) = (0, 0, -128, 0)
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len() * 8)
+    for byte in d { for b in 0..8u8 {
+        let t: i64 = if ((byte >> b) & 1u8) == 1 { 127 } else { -128 }
+        let next = q + ((s * (t - q) + 512) >> 10i64)
+        if next == q && next != t { next += if t == 127 { 1i64 } else { -1i64 } }
+        let calm = if t == last { next } else { (next + q + 1) >> 1i64 }
+        q = next
+        let aim: i64 = if t == last { 1023 } else { 0 }
+        if s != aim { s += if aim > 0 { 1i64 } else { -1i64 } }
+        if s < 8 { s = 8 }
+        soft += (140 * (calm - soft) + 128) >> 8i64
+        last = t
+        out.push(((soft + 256) & 255).to_u8())
+    } }
+    plain_sound(out, Rough { ways: 1, rate: 48000, size: 1, bits: 8 })?
+}
+
+// --- Telephone lines ---
+
+const G722_W: [i64; 8] = [-60, -30, 58, 172, 334, 538, 1198, 3042]
+const G722_R: [u64; 16] = [0, 7, 6, 5, 4, 3, 2, 1, 7, 6, 5, 4, 3, 2, 1, 0]
+const G722_POWERS: [i64; 32] = [2048, 2093, 2139, 2186, 2233, 2282, 2332, 2383, 2435, 2489, 2543, 2599, 2656, 2714, 2774, 2834, 2896, 2960, 3025, 3091, 3158, 3228, 3298, 3371, 3444, 3520, 3597, 3676, 3756, 3838, 3922, 4008]
+const G722_Q2: [i64; 4] = [-7408, -1616, 7408, 1616]
+const G722_Q4: [i64; 16] = [0, -20456, -12896, -8968, -6288, -4240, -2584, -1200, 20456, 12896, 8968, 6288, 4240, 2584, 1200, 0]
+const G722_Q6: [i64; 64] = [-136, -136, -136, -136, -24808, -21904, -19008, -16704, -14984, -13512, -12280, -11192, -10232, -9360, -8576, -7856, -7192, -6576, -6000, -5456, -4944, -4464, -4008, -3576, -3168, -2776, -2400, -2032, -1688, -1360, -1040, -728, 24808, 21904, 19008, 16704, 14984, 13512, 12280, 11192, 10232, 9360, 8576, 7856, 7192, 6576, 6000, 5456, 4944, 4464, 4008, 3576, 3168, 2776, 2400, 2032, 1688, 1360, 1040, 728, 432, 136, -432, -136]
+const G722_MIX: [i64; 12] = [3, -11, 12, 32, -210, 951, 3876, -805, 362, -156, 53, -11]
+
+/// Half of the voice, the low or the high one, and what is guessed from its past.
+priv struct Half { s: i64 = 0, wide: i64 = 32, nb: i64 = 0, r1: i64 = 0, r2: i64 = 0, p1: i64 = 0, p2: i64 = 0, a1: i64 = 0, a2: i64 = 0, b: Vec<i64>, d: Vec<i64> }
+
+/// Learns from the step `dd` that was just heard.
+priv fn Half.learn(mut h: Half, dd: i64) {
+    let r = clip16(h.s + dd)
+    // What the zeros of the filter gave last time.
+    let p = clip16(h.nb + dd)
+    let same1 = (p < 0) == (h.p1 < 0)
+    let same2 = (p < 0) == (h.p2 < 0)
+    let w = clip16(h.a1 * 4)
+    let w1 = std.num.min<i64>(if same1 { -w } else { w }, 32767)
+    let a2 = std.num.clamp<i64>((w1 >> 7i64) + (if same2 { 128i64 } else { -128i64 }) + ((h.a2 * 32512) >> 15i64), -12288, 12288)
+    let most = clip16(15360 - a2)
+    let a1 = std.num.clamp<i64>(clip16((if same1 { 192i64 } else { -192i64 }) + ((h.a1 * 32640) >> 15i64)), -most, most)
+    for i in 0..6u64 { h.b[i] = clip16((if dd == 0 { 0i64 } else if (h.d[i] < 0) == (dd < 0) { 128i64 } else { -128i64 }) + ((h.b[i] * 32640) >> 15i64)) }
+    let _ = try h.d.pop()
+    h.d.insert(0, dd) ?? {}
+    h.r2 = h.r1
+    h.r1 = r
+    h.p2 = h.p1
+    h.p1 = p
+    h.a1 = a1
+    h.a2 = a2
+    let sp = clip16(((clip16(h.r1 * 2) * a1) >> 15i64) + ((clip16(h.r2 * 2) * a2) >> 15i64))
+    let zeros: i64 = 0
+    for i in 0..6u64 { zeros += (clip16(h.d[i] * 2) * h.b[i]) >> 15i64 }
+    h.nb = clip16(zeros)
+    h.s = clip16(sp + h.nb)
+}
+priv fn g722_wide(log: i64, base: i64) -> i64 {
+    let k = G722_POWERS[((log >> 6i64) & 31).to_u64()]
+    let n = base - (log >> 11i64)
+    (if n < 0 { k << -n } else { k >> n }) << 2i64
+}
+
+/// Voices in twice the width of an old telephone: 64 kbit a second, always 16000 samples.
+pub fn read_g722(d: [u8]) -> flac.Audio fails { Error } {
+    fits_rare(1, 16000, d.len(), "G.722 sound")?
+    if d.len() == 0 { fail Error { message: "This G.722 sound is empty." } }
+    let low = Half { b: Vec.filled(6, 0i64), d: Vec.filled(6, 0i64) }
+    let high = Half { wide: 8, b: Vec.filled(6, 0i64), d: Vec.filled(6, 0i64) }
+    let (low_log, high_log): (i64, i64) = (0, 0)
+    let past: Vec<i64> = Vec.filled(24, 0i64)
+    let out: Vec<i16> = Vec.with_capacity<i16>(d.len() * 2)
+    for c in d {
+        let (six, two) = ((c & 63u8).to_u64(), (c >> 6u8).to_u64())
+        let l = std.num.clamp<i64>(low.s + ((low.wide * G722_Q6[six]) >> 15i64), -16384, 16383)
+        let four = six >> 2
+        let step = (low.wide * G722_Q4[four]) >> 15i64
+        low_log = std.num.clamp<i64>(((low_log * 127) >> 7i64) + G722_W[G722_R[four]], 0, 18432)
+        low.wide = g722_wide(low_log, 8)
+        low.learn(step)
+        let step_high = (high.wide * G722_Q2[two]) >> 15i64
+        let h = std.num.clamp<i64>(high.s + step_high, -16384, 16383)
+        high_log = std.num.clamp<i64>(((high_log * 127) >> 7i64) + (if two % 2 == 0 { 798i64 } else { -214i64 }), 0, 22528)
+        high.wide = g722_wide(high_log, 10)
+        high.learn(step_high)
+        for i in 0..22u64 { past[i] = past[i + 2] }
+        past[22] = l + h
+        past[23] = l - h
+        let (even, odd): (i64, i64) = (0, 0)
+        for i in 0..12u64 { odd += past[i * 2] * G722_MIX[i]; even += past[i * 2 + 1] * G722_MIX[11 - i] }
+        out.push(clip16(even >> 11i64).to_i16())
+        out.push(clip16(odd >> 11i64).to_i16())
+    }
+    sound_of_16(1, 16000, out)
+}

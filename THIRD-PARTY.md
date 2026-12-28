@@ -132,7 +132,7 @@ org.
 
 ## Adobe Glyph List
 
-[`letter_names.blood`](core/letter_names.blood) holds names and numbers from the [Adobe Glyph List For New Fonts](https://github.com/adobe-type-tools/agl-aglfn).
+[`letter_names.blood`](core/letter_names.blood) holds names and numbers from the [Adobe Glyph List For New Fonts](https://github.com/adobe-type-tools/agl-aglfn), and from the older lists beside it, the one of Zapf Dingbats included.
 
 Copyright 2002-2019 Adobe (http://www.adobe.com/).
 
@@ -211,6 +211,22 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 BSD 2-Clause License. Copyright © 2018-2019, VideoLAN and dav1d authors. Copyright © 2023-2024, VideoLAN, dav1d authors, and Internet Security Research Group. All rights reserved.
 
 The same conditions and disclaimer as above, for JPEG XR, apply.
+
+## X3DB: Assimp
+
+The way through a Fast Infoset file in [`infoset.blood`](core/infoset.blood), and its lists of names from ISO/IEC 19776-3, are ported to Blood from [Assimp](https://github.com/assimp/assimp) 5.0.1.
+
+Copyright (c) 2006-2019, assimp team. All rights reserved.
+
+The BSD licence with three conditions applies, as above for WavPack and the others.
+
+## Films in Theora: libtheora
+
+[`theora.blood`](core/theora.blood) was written from the Theora specification by the Xiph.Org Foundation. Its tables of numbers, and some steps where that text leaves room, come from [libtheora](https://gitlab.xiph.org/xiph/theora).
+
+Copyright (C) 2002-2009 Xiph.org Foundation
+
+The BSD licence with three conditions applies, as above for WavPack and the others, with "Xiph.org Foundation" in place of the copyright holder.
 
 ## Films in VP8 and VP9: libvpx
 

@@ -1,0 +1,590 @@
+/// Films in Theora, which OGV files hold. After the Theora specification, with some steps from libtheora (see THIRD-PARTY.md).
+namespace transfuse
+
+/// Where the 16 blocks of a tile lie, in the order in which they are stored.
+const THEORA_PATH: [(u8, u8); 16] = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 2), (0, 3), (1, 3), (1, 2), (2, 2), (2, 3), (3, 3), (3, 2), (3, 1), (2, 1), (2, 0), (3, 0)]
+/// The orders of the ways to borrow, most likely first. 0 from the picture before, 1 not at all, 2 moved, 3 moved like the last,
+/// 4 like the one before that, 5 from the last whole picture, 6 the same moved, 7 with four vectors.
+const THEORA_WAYS: [u8; 56] = [
+    3, 4, 2, 0, 1, 5, 6, 7, 3, 4, 0, 2, 1, 5, 6, 7, 3, 2, 4, 0, 1, 5, 6, 7, 3, 2, 0, 4, 1, 5, 6, 7
+    0, 3, 4, 2, 1, 5, 6, 7, 0, 5, 3, 4, 2, 1, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7
+]
+/// What codes from 7 on stand for: zeros before the value, the value, bits for more zeros, bits for more value.
+const THEORA_VALUES: [(u8, u16, u8, u8); 25] = [
+    (1, 0, 3, 0), (1, 0, 6, 0), (0, 1, 0, 0), (0, 1, 0, 0), (0, 2, 0, 0), (0, 2, 0, 0), (0, 3, 0, 0), (0, 4, 0, 0), (0, 5, 0, 0), (0, 6, 0, 0)
+    (0, 7, 0, 1), (0, 9, 0, 2), (0, 13, 0, 3), (0, 21, 0, 4), (0, 37, 0, 5), (0, 69, 0, 9), (1, 1, 0, 0), (2, 1, 0, 0), (3, 1, 0, 0), (4, 1, 0, 0), (5, 1, 0, 0)
+    (6, 1, 2, 0), (10, 1, 3, 0), (1, 2, 0, 1), (2, 2, 1, 1)
+]
+
+struct TheoraPlane { wide: u64 = 0, high: u64 = 0, from: u64 = 0, sx: u64 = 0, sy: u64 = 0 }
+
+struct Theora {
+    b: Rill = Rill {}
+    /// Size of the shown part, where it starts from the bottom left, and size in squares of 16.
+    w: u64 = 0, h: u64 = 0, x: u64 = 0, y: u64 = 0, wide: u64 = 0, high: u64 = 0, chroma: u64 = 1, space: u64 = 0
+    planes: Vec<TheoraPlane> = [], total: u64 = 0
+    limits: Vec<u8> = []
+    /// Steps for each kind, plane, quality and place.
+    steps: Vec<u16> = []
+    /// Trees of codes: a table for the first nine bits, and pairs of ways on for longer ones.
+    quick: Vec<u16> = [], trees: Vec<u16> = [], roots: Vec<u64> = []
+    /// Blocks in the order in which they are stored; those of tile `k` start at `tiles[k]`. Squares likewise.
+    order: Vec<u32> = [], tiles: Vec<u32> = [], squares: Vec<u32> = []
+    coded: Vec<bool> = [], ways: Vec<u8> = [], mv: Vec<i16> = [], quality: Vec<u8> = [], at: Vec<u8> = [], values: Vec<i16> = [], list: Vec<u32> = []
+    qis: [u64; 3] = [0; 3], qualities: u64 = 1
+    /// The last whole picture, the one before, and the one at hand. Rows go from the bottom up.
+    gold: Vec<Vec<u16>> = [], old: Vec<Vec<u16>> = [], now: Vec<Vec<u16>> = [], ready: bool = false
+    c: Vec<i32> = [], block: Vec<u16> = []
+}
+
+fn theora_open(setup: [u8]) -> Theora fails { Error } {
+    let bad = film_bad("film")
+    let t = Theora { c: Vec.filled(64, 0i32), block: Vec.filled(256, 0u16) }
+    if setup.len() < 60 { fail bad }
+    // The lengths of the first two heads: four bytes each, or in as many bytes of 255 as it takes.
+    let (a, c, at): (u64, u64, u64) = (0, 0, 8)
+    if setup[0] == 2 {
+        at = 1
+        for k in 0..2u64 {
+            let n: u64 = 0
+            while at < setup.len() { n += setup[at].to_u64(); at += 1; if setup[at - 1] < 255 { break } }
+            if k == 0 { a = n } else { c = n }
+        }
+    } else { a = BIG.u32(setup, 0); c = BIG.u32(setup, 4) }
+    if a < 40 || at + a + c + 8 > setup.len() { fail bad }
+    t.b = rill(setup[at + 7..at + a])
+    t.film_head()?
+    t.b = rill(setup[at + a + c + 7..setup.len()])
+    t.tables()?
+    t.lay_out()
+    t
+}
+
+priv fn Theora.film_head(mut t: Theora) fails { Error } {
+    let bad = film_bad("film")
+    if t.b.take(8) != 3 { fail bad }
+    t.b.at += 16
+    t.wide = t.b.take(16); t.high = t.b.take(16)
+    t.w = t.b.take(24); t.h = t.b.take(24); t.x = t.b.take(8); t.y = t.b.take(8)
+    t.b.at += 64 + 48
+    t.space = t.b.take(8)
+    t.b.at += 24 + 6 + 5
+    let c = t.b.take(2)
+    if c == 1 || t.wide == 0 || t.high == 0 || t.w == 0 || t.h == 0 || t.x + t.w > t.wide * 16 || t.y + t.h > t.high * 16 || t.wide * t.high > 262144 { fail bad }
+    t.chroma = if c == 0 { 1 } else { c }
+}
+
+/// Steps and codes come with the film.
+priv fn Theora.tables(mut t: Theora) fails { Error } {
+    let bad = film_bad("film")
+    let n = t.b.take(3)
+    for _ in 0..64u64 { t.limits.push(t.b.take(n).to_u8()) }
+    let (others, firsts): (Vec<u64>, Vec<u64>) = ([], [])
+    n = t.b.take(4) + 1; for _ in 0..64u64 { others.push(t.b.take(n)) }
+    n = t.b.take(4) + 1; for _ in 0..64u64 { firsts.push(t.b.take(n)) }
+    let count = t.b.take(9) + 1
+    if count > 384 || t.b.at + count * 512 > t.b.end { fail bad }
+    let bases: Vec<u8> = []
+    for _ in 0..count * 64 { bases.push(t.b.take(8).to_u8()) }
+    let bits: u64 = 0
+    while (1u64 << bits) < count { bits += 1 }
+    // For each kind and plane: which bases, and how many qualities lie between them.
+    let spans: Vec<Vec<(u64, u64)>> = []
+    for k in 0..6u64 {
+        let fresh = k == 0 || t.b.flag()
+        if !fresh {
+            let from = if k >= 3 && t.b.flag() { k - 3 } else { k - 1 }
+            spans.push(spans[from].clone())
+            continue
+        }
+        let s: Vec<(u64, u64)> = []
+        let q: u64 = 0
+        let base = t.b.take(bits)
+        while q < 63 {
+            let far: u64 = 0
+            while (1u64 << far) < 63 - q { far += 1 }
+            let size = t.b.take(far) + 1
+            s.push((base, size)); q += size
+            base = t.b.take(bits)
+        }
+        if q > 63 { fail bad }
+        s.push((base, 1))
+        for e in s { if e.0 >= count { fail bad } }
+        spans.push(move s)
+    }
+    t.steps = Vec.filled(6 * 64 * 64, 0u16)
+    for k in 0..6u64 {
+        let q: u64 = 0
+        for i in 0..spans[k].len() {
+            let (base, size) = spans[k][i]
+            let next = if i + 1 < spans[k].len() { spans[k][i + 1].0 } else { base }
+            for j in 0..size {
+                for z in 0..64u64 {
+                    let p = MPEG_ZIGZAG[z].to_u64()
+                    let v = (2 * ((size - j) * bases[base * 64 + p].to_u64() + j * bases[next * 64 + p].to_u64()) + size) / (2 * size)
+                    let least: u64 = if z == 0 { if k < 3 { 16 } else { 32 } } else if k < 3 { 8 } else { 16 }
+                    let step = (if z == 0 { firsts[q] } else { others[q] }) * v / 100 * 4
+                    t.steps[(k * 64 + q) * 64 + z] = std.num.clamp<u64>(step, least, 4096).to_u16()
+                }
+                q += 1
+            }
+        }
+    }
+    t.quick = Vec.filled(80 * 512, 0u16)
+    for k in 0..80u64 {
+        let root = t.trees.len()
+        t.roots.push(root)
+        t.trees.push(0); t.trees.push(0)
+        t.branch(k, root, 0, 0)?
+    }
+    if t.b.at > t.b.end { fail bad }
+}
+/// Reads a tree of codes. An entry is either the place of the next pair or, from 32768 on, what the code stands for.
+priv fn Theora.branch(mut t: Theora, k: u64, root: u64, code: u64, depth: u64) fails { Error } {
+    let bad = film_bad("film")
+    if depth == 0 && t.b.flag() {
+        // A single code takes no bits.
+        let v = t.b.take(5)
+        for i in 0..512u64 { t.quick[k * 512 + i] = (0x8000 | (v << 4)).to_u16() }
+        return
+    }
+    for way in 0..2u64 {
+        if t.b.at > t.b.end || t.trees.len() > 80 * 64 || depth > 31 { fail bad }
+        let full = code * 2 + way
+        if t.b.flag() {
+            let v = t.b.take(5)
+            t.trees[root + way] = (0x8000 | v).to_u16()
+            if depth < 9 { let rest = 8 - depth; for i in (full << rest)..((full + 1) << rest) { t.quick[k * 512 + i] = (0x8000 | (v << 4) | (depth + 1)).to_u16() } }
+        } else {
+            let next = t.trees.len()
+            t.trees.push(0); t.trees.push(0)
+            t.trees[root + way] = next.to_u16()
+            t.branch(k, next, if depth < 9 { full } else { 0 }, depth + 1)?
+        }
+    }
+}
+@inline
+priv fn Theora.code(mut t: Theora, k: u64) -> u64 {
+    let e = t.quick[k * 512 + t.b.see(9)].to_u64()
+    if e != 0 { t.b.at += e & 15; return (e >> 4) & 31 }
+    let at = t.roots[k]
+    while true {
+        let v = t.trees[at + t.b.take(1)].to_u64()
+        if v >= 0x8000 { return v & 31 }
+        at = v
+    }
+    0
+}
+
+/// Works out once where everything lies.
+priv fn Theora.lay_out(mut t: Theora) {
+    let (sx, sy): (u64, u64) = (if t.chroma < 3 { 1 } else { 0 }, if t.chroma == 1 { 1 } else { 0 })
+    let from: u64 = 0
+    for p in 0..3u64 {
+        let (hx, hy): (u64, u64) = if p == 0 { (0, 0) } else { (sx, sy) }
+        let (wide, high) = ((t.wide * 2) >> hx, (t.high * 2) >> hy)
+        t.planes.push(TheoraPlane { wide, high, from, sx: hx, sy: hy })
+        for y in 0..(high + 3) / 4 { for x in 0..(wide + 3) / 4 {
+            t.tiles.push(t.order.len().to_u32())
+            for i in 0..16u64 {
+                let (a, b) = (x * 4 + THEORA_PATH[i].0.to_u64(), y * 4 + THEORA_PATH[i].1.to_u64())
+                if a < wide && b < high { t.order.push((from + b * wide + a).to_u32()) }
+                if p == 0 && i & 3 == 0 && (a & ~1u64) < wide && (b & ~1u64) < high { t.squares.push(((b / 2) * t.wide + a / 2).to_u32()) }
+            }
+        } }
+        from += wide * high
+    }
+    t.tiles.push(t.order.len().to_u32())
+    t.total = from
+    t.coded = Vec.filled(from, false); t.ways = Vec.filled(from, 0u8); t.mv = Vec.filled(from * 2, 0i16); t.quality = Vec.filled(from, 0u8); t.at = Vec.filled(from, 0u8)
+    t.values = Vec.filled(from * 64, 0i16)
+}
+
+fn Theora.feed(mut t: Theora, d: [u8], show: i64, mut out: Vec<Shown>) fails { Error } {
+    let bad = film_bad("film")
+    // An empty one shows the picture before it once more.
+    if d.len() == 0 { if !t.ready { fail bad }; out.push(t.view(show)); return }
+    if d[0] >= 128 { return }
+    t.b = rill(d)
+    let whole = !(t.b.take(2) == 1)
+    t.qis = [t.b.take(6), 0, 0]
+    t.qualities = 1
+    while t.qualities < 3 { if !t.b.flag() { break }; t.qis[t.qualities] = t.b.take(6); t.qualities += 1 }
+    if whole { t.b.at += 3 } else if !t.ready { fail bad }
+    if t.now.len() == 0 { for p in t.planes { t.now.push(Vec.filled(p.wide * p.high * 64, 128u16)) } }
+    t.list.clear()
+    if whole { for i in t.order { t.coded[i] = true; t.ways[i] = 1; t.list.push(i) } }
+    else { t.which()?; t.motion()? }
+    for i in t.list { t.quality[i] = 0; t.at[i] = 0 }
+    for q in 1..t.qualities { t.finer(q)? }
+    t.waves()?
+    if t.b.at > t.b.end + 64 { t.wipe(); fail bad }
+    t.firsts()
+    t.build()
+    t.smooth()
+    t.old = t.now.clone()
+    if whole { t.gold = t.now.clone() }
+    t.ready = true
+    out.push(t.view(show))
+}
+/// After a fault nothing may be left over for the next picture.
+priv fn Theora.wipe(mut t: Theora) { for i in t.list { for k in 0..64u64 { t.values[i.to_u64() * 64 + k] = 0 } } }
+
+/// The length of a run of tiles.
+priv fn Theora.long_run(mut t: Theora) -> u64 {
+    let n: u64 = 0
+    while n < 6 { if !t.b.flag() { break }; n += 1 }
+    match n { 0 => 1, 1 => 2 + t.b.take(1), 2 => 4 + t.b.take(1), 3 => 6 + t.b.take(2), 4 => 10 + t.b.take(3), 5 => 18 + t.b.take(4), _ => 34 + t.b.take(12) }
+}
+/// The length of a run of blocks.
+priv fn Theora.short_run(mut t: Theora) -> u64 {
+    let n: u64 = 0
+    while n < 5 { if !t.b.flag() { break }; n += 1 }
+    match n { 0 => 1 + t.b.take(1), 1 => 3 + t.b.take(1), 2 => 5 + t.b.take(1), 3 => 7 + t.b.take(2), 4 => 11 + t.b.take(2), _ => 15 + t.b.take(4) }
+}
+
+/// Reads which blocks are stored: whole tiles, none of a tile, or some.
+priv fn Theora.which(mut t: Theora) fails { Error } {
+    let bad = film_bad("film")
+    let n = t.tiles.len() - 1
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let some: u64 = 0
+    for round in 0..2u64 {
+        if round == 1 && some == n { break }
+        let (bit, i) = (t.b.flag(), 0u64)
+        while i < n {
+            let run = t.long_run()
+            if t.b.at > t.b.end { fail bad }
+            let left = run
+            while i < n {
+                if round == 1 && state[i] == 1 { i += 1; continue }
+                if left == 0 { break }
+                if bit { state[i] = if round == 0 { some += 1; 1 } else { 2 } }
+                left -= 1; i += 1
+            }
+            bit = if run == 4129 { if i < n { t.b.flag() } else { bit } } else { !bit }
+        }
+    }
+    let (bit, left) = (false, 0u64)
+    if some > 0 { bit = !t.b.flag() }
+    for i in 0..n {
+        for k in t.tiles[i].to_u64()..t.tiles[i + 1].to_u64() {
+            let on = state[i] == 2
+            if state[i] == 1 {
+                if left == 0 { left = t.short_run(); bit = !bit; if t.b.at > t.b.end { fail bad } }
+                left -= 1
+                on = bit
+            }
+            t.coded[t.order[k]] = on
+            if on { t.list.push(t.order[k]) }
+        }
+    }
+}
+
+/// The four blocks of a square, from the bottom left.
+@inline
+priv fn Theora.corner(t: Theora, square: u64, i: u64) -> u64 { ((square / t.wide) * 2 + (i >> 1)) * t.wide * 2 + (square % t.wide) * 2 + (i & 1) }
+
+/// Reads how each square borrows, and how far it moves.
+priv fn Theora.motion(mut t: Theora) fails { Error } {
+    let bad = film_bad("film")
+    let order: [u8; 8] = [0; 8]
+    let scheme = t.b.take(3)
+    if scheme == 0 { for i in 0..8u64 { order[t.b.take(3)] = i.to_u8() } } else if scheme < 7 { for i in 0..8u64 { order[i] = THEORA_WAYS[(scheme - 1) * 8 + i] } } else { for i in 0..8u64 { order[i] = i.to_u8() } }
+    let ways: Vec<u8> = Vec.with_capacity<u8>(t.squares.len())
+    for s in t.squares {
+        let any = false
+        for i in 0..4u64 { if t.coded[t.corner(s.to_u64(), i)] { any = true } }
+        if !any { ways.push(0); continue }
+        let n: u64 = 0
+        if scheme == 7 { n = t.b.take(3) } else { while n < 7 { if !t.b.flag() { break }; n += 1 } }
+        ways.push(order[n])
+    }
+    let plain = t.b.flag()
+    let (last, before): ((i32, i32), (i32, i32)) = ((0, 0), (0, 0))
+    for k in 0..ways.len() {
+        let (s, way) = (t.squares[k].to_u64(), ways[k])
+        let v: [(i32, i32); 4] = [(0i32, 0i32); 4]
+        if way == 7 {
+            before = last
+            for i in 0..4u64 { if t.coded[t.corner(s, i)] { v[i] = t.vector(plain); last = v[i] } }
+        } else {
+            let one: (i32, i32) = (0, 0)
+            match way {
+                2 => { one = t.vector(plain); before = last; last = one }
+                3 => one = last
+                4 => { one = before; before = last; last = one }
+                6 => one = t.vector(plain)
+                _ => {}
+            }
+            v = [one; 4]
+        }
+        if t.b.at > t.b.end { fail bad }
+        for i in 0..4u64 { t.set_way(t.corner(s, i), way, v[i]) }
+        // Blocks of colour go by the vectors of all blocks of brightness that they cover.
+        let (col, row) = (s % t.wide, s / t.wide)
+        for p in 1..3u64 {
+            let q = t.planes[p]
+            for y in 0..2 >> q.sy { for x in 0..2 >> q.sx {
+                let at = q.from + (row * (2 >> q.sy) + y) * q.wide + col * (2 >> q.sx) + x
+                let u = if way != 7 { v[0] } else if t.chroma == 3 { v[y * 2 + x] } else if t.chroma == 2 { theora_half(v[y * 2], v[y * 2 + 1]) } else { theora_quarter(v) }
+                t.set_way(at, way, u)
+            } }
+        }
+    }
+}
+priv fn Theora.set_way(mut t: Theora, at: u64, way: u8, v: (i32, i32)) { t.ways[at] = way; t.mv[at * 2] = v.0.to_i16(); t.mv[at * 2 + 1] = v.1.to_i16() }
+/// Halves are rounded away from zero.
+priv fn theora_half(a: (i32, i32), b: (i32, i32)) -> (i32, i32) { (theora_round(a.0 + b.0, 2), theora_round(a.1 + b.1, 2)) }
+priv fn theora_quarter(v: [(i32, i32); 4]) -> (i32, i32) { (theora_round(v[0].0 + v[1].0 + v[2].0 + v[3].0, 4), theora_round(v[0].1 + v[1].1 + v[2].1 + v[3].1, 4)) }
+priv fn theora_round(a: i32, n: i32) -> i32 { if a < 0 { -((-a + n / 2) / n) } else { (a + n / 2) / n } }
+
+priv fn Theora.vector(mut t: Theora, plain: bool) -> (i32, i32) { let x = t.far(plain); (x, t.far(plain)) }
+priv fn Theora.far(mut t: Theora, plain: bool) -> i32 {
+    if plain { let v = t.b.take(5).to_i32(); return if t.b.flag() { -v } else { v } }
+    let k = t.b.take(3)
+    let v: i32 = match k { 0 => 0, 1 => 1, 2 => -1, 3 => 2, 4 => 3, 5 => (4 + t.b.take(2)).to_i32(), 6 => (8 + t.b.take(3)).to_i32(), _ => (16 + t.b.take(4)).to_i32() }
+    if k > 2 { if t.b.flag() { return -v } }
+    v
+}
+
+/// Reads which blocks have the next quality.
+priv fn Theora.finer(mut t: Theora, q: u64) fails { Error } {
+    let (left, bit, long) = (0u64, false, true)
+    let first = true
+    for i in t.list {
+        if t.quality[i].to_u64() != q - 1 { continue }
+        if left == 0 {
+            bit = if long { t.b.flag() } else { !bit }
+            first = false
+            left = t.long_run()
+            long = left == 4129
+            if t.b.at > t.b.end { fail film_bad("film") }
+        }
+        left -= 1
+        if bit { t.quality[i] = q.to_u8() }
+    }
+}
+
+/// Reads the values of all blocks, place by place.
+priv fn Theora.waves(mut t: Theora) fails { Error } {
+    // How many blocks have ended already.
+    let ended: u64 = 0
+    let (luma, hue): (u64, u64) = (0, 0)
+    let plane = t.planes[1].from.to_u32()
+    // Blocks that go on, in order. Those that end drop out.
+    let live = t.list.clone()
+    for z in 0..64u64 {
+        if z < 2 { luma = t.b.take(4); hue = t.b.take(4) }
+        let group: u64 = if z == 0 { 0 } else if z < 6 { 16 } else if z < 15 { 32 } else if z < 28 { 48 } else { 64 }
+        let kept: u64 = 0
+        for k in 0..live.len() {
+            let i = live[k]
+            if t.at[i].to_u64() != z { live[kept] = i; kept += 1; continue }
+            if ended > 0 { ended -= 1; continue }
+            let v = t.code(group + (if i < plane { luma } else { hue }))
+            if v < 7 {
+                ended = match v { 0 => 1, 1 => 2, 2 => 3, 3 => 4 + t.b.take(2), 4 => 8 + t.b.take(3), 5 => 16 + t.b.take(4), _ => t.b.take(12) }
+                if ended == 0 { ended = 0xffffffff }
+                ended -= 1
+                continue
+            }
+            let e = THEORA_VALUES[v - 7]
+            let (zeros, value) = (e.0.to_u64(), e.1.to_i32())
+            if v < 9 { zeros += t.b.take(e.2.to_u64()) }
+            else {
+                // The sign comes first, except in the four short codes, which have it in them.
+                let back = if v < 13 { v == 10 || v == 12 } else { t.b.flag() }
+                value += t.b.take(e.3.to_u64()).to_i32()
+                zeros += t.b.take(e.2.to_u64())
+                if back { value = -value }
+                if z + zeros < 64 { t.values[i.to_u64() * 64 + z + zeros] = value.to_i16() }
+                zeros += 1
+            }
+            if z + zeros < 64 { t.at[i] = (z + zeros).to_u8(); live[kept] = i; kept += 1 }
+            if t.b.at > t.b.end { t.wipe(); fail film_bad("film") }
+        }
+        while live.len() > kept { let _ = try live.pop() }
+        if live.len() == 0 && z > 0 { break }
+    }
+}
+
+/// The first value of a block goes on from those of its neighbours that borrow from the same picture.
+@overflow(wrap)
+priv fn Theora.firsts(mut t: Theora) {
+    for p in t.planes {
+        let last: [i32; 3] = [0i32; 3]
+        for y in 0..p.high { for x in 0..p.wide {
+            let i = p.from + y * p.wide + x
+            if !t.coded[i] { continue }
+            let from = theora_source(t.ways[i])
+            let near: u64 = 0
+            let (a, b, c, d) = (0i32, 0i32, 0i32, 0i32)
+            if x > 0 { if t.same(i - 1, from) { near |= 1; a = t.values[(i - 1) * 64].to_i32() } }
+            if y > 0 {
+                let u = i - p.wide
+                if x > 0 { if t.same(u - 1, from) { near |= 2; b = t.values[(u - 1) * 64].to_i32() } }
+                if t.same(u, from) { near |= 4; c = t.values[u * 64].to_i32() }
+                if x + 1 < p.wide { if t.same(u + 1, from) { near |= 8; d = t.values[(u + 1) * 64].to_i32() } }
+            }
+            let guess = match near {
+                0 => last[from], 1 | 3 => a, 2 => b, 4 | 6 | 12 => c, 5 => (a + c) / 2, 8 => d, 9 | 11 | 13 => (75 * a + 53 * d) / 128, 10 => (b + d) / 2
+                14 => (3 * (b + d) + 10 * c) / 16
+                _ => { let g = (29 * (a + c) - 26 * b) / 32; if theora_off(g, c) { c } else if theora_off(g, a) { a } else if theora_off(g, b) { b } else { g } }
+            }
+            let v = (t.values[i * 64].to_i32() + guess).to_i16()
+            t.values[i * 64] = v
+            last[from] = v.to_i32()
+        } }
+    }
+}
+@inline
+priv fn theora_off(a: i32, b: i32) -> bool { a - b > 128 || b - a > 128 }
+/// 0 the last whole picture, 1 the one before, 2 none.
+@inline
+priv fn theora_source(way: u8) -> u64 { if way == 1 { 2 } else if way == 5 || way == 6 { 0 } else { 1 } }
+@inline
+priv fn Theora.same(t: Theora, i: u64, from: u64) -> bool { t.coded[i] && theora_source(t.ways[i]) == from }
+
+/// Puts the picture together, block by block.
+@overflow(wrap)
+priv fn Theora.build(mut t: Theora) {
+    for p in 0..3u64 {
+        let q = t.planes[p]
+        let stride = q.wide * 8
+        for y in 0..q.high { for x in 0..q.wide {
+            let i = q.from + y * q.wide + x
+            if !t.coded[i] { continue }
+            let alone = t.ways[i] == 1
+            let table = ((if alone { p } else { 3 + p }) * 64)
+            let first = t.steps[(table + t.qis[0]) * 64].to_i32()
+            let rest = (table + t.qis[t.quality[i]]) * 64
+            let any = false
+            for z in 1..64u64 { let v = t.values[i * 64 + z]; if v != 0 { any = true; t.c[MPEG_ZIGZAG[z]] = (v.to_i32() * t.steps[rest + z].to_i32()).to_i16().to_i32(); t.values[i * 64 + z] = 0 } }
+            if any { t.c[0] = (t.values[i * 64].to_i32() * first).to_i16().to_i32(); theora_back(mut t.c) }
+            else { let v = ((t.values[i * 64].to_i32() * first + 15) >> 5).to_i16().to_i32(); for k in 0..64u64 { t.c[k] = v } }
+            let at = y * 8 * stride + x * 8
+            if alone { for k in 0..64u64 { t.block[k] = 128 } }
+            else {
+                let (vx, vy) = (t.mv[i * 2].to_i64(), t.mv[i * 2 + 1].to_i64())
+                let (dx, dy): (i64, i64) = (if q.sx == 1 { 4 } else { 2 }, if q.sy == 1 { 4 } else { 2 })
+                let place = ((x * 8).to_i64() + vx / dx, (y * 8).to_i64() + vy / dy)
+                let (ox, oy) = (theora_sign(vx % dx), theora_sign(vy % dy))
+                let gold = theora_source(t.ways[i]) == 0
+                for turn in 0..2u64 {
+                    if turn == 1 && ox == 0 && oy == 0 { break }
+                    let at = if turn == 0 { place } else { (place.0 + ox, place.1 + oy) }
+                    if gold { theora_fetch(mut t.block, t.gold[p], stride, q.high * 8, at, turn == 1) } else { theora_fetch(mut t.block, t.old[p], stride, q.high * 8, at, turn == 1) }
+                }
+            }
+            for j in 0..8u64 { theora_row(mut t.now[p][at + j * stride..at + j * stride + 8], t.block[j * 8..j * 8 + 8], t.c[j * 8..j * 8 + 8]) }
+            for k in 0..64u64 { t.c[k] = 0 }
+        } }
+    }
+    // Only first values are still there.
+    for i in 0..t.total { t.values[i * 64] = 0 }
+}
+priv fn theora_sign(a: i64) -> i64 { if a < 0 { -1 } else if a > 0 { 1 } else { 0 } }
+@overflow(wrap)
+priv fn theora_row(mut o: [u16], a: [u16], c: [i32]) { for i in 0..8u64 { let v = a[i].to_i32() + c[i]; o[i] = (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u16() } }
+@overflow(wrap)
+priv fn theora_fetch(mut o: Vec<u16>, src: [u16], wide: u64, tall: u64, place: (i64, i64), mean: bool) {
+    let (x, y) = place
+    let inside = x >= 0 && x + 8 <= wide.to_i64()
+    for j in 0..8u64 {
+        let row = std.num.min<i64>(std.num.max<i64>(y + j.to_i64(), 0), tall.to_i64() - 1).to_u64() * wide
+        if inside { theora_mix(mut o[j * 8..j * 8 + 8], src[row + x.to_u64()..row + x.to_u64() + 8], mean); continue }
+        for i in 0..8u64 {
+            let v = src[row + std.num.min<i64>(std.num.max<i64>(x + i.to_i64(), 0), wide.to_i64() - 1).to_u64()]
+            o[j * 8 + i] = if mean { (o[j * 8 + i] + v) >> 1 } else { v }
+        }
+    }
+}
+@overflow(wrap)
+priv fn theora_mix(mut o: [u16], a: [u16], mean: bool) { if mean { for i in 0..8u64 { o[i] = (o[i] + a[i]) >> 1 } } else { for i in 0..8u64 { o[i] = a[i] } } }
+
+/// From waves back to dots, in whole numbers of 16 bits as the format lays down.
+@overflow(wrap)
+priv fn theora_back(mut c: Vec<i32>) {
+    for k in 0..8u64 {
+        let r = theora_waves(c[k * 8], c[k * 8 + 1], c[k * 8 + 2], c[k * 8 + 3], c[k * 8 + 4], c[k * 8 + 5], c[k * 8 + 6], c[k * 8 + 7])
+        for i in 0..8u64 { c[k * 8 + i] = r[i] }
+    }
+    for k in 0..8u64 {
+        let r = theora_waves(c[k], c[k + 8], c[k + 16], c[k + 24], c[k + 32], c[k + 40], c[k + 48], c[k + 56])
+        for i in 0..8u64 { c[k + i * 8] = (r[i] + 8) >> 4 }
+    }
+}
+@overflow(wrap)
+@inline
+priv fn theora_waves(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> [i32; 8] {
+    let t0 = (46341 * (a + e).to_i16().to_i32()) >> 16
+    let t1 = (46341 * (a - e).to_i16().to_i32()) >> 16
+    let t2 = ((25080 * c) >> 16) - ((60547 * g) >> 16)
+    let t3 = ((60547 * c) >> 16) + ((25080 * g) >> 16)
+    let t4 = ((12785 * b) >> 16) - ((64277 * h) >> 16)
+    let t5 = ((54491 * f) >> 16) - ((36410 * d) >> 16)
+    let t6 = ((36410 * f) >> 16) + ((54491 * d) >> 16)
+    let t7 = ((64277 * b) >> 16) + ((12785 * h) >> 16)
+    let r4 = t4 + t5
+    let r5 = (46341 * (t4 - t5).to_i16().to_i32()) >> 16
+    let r7 = t7 + t6
+    let r6 = (46341 * (t7 - t6).to_i16().to_i32()) >> 16
+    let (s0, s3, s1, s2) = (t0 + t3, t0 - t3, t1 + t2, t1 - t2)
+    let (s6, s5) = (r6 + r5, r6 - r5)
+    [theora_short(s0 + r7), theora_short(s1 + s6), theora_short(s2 + s5), theora_short(s3 + r4), theora_short(s3 - r4), theora_short(s2 - s5), theora_short(s1 - s6), theora_short(s0 - r7)]
+}
+@overflow(wrap)
+@inline
+priv fn theora_short(a: i32) -> i32 { a.to_i16().to_i32() }
+
+/// Softens the edges of the blocks that were stored.
+priv fn Theora.smooth(mut t: Theora) {
+    let limit = t.limits[t.qis[0]].to_i32()
+    if limit == 0 { return }
+    for p in 0..3u64 {
+        let q = t.planes[p]
+        let stride = q.wide * 8
+        for y in 0..q.high { for x in 0..q.wide {
+            let i = q.from + y * q.wide + x
+            if !t.coded[i] { continue }
+            let at = y * 8 * stride + x * 8
+            if x > 0 { theora_edge(mut t.now[p], at, 1, stride, limit) }
+            if y > 0 { theora_edge(mut t.now[p], at, stride, 1, limit) }
+            if x + 1 < q.wide { if !t.coded[i + 1] { theora_edge(mut t.now[p], at + 8, 1, stride, limit) } }
+            if y + 1 < q.high { if !t.coded[i + q.wide] { theora_edge(mut t.now[p], at + 8 * stride, stride, 1, limit) } }
+        } }
+    }
+}
+@overflow(wrap)
+priv fn theora_edge(mut o: Vec<u16>, at: u64, over: u64, along: u64, limit: i32) {
+    for k in 0..8u64 {
+        let p = at + k * along
+        let (b, c) = (o[p - over].to_i32(), o[p].to_i32())
+        let f = (o[p - 2 * over].to_i32() - o[p + over].to_i32() + 3 * (c - b) + 4) >> 3
+        let far = if f < 0 { -f } else { f }
+        if far >= 2 * limit || far == 0 { continue }
+        if far > limit { far = 2 * limit - far }
+        if f < 0 { far = -far }
+        let (x, y) = (b + far, c - far)
+        o[p - over] = (if x < 0 { 0i32 } else if x > 255 { 255i32 } else { x }).to_u16()
+        o[p] = (if y < 0 { 0i32 } else if y > 255 { 255i32 } else { y }).to_u16()
+    }
+}
+
+/// The part that shows, from the top down.
+priv fn Theora.view(t: Theora, show: i64) -> Shown {
+    let planes: Vec<Vec<u16>> = []
+    for q in t.planes {
+        let (x, y) = (t.x >> q.sx, t.y >> q.sy)
+        let (w, h) = (((t.x + t.w + (1 << q.sx) - 1) >> q.sx) - x, ((t.y + t.h + (1 << q.sy) - 1) >> q.sy) - y)
+        let o: Vec<u16> = Vec.with_capacity<u16>(w * h)
+        for j in 0..h { let at = (y + h - 1 - j) * q.wide * 8 + x; for i in at..at + w { o.push(t.now[planes.len()][i]) } }
+        planes.push(move o)
+    }
+    let cr = planes.pop() ?? []
+    let cb = planes.pop() ?? []
+    let luma = planes.pop() ?? []
+    let (matrix, primaries): (u64, u64) = if t.space == 1 { (6, 4) } else if t.space == 2 { (5, 5) } else { (2, 2) }
+    Shown { planes: .Some(Planes { w: t.w, h: t.h, chroma: t.chroma, depth: 8, luma: move luma, cb: move cb, cr: move cr, full: false, matrix, primaries, transfer: 2 }), show }
+}

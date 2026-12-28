@@ -51,7 +51,7 @@ priv fn mkv_real(d: [u8], from: u64, to: u64) -> f64 {
 }
 
 /// What the file says about one strand besides the strand itself.
-priv struct MkvTrack { number: u64 = 0, strand: Strand, deflated: bool = false, each: u64 = 0, bits: u64 = 0 }
+priv struct MkvTrack { number: u64 = 0, strand: Strand, deflated: bool = false, each: u64 = 0, bits: u64 = 0, early: u64 = 0 }
 
 fn read_mkv(d: [u8]) -> Movie fails { Error } {
     let r = Movie {}
@@ -106,6 +106,8 @@ fn read_mkv(d: [u8]) -> Movie fails { Error } {
         let s = std.mem.replace(mut tracks[n].strand, Strand { kind: .Words })
         // Ticks: whole milliseconds almost always.
         s.scale = 1000000000 / scale
+        // Sound that starts with silence from its packing starts that much earlier. Opus says so itself.
+        if s.kind == .Sound && s.pack != .Opus && tracks[n].early < 1000000000 { let e = ((tracks[n].early + scale / 2) / scale).to_i64(); for i in 0..s.beats.len() { if s.beats[i].show != NOWHEN { s.beats[i].show -= e } } }
         if s.long == 0 && long > 0.0 && long < 1.0e15 { s.long = long.to_i64() }
         if some_own { for i in 0..s.beats.len() { if s.beats[i].at < 0x8000000000000000 { let b = s.beats[i]; s.beats[i].at = r.own.len(); r.own.push_bytes(d[b.at..b.at + b.size]) } else { s.beats[i].at -= 0x8000000000000000 } } }
         r.strands.push(move s)
@@ -122,7 +124,6 @@ priv fn mkv_track(d: [u8], from: u64, to: u64) -> Option<MkvTrack> {
     let (w, h, tall, wide): (u64, u64, u64, u64) = (0, 0, 0, 0)
     let rate: f64 = 8000.0
     let ways: u64 = 1
-    let delay: u64 = 0
     while at < to {
         let .Some((id, a, b)) = mkv_part(d, mut at, to) else { break }
         match id {
@@ -132,7 +133,7 @@ priv fn mkv_track(d: [u8], from: u64, to: u64) -> Option<MkvTrack> {
             0x63a2 => t.strand.setup = d[a..b].to_vec()
             0x22b59c => t.strand.tongue = std.text.from_utf8_lossy(d[a..std.num.min<u64>(b, a + 3)])
             0x23e383 => t.each = mkv_uint(d, a, b)
-            0x56aa => delay = mkv_uint(d, a, b)
+            0x56aa => t.early = mkv_uint(d, a, b)
             0xe0 | 0xe1 => {
                 let p = a
                 let unit: u64 = 0

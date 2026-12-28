@@ -12,9 +12,39 @@ fn lay_sight(m: Movie, i: u64, file: [u8], to: Format) -> Option<Laid> {
         .Avc | .Hevc => lay_units(s, d)
         .Vp8 | .Vp9 | .Mpeg2 | .Mjpeg => if to == .Mkv && s.all_timed() { .Some(Laid { s: s.twin() }) } else { .None }
         .Av1 => if to != .Mkv || !s.all_timed() { .None } else if s.setup.len() > 4 { .Some(Laid { s: s.twin() }) } else { lay_av1(s, d) }
-        .Mpeg4 => if to == .Mkv && s.all_timed() && s.setup.len() > 0 { .Some(Laid { s: s.twin() }) } else { .None }
+        .Mpeg4 => if to == .Mkv && s.all_timed() { mp4v_laid(s, d) } else { .None }
+        .Theora => if to == .Mkv && s.all_timed() { theora_laid(s) } else { .None }
         _ => .None
     }
+}
+
+/// AVI files keep the head of MPEG-4 in the first picture, and don't tell when pictures that lie between others show.
+priv fn mp4v_laid(s: Strand, d: [u8]) -> Option<Laid> {
+    let out = Laid { s: s.twin() }
+    let sorted = true
+    for i in 1..s.beats.len() { if s.beats[i].show <= s.beats[i - 1].show { sorted = false } }
+    if sorted { for i in 0..s.beats.len() { if mp4v_between(s.beat(d, i)) { return .None } } }
+    if s.setup.len() == 0 {
+        let first = s.beat(d, 0)
+        let n = mp4v_head(first)
+        if n == 0 { return .None }
+        out.s.setup = first[0..n].to_vec()
+    }
+    .Some(move out)
+}
+
+/// The heads of Theora are packed together another way in an MKV, and it knows no empty pictures.
+priv fn theora_laid(s: Strand) -> Option<Laid> {
+    let out = Laid { s: s.twin() }
+    if s.setup.len() > 8 && s.setup[0] != 2 {
+        let heads: Vec<u8> = [2u8]
+        for i in 0..2u64 { let n = BIG.u32(s.setup, i * 4); for _ in 0..n / 255 { heads.push(255) }; heads.push((n % 255).to_u8()) }
+        heads.push_bytes(s.setup[8..s.setup.len()])
+        out.s.setup = move heads
+    }
+    out.s.beats.clear()
+    for b in s.beats { if b.size > 0 { out.s.beats.push(b) } }
+    .Some(move out)
 }
 
 fn Strand.all_timed(s: Strand) -> bool { for b in s.beats { if b.show == NOWHEN { return false } }; s.beats.len() > 0 }
@@ -343,18 +373,25 @@ priv fn lay_samples(s: Strand, d: [u8]) -> Option<Laid> {
     .Some(move out)
 }
 
-/// Any other sound packed anew as AAC, starting when it did.
-fn packed_sound(m: Movie, file: [u8], q: Quality) -> Option<Laid> {
-    let i = m.first(.Sound)?
-    let s = m.strands[i]
-    let .Ok(a) = try reel_sound(m, file) else { return .None }
+/// Sound in AAC, in frames of its own.
+priv fn sung(a: flac.Audio, q: Quality) -> Option<(Strand, Vec<u8>)> {
     let .Ok(d) = try write_m4a(a, q) else { return .None }
     let .Ok(r) = try read_mov(d) else { return .None }
     let k = r.first(.Sound)?
     let .Ok(o) = try sound_frames(r.strands[k], d) else { return .None }
+    .Some((move o, move d))
+}
+
+/// Any other sound packed anew as AAC, starting when it did.
+fn packed_sound(m: Movie, file: [u8], from: Format, q: Quality) -> Option<Laid> {
+    if from == .Ogv { let .Ok(a) = try read_ogg(file) else { return .None }; let (o, d) = sung(a, q)?; return .Some(Laid { s: o, own: d }) }
+    let i = m.first(.Sound)?
+    let s = m.strands[i]
+    let .Ok(a) = try reel_sound(m, file) else { return .None }
+    let (o, d) = sung(a, q)?
     // The first packet of Vorbis only prepares for the second.
-    let from = s.beats[if s.pack == .Vorbis && s.beats.len() > 1 { 1 } else { 0u64 }].show
-    let start = if from == NOWHEN || from < 0 { 0i64 } else { (from.to_f64() * o.scale.to_f64() / s.scale.to_f64() + 0.5).to_i64() }
+    let first = s.beats[if s.pack == .Vorbis && s.beats.len() > 1 { 1 } else { 0u64 }].show
+    let start = if first == NOWHEN || first < 0 { 0i64 } else { (first.to_f64() * o.scale.to_f64() / s.scale.to_f64() + 0.5).to_i64() }
     for j in 0..o.beats.len() { o.beats[j].show += start }
     o.tongue = s.tongue.clone()
     .Some(Laid { s: o, own: d })
