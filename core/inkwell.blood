@@ -104,8 +104,13 @@ pub fn Inkwell.words(mut p: Inkwell, text: str) {
     if i > 0 { p.space() }
     if i == d.len() { return }
     // An opening mark between a letter and a sign would not count as one.
-    if (p.bold > 0) != p.is_bold || (p.slant > 0) != p.is_slant || (p.struck > 0) != p.is_struck {
+    let some = false
+    for c in d { if is_word(c) { some = true; break } }
+    // Signs on their own keep the style that is there: one more change around them could not be read back.
+    let kept = !some && (p.bold > 0 || p.slant > 0 || p.struck > 0)
+    if !kept && ((p.bold > 0) != p.is_bold || (p.slant > 0) != p.is_slant || (p.struck > 0) != p.is_struck) {
         while i < d.len() && is_word(p.last()) && !p.is_bold && !p.is_slant && !p.is_struck && d[i] > 32 && !is_word(d[i]) { p.sign(d[i], if i > 0 { d[i - 1] } else { 32 }, if i + 1 < d.len() { d[i + 1] } else { 32 }); i += 1 }
+        if i < d.len() && d[i] <= 32 { p.space(); while i < d.len() && d[i] <= 32 { i += 1 } }
         if i == d.len() { return }
         let (b, s, k) = (p.bold > 0 && p.title == 0, p.slant > 0, p.struck > 0)
         p.dress_as(b, s, k, d[i])
@@ -281,7 +286,10 @@ pub fn Inkwell.list_open(mut p: Inkwell, ordered: bool, start: u64) {
     if p.depth > 0 { return }
     if p.shelves.len() >= SHELVES { p.over += 1; return }
     // Two lists in a row need different signs, or they would become one.
-    let other = p.closed == p.shelves.len() + 1 && !p.other && p.numbered == ordered
+    let next = p.closed == p.shelves.len() + 1
+    let other = next && !p.other && p.numbered == ordered
+    // A list that doesn't start at 1 can't follow a line of text at once.
+    if next { p.tight = false }
     p.shelves.push(Nest { ordered, next: std.num.min<u64>(start, 999999999), other })
 }
 pub fn Inkwell.item(mut p: Inkwell) {
@@ -419,3 +427,6 @@ pub fn raised(text: str, up: bool) -> str {
 
 /// A box to tick, at the start of an item.
 pub fn Inkwell.task(mut p: Inkwell, done: bool) { if p.line.len() == 0 { p.line.push_str(if done { "[x] " } else { "[ ] " }) } }
+
+/// Whether nothing stands in this paragraph yet.
+pub fn Inkwell.at_start(p: Inkwell) -> bool { p.line.len() == 0 }

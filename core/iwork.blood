@@ -1,0 +1,649 @@
+/// The documents of Apple Pages: XML up to 2009, packed tables of messages since 2013.
+namespace transfuse
+
+/// One field of a message: a number, or where its bytes lie.
+struct Morsel { field: u64, value: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+fn small_number(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..10u64 {
+        if at >= d.len() { break }
+        let b = d[at]
+        at += 1
+        if k < 9 { v |= (b & 127).to_u64() << (k * 7) }
+        if b < 128 { break }
+    }
+    v
+}
+
+/// The fields of a message, as far as they can be read.
+fn morsels(d: [u8]) -> Vec<Morsel> {
+    let out: Vec<Morsel> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let tag = small_number(d, mut at)
+        let m = Morsel { field: tag >> 3 }
+        match tag & 7 {
+            0 => { m.value = small_number(d, mut at) }
+            1 => { m.from = at; m.to = at + 8; at += 8 }
+            2 => { let n = small_number(d, mut at); if at > d.len() || n > d.len() - at { return out }; m.from = at; m.to = at + n; at += n }
+            5 => { m.from = at; m.to = at + 4; at += 4 }
+            _ => return out
+        }
+        if at > d.len() { return out }
+        out.push(m)
+    }
+    out
+}
+
+/// The first part with this number, or nothing.
+fn piece_of(d: [u8], field: u64) -> Vec<u8> { for m in morsels(d) { if m.field == field { return d[m.from..m.to].to_vec() } }; [] }
+fn many_of(d: [u8], field: u64) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for m in morsels(d) { if m.field == field { out.push(d[m.from..m.to].to_vec()) } }; out }
+fn figure_of(d: [u8], field: u64) -> Option<u64> { for m in morsels(d) { if m.field == field && m.to == 0 { return .Some(m.value) } }; .None }
+/// Which object a field points to.
+fn points_to(d: [u8], field: u64) -> u64 { figure_of(piece_of(d, field), 1) ?? 0 }
+
+/// Snappy without its checks. `limit` keeps a damaged file from growing without end.
+fn unsnap(d: [u8], limit: u64) -> Vec<u8> {
+    let at: u64 = 0
+    let size = std.num.min<u64>(small_number(d, mut at), limit)
+    let out = std.bytes.Bytes.new()
+    while at < d.len() && out.len() < size {
+        let t = d[at].to_u64()
+        at += 1
+        if t & 3 == 0 {
+            let n = t >> 2
+            if n >= 60 {
+                let more = n - 59
+                if at + more > d.len() { break }
+                n = 0
+                for k in 0..more { n |= d[at + k].to_u64() << (k * 8) }
+                at += more
+            }
+            let to = std.num.min<u64>(at + n + 1, d.len())
+            out.push_bytes(d[at..to])
+            at = to
+            continue
+        }
+        let more: u64 = match t & 3 { 1 => 1, 2 => 2, _ => 4 }
+        if at + more > d.len() { break }
+        let back: u64 = 0
+        for k in 0..more { back |= d[at + k].to_u64() << (k * 8) }
+        at += more
+        let n = if more == 1 { back += (t >> 5) << 8; (t >> 2 & 7) + 4 } else { (t >> 2) + 1 }
+        if back == 0 || back > out.len() { break }
+        for _ in 0..n { let b = out.byte(out.len() - back); out.push_byte(b) }
+    }
+    out.into_vec()
+}
+
+/// Everything in a file since 2013: messages by their number, with what kind they are.
+struct Orchard { kinds: Map<u64, u64> = Map.new(), bodies: Map<u64, Vec<u8>> = Map.new(), order: Vec<u64> = [], seen: Vec<u64> = [], q: Inkwell }
+
+priv fn Orchard.body(g: Orchard, id: u64) -> Vec<u8> { if (try g.bodies.get(id)) is .Ok(b) { b.clone() } else { [] } }
+priv fn Orchard.kind(g: Orchard, id: u64) -> u64 { g.kinds.get(id) ?? 0 }
+
+priv fn Orchard.gather(mut g: Orchard, d: [u8]) {
+    let made = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 4 <= d.len() {
+        let n = std.num.min<u64>(d[at + 1].to_u64() | d[at + 2].to_u64() << 8 | d[at + 3].to_u64() << 16, d.len() - at - 4)
+        made.push_bytes(unsnap(d[at + 4..at + 4 + n], 1 << 24))
+        if made.len() > 1 << 28 { break }
+        at += 4 + n
+    }
+    let whole = made.into_vec()
+    at = 0
+    while at < whole.len() {
+        let n = small_number(whole, mut at)
+        if n == 0 || at > whole.len() || n > whole.len() - at { return }
+        let head = whole[at..at + n].to_vec()
+        at += n
+        let id = figure_of(head, 1) ?? 0
+        let first = true
+        for m in many_of(head, 2) {
+            let size = std.num.min<u64>(figure_of(m, 3) ?? 0, whole.len() - at)
+            if first { g.kinds.insert(id, figure_of(m, 1) ?? 0); g.bodies.insert(id, whole[at..at + size].to_vec()); g.order.push(id) }
+            first = false
+            at += size
+        }
+    }
+}
+
+/// A property of a style, or of the one that it is built on.
+priv fn Orchard.look(g: Orchard, style: u64, group: u64, field: u64) -> Option<u64> {
+    let id = style
+    for _ in 0..20u64 {
+        if id == 0 { break }
+        let b = g.body(id)
+        if figure_of(piece_of(b, group), field) is .Some(v) { return .Some(v) }
+        id = points_to(piece_of(b, 1), 3)
+    }
+    .None
+}
+
+/// How deep a title is: 0 is none.
+priv fn Orchard.title(g: Orchard, style: u64) -> u64 {
+    let id = style
+    for _ in 0..20u64 {
+        if id == 0 { break }
+        let s = piece_of(g.body(id), 1)
+        let level = page_title(std.text.from_utf8_lossy(piece_of(s, 1)))
+        if level > 0 { return level }
+        id = points_to(s, 3)
+    }
+    let v = (g.look(style, 12, 27) ?? 4294967295) & 4294967295
+    if v < 6 { v + 1 } else { 0 }
+}
+
+/// The name of a paragraph's style as a title: 0 is none.
+fn page_title(name: str) -> u64 {
+    let n = lower(name)
+    if n == "title" { return 1 }
+    if n == "heading" { return 1 }
+    if n.starts_with("heading ") { return std.num.clamp<u64>(std.num.parse_u64(n[8..n.len()].trim()) ?? 1, 1, 6) }
+    0
+}
+
+/// What kind of mark a list style has at a level: 0 none, 1 a picture, 2 a sign, 3 a number.
+priv fn Orchard.mark(g: Orchard, style: u64, level: u64) -> u64 {
+    let id = style
+    for _ in 0..20u64 {
+        if id == 0 { break }
+        let b = g.body(id)
+        let all: Vec<u64> = []
+        for m in morsels(b) { if m.field == 11 && m.to == 0 { all.push(m.value) } }
+        if all.len() > 0 { return all[std.num.min<u64>(level, all.len() - 1)] }
+        id = points_to(piece_of(b, 1), 3)
+    }
+    0
+}
+
+/// Where something starts and what it is. `kept`: an entry without an object goes on with the last one.
+priv fn begins(storage: [u8], field: u64, kept: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let last: u64 = 0
+    for e in many_of(piece_of(storage, field), 1) {
+        let id = points_to(e, 2)
+        if id == 0 && kept { id = last }
+        last = id
+        out.push((figure_of(e, 1) ?? 0, id))
+    }
+    out
+}
+
+/// What holds at a place, moving on through the list.
+priv fn holds(all: [(u64, u64)], mut k: u64, at: u64) -> u64 {
+    while k < all.len() && all[k].0 <= at { k += 1 }
+    if k > 0 { all[k - 1].1 } else { 0 }
+}
+priv fn exactly(all: [(u64, u64)], at: u64) -> u64 { for a in all { if a.0 == at { return a.1 } }; 0 }
+
+/// Writes one run of text. `inside`: in a note or a cell, where paragraphs aren't told apart.
+priv fn Orchard.write(mut g: Orchard, id: u64, inside: bool, deep: u64) {
+    if deep > 8 || g.seen.contains(id) { return }
+    g.seen.push(id)
+    let b = g.body(id)
+    let text = std.bytes.Bytes.new()
+    for p in many_of(b, 3) { text.push_bytes(p) }
+    let words = text.into_str_lossy()
+    let (paras, lists, inks, things, fields, notes) = (begins(b, 5, true), begins(b, 7, true), begins(b, 8, false), begins(b, 9, false), begins(b, 11, false), begins(b, 16, false))
+    let levels: Vec<(u64, u64)> = []
+    for e in many_of(piece_of(b, 6), 1) { levels.push((figure_of(e, 1) ?? 0, figure_of(e, 2) ?? 0)) }
+    let (kp, kl, ki, kf, kv): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    // Places are counted the way Apple counts letters: those outside the first 65,536 take two.
+    let at: u64 = 0
+    let open: Vec<bool> = []
+    let run = std.bytes.Bytes.new()
+    let (style, ink, link, heading): (u64, u64, u64, bool) = (0, 0, 0, false)
+    let start = true
+    for c in words.chars() {
+        let said: u32 = c
+        let (now, field) = (holds(inks, mut ki, at), holds(fields, mut kf, at))
+        if now != ink || field != link || start {
+            g.say(mut run, style, ink, heading)
+            if field != link {
+                if link > 0 { g.leave(link) }
+                link = field
+                if link > 0 && g.kind(link) == 2032 && g.link_of(link).len() > 0 { g.q.link_open() }
+            }
+            ink = now
+        }
+        if start {
+            start = false
+            style = holds(paras, mut kp, at)
+            let list = holds(lists, mut kl, at)
+            let level = std.num.min<u64>(holds(levels, mut kv, at), 8)
+            if !inside {
+                let title = g.title(style)
+                let mark = g.mark(if list > 0 { list } else { points_to(piece_of(g.body(style), 12), 40) }, level)
+                heading = title > 0
+                let depth = if mark > 0 && !heading { level + 1 } else { 0 }
+                let counts = mark == 3
+                while open.len() > depth || (open.len() == depth && depth > 0 && open[depth - 1] != counts) { g.q.list_close(); open.truncate(open.len() - 1) }
+                while open.len() < depth { let last = open.len() + 1 == depth; g.q.list_open(last && counts, 1); if !last { g.q.item() }; open.push(last && counts) }
+                if depth > 0 && said != 10 { g.q.item() }
+                if heading { g.q.heading(title) }
+            }
+        }
+        match said {
+            10 | 4 | 5 | 6 | 11 | 12 | 13 | 8233 => { g.say(mut run, style, ink, heading); if inside { g.q.words(" ") } else { g.q.end() }; start = true }
+            8232 => { g.say(mut run, style, ink, heading); if inside { g.q.words(" ") } else { g.q.turn() } }
+            14 => {
+                g.say(mut run, style, ink, heading)
+                let note = points_to(g.body(exactly(notes, at)), 2)
+                if note > 0 && !inside { g.q.words(" ("); g.write(note, true, deep + 1); g.q.tuck(")") }
+            }
+            65532 => {
+                g.say(mut run, style, ink, heading)
+                let thing = exactly(things, at)
+                if g.kind(thing) == 2003 && !inside { g.show(points_to(g.body(thing), 1), deep + 1) }
+            }
+            9 => run.push_byte(32)
+            _ => { if said >= 32 { let _ = run.push_scalar(said) } }
+        }
+        at += if said > 65535 { 2 } else { 1 }
+    }
+    g.say(mut run, style, ink, heading)
+    if link > 0 { g.leave(link) }
+    if !inside { g.q.end(); for _ in open { g.q.list_close() } }
+}
+
+priv fn Orchard.link_of(g: Orchard, id: u64) -> str { std.text.from_utf8_lossy(piece_of(g.body(id), 2)).trim().clone() }
+priv fn Orchard.leave(mut g: Orchard, id: u64) { if g.kind(id) == 2032 { let to = g.link_of(id); if to.len() > 0 { g.q.link_close(to) } } }
+
+priv fn Orchard.say(mut g: Orchard, mut run: std.bytes.Bytes, para: u64, ink: u64, heading: bool) {
+    if run.len() == 0 { return }
+    let text = std.text.from_utf8_lossy(run.view_of()).clone()
+    run.clear()
+    let on = g.look(ink, 11, 1) ?? (if heading { 0u64 } else { g.look(para, 11, 1) ?? 0 })
+    g.q.bold = if on == 1 { 1 } else { 0 }
+    g.q.slant = if (g.look(ink, 11, 2) ?? (if heading { 0u64 } else { g.look(para, 11, 2) ?? 0 })) == 1 { 1 } else { 0 }
+    let struck = g.look(ink, 11, 12) ?? 0
+    g.q.struck = if struck > 0 && struck < 4 { 1 } else { 0 }
+    let lift = g.look(ink, 11, 10) ?? 0
+    g.q.words(if lift == 1 || lift == 2 { raised(text, lift == 1) } else { text })
+    g.q.bold = 0
+    g.q.slant = 0
+    g.q.struck = 0
+}
+
+/// A table or a box with text, standing in the text or beside it.
+priv fn Orchard.show(mut g: Orchard, id: u64, deep: u64) {
+    if deep > 8 { return }
+    match g.kind(id) {
+        6000 => g.table(points_to(g.body(id), 2), deep)
+        2011 => { g.q.end(); g.write(points_to(g.body(id), 2), false, deep) }
+        3008 => { for m in many_of(g.body(id), 2) { g.show(figure_of(m, 1) ?? 0, deep + 1) } }
+        _ => {}
+    }
+}
+
+/// The entries of a table's list: words, or where longer texts are.
+priv fn Orchard.entries(g: Orchard, id: u64) -> Map<u64, Vec<u8>> {
+    let out: Map<u64, Vec<u8>> = Map.new()
+    let b = g.body(id)
+    for e in many_of(b, 3) { out.insert(figure_of(e, 1) ?? 0, e.clone()) }
+    for s in many_of(b, 4) { for e in many_of(g.body(figure_of(s, 1) ?? 0), 3) { out.insert(figure_of(e, 1) ?? 0, e.clone()) } }
+    out
+}
+
+priv fn Orchard.table(mut g: Orchard, id: u64, deep: u64) {
+    if g.seen.contains(id) { return }
+    g.seen.push(id)
+    let b = g.body(id)
+    let (rows, columns) = (std.num.min<u64>(figure_of(b, 6) ?? 0, 100000), std.num.min<u64>(figure_of(b, 7) ?? 0, 1000))
+    let store = piece_of(b, 4)
+    let words = g.entries(points_to(store, 4))
+    let rich = g.entries(points_to(store, 17))
+    // Where the cells of each row are: the newer kind of cell when there is one.
+    let found: Map<u64, (Vec<u8>, Vec<u8>, bool)> = Map.new()
+    let tiles = piece_of(store, 3)
+    let tall = figure_of(tiles, 2) ?? 256
+    for t in many_of(tiles, 1) {
+        let first = (figure_of(t, 1) ?? 0) & 0xffffff
+        for r in many_of(g.body(points_to(t, 2)), 5) {
+            let row = first * (tall & 0xffff) + ((figure_of(r, 1) ?? 0) & 0xffffff)
+            let newer = piece_of(r, 6)
+            if newer.len() > 0 { found.insert(row, (move newer, piece_of(r, 7), (figure_of(r, 8) ?? 0) == 1)) } else { found.insert(row, (piece_of(r, 3), piece_of(r, 4), false)) }
+        }
+    }
+    let last: u64 = 0
+    for r in 0..rows { if found.contains(r) { last = r + 1 } }
+    if last * columns == 0 || last * columns > 2000000 { return }
+    g.q.table_open()
+    for r in 0..last {
+        g.q.row_open()
+        for c in 0..columns {
+            g.q.cell_open(1, 1)
+            if (try found.get(r)) is .Ok(f) {
+                let at = LOW.u16(f.1, c * 2)
+                if c * 2 + 2 <= f.1.len() && at != 65535 {
+                    let from = if f.2 { at * 4 } else { at }
+                    if from < f.0.len() { let cell = f.0[from..f.0.len()].to_vec(); g.cell(cell, words, rich, deep) }
+                }
+            }
+            g.q.cell_close()
+        }
+        g.q.row_close()
+    }
+    g.q.table_close()
+}
+
+priv fn Orchard.cell(mut g: Orchard, d: [u8], words: Map<u64, Vec<u8>>, rich: Map<u64, Vec<u8>>, deep: u64) {
+    if d.len() < 12 { return }
+    let kind = d[1]
+    let new = d[0] >= 5
+    let flags = LOW.u32(d, if new { 8 } else { 4 })
+    // Older cells have their looks before what they say, newer ones after it.
+    let at: u64 = 12
+    let (number, seconds, word, long): (Option<f64>, Option<f64>, u64, u64) = (.None, .None, 0, 0)
+    if new {
+        if flags & 1 != 0 && at + 16 <= d.len() { number = .Some(wide_decimal(d[at..at + 16])); at += 16 }
+        if flags & 2 != 0 && at + 8 <= d.len() { number = .Some(std.f64.from_bits(std.bytes.load_u64_le(d, at))); at += 8 }
+        if flags & 4 != 0 && at + 8 <= d.len() { seconds = .Some(std.f64.from_bits(std.bytes.load_u64_le(d, at))); at += 8 }
+        if flags & 8 != 0 && at + 4 <= d.len() { word = LOW.u32(d, at); at += 4 }
+        if flags & 16 != 0 && at + 4 <= d.len() { long = LOW.u32(d, at) }
+    } else {
+        for k in [1u64, 2, 3, 7, 8, 10, 11] { if flags >> k & 1 != 0 { at += 4 } }
+        if flags & 0x200 != 0 && at + 4 <= d.len() { long = LOW.u32(d, at); at += 4 }
+        if flags & 0x10 != 0 && at + 4 <= d.len() { word = LOW.u32(d, at); at += 4 }
+        for k in [12u64, 13] { if flags >> k & 1 != 0 { at += 4 } }
+        if flags & 0x20 != 0 && at + 8 <= d.len() { number = .Some(std.f64.from_bits(std.bytes.load_u64_le(d, at))); at += 8 }
+        if flags & 0x40 != 0 && at + 8 <= d.len() { seconds = .Some(std.f64.from_bits(std.bytes.load_u64_le(d, at))) }
+    }
+    if long > 0 {
+        if (try rich.get(long)) is .Ok(e) { let to = points_to(g.body(points_to(e, 9)), 1); g.write(to, true, deep + 1) }
+        return
+    }
+    if word > 0 { if (try words.get(word)) is .Ok(e) { g.q.words(std.text.from_utf8_lossy(piece_of(e, 3))) }; return }
+    if kind == 6 { if number is .Some(v) { g.q.words(if v != 0.0 { "TRUE" } else { "FALSE" }) }; return }
+    if seconds is .Some(v) { g.q.words(apple_time(v)); return }
+    if number is .Some(v) { g.q.words(tidy_number(v)) }
+}
+
+/// A number of 128 bits that counts in tens.
+priv fn wide_decimal(d: [u8]) -> f64 {
+    let power = ((d[15] & 127).to_i64() << 7 | d[14].to_i64() >> 1) - 6176
+    let v = (d[14] & 1).to_f64()
+    for k in 0..14u64 { v = v * 256.0 + d[13 - k].to_f64() }
+    v = if power < 0 { v / std.f64.pow(10.0, (-power).to_f64()) } else { v * std.f64.pow(10.0, power.to_f64()) }
+    if d[15] >= 128 { -v } else { v }
+}
+
+/// Seconds since 2001 as a date, with the time when there is one.
+priv fn apple_time(seconds: f64) -> str {
+    if !(std.f64.abs(seconds) < 100000000000.0) { return "" }
+    let s = std.f64.floor(seconds).to_i64()
+    let day = if s >= 0 { s / 86400 } else { (s - 86399) / 86400 }
+    let (y, m, d) = date_of(day + 11323)
+    let left = s - day * 86400
+    if left == 0 { return "${y}-${two_wide(m)}-${two_wide(d)}" }
+    "${y}-${two_wide(m)}-${two_wide(d)} ${two_wide(left / 3600)}:${two_wide(left / 60 % 60)}"
+}
+
+fn tidy_number(v: f64) -> str {
+    if v == std.f64.floor(v) && std.f64.abs(v) < 1000000000000000.0 { return "${v.to_i64()}" }
+    "${v}"
+}
+
+/// Reads a Pages document of any age.
+pub fn read_pages(data: [u8]) -> str fails { Error } {
+    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken("Pages document") }
+    let old = entry(z, "index.xml")
+    if old.len() == 0 { let packed = entry(z, "index.xml.gz"); if packed.len() > 0 { old = unpress(packed)? } }
+    if old.len() > 0 { return read_old_pages(old)? }
+    let g = Orchard { q: Inkwell.new() }
+    let inner = entry(z, "Index.zip")
+    if inner.len() > 0 { z = try { zip.Archive.from_bytes(inner)? } catch { _ => fail broken("Pages document") } }
+    for f in z.entries() { if f.path.ends_with(".iwa") && !f.path.contains("ViewState") && !f.path.contains("AnnotationAuthor") { g.gather(entry(z, f.path)) } }
+    // The document says which text is its own.
+    let body: u64 = 0
+    for id in g.order { if g.kind(id) == 10000 { body = points_to(g.body(id), 4) } }
+    if g.order.len() == 0 { fail broken("Pages document") }
+    if body == 0 { fail Error { message: "This is a file of Numbers or Keynote. Only documents of Pages can be read." } }
+    g.write(body, false, 0)
+    // Boxes that float on the page come after the text.
+    let all = g.order.clone()
+    for id in all { if g.kind(id) == 2011 { g.show(id, 0) } }
+    for id in all { if g.kind(id) == 6000 { g.show(id, 0) } }
+    g.q.finish()
+}
+
+/// How the old documents of 2005 to 2009 dress a paragraph or a few words.
+struct IworkLook { name: str = "", up: str = "", bold: u8 = 2, slant: u8 = 2, struck: u8 = 2, lift: u8 = 3, list: str = "" }
+struct OldPages { looks: Map<str, IworkLook> = Map.new(), marks: Map<str, Vec<u8>> = Map.new(), ups: Map<str, str> = Map.new(), notes: Vec<u64> = [], noted: u64 = 0, g: Grove = Grove {}, ids: Map<str, u64> = Map.new(), q: Inkwell, open: Vec<bool> = [] }
+
+/// Which mark a named list has at a level: 0 none, 1 a sign, 2 a number.
+priv fn OldPages.mark(o: OldPages, list: str, level: u64) -> u8 {
+    let n = list.clone()
+    for _ in 0..20u64 {
+        if (try o.marks.get(n)) is .Ok(m) { if m.len() > 0 { return m[std.num.min<u64>(level, m.len() - 1)] } }
+        n = looked(o.ups, n)
+        if n.len() == 0 { break }
+    }
+    0
+}
+
+/// A style with what it takes from those below it.
+priv fn OldPages.look(o: OldPages, style: str) -> IworkLook {
+    let out = IworkLook {}
+    let n = style.clone()
+    for _ in 0..20u64 {
+        let .Ok(l) = try o.looks.get(n) else { break }
+        if out.name.len() == 0 { out.name = l.name.clone() }
+        if out.bold == 2 { out.bold = l.bold }
+        if out.slant == 2 { out.slant = l.slant }
+        if out.struck == 2 { out.struck = l.struck }
+        if out.lift == 3 { out.lift = l.lift }
+        if out.list.len() == 0 { out.list = l.list.clone() }
+        n = l.up.clone()
+        if n.len() == 0 { break }
+    }
+    out
+}
+
+/// The number that a property holds, two boxes down.
+priv fn OldPages.held(o: OldPages, i: u64, name: str) -> Option<u64> {
+    let at = o.g.get(i, name)
+    if at == 0 { return .None }
+    let n = o.g.get(at, "number")
+    if n == 0 { return .None }
+    let v: Option<u64> = try std.num.parse_u64(o.g.word(n, "@number"))
+    v
+}
+
+priv fn read_old_pages(old: [u8]) -> str fails { Error } {
+    let o = OldPages { q: Inkwell.new() }
+    // The file as a tree. Names of attributes begin with an @, and words stand under #.
+    let above: Vec<u64> = [0]
+    let away: u64 = 0
+    let s = xml_scan(old)
+    while xml_next(mut s) is .Some(t) {
+        let b = s.buffer()
+        let over = above[above.len() - 1]
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let open = t.kind is .StartTag
+                if away > 0 { if open { away += 1 }; continue }
+                let name = str_of(t.local(b))
+                // Templates of pages have text that is only there to be replaced.
+                if ["section-prototypes", "headers", "footers", "annotations", "changes", "metadata", "ghost-text", "unmaterialized-placeholder-attribute", "chart-info", "cell-styles", "thumbnails"].to_vec().contains(name) || above.len() > 300 { if open { away = 1 }; continue }
+                let n = o.g.add(over, name, "")
+                for a in ["ID", "IDREF", "ident", "parent-ident", "name", "style", "kind", "number", "type", "href", "s", "v", "cell-date", "ct", "col-span", "row-span", "list-level", "numcols", "numrows", "format"] {
+                    let v = xml_attr(t, s, a)
+                    if v.len() > 0 { let _ = o.g.add(n, "@${a}", v); if a == "ID" { o.ids.insert(v, n) } }
+                }
+                if open { above.push(n) }
+            }
+            .EndTag => { if away > 0 { away -= 1 } else if above.len() > 1 { above.truncate(above.len() - 1) } }
+            .Text => { if away == 0 && over > 0 { let words = xml.decode(t.content(b)); if words.len() > 0 { let _ = o.g.add(over, "#", words) } } }
+            _ => {}
+        }
+        if o.g.names.len() > 8000000 { break }
+    }
+    let root: u64 = 1
+    if o.g.names.len() < 2 || o.g.names[root] != "document" { fail broken("Pages document") }
+    // Styles, wherever they are.
+    for i in 1..o.g.names.len() {
+        let name = o.g.names[i].clone()
+        if name == "paragraphstyle" || name == "characterstyle" {
+            let p = o.g.get(i, "property-map")
+            let list = o.g.get(p, "listStyle")
+            let inner = o.g.get(list, "liststyle")
+            let look = IworkLook { name: o.g.word(i, "@name"), up: o.g.word(i, "@parent-ident"), list: if inner > 0 { let id = o.g.word(inner, "@ID"); if id.len() > 0 { id } else { o.g.word(inner, "@ident") } } else { o.g.word(o.g.get(list, "liststyle-ref"), "@IDREF") } }
+            if o.held(p, "bold") is .Some(v) { look.bold = if v == 1 { 1 } else { 0 } }
+            if o.held(p, "italic") is .Some(v) { look.slant = if v == 1 { 1 } else { 0 } }
+            if o.held(p, "strikethru") is .Some(v) { look.struck = if v > 0 { 1 } else { 0 } }
+            if o.held(p, "superscript") is .Some(v) { look.lift = if v == 1 { 1 } else if v > 1 { 2 } else { 0 } }
+            for key in [o.g.word(i, "@ID"), o.g.word(i, "@ident")] { if key.len() > 0 { o.looks.insert(key.clone(), IworkLook { name: look.name.clone(), up: if look.up == key { "" } else { look.up.clone() }, bold: look.bold, slant: look.slant, struck: look.struck, lift: look.lift, list: look.list.clone() }) } }
+        }
+        if name == "liststyle" {
+            let marks: Vec<u8> = []
+            let array = o.g.get(o.g.get(o.g.get(i, "property-map"), "listLabelTypes"), "array")
+            for k in o.g.all(array, "list-label-typeinfo") {
+                let kind = o.g.word(k, "@type")
+                marks.push(if kind == "none" { 0 } else if kind == "text" && o.g.word(o.g.get(k, "text-label"), "@type") != "string" { 2 } else { 1 })
+            }
+            for key in [o.g.word(i, "@ID"), o.g.word(i, "@ident")] { if key.len() > 0 { o.marks.insert(key.clone(), marks.clone()); let up = o.g.word(i, "@parent-ident"); if up != key { o.ups.insert(key.clone(), up) } } }
+        }
+    }
+    let boxes: Vec<u64> = []
+    for k in o.g.all(root, "drawables") { o.storages(k, mut boxes, 0) }
+    for k in o.g.all(root, "text-storage") {
+        for f in o.g.all(k, "footnotes") { let inner: Vec<u64> = []; o.storages(f, mut inner, 0); for n in inner { for p in o.g.all(o.g.get(n, "text-body"), "p") { o.notes.push(p) } } }
+        o.walk(o.g.get(k, "text-body"), false, 0)
+        o.lists_end(0)
+    }
+    for k in boxes { o.walk(o.g.get(k, "text-body"), false, 0); o.lists_end(0) }
+    o.q.finish()
+}
+
+/// The runs of text below something.
+priv fn OldPages.storages(o: OldPages, i: u64, mut out: Vec<u64>, deep: u64) {
+    if deep > 100 { return }
+    for k in o.g.below[i].clone() {
+        let n = k.to_u64()
+        if o.g.names[n] == "text-storage" { out.push(n) } else { o.storages(n, mut out, deep + 1) }
+    }
+}
+
+priv fn OldPages.lists_end(mut o: OldPages, depth: u64) { while o.open.len() > depth { o.q.list_close(); o.open.truncate(o.open.len() - 1) } }
+
+/// Writes paragraphs, wherever they stand below `i`. `inside`: in a note or a cell.
+priv fn OldPages.walk(mut o: OldPages, i: u64, inside: bool, deep: u64) {
+    if deep > 60 { return }
+    for k in o.g.below[i].clone() {
+        let n = k.to_u64()
+        let name = o.g.names[n].clone()
+        if name == "p" {
+            let look = o.look(o.g.word(n, "@style"))
+            let title = page_title(look.name)
+            if !inside {
+                o.q.end()
+                let level = std.num.min<u64>(std.num.parse_u64(o.g.word(n, "@list-level")) ?? 0, 8)
+                let mark: u8 = if title > 0 { 0 } else { o.mark(look.list, level) }
+                let depth = if mark > 0 { level + 1 } else { 0 }
+                o.lists_end(depth)
+                if depth > 0 && o.open.len() == depth && o.open[depth - 1] != (mark == 2) { o.lists_end(depth - 1) }
+                while o.open.len() < depth { let last = o.open.len() + 1 == depth; o.q.list_open(last && mark == 2, 1); if !last { o.q.item() }; o.open.push(last && mark == 2) }
+                if depth > 0 { o.q.item() }
+                if title > 0 { o.q.heading(title); look.bold = 0; look.slant = 0 }
+            }
+            o.inline(n, look, inside, deep + 1)
+            if inside { o.q.words(" ") } else { o.q.end() }
+        } else if !name.starts_with("@") && name != "#" && name != "attachments" && name != "footnotes" { o.walk(n, inside, deep + 1) }
+    }
+}
+
+priv fn OldPages.inline(mut o: OldPages, i: u64, look: IworkLook, inside: bool, deep: u64) {
+    if deep > 60 { return }
+    for k in o.g.below[i].clone() {
+        let n = k.to_u64()
+        match o.g.names[n].clone() {
+            "#" => {
+                // Line ends in the file are only there to break long lines.
+                let text = o.g.text(n)
+                o.q.bold = if look.bold == 1 { 1 } else { 0 }
+                o.q.slant = if look.slant == 1 { 1 } else { 0 }
+                o.q.struck = if look.struck == 1 { 1 } else { 0 }
+                o.q.words(if look.lift == 1 || look.lift == 2 { raised(text, look.lift == 1) } else { text })
+                o.q.bold = 0
+                o.q.slant = 0
+                o.q.struck = 0
+            }
+            "span" => {
+                let own = o.look(o.g.word(n, "@style"))
+                let now = IworkLook { bold: if own.bold < 2 { own.bold } else { look.bold }, slant: if own.slant < 2 { own.slant } else { look.slant }, struck: if own.struck < 2 { own.struck } else { look.struck }, lift: if own.lift < 3 { own.lift } else { look.lift } }
+                o.inline(n, now, inside, deep + 1)
+            }
+            "link" => {
+                let to = o.g.word(n, "@href")
+                if to.contains(":") { o.q.link_open(); o.inline(n, look, inside, deep + 1); o.q.link_close(to) } else { o.inline(n, look, inside, deep + 1) }
+            }
+            "lnbr" | "crbr" => { if inside { o.q.words(" ") } else { o.q.turn() } }
+            "tab" => o.q.words(" ")
+            "footnote" => if !inside && o.noted < o.notes.len() {
+                let p = o.notes[o.noted]
+                o.noted += 1
+                o.q.words(" (")
+                o.inline(p, IworkLook {}, true, deep + 1)
+                o.q.tuck(")")
+            }
+            "attachment-ref" => if !inside {
+                let at = o.ids.get(o.g.word(n, "@IDREF")) ?? 0
+                if at > 0 { o.attached(at, deep + 1) }
+            }
+            "attachment" => if !inside { o.attached(n, deep + 1) }
+            _ => { if !o.g.names[n].starts_with("@") { o.inline(n, look, inside, deep + 1) } }
+        }
+    }
+}
+
+/// A table that stands in the text.
+priv fn OldPages.attached(mut o: OldPages, i: u64, deep: u64) {
+    if deep > 60 { return }
+    let grid: u64 = i
+    for step in ["tabular-info", "tabular-model", "grid"] { grid = o.g.get(grid, step); if grid == 0 { return } }
+    let columns = std.num.clamp<u64>(std.num.parse_u64(o.g.word(grid, "@numcols")) ?? 1, 1, 1000)
+    // Each cell says how many columns it is from the last one; going back starts a row.
+    let rows: Vec<Vec<u64>> = []
+    let column: i64 = 0
+    for c in o.g.below[o.g.get(grid, "datasource")].clone() {
+        let n = c.to_u64()
+        if o.g.names[n].starts_with("@") || o.g.names[n] == "#" { continue }
+        let step = (std.num.parse_u64(o.g.word(n, "@ct")) ?? 1).to_i64() & 255
+        if step >= 128 { step -= 256 }
+        if rows.len() == 0 || step <= 0 { rows.push([]) }
+        column = if rows.len() == 1 && rows[0].len() == 0 { 0 } else { column + step }
+        if column < 0 || column >= columns.to_i64() { column = std.num.clamp<i64>(column, 0, columns.to_i64() - 1) }
+        let r = rows.len() - 1
+        while rows[r].len() <= column.to_u64() { rows[r].push(0) }
+        rows[r][column.to_u64()] = n
+    }
+    if rows.len() == 0 { return }
+    o.q.table_open()
+    for row in rows {
+        o.q.row_open()
+        for c in 0..columns {
+            let n = if c < row.len() { row[c] } else { 0 }
+            o.q.cell_open(1, 1)
+            if n > 0 { o.cell(n, deep + 1) }
+            o.q.cell_close()
+        }
+        o.q.row_close()
+    }
+    o.q.table_close()
+}
+
+priv fn OldPages.cell(mut o: OldPages, i: u64, deep: u64) {
+    if deep > 60 { return }
+    let day = o.g.word(i, "@cell-date")
+    if day.len() > 0 { o.q.words(day.replace("T", " ").split("+")[0].trim()); return }
+    let name = o.g.names[i].clone()
+    let v = o.g.word(i, "@v")
+    if v.len() > 0 { let at: u64 = 0; if real_at(std.bytes.of_str(v), mut at, true) is .Some(x) { o.q.words(tidy_number(x)) } else { o.q.words(v) }; return }
+    if name == "ct" { let said = o.g.word(i, "@s"); if said.len() > 0 { o.q.words(said); return } }
+    if name == "p" { o.inline(i, IworkLook {}, true, deep + 1); o.q.words(" "); return }
+    for k in o.g.below[i].clone() { let n = k.to_u64(); if !o.g.names[n].starts_with("@") { o.cell(n, deep + 1) } }
+}

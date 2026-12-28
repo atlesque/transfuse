@@ -56,6 +56,7 @@ pub fn targets(f: Format) -> Vec<Format> {
     // Loose points have no faces for the rest.
     if f == .Xyz || f == .Pcd { return [.Ply, .Glb, .Gltf, .Obj, .Off, .Png, .Jpeg] }
     if f.is_comic() { out.push(.Pdf); if f != .Cbz { out.push(.Cbz) } }
+    if f == .Djvu { out.push(.Pdf); out.push(.Text); out.push(.Cbz) }
     if f == .Svg { out.push(.Svgz) }
     if f == .Svgz { out.push(.Svg) }
     // What packs one file can't hold a folder.
@@ -91,7 +92,6 @@ pub fn stranger(name: str, data: [u8]) -> str {
         return "MP4 videos"
     }
     if starts(data, b"\xff\x0a") || starts(data, b"\x00\x00\x00\x0cJXL") { return "JPEG XL pictures" }
-    if starts(data, COMPOUND) { return "Word and PowerPoint files from before 2007" }
     let ext = lower(extension_of(name) ?? "")
     if ext.len() > 0 && ext.len() < 8 { "${ext.clone()} files" } else { "" }
 }
@@ -119,10 +119,11 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     }
     if zipped { return .Some(office_kind(data) ?? .Zip) }
     if is_tar(data) { return .Some(.Tar) }
+    if is_djvu(data) { return .Some(.Djvu) }
     if is_lha(data) { return .Some(.Lha) }
     // Minecraft packs its files too.
     if press_of(data) is .Some(how) { return .Some(if named == .Some(.Nbt) && how == .Gzip { .Nbt } else { pressed_kind(data, how) }) }
-    if starts(data, COMPOUND) { return if is_xls(data) { .Some(.Xls) } else { .None } }
+    if starts(data, COMPOUND) { return if is_xls(data) { .Some(.Xls) } else if is_doc(data) { .Some(.Doc) } else if is_deck(data) { .Some(.Ppt) } else if is_msg(data) { .Some(.Msg) } else if is_hwp(data) { .Some(.Hwp) } else { .None } }
     if font_kind(data) is .Some(f) { return .Some(f) }
     if is_heic(data) { return .Some(.Heic) }
     if is_m4a(data) { return .Some(.M4a) }

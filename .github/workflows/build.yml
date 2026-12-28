@@ -17,6 +17,7 @@ jobs:
           sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 ffmpeg libtiff-tools xvfb x11-apps imagemagick mesa-vulkan-drivers fonts-inter fonts-noto-cjk \
             libreoffice-calc libreoffice-writer libreoffice-impress libreoffice-draw pandoc poppler-utils poppler-data \
             asciidoctor groff mandoc libxml2-utils texlive-latex-recommended texlive-plain-generic \
+            abiword calibre djvulibre-bin fp-utils-3.2.2 \
             ghostscript gimp openexr assimp-utils \
             sox twolame wavpack speex openmpt123 fluidsynth timgm6mb-soundfont libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0 \
             7zip rar jlha-utils zstd zip unzip bzip2 xz-utils libarchive-tools \

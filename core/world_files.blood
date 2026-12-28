@@ -10,6 +10,14 @@ fn xml_top(d: [u8]) -> Option<Format> {
     if has_word(head, b"<COLLADA") { return .Some(.Dae) }
     if has_word(head, b"<X3D") { return .Some(.X3d) }
     if has_word(head, b"<amf") || has_word(head, b"<AMF") { return .Some(.Amf) }
+    if has_word(head, b"<FictionBook") { return .Some(.Fb2) }
+    if has_word(head, b"<abiword") || has_word(head, b"<awml") { return .Some(.Abw) }
+    // OpenDocument in one file, without a zip around it.
+    if has_word(head, b"<office:document") {
+        if has_word(head, b"opendocument.text") || has_word(head, b"sun.xml.writer") { return .Some(.Odt) }
+        if has_word(head, b"opendocument.presentation") || has_word(head, b"sun.xml.impress") { return .Some(.Odp) }
+        if has_word(head, b"opendocument.spreadsheet") { return .Some(.Fods) }
+    }
     .None
 }
 

@@ -32,7 +32,7 @@ priv fn follow(d: [u8], next: [u32], size: u64, first: u64, most: u64, base: u64
     out
 }
 
-priv fn cabinet(d: [u8]) -> Option<Cabinet> {
+fn cabinet(d: [u8]) -> Option<Cabinet> {
     if d.len() < 1536 || !starts(d, COMPOUND) { return .None }
     let shift = LOW.u16(d, 30)
     if shift != 9 && shift != 12 { return .None }
@@ -58,22 +58,42 @@ priv fn cabinet(d: [u8]) -> Option<Cabinet> {
     let c = Cabinet { size, next: move next, small_next: [], small: [], names: [] }
     let list = follow(d, c.next, size, LOW.u32(d, 48), 16777216, size)
     let root: (u64, u64) = (NOWHERE, 0)
-    for i in 0..list.len() / 128 {
+    let many = std.num.min<u64>(list.len() / 128, 100000)
+    let titles: Vec<str> = []
+    for i in 0..many {
         let at = i * 128
         let n = std.num.min<u64>(LOW.u16(list, at + 64), 64) / 2
         let name = std.bytes.Bytes.new()
         for k in 0..std.num.max<u64>(n, 1) - 1 { push_rune(mut name, LOW.u16(list, at + k * 2).to_u32()) }
-        let (first, long) = (LOW.u32(list, at + 116), LOW.u32(list, at + 120))
-        if list[at + 66] == 5 { root = (first, long) }
-        if list[at + 66] == 2 { c.names.push((lower(name.to_str() ?? ""), first, long)) }
+        if list[at + 66] == 5 { root = (LOW.u32(list, at + 116), LOW.u32(list, at + 120)) }
+        titles.push(lower(name.to_str() ?? ""))
     }
+    // The parts hang in trees, one for each folder. A name gets the folders that it is in put in front.
+    let seen: Vec<bool> = []
+    for _ in 0..many { seen.push(false) }
+    let waiting: Vec<(u64, str)> = []
+    if many > 0 && list[66] == 5 { seen[0] = true; waiting.push((LOW.u32(list, 76), "")) }
+    while waiting.len() > 0 {
+        let (i, folder) = waiting[waiting.len() - 1].clone()
+        waiting.truncate(waiting.len() - 1)
+        if i >= many || seen[i] { continue }
+        seen[i] = true
+        let at = i * 128
+        waiting.push((LOW.u32(list, at + 68), folder.clone()))
+        waiting.push((LOW.u32(list, at + 72), folder.clone()))
+        let name = "${folder}${titles[i]}"
+        if list[at + 66] == 1 && name.len() < 1000 { waiting.push((LOW.u32(list, at + 76), "${name}/")) }
+        if list[at + 66] == 2 { c.names.push((name, LOW.u32(list, at + 116), LOW.u32(list, at + 120))) }
+    }
+    // What a damaged tree has lost still counts.
+    for i in 0..many { if !seen[i] && list[i * 128 + 66] == 2 { c.names.push((titles[i].clone(), LOW.u32(list, i * 128 + 116), LOW.u32(list, i * 128 + 120))) } }
     c.small = follow(d, c.next, size, root.0, root.1, size)
     let links = follow(d, c.next, size, LOW.u32(d, 60), d.len(), size)
     for i in 0..links.len() / 4 { c.small_next.push(LOW.u32(links, i * 4).to_u32()) }
     .Some(c)
 }
 
-priv fn Cabinet.part(c: Cabinet, d: [u8], name: str) -> Option<Vec<u8>> {
+fn Cabinet.part(c: Cabinet, d: [u8], name: str) -> Option<Vec<u8>> {
     for n in c.names {
         if n.0 != name { continue }
         return .Some(if n.2 < 4096 { follow(c.small, c.small_next, 64, n.1, n.2, 0) } else { follow(d, c.next, c.size, n.1, n.2, c.size) })

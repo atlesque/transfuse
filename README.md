@@ -23,11 +23,13 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | RTTTL and Nokia ringtones | any of the sounds above |
 | AC3 and EAC3 (Dolby), WMA, AMR (phone recordings), APE (Monkey's Audio), WV (WavPack), MP2, SPX (Speex), DSF and DFF (DSD) | any of the sounds above |
 | MOD, S3M, XM, IT, MPTM, MTM, MED, 669, STM, ULT, OKT, FAR (tracker music), MID (MIDI) | any of the sounds above |
-| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, XHTML, Markdown, RST (reStructuredText), TEX (LaTeX), ORG, ADOC (AsciiDoc), IPYNB (Jupyter notebooks), MediaWiki, DokuWiki, Jira and Textile (wikis), DBK (DocBook), OPML (outlines), MAN and MS (Unix manuals) | any of the others, TYP (Typst), PDF or plain text |
+| DOCX, ODT, RTF, EPUB, FB2 (FictionBook), PPTX, ODP, HTML, XHTML, Markdown, RST (reStructuredText), TEX (LaTeX), ORG, ADOC (AsciiDoc), IPYNB (Jupyter notebooks), MediaWiki, DokuWiki, Jira and Textile (wikis), DBK (DocBook), OPML (outlines), MAN and MS (Unix manuals) | any of the others, TYP (Typst), PDF or plain text |
+| DOC and PPT (Word and PowerPoint before 2007), PAGES (Apple), ABW (AbiWord), HWP and HWPX (Hangul), MOBI and AZW3 (Kindle), CHM (Windows help), EML and MSG (e-mail) | any of the documents above, PDF or plain text |
 | PDF | plain text |
 | SRT, VTT, ASS, SSA, SUB (MicroDVD, SubViewer and MPsub), MPL2, LRC (song words), SBV, SAMI, TTML, SCC (American TV captions) | any of the others, or plain text |
 | ZIP (also JAR, APK, IPA and XPI), TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, 7Z, RAR, LZH | ZIP, TAR, TGZ, TBZ2, TXZ or TZST. One file by itself also GZ, BZ2, XZ or ZST |
 | CBZ, CBR, CB7, CBT (comic books) | PDF, or any of the archives above |
+| DJVU (scanned books) | PDF, CBZ, or the words as plain text |
 | TTF, OTF, WOFF, WOFF2, TTC (font collections) | TTF, OTF, WOFF or WOFF2 |
 | GLB and GLTF, STL, OBJ, 3MF, PLY, DAE (Collada), X3D, WRL (VRML), AMF, OFF | any of the others, or a PNG or JPG of the model |
 | STEP (CAD), IFC (buildings), FBX, USD and USDZ, 3DS, KMZ (Google Earth), VOX (MagicaVoxel), MD2 (Quake II) | any of the 3D models above, or a PNG or JPG |
@@ -56,6 +58,13 @@ In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song
 
 - **Archives** ([`lzma.blood`](core/lzma.blood), [`ppmd.blood`](core/ppmd.blood), [`packing.blood`](core/packing.blood), [`lha.blood`](core/lha.blood), [`sevenzip.blood`](core/sevenzip.blood), [`rar.blood`](core/rar.blood)): 7Z from 7-Zip in 17 ways of packing, RAR from versions 3 to 7 and LZH from jLHA in 9 ways give back the same files, names and dates. What Transfuse saves, 7-Zip, unzip, tar and bsdtar open.
 - **Fonts** ([`font.blood`](core/font.blood), [`outlines.blood`](core/outlines.blood), [`brotli_write.blood`](core/brotli_write.blood)): between TTF or OTF and the web fonts, every table stays the same. A WOFF2 is 7 to 10% larger than with Google's packer, a WOFF about 5% smaller than with fontTools. From TTF to OTF or back the curves are drawn anew, and FreeType shows both the same to within 3% of the ink.
+
+## Its own old documents and books
+
+- **Office before 2007** ([`word.blood`](core/word.blood), [`deck.blood`](core/deck.blood)): 20 Word and 11 PowerPoint files from the test collection of Apache POI hold the same words as in LibreOffice, apart from notes, raised letters and a few old alphabets.
+- **Books and letters** ([`kindle.blood`](core/kindle.blood), [`chm.blood`](core/chm.blood), [`fiction.blood`](core/fiction.blood), [`mail.blood`](core/mail.blood)): Kindle books match Calibre, Windows help matches 7-Zip, FictionBook matches pandoc, and 51 e-mails from Python's own tests open.
+- **Apple Pages and Hangul** ([`iwork.blood`](core/iwork.blood), [`hangul.blood`](core/hangul.blood)): Pages of 2009 and since 2013, and Hangul since version 5.
+- **DjVu** ([`djvu.blood`](core/djvu.blood)): written from the public specification. Black and white pages are exactly what DjVuLibre shows, and pages in colour differ only by what the JPG loses.
 
 ## Its own 3D models
 
@@ -109,7 +118,7 @@ You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-
 ```bash
 blood test                          # unit tests
 scripts/build-native.sh             # build/transfuse, plus Transfuse.app (macOS) or transfuse-studio (Linux)
-scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, Asciidoctor, groff, mandoc, LaTeX, 7-Zip, RAR, jLHA, Assimp and the libraries in scripts/checks when they are there
+scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, Asciidoctor, groff, mandoc, LaTeX, 7-Zip, RAR, jLHA, Assimp, AbiWord, Calibre, DjVuLibre and the libraries in scripts/checks when they are there
 scripts/build-web.sh                # the site, in dist/
 ```
 
@@ -128,8 +137,15 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 ## Limits
 
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
-- AVIF, copy-protected songs, and Word and PowerPoint files from before 2007 can't be read yet. Transfuse says so when you open one.
+- AVIF and copy-protected songs and books can't be read. Transfuse says so when you open one.
 - Documents keep their words, headings, lists, tables, links, bold and italics. Pictures and page layout are left out. Notes appear in brackets where they are mentioned, and speaker notes as quotes.
+- Of PowerPoint files from before 1997 only the words come out. A Word or PowerPoint file with a password is refused, and so is a Hangul document from before version 5.
+- Templates of office programs, and files with macros, open as ordinary documents. The macros are left out.
+- Of Apple's programs only Pages is read, not Numbers or Keynote. Text boxes come after the text.
+- A Kindle book with copy protection is refused. One that is really a PDF (AZW4) gives its text, which has not been tried on a real one.
+- Files from before Unicode say in which alphabet they are. Transfuse knows those of Europe and the Middle East. Chinese, Japanese and Korean letters in such old files come out wrong; in newer files they are fine.
+- An e-mail keeps who, when, what about, the text and the names of what was attached. The attached files themselves are left out.
+- The pages of a DjVu book become pictures, as sharp as the scan. Pages with colour become JPGs, which can make the PDF several times larger than the book. The words that some books hold behind their pages are only in the plain text, not in the PDF. A book whose pages are in separate files is refused.
 - LaTeX, AsciiDoc and Org are small programming languages. Transfuse knows their usual commands, and macros without conditions. Files that a document includes are not read, and commands it doesn't know give only the words in them.
 - LaTeX saved here is meant for any LaTeX, but letters beyond Latin, such as Chinese or emoji, need XeLaTeX or LuaLaTeX with a font that has them.
 - Formulas go along as LaTeX writes them. AsciiDoc, Org, notebooks, wikis and web pages show those; the formulas of Typst and of old Unix manuals (eqn) are another language, and stay as they are typed.

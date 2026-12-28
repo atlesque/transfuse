@@ -141,11 +141,16 @@ fn tag_end(d: [u8], at: u64) -> u64 {
 pub fn read_html(text: str) -> str { read_page(text, false) }
 
 /// `book` is for the chapters of an EPUB. Those are strict XML, where any tag may close itself.
-fn read_page(text: str, book: bool) -> str {
+fn read_page(text: str, book: bool) -> str { page_in(text, book, book) }
+
+/// A page out of something larger, such as an e-mail or a help file: links and pictures that only work there are left out.
+fn read_leaf(text: str) -> str { page_in(text, true, false) }
+
+priv fn page_in(text: str, book: bool, strictly: bool) -> str {
     let d = std.bytes.of_str(text)
     let p = Page.new()
     p.book = book
-    let strict = book || starts(d, b"<?xml")
+    let strict = strictly || starts(d, b"<?xml")
     let i: u64 = 0
     while i < d.len() { i = p.step(d, i, strict) }
     if p.hold != .None { p.let_go() }

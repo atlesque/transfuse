@@ -211,6 +211,12 @@ priv fn of_data(n: Node) -> Portrait {
 
 /// A bar for each file, longer when it is larger, in the colour of a name for folders. A comic book shows its cover.
 priv fn of_bundle(data: [u8], f: Format) -> Portrait fails { Error } {
+    if f == .Djvu {
+        let (cover, count) = djvu_cover(data)?
+        let look = of_image(cover)
+        look.note = if count == 1 { "1 page" } else { "${count} pages" }
+        return look
+    }
     if f.is_comic() {
         let pages = pages_of(data, f)?
         let look = of_image(decode_image(pages[0].0.data, pages[0].1)?)

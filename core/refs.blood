@@ -182,7 +182,7 @@ priv fn spans_of(n: Node) -> Vec<Vec<i64>> {
     if date_in(t) is .Map(p) { if p[0].key == "date-parts" { return spans_of(.Map(p)) } }
     out
 }
-priv fn two_wide(n: i64) -> str { if n < 10 && n >= 0 { "0${n}" } else { "${n}" } }
+fn two_wide(n: i64) -> str { if n < 10 && n >= 0 { "0${n}" } else { "${n}" } }
 priv fn day_line(d: [i64], sep: str) -> str {
     let year = if d[0] < 0 { "-${four(-d[0])}" } else { four(d[0]) }
     if d.len() == 1 { year } else if d.len() == 2 { "${year}${sep}${two_wide(d[1])}" } else { "${year}${sep}${two_wide(d[1])}${sep}${two_wide(d[2])}" }

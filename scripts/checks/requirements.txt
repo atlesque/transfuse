@@ -4,6 +4,7 @@ cadquery-ocp==8.0.1.2.0
 dbf==0.99.11
 dbfread==2.0.7
 docutils==0.23.2
+extract-msg==0.60.0
 fonttools==4.69.1
 fpdf2==2.9.0
 freetype-py==2.5.1
@@ -12,6 +13,7 @@ ifcopenshell==0.9.0.post1
 json5==0.17.3
 lib3mf==2.5.0
 lxml==6.2.1
+mobi==0.4.1
 nbformat==5.11.1
 nbtlib==2.0.4
 networkx==3.7
@@ -23,6 +25,7 @@ pikepdf==10.19.0
 pillow==13.0.0
 pycaption==2.3.17
 pydicom==3.0.2
+pyhwp==0.1b15
 pyjpegls==1.5.1
 pylibjpeg-libjpeg==2.5.0
 pylibjpeg==2.1.0

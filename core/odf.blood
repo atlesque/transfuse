@@ -24,7 +24,7 @@ priv fn Wardrobe.add(mut w: Wardrobe, data: [u8]) {
         }
         else if t.named(b, "default-style") || t.named(b, "list-style") { last = false; list = xml_attr(t, s, "name") }
         else if t.named(b, "list-level-style-number") && xml_attr(t, s, "num-format").len() > 0 { w.counted.push("${list}/${xml_attr(t, s, "level")}") }
-        else if t.named(b, "text-properties") && last && w.dresses.len() > 0 {
+        else if (t.named(b, "text-properties") || t.named(b, "properties")) && last && w.dresses.len() > 0 {
             let at = w.dresses.len() - 1
             w.dresses[at].weight = xml_attr(t, s, "font-weight")
             w.dresses[at].slant = xml_attr(t, s, "font-style")
@@ -51,21 +51,41 @@ priv fn Wardrobe.look(w: Wardrobe, name: str, around: (bool, bool)) -> (bool, bo
     (if weight.len() == 0 { around.0 } else { heavy }, if slant.len() == 0 { around.1 } else { slant == "italic" || slant == "oblique" })
 }
 
+/// How high a heading a style makes, or 0. Not every program marks its headings as such.
+priv fn Wardrobe.title(w: Wardrobe, name: str) -> u64 {
+    let at = name.clone()
+    for _ in 0..12u64 {
+        if at == "Title" { return 1 }
+        let plain = at.replace("_20_", " ")
+        if plain.len() == 9 && plain.starts_with("Heading ") && plain.byte(8) >= '1' && plain.byte(8) <= '9' { return std.num.min<u64>((plain.byte(8) - '0').to_u64(), 6) }
+        let next: str = ""
+        for d in w.dresses { if d.name == at { next = d.parent.clone() } }
+        if next.len() == 0 || next == at { break }
+        at = move next
+    }
+    0
+}
+
 /// Parts that are not the text itself.
 priv fn aside(t: xml.Token, b: [u8]) -> bool {
-    t.named(b, "tracked-changes") || t.named(b, "annotation") || t.named(b, "note-citation") || t.named(b, "forms") || t.named(b, "desc") || t.named(b, "title")
+    t.named(b, "tracked-changes") || t.named(b, "annotation") || t.named(b, "note-citation") || t.named(b, "footnote-citation") || t.named(b, "endnote-citation") || t.named(b, "forms") || t.named(b, "desc") || t.named(b, "title")
 }
+
+priv fn is_note(t: xml.Token, b: [u8]) -> bool { t.named(b, "note") || t.named(b, "footnote") || t.named(b, "endnote") }
 
 priv fn locked(z: zip.Archive) -> bool { std.text.from_utf8_lossy(entry(z, "META-INF/manifest.xml")).contains("encryption-data") }
 
 /// Headings, lists, tables, links, bold and italics of an ODT or ODP. Notes with slides become quotes.
 pub fn read_odf(data: [u8], kind: str) -> str fails { Error } {
-    let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken(kind) }
-    if locked(z) { fail Error { message: "This ${kind} is locked with a password." } }
-    let body = entry(z, "content.xml")
-    if body.len() == 0 { fail broken(kind) }
     let w = Wardrobe { dresses: [], counted: [] }
-    w.add(entry(z, "styles.xml"))
+    // It can also be one file of XML, without a zip around it.
+    let body = if !starts(data, b"PK") { data.to_vec() } else {
+        let z = try { zip.Archive.from_bytes(data)? } catch { _ => fail broken(kind) }
+        if locked(z) { fail Error { message: "This ${kind} is locked with a password." } }
+        w.add(entry(z, "styles.xml"))
+        entry(z, "content.xml")
+    }
+    if body.len() == 0 { fail broken(kind) }
     w.add(body)
     let p = Prose.new()
     let looks: Vec<(bool, bool)> = []
@@ -99,7 +119,7 @@ pub fn read_odf(data: [u8], kind: str) -> str fails { Error } {
                     // A paragraph can hold a frame with paragraphs of its own.
                     if note == 0 { p.block(lead) }
                     inside += 1
-                    title = if t.named(b, "h") { std.num.clamp<u64>(std.num.parse_u64(xml_attr(t, s, "outline-level")) ?? 1, 1, 6) } else if headline { 2 } else { 0 }
+                    title = if t.named(b, "h") { std.num.clamp<u64>(std.num.parse_u64(xml_attr(t, s, "outline-level")) ?? std.num.parse_u64(xml_attr(t, s, "level")) ?? 1, 1, 6) } else if headline { 2 } else if item || note > 0 || p.depth > 0 { 0 } else { w.title(xml_attr(t, s, "style-name")) }
                     looks = [w.look(xml_attr(t, s, "style-name"), (false, false))]
                 }
                 else if t.named(b, "span") && open { let now = if looks.len() > 0 { looks[looks.len() - 1] } else { (false, false) }; looks.push(w.look(xml_attr(t, s, "style-name"), now)) }
@@ -112,14 +132,20 @@ pub fn read_odf(data: [u8], kind: str) -> str fails { Error } {
                     if to.len() > 0 { p.link_open() }
                     links.push(move to)
                 }
-                else if t.named(b, "note") && open { if inside > 0 { p.text(" (", false, false) }; note += 1 }
+                else if is_note(t, b) && open { if inside > 0 { p.text(" (", false, false) }; note += 1 }
+                // OpenOffice said with the name whether a list counts.
+                else if (t.named(b, "ordered-list") || t.named(b, "unordered-list")) && open {
+                    let own = "#${lists.len() + 1}"
+                    lists.push(own.clone())
+                    if t.named(b, "ordered-list") { let way = "${own}/${lists.len()}"; if !w.counted.contains(way) { w.counted.push(way) } } else { lists[lists.len() - 1] = "" }
+                }
                 else if t.named(b, "list") && open {
                     let style = xml_attr(t, s, "style-name")
                     if style.len() == 0 && lists.len() > 0 { style = lists[lists.len() - 1].clone() }
                     lists.push(move style)
                 }
                 else if (t.named(b, "list-item") || t.named(b, "list-header")) && open { item = t.named(b, "list-item") }
-                else if t.named(b, "frame") { headline = xml_attr(t, s, "class") == "title" }
+                else if t.named(b, "frame") || (t.named(b, "text-box") && xml_attr(t, s, "class").len() > 0) { headline = xml_attr(t, s, "class") == "title" }
                 else if t.named(b, "notes") && open { spoken += 1 }
                 else if t.named(b, "table") && open { p.table_open() }
                 else if t.named(b, "table-row") && open { p.row_open() }
@@ -145,8 +171,8 @@ pub fn read_odf(data: [u8], kind: str) -> str fails { Error } {
                 }
                 else if t.named(b, "span") { if looks.len() > 1 { looks.truncate(looks.len() - 1) } }
                 else if t.named(b, "a") { if links.len() > 0 { let to = links[links.len() - 1].clone(); links.truncate(links.len() - 1); if to.len() > 0 { p.link_close(to) } } }
-                else if t.named(b, "note") { note = std.num.max<u64>(note, 1) - 1; if inside > 0 { p.text(")", false, false) } }
-                else if t.named(b, "list") { if lists.len() > 0 { lists.truncate(lists.len() - 1) }; item = false }
+                else if is_note(t, b) { note = std.num.max<u64>(note, 1) - 1; if inside > 0 { p.text(")", false, false) } }
+                else if t.named(b, "list") || t.named(b, "ordered-list") || t.named(b, "unordered-list") { if lists.len() > 0 { lists.truncate(lists.len() - 1) }; item = false }
                 else if t.named(b, "frame") { headline = false }
                 else if t.named(b, "notes") { spoken = std.num.max<u64>(spoken, 1) - 1 }
                 else if t.named(b, "table") { p.table_close() }

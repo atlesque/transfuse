@@ -1,5 +1,5 @@
 """The drawings of Windows, written here record by record and shown by LibreOffice. Run by verify.py, which has the helpers."""
-office = shutil.which("soffice")
+draws = shutil.which("soffice")
 
 if module("numpy") and module("PIL"):
     import numpy as np
@@ -162,9 +162,9 @@ if module("numpy") and module("PIL"):
             continue
         ours = Image.open(f"own-{ext}.png").convert("RGB")
         check(f"{ext} -> png, the size", abs(ours.width / ours.height - 1.5) < 0.01, f"{ours.size}")
-        if office:
+        if draws:
             os.makedirs("shown", exist_ok=True)
-            subprocess.run([office, "--headless", "--convert-to", "png", "--outdir", "shown", f"own.{ext}"], capture_output=True, timeout=180)
+            subprocess.run([draws, "--headless", "--convert-to", "png", "--outdir", "shown", f"own.{ext}"], capture_output=True, timeout=180)
             theirs = Image.new("RGBA", Image.open(f"shown/own.png").size, "white")
             seen = Image.open("shown/own.png").convert("RGBA")
             theirs.alpha_composite(seen)
