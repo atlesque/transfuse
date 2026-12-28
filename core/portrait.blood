@@ -44,6 +44,7 @@ pub fn portrait(data: [u8], f: Format) -> Portrait {
             .Data => of_data(read_data(data, f)?)
             .Archive => of_bundle(data, f)?
             .Font => of_font(data)?
+            .Model => of_model(read_model(data, f)?)
             .Subtitle => of_cues(read_cues(data, f)?)
             .Document => if f == .Pdf { of_text(utf8(pdf_text(data)?)?) } else { of_text(read_prose(data, f)?) }
         }
@@ -246,6 +247,17 @@ priv fn of_font(data: [u8]) -> Portrait fails { Error } {
     look.note = "${if name.len() > 0 { name } else { "Font" }}, ${count} letters and signs${more}"
     look
 }
+
+/// The model as it stands, and how much there is of it.
+priv fn of_model(m: Model) -> Portrait {
+    let count = m.triangle_count()
+    let points: u64 = 0
+    for e in m.meshes { points += e.at.len() }
+    let look = of_image(draw_model(m, 640, 480, 1))
+    look.note = if count > 0 { "${grouped(count)} triangle${if count == 1 { "" } else { "s" }}" } else { "${grouped(points)} point${if points == 1 { "" } else { "s" }}" }
+    look
+}
+priv fn grouped(n: u64) -> str { if n < 1000 { "${n}" } else { "${grouped(n / 1000)},${padded(n % 1000, 3)}" } }
 
 /// Time runs from left to right and wraps around, with a bar for as long as something is said.
 priv fn of_cues(cues: Vec<Cue>) -> Portrait {

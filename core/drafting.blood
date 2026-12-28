@@ -1,0 +1,844 @@
+/// What STEP and IFC share: the way their files are written (ISO 10303-21), and exact curves and surfaces.
+namespace transfuse
+
+/// One value of an entity. Lists stay as a stretch of the file until someone needs them.
+priv enum Value21 { Nil, Num(f64), Ref(u64), Word(str), Mark(str), List(u64, u64), Of(str, u64, u64) }
+
+/// The file, with the place of each numbered entity.
+struct Draft {
+    d: Vec<u8> = [], seats: Map<u64, u64> = Map.new<u64, u64>(), order: Vec<u64> = []
+    /// STEP gives most things a name first, IFC doesn't.
+    named: bool = true
+    /// Metres in one step and radians in one step of an angle.
+    step: f64 = 0.001, turn: f64 = 1.0
+}
+
+fn read_draft(d: [u8], kind: str) -> Draft fails { Error } {
+    let t = Draft { d: d.to_vec(), named: kind == "STEP" }
+    let at = find_word(d, b"DATA", 0) ?? d.len()
+    while at < d.len() && d[at] != ';' { at += 1 }
+    while at < d.len() {
+        let c = d[at]
+        if c == '/' && at + 1 < d.len() && d[at + 1] == '*' { at += 2; while at + 1 < d.len() && !(d[at] == '*' && d[at + 1] == '/') { at += 1 }; at += 2; continue }
+        if c != '#' { if c == '\'' { at = after_quote(d, at) } else { at += 1 }; continue }
+        at += 1
+        let id: u64 = 0
+        while at < d.len() && d[at] >= '0' && d[at] <= '9' { if id < 100000000000 { id = id * 10 + (d[at] - '0').to_u64() }; at += 1 }
+        while at < d.len() && d[at] <= 32 { at += 1 }
+        if at >= d.len() || d[at] != '=' { continue }
+        at += 1
+        while at < d.len() && d[at] <= 32 { at += 1 }
+        t.seats.insert(id, at)
+        t.order.push(id)
+        while at < d.len() && d[at] != ';' { if d[at] == '\'' { at = after_quote(d, at) } else { at += 1 } }
+    }
+    if t.order.len() == 0 { fail shape_bad(kind) }
+    t
+}
+priv fn after_quote(d: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < d.len() { if d[at] == '\'' { if at + 1 < d.len() && d[at + 1] == '\'' { at += 1 } else { return at + 1 } }; at += 1 }
+    at
+}
+
+/// Words as this kind of file writes them: quotes twice, and other letters by number.
+priv fn said21(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let (i, from): (u64, u64) = (0, 0)
+    while i < d.len() {
+        if d[i] == '\'' { i += 1; out.push_bytes(d[from..i]); if i < d.len() && d[i] == '\'' { i += 1 }; from = i; continue }
+        if d[i] == '\\' && i + 2 < d.len() && d[i + 1] == 'X' {
+            out.push_bytes(d[from..i])
+            let wide: u64 = if d[i + 2] == '2' { 4 } else if d[i + 2] == '4' { 8 } else { 2 }
+            i += if wide == 2 { 3u64 } else { 4 }
+            while i + wide <= d.len() && d[i] != '\\' {
+                let c: u32 = 0
+                for k in i..i + wide { c = c * 16 + (hex_digit(d[k]) ?? 0).to_u32() }
+                push_rune(mut out, if (c >= 0xd800u32 && c < 0xe000u32) || c > 0x10ffffu32 { 0xfffdu32 } else { c })
+                i += wide
+                if wide == 2 { break }
+            }
+            if wide > 2 && i + 4 <= d.len() && d[i] == '\\' { i += 4 }
+            i = std.num.min<u64>(i, d.len())
+            from = i
+            continue
+        }
+        i += 1
+    }
+    out.push_bytes(d[from..d.len()])
+    out.into_str_lossy()
+}
+
+/// A name in capitals, without `IFC` and lines: the same thing has the same name in both.
+priv fn Draft.name(t: Draft, mut at: u64) -> str {
+    let out: Vec<u8> = []
+    while at < t.d.len() { let c = t.d[at]; if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push(c) } else if c >= 'a' && c <= 'z' { out.push(c - 32) } else if c != '_' { break }; at += 1 }
+    if starts(out, b"IFC") { out = out[3..out.len()].to_vec() }
+    std.text.from_utf8_lossy(out)
+}
+fn Draft.kind(t: Draft, id: u64) -> str { let .Some(at) = t.seats.get_cloned(id) else { return "" }; let q = at; t.name(mut q) }
+
+/// The values between two parentheses, from just behind the first one.
+fn Draft.values(t: Draft, from: u64) -> Vec<Value21> {
+    let out: Vec<Value21> = []
+    let at = from
+    let d = t.d
+    while at < d.len() {
+        let c = d[at]
+        if c == ')' || c == ';' { break }
+        if c <= 32 || c == ',' { at += 1; continue }
+        if c == '#' {
+            at += 1
+            let id: u64 = 0
+            while at < d.len() && d[at] >= '0' && d[at] <= '9' { if id < 100000000000 { id = id * 10 + (d[at] - '0').to_u64() }; at += 1 }
+            out.push(.Ref(id))
+        } else if c == '\'' { let q = after_quote(d, at); out.push(.Word(if q > at + 2 { said21(d[at + 1..q - 1]) } else { "" })); at = q
+        } else if c == '(' { let q = t.past(at); out.push(.List(at + 1, q)); at = q
+        } else if c == '.' && at + 1 < d.len() && d[at + 1] >= 'A' {
+            let q = at + 1
+            while q < d.len() && d[q] != '.' && d[q] > 32 { q += 1 }
+            out.push(.Mark(std.text.from_utf8_lossy(d[at + 1..q]))); at = q + 1
+        } else if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+            if real_at(d, mut at, false) is .Some(v) { out.push(.Num(v)) } else { at += 1 }
+        } else if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+            let name = t.name(mut at)
+            if at < d.len() && d[at] == '(' { let q = t.past(at); out.push(.Of(name, at + 1, q)); at = q }
+        } else { out.push(.Nil); at += 1 }
+    }
+    out
+}
+/// Just behind the parenthesis that closes the one at `from`.
+priv fn Draft.past(t: Draft, from: u64) -> u64 {
+    let (at, deep): (u64, u64) = (from, 0)
+    while at < t.d.len() {
+        let c = t.d[at]
+        if c == '\'' { at = after_quote(t.d, at); continue }
+        at += 1
+        if c == '(' { deep += 1 } else if c == ')' { if deep <= 1 { return at }; deep -= 1 } else if c == ';' { return at }
+    }
+    at
+}
+/// All parts of an entity that is several things at once.
+priv fn Draft.parts(t: Draft, id: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let .Some(at) = t.seats.get_cloned(id) else { return out }
+    if at < t.d.len() && t.d[at] != '(' { let name = t.name(mut at); while at < t.d.len() && t.d[at] != '(' && t.d[at] != ';' { at += 1 }; out.push((name, at + 1)); return out }
+    at += 1
+    while at < t.d.len() && t.d[at] != ')' && t.d[at] != ';' {
+        if t.d[at] <= 32 { at += 1; continue }
+        let was = at
+        let name = t.name(mut at)
+        while at < t.d.len() && t.d[at] <= 32 { at += 1 }
+        if at < t.d.len() && t.d[at] == '(' { out.push((name, at + 1)); at = t.past(at) } else if at == was { at += 1 }
+    }
+    out
+}
+/// The values of one of its parts, or none.
+fn Draft.part(t: Draft, id: u64, name: str) -> Vec<Value21> { for (n, at) in t.parts(id) { if n == name { return t.values(at) } }; [] }
+/// The values without the name in front.
+fn Draft.own(t: Draft, id: u64) -> Vec<Value21> {
+    let p = t.parts(id)
+    if p.len() == 0 { return [] }
+    let v = t.values(p[0].1)
+    if t.named && v.len() > 0 { let _ = try v.remove(0) }
+    v
+}
+
+fn v_ref(v: [Value21], i: u64) -> u64 { if i >= v.len() { return 0 }; if v[i] is .Ref(n) { n } else { 0 } }
+fn v_num(v: [Value21], i: u64, or: f64) -> f64 { if i >= v.len() { return or }; if v[i] is .Num(n) { n } else { or } }
+fn v_mark(v: [Value21], i: u64) -> str { if i >= v.len() { return "" }; if v[i] is .Mark(n) { n.clone() } else { "" } }
+fn v_word(v: [Value21], i: u64) -> str { if i >= v.len() { return "" }; if v[i] is .Word(n) { n.clone() } else { "" } }
+fn v_true(v: [Value21], i: u64) -> bool { v_mark(v, i) != "F" }
+fn Draft.v_list(t: Draft, v: [Value21], i: u64) -> Vec<Value21> { if i >= v.len() { return [] }; if v[i] is .List(a, _) { t.values(a) } else if v[i] is .Of(_, a, _) { t.values(a) } else { [] } }
+fn Draft.v_refs(t: Draft, v: [Value21], i: u64) -> Vec<u64> { let out: Vec<u64> = []; for x in t.v_list(v, i) { if x is .Ref(n) { out.push(n) } }; out }
+/// All numbers in a list, lists in it taken apart.
+fn Draft.v_reals(t: Draft, v: [Value21], i: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if i >= v.len() { return out }
+    let (from, to): (u64, u64) = match v[i] { .List(a, b) => (a, b), .Of(_, a, b) => (a, b), _ => (0, 0) }
+    let at = from
+    while at < to { let c = t.d[at]; if (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '+' { if real_at(t.d, mut at, false) is .Some(x) { out.push(x) } else { at += 1 } } else { at += 1 } }
+    out
+}
+
+/// Finds what the file counts in.
+fn Draft.measure(mut t: Draft) {
+    let (long, angle) = (false, false)
+    for id in t.order.clone() {
+        let k = t.kind(id)
+        // In IFC the kind of unit is a mark, in STEP a part of the thing itself.
+        if k == "UNITASSIGNMENT" { for u in t.v_refs(t.part(id, k), 0) { let (what, size) = t.unit(u, 0); if what == 'l' { t.step = size; long = true } else if what == 'a' { t.turn = size; angle = true } } }
+        if k == "" && (!long || !angle) {
+            let p = t.part(id, "GLOBALUNITASSIGNEDCONTEXT")
+            for u in t.v_refs(p, 0) { let (what, size) = t.unit(u, 0); if what == 'l' && !long { t.step = size; long = true } else if what == 'a' && !angle { t.turn = size; angle = true } }
+        }
+    }
+    if !(t.step > 1.0e-12 && t.step < 1.0e9) { t.step = 0.001 }
+    if !(t.turn > 1.0e-9 && t.turn < 1.0e3) { t.turn = 1.0 }
+}
+priv fn Draft.unit(t: Draft, id: u64, deep: u64) -> (u8, f64) {
+    let (what, size): (u8, f64) = (32u8, 0.0)
+    if deep > 5 { return (what, size) }
+    for (name, at) in t.parts(id) {
+        let v = t.values(at)
+        if name == "LENGTHUNIT" { what = 'l' }
+        if name == "PLANEANGLEUNIT" { what = 'a' }
+        for x in v { if x is .Mark(m) { if m == "LENGTHUNIT" { what = 'l' } else if m == "PLANEANGLEUNIT" { what = 'a' } } }
+        if name == "SIUNIT" {
+            size = 1.0
+            for x in v { if x is .Mark(m) { size *= match m { "EXA" => 1.0e18, "PETA" => 1.0e15, "TERA" => 1.0e12, "GIGA" => 1.0e9, "MEGA" => 1.0e6, "KILO" => 1000.0, "HECTO" => 100.0, "DECA" => 10.0, "DECI" => 0.1, "CENTI" => 0.01, "MILLI" => 0.001, "MICRO" => 1.0e-6, "NANO" => 1.0e-9, "PICO" => 1.0e-12, _ => 1.0 } } }
+        }
+        if name == "CONVERSIONBASEDUNIT" || name == "CONVERSIONBASEDUNITWITHOFFSET" {
+            for x in v { if x is .Ref(n) {
+                let q = t.parts(n)
+                if q.len() == 0 || q[0].0 == "DIMENSIONALEXPONENTS" { continue }
+                let w = t.values(q[0].1)
+                if w.len() < 2 { continue }
+                let k = if w[0] is .Of(_, a, _) { v_num(t.values(a), 0, 1.0) } else { v_num(w, 0, 1.0) }
+                size = k * t.unit(v_ref(w, 1), deep + 1).1
+            } }
+        }
+    }
+    (what, size)
+}
+
+/// The first colour that an entity leads to, with how much one sees through it.
+fn Draft.colour_from(t: Draft, id: u64, deep: u64) -> Option<[f64; 4]> {
+    if deep > 9 { return .None }
+    let k = t.kind(id)
+    if k == "COLOURRGB" {
+        let v = t.own(id)
+        let o: u64 = if t.named { 0 } else { 1 }
+        return .Some([v_num(v, o, 0.8), v_num(v, o + 1, 0.8), v_num(v, o + 2, 0.8), 1.0])
+    }
+    if k == "DRAUGHTINGPREDEFINEDCOLOUR" || k == "PREDEFINEDCOLOUR" {
+        let word = lower(v_word(t.part(id, k), 0))
+        return match word { "red" => .Some([1.0, 0.0, 0.0, 1.0]), "green" => .Some([0.0, 1.0, 0.0, 1.0]), "blue" => .Some([0.0, 0.0, 1.0, 1.0]), "yellow" => .Some([1.0, 1.0, 0.0, 1.0]), "magenta" => .Some([1.0, 0.0, 1.0, 1.0]), "cyan" => .Some([0.0, 1.0, 1.0, 1.0]), "black" => .Some([0.0, 0.0, 0.0, 1.0]), "white" => .Some([1.0, 1.0, 1.0, 1.0]), _ => .None }
+    }
+    // Lines and points have colours of their own, which are not those of the surface.
+    if k == "CURVESTYLE" || k == "POINTSTYLE" || k == "SURFACESTYLEBOUNDARY" || k == "TEXTSTYLE" || k == "FILLAREASTYLEHATCHING" { return .None }
+    for (name, at) in t.parts(id) {
+        let v = t.values(at)
+        for i in 0..v.len() {
+            let links: Vec<u64> = if v[i] is .Ref(n) { [n] } else { t.v_refs(v, i) }
+            for n in links { if t.colour_from(n, deep + 1) is .Some(c) { if name == "SURFACESTYLERENDERING" && !t.named { c[3] = 1.0 - std.f64.clamp(v_num(v, 1, 0.0), 0.0, 1.0) }; return .Some(c) } }
+        }
+    }
+    .None
+}
+
+// --- Places ---
+
+fn Draft.dot(t: Draft, id: u64) -> Dot3 {
+    let v = t.own(id)
+    let p = t.v_reals(v, 0)
+    Dot3 { x: if p.len() > 0 { p[0] } else { 0.0 }, y: if p.len() > 1 { p[1] } else { 0.0 }, z: if p.len() > 2 { p[2] } else { 0.0 } }
+}
+/// Three directions at right angles, and a place.
+priv fn axes_at(at: Dot3, z: Dot3, x: Dot3) -> Move3 {
+    let up = if z.unit() == (Dot3 {}) { Dot3 { z: 1.0 } } else { z.unit() }
+    let a = x.less(up.by(x.dot(up)))
+    if a.long() < 1.0e-9 { let q = if up.x < 0.9 && up.x > -0.9 { Dot3 { x: 1.0 } } else { Dot3 { y: 1.0 } }; a = q.less(up.by(q.dot(up))) }
+    a = a.unit()
+    let b = up.cross(a)
+    Move3 { m: [a.x, b.x, up.x, at.x, a.y, b.y, up.y, at.y, a.z, b.z, up.z, at.z] }
+}
+fn Draft.frame(t: Draft, id: u64) -> Move3 {
+    let v = t.own(id)
+    let at = t.dot(v_ref(v, 0))
+    let k = t.kind(id)
+    if k == "AXIS2PLACEMENT2D" { let r = v_ref(v, 1); return axes_at(at, Dot3 { z: 1.0 }, if r > 0 { t.dot(r) } else { Dot3 { x: 1.0 } }) }
+    let (z, x) = (v_ref(v, 1), v_ref(v, 2))
+    if k == "AXIS1PLACEMENT" { x = 0 }
+    if k == "CARTESIANTRANSFORMATIONOPERATOR3D" || k == "CARTESIANTRANSFORMATIONOPERATOR3DNONUNIFORM" || k == "CARTESIANTRANSFORMATIONOPERATOR2D" || k == "CARTESIANTRANSFORMATIONOPERATOR2DNONUNIFORM" {
+        let flat = k.starts_with("CARTESIANTRANSFORMATIONOPERATOR2D")
+        let (a1, a2, a3) = (v_ref(v, 0), v_ref(v, 1), if flat { 0u64 } else { v_ref(v, 4) })
+        let f = axes_at(t.dot(v_ref(v, 2)), if a3 > 0 { t.dot(a3) } else { Dot3 { z: 1.0 } }, if a1 > 0 { t.dot(a1) } else { Dot3 { x: 1.0 } })
+        // The second direction may look the other way, which mirrors.
+        let turned = a2 > 0 && f.along(Dot3 { y: 1.0 }).dot(t.dot(a2)) < 0.0
+        let s = v_num(v, 3, 1.0)
+        let (sy, sz) = (v_num(v, if flat { 4u64 } else { 5 }, s), if flat { s } else { v_num(v, 6, s) })
+        return f.after(Move3.stretch(Dot3 { x: s, y: if turned { 0.0 - sy } else { sy }, z: sz }))
+    }
+    axes_at(at, if z > 0 { t.dot(z) } else { Dot3 { z: 1.0 } }, if x > 0 { t.dot(x) } else { Dot3 { x: 1.0 } })
+}
+
+// --- Curves ---
+
+/// A curve: 'l'ine, 'e'llipse or circle, 'p'arabola, 'h'yperbola, 's'pline, or corner points 'y'.
+struct Bow {
+    kind: u8 = 'l', f: Move3 = Move3 {}, inv: Move3 = Move3 {}, a: f64 = 1.0, b: f64 = 1.0
+    deg: u64 = 1, knots: Vec<f64> = [], poles: Vec<Dot3> = [], heft: Vec<f64> = []
+    /// Where it starts and ends, and after how much it starts again. Zero: never.
+    from: f64 = 0.0, to: f64 = 1.0, round: f64 = 0.0
+}
+
+/// The stretch between two knots that holds `t`.
+priv fn knot_span(knots: [f64], deg: u64, many: u64, t: f64) -> u64 {
+    let (lo, hi) = (deg, many)
+    if t >= knots[many] { let k = many - 1; while k > deg && knots[k] >= knots[k + 1] { k -= 1 }; return k }
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if knots[mid] <= t { lo = mid } else { hi = mid } }
+    lo
+}
+/// How much each of the points around `t` pulls.
+priv fn pulls(knots: [f64], deg: u64, span: u64, t: f64) -> Vec<f64> {
+    let n: Vec<f64> = Vec.filled(deg + 1, 0.0)
+    n[0] = 1.0
+    for j in 1..deg + 1 {
+        let saved = 0.0
+        for r in 0..j {
+            let (right, left) = (knots[span + r + 1] - t, t - knots[span + 1 + r - j])
+            let w = right + left
+            let x = if w > 0.0 { n[r] / w } else { 0.0 }
+            n[r] = saved + right * x
+            saved = left * x
+        }
+        n[j] = saved
+    }
+    n
+}
+
+fn Bow.at(c: Bow, t0: f64) -> Dot3 {
+    match c.kind {
+        'l' => c.f.on(Dot3 { x: t0 })
+        'e' => { let (s, k) = std.f64.sin_cos(t0); c.f.on(Dot3 { x: c.a * k, y: c.b * s }) }
+        'p' => c.f.on(Dot3 { x: c.a * t0 * t0, y: 2.0 * c.a * t0 })
+        'h' => { let t = std.f64.clamp(t0, -300.0, 300.0); c.f.on(Dot3 { x: c.a * std.f64.cosh(t), y: c.b * std.f64.sinh(t) }) }
+        's' => {
+            let t = std.f64.clamp(if c.round > 0.0 { c.from + std.f64.rem_euclid(t0 - c.from, c.round) } else { t0 }, c.from, c.to)
+            // The end of a round one is its start, unless someone asks for just that end.
+            if c.round > 0.0 && t0 == c.to { t = c.to }
+            let span = knot_span(c.knots, c.deg, c.poles.len(), t)
+            let n = pulls(c.knots, c.deg, span, t)
+            let (p, w): (Dot3, f64) = (Dot3 {}, 0.0)
+            for i in 0..c.deg + 1 { let k = span + i - c.deg; let h = if c.heft.len() > 0 { n[i] * c.heft[k] } else { n[i] }; p = p.plus(c.poles[k].by(h)); w += h }
+            if c.heft.len() > 0 && w != 0.0 { p.by(1.0 / w) } else { p }
+        }
+        _ => {
+            if c.poles.len() == 0 { return Dot3 {} }
+            let t = std.f64.clamp(t0, 0.0, (c.poles.len() - 1).to_f64())
+            let k = std.num.min<u64>(t.to_u64(), c.poles.len() - 1)
+            let q = std.num.min<u64>(k + 1, c.poles.len() - 1)
+            c.poles[k].plus(c.poles[q].less(c.poles[k]).by(t - k.to_f64()))
+        }
+    }
+}
+
+/// Knots as the file tells them, each with how often it counts, to a plain list.
+priv fn all_knots(times: [f64], knots: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..std.num.min<u64>(times.len(), knots.len()) { for _ in 0..std.f64.clamp(times[i], 0.0, 100.0).to_u64() { out.push(knots[i]) } }
+    out
+}
+priv fn knots_fit(knots: [f64], deg: u64, many: u64) -> bool {
+    if deg < 1 || deg > 40 || many < deg + 1 || knots.len() != many + deg + 1 { return false }
+    for i in 1..knots.len() { if !(knots[i] >= knots[i - 1]) { return false } }
+    knots[many] > knots[deg]
+}
+/// Knots for kinds that don't write them.
+priv fn plain_knots(kind: str, deg: u64, many: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = many + deg + 1
+    for i in 0..n {
+        out.push(if kind.starts_with("UNIFORM") { i.to_f64() } else if i <= deg { 0.0 } else if i >= many { if kind.starts_with("BEZIER") && deg > 0 { ((many - 1) / deg).to_f64() } else { (many - deg).to_f64() } } else if kind.starts_with("BEZIER") && deg > 0 { ((i - 1) / deg).to_f64() } else { (i - deg).to_f64() })
+    }
+    out
+}
+
+/// The values of a spline that is written as several things at once, in the order of IFC.
+priv fn Draft.woven(t: Draft, id: u64, what: str) -> Option<(str, Vec<Value21>)> {
+    let p = t.parts(id)
+    if p.len() < 2 { return .None }
+    let out: Vec<Value21> = []
+    let kind: str = ""
+    for name in ["BSPLINE${what}", "BSPLINE${what}WITHKNOTS"] { for (n, at) in p { if n == name { for v in t.values(at) { out.push(v.clone()) }; kind = n.clone() } } }
+    for (n, _) in p { if n == "BEZIER${what}" || n == "UNIFORM${what}" || n == "QUASIUNIFORM${what}" { kind = n.clone() } }
+    for (n, at) in p { if n == "RATIONALBSPLINE${what}" { for v in t.values(at) { out.push(v.clone()) } } }
+    if out.len() < 4 { return .None }
+    .Some((kind, move out))
+}
+
+fn Draft.bow(t: Draft, id: u64, deep: u64) -> Option<Bow> {
+    if deep > 12 { return .None }
+    let (k, v) = t.woven(id, "CURVE") ?? (t.kind(id), t.own(id))
+    let c = Bow {}
+    match k {
+        "LINE" => {
+            let w = t.own(v_ref(v, 1))
+            let dir = t.dot(v_ref(w, 0)).unit().by(v_num(w, 1, 1.0))
+            if dir.long() < 1.0e-300 { return .None }
+            let p = t.dot(v_ref(v, 0))
+            let f = axes_at(p, dir, Dot3 {})
+            // The line runs along x.
+            c.f = f.after(Move3 { m: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0] }).after(Move3.stretch(Dot3 { x: dir.long(), y: dir.long(), z: dir.long() }))
+            c.from = -1.0e9; c.to = 1.0e9
+        }
+        "CIRCLE" | "ELLIPSE" => {
+            c.kind = 'e'
+            c.f = t.frame(v_ref(v, 0)); c.a = v_num(v, 1, 1.0); c.b = if k == "CIRCLE" { c.a } else { v_num(v, 2, 1.0) }
+            c.to = std.f64.TAU; c.round = std.f64.TAU
+            if !(c.a > 0.0 && c.b > 0.0) { return .None }
+        }
+        "PARABOLA" => { c.kind = 'p'; c.f = t.frame(v_ref(v, 0)); c.a = v_num(v, 1, 1.0); c.from = -1.0e9; c.to = 1.0e9; if c.a == 0.0 { return .None } }
+        "HYPERBOLA" => { c.kind = 'h'; c.f = t.frame(v_ref(v, 0)); c.a = v_num(v, 1, 1.0); c.b = v_num(v, 2, 1.0); c.from = -20.0; c.to = 20.0; if c.b == 0.0 { return .None } }
+        "POLYLINE" => { c.kind = 'y'; for p in t.v_refs(v, 0) { c.poles.push(t.dot(p)) }; if c.poles.len() < 2 { return .None }; c.to = (c.poles.len() - 1).to_f64() }
+        "TRIMMEDCURVE" | "SURFACECURVE" | "SEAMCURVE" | "INTERSECTIONCURVE" | "BOUNDEDCURVE" => return t.bow(v_ref(v, 0), deep + 1)
+        "COMPOSITECURVE" | "INDEXEDPOLYCURVE" | "COMPOSITECURVEONSURFACE" => {
+            c.kind = 'y'
+            c.poles = t.drawn(id, 0.0, deep + 1)
+            if c.poles.len() < 2 { return .None }
+            c.to = (c.poles.len() - 1).to_f64()
+        }
+        "BSPLINECURVEWITHKNOTS" | "RATIONALBSPLINECURVEWITHKNOTS" | "BEZIERCURVE" | "UNIFORMCURVE" | "QUASIUNIFORMCURVE" | "BSPLINECURVE" => {
+            c.kind = 's'
+            c.deg = std.f64.clamp(v_num(v, 0, 1.0), 0.0, 100.0).to_u64()
+            for p in t.v_refs(v, 1) { c.poles.push(t.dot(p)) }
+            let more: u64 = 5
+            if k.ends_with("WITHKNOTS") { c.knots = all_knots(t.v_reals(v, 5), t.v_reals(v, 6)); more = 8 } else { c.knots = plain_knots(k, c.deg, c.poles.len()) }
+            c.heft = t.v_reals(v, more)
+            if c.heft.len() != c.poles.len() { c.heft = [] }
+            if !knots_fit(c.knots, c.deg, c.poles.len()) { return .None }
+            c.from = c.knots[c.deg]; c.to = c.knots[c.poles.len()]
+            if c.at(c.from).less(c.at(c.to)).long() < 1.0e-7 * (c.poles[0].long() + c.poles[c.poles.len() / 2].less(c.poles[0]).long()) { c.round = c.to - c.from }
+        }
+        _ => return .None
+    }
+    c.inv = c.f.back() ?? Move3 {}
+    .Some(move c)
+}
+
+/// The place on the curve nearest to a point.
+fn Bow.seat(c: Bow, p: Dot3) -> f64 {
+    let q = c.inv.on(p)
+    match c.kind {
+        'l' => q.x
+        'e' => std.f64.atan2(q.y / c.b, q.x / c.a)
+        'p' => q.y / (2.0 * c.a)
+        'h' => { let x = q.y / c.b; let s = std.f64.ln((if x < 0.0 { 0.0 - x } else { x }) + std.f64.sqrt(x * x + 1.0)); if x < 0.0 { 0.0 - s } else { s } }
+        _ => {
+            let n = std.num.min<u64>(if c.kind == 's' { c.poles.len() * 4 } else { c.poles.len() - 1 }, 4000)
+            let (best, near_): (f64, f64) = (c.from, 1.0e300)
+            for i in 0..n + 1 { let t = c.from + (c.to - c.from) * i.to_f64() / n.to_f64(); let d = c.at(t).less(p); if d.dot(d) < near_ { near_ = d.dot(d); best = t } }
+            let step = (c.to - c.from) / n.to_f64()
+            c.closest(p, std.f64.max(best - step, c.from), std.f64.min(best + step, c.to))
+        }
+    }
+}
+/// Narrows it down to the nearest place between two others.
+priv fn Bow.closest(c: Bow, p: Dot3, a0: f64, b0: f64) -> f64 {
+    let (a, b) = (a0, b0)
+    let k = 0.6180339887498949
+    let (x, y) = (b - (b - a) * k, a + (b - a) * k)
+    let (fx, fy) = (c.at(x).less(p).long(), c.at(y).less(p).long())
+    for _ in 0..40u64 {
+        if fx < fy { b = y; y = x; fy = fx; x = b - (b - a) * k; fx = c.at(x).less(p).long() } else { a = x; x = y; fx = fy; y = a + (b - a) * k; fy = c.at(y).less(p).long() }
+    }
+    let t = (a + b) / 2.0
+    // The last bit goes along the curve, where halves of the distance can't tell any more.
+    let h = (c.to - c.from) * 1.0e-6
+    for _ in 0..4u64 {
+        let (l, r) = (std.f64.max(t - h, c.from), std.f64.min(t + h, c.to))
+        let v = c.at(r).less(c.at(l)).by(1.0 / (r - l))
+        let e = v.dot(v)
+        if e < 1.0e-300 { break }
+        let to = std.f64.clamp(t + p.less(c.at(t)).dot(v) / e, a0, b0)
+        if !(c.at(to).less(p).long() <= c.at(t).less(p).long()) { break }
+        t = to
+    }
+    for t2 in [a0, b0] { if c.at(t2).less(p).long() < c.at(t).less(p).long() { t = t2 } }
+    t
+}
+
+/// How far one may turn on a circle before the straight line is off by too much.
+priv fn turn_step(r: f64, tol: f64) -> f64 {
+    if !(r > 0.0) { return 0.2 }
+    let x = 1.0 - tol / r
+    std.f64.clamp(if x > -1.0 { 2.0 * std.f64.acos(x) } else { 3.0 }, 0.02, 0.1745)
+}
+
+/// The places to stop at on the way from `a` to `b`, both included.
+fn Bow.walk(c: Bow, a: f64, b: f64, tol: f64) -> Vec<f64> {
+    let out: Vec<f64> = [a]
+    match c.kind {
+        'l' => {}
+        'e' => {
+            let n = std.f64.ceil((if b > a { b - a } else { a - b }) / turn_step(std.f64.max(c.a, c.b), tol) - 1.0e-6).to_u64()
+            for i in 1..std.num.max<u64>(n, 1) { out.push(a + (b - a) * i.to_f64() / n.to_f64()) }
+        }
+        'y' => {
+            if b > a { let t = std.f64.floor(a + 1.0e-7) + 1.0; while t < b - 1.0e-7 { out.push(t); t += 1.0 } } else { let t = std.f64.ceil(a - 1.0e-7) - 1.0; while t > b + 1.0e-7 { out.push(t); t -= 1.0 } }
+        }
+        _ => {
+            // From knot to knot, and between them as finely as the bends ask for.
+            let stops: Vec<f64> = [a]
+            if c.kind == 's' {
+                let (lo, hi) = (std.f64.min(a, b), std.f64.max(a, b))
+                let inner: Vec<f64> = []
+                for turn in 0..2u64 { for i in 1..c.knots.len() {
+                    let t = c.knots[i] + turn.to_f64() * c.round
+                    if (turn == 0 || c.round > 0.0) && c.knots[i] > c.knots[i - 1] && t > lo + (hi - lo) * 1.0e-9 && t < hi - (hi - lo) * 1.0e-9 && (inner.len() == 0 || t > inner[inner.len() - 1]) { inner.push(t) }
+                } }
+                for i in 0..inner.len() { stops.push(if a < b { inner[i] } else { inner[inner.len() - 1 - i] }) }
+            } else { for i in 1..8u64 { stops.push(a + (b - a) * i.to_f64() / 8.0) } }
+            stops.push(b)
+            for i in 1..stops.len() { c.part(stops[i - 1], stops[i], tol, 0, mut out); if i + 1 < stops.len() { out.push(stops[i]) } }
+        }
+    }
+    out.push(b)
+    out
+}
+priv fn Bow.part(c: Bow, a: f64, b: f64, tol: f64, deep: u64, mut out: Vec<f64>) {
+    let (p, q) = (c.at(a), c.at(b))
+    let mid = (a + b) / 2.0
+    let bend = false
+    for k in [0.27f64, 0.5, 0.73] {
+        let x = c.at(a + (b - a) * k)
+        let (u, w) = (x.less(p), q.less(x))
+        let long = q.less(p)
+        let off = if long.long() > 0.0 { u.cross(long).long() / long.long() } else { u.long() }
+        // Too far off, or too much of a corner.
+        if off > tol || u.dot(w) < 0.99 * u.long() * w.long() && u.long() + w.long() > tol * 4.0 { bend = true }
+    }
+    if !bend || deep > 9 { return }
+    c.part(a, mid, tol, deep + 1, mut out)
+    out.push(mid)
+    c.part(mid, b, tol, deep + 1, mut out)
+}
+
+/// A place on a curve as a file tells it: a number of steps, or a point.
+priv fn Draft.trim(t: Draft, c: Bow, v: [Value21], i: u64, points: bool) -> Option<f64> {
+    let (n, p): (Option<f64>, Option<f64>) = (.None, .None)
+    for x in t.v_list(v, i) {
+        if x is .Of(_, a, _) { n = .Some(v_num(t.values(a), 0, 0.0)) }
+        if x is .Num(y) { n = .Some(y) }
+        if x is .Ref(q) { p = .Some(c.seat(t.dot(q))) }
+    }
+    if n is .Some(y) { if !(points && p is .Some(_)) { return .Some(if c.kind == 'e' { y * t.turn } else { y }) } }
+    p
+}
+
+/// A whole curve as points. With `tol` zero, a part in a thousand of its size.
+fn Draft.drawn(t: Draft, id: u64, tol: f64, deep: u64) -> Vec<Dot3> {
+    let out: Vec<Dot3> = []
+    if deep > 12 { return out }
+    let k = t.kind(id)
+    let v = t.own(id)
+    match k {
+        "COMPOSITECURVE" | "COMPOSITECURVEONSURFACE" | "2DCOMPOSITECURVE" => {
+            for s in t.v_refs(v, 0) {
+                let w = t.part(s, t.kind(s))
+                let p = t.drawn(v_ref(w, 2), tol, deep + 1)
+                if !v_true(w, 1) { p.reverse() }
+                for q in p { if out.len() == 0 || q.less(out[out.len() - 1]).long() > 1.0e-9 * (1.0 + q.long()) { out.push(q) } }
+            }
+        }
+        "INDEXEDPOLYCURVE" => {
+            let all: Vec<Dot3> = []
+            let list = v_ref(v, 0)
+            let flat = t.kind(list) == "CARTESIANPOINTLIST2D"
+            let r = t.v_reals(t.own(list), 0)
+            let w: u64 = if flat { 2 } else { 3 }
+            for i in 0..r.len() / w { all.push(Dot3 { x: r[i * w], y: r[i * w + 1], z: if flat { 0.0 } else { r[i * w + 2] } }) }
+            let parts = t.v_list(v, 1)
+            if parts.len() == 0 { return all }
+            for s in parts { if s is .Of(name, a, _) {
+                let row = t.v_reals(t.values(a), 0)
+                let p: Vec<Dot3> = []
+                for x in row { if x >= 1.0 && x <= all.len().to_f64() { p.push(all[x.to_u64() - 1]) } }
+                if name == "ARCINDEX" && p.len() == 3 { p = arc_through(p[0], p[1], p[2], tol) }
+                for q in p { if out.len() == 0 || q.less(out[out.len() - 1]).long() > 1.0e-9 * (1.0 + q.long()) { out.push(q) } }
+            } }
+        }
+        "TRIMMEDCURVE" => {
+            let .Some(c) = t.bow(v_ref(v, 0), deep + 1) else { return out }
+            let points = v_mark(v, 4) == "CARTESIAN"
+            let (a, b) = (t.trim(c, v, 1, points) ?? c.from, t.trim(c, v, 2, points) ?? c.to)
+            let same = v_true(v, 3)
+            if c.round > 0.0 { if same { while b <= a + 1.0e-9 { b += c.round } } else { while b >= a - 1.0e-9 { b -= c.round } } }
+            for x in c.walk(a, b, c.fine(tol)) { out.push(c.at(x)) }
+        }
+        _ => {
+            let .Some(c) = t.bow(id, deep + 1) else { return out }
+            if c.kind == 'l' || c.kind == 'p' { return out }
+            for x in c.walk(c.from, c.to, c.fine(tol)) { out.push(c.at(x)) }
+        }
+    }
+    out
+}
+priv fn Bow.fine(c: Bow, tol: f64) -> f64 {
+    if tol > 0.0 { return tol }
+    let size = std.f64.max(c.a, c.b)
+    for p in c.poles { size = std.f64.max(size, p.less(c.poles[0]).long()) }
+    size / 1000.0
+}
+priv fn arc_through(a: Dot3, b: Dot3, c: Dot3, tol: f64) -> Vec<Dot3> {
+    let (u, v) = (b.less(a), c.less(a))
+    let n = u.cross(v)
+    let k = n.dot(n)
+    if k < 1.0e-20 * u.dot(u) * v.dot(v) || k < 1.0e-300 { return [a, b, c] }
+    let mid = a.plus(n.cross(u).by(v.dot(v)).plus(v.cross(n).by(u.dot(u))).by(0.5 / k))
+    let f = axes_at(mid, n, a.less(mid))
+    let r = a.less(mid).long()
+    let bow = Bow { kind: 'e', f, inv: f.back() ?? Move3 {}, a: r, b: r, to: std.f64.TAU, round: std.f64.TAU }
+    let end = bow.seat(c)
+    while end <= 0.0 { end += std.f64.TAU }
+    let out: Vec<Dot3> = []
+    for x in bow.walk(0.0, end, bow.fine(tol)) { out.push(bow.at(x)) }
+    let last = out.len() - 1
+    out[0] = a; out[last] = c
+    out
+}
+
+// --- Surfaces ---
+
+/// A surface: 'p'lane, 'c'ylinder, 'k'one, 's'phere, 't'orus, 'b' for splines, 'x' for a curve pushed along
+/// a line, 'r' for a curve that goes round.
+struct Hull {
+    kind: u8 = 'p', f: Move3 = Move3 {}, inv: Move3 = Move3 {}, a: f64 = 1.0, b: f64 = 1.0
+    du: u64 = 1, dv: u64 = 1, ku: Vec<f64> = [], kv: Vec<f64> = [], poles: Vec<Dot3> = [], heft: Vec<f64> = [], nu: u64 = 0, nv: u64 = 0
+    bow: Bow = Bow {}, dir: Dot3 = Dot3 {}
+    /// After how much it starts again each way, and where it starts and ends.
+    round: (f64, f64), low: (f64, f64), high: (f64, f64)
+    seeds: Vec<(f64, f64, Dot3)> = []
+}
+
+fn Hull.at(s: Hull, u: f64, v: f64) -> Dot3 {
+    match s.kind {
+        'p' => s.f.on(Dot3 { x: u, y: v })
+        'c' => { let (y, x) = std.f64.sin_cos(u); s.f.on(Dot3 { x: x * s.a, y: y * s.a, z: v }) }
+        'k' => { let (y, x) = std.f64.sin_cos(u); let r = s.a + v * s.b; s.f.on(Dot3 { x: x * r, y: y * r, z: v }) }
+        's' => { let (y, x) = std.f64.sin_cos(u); let (z, r) = std.f64.sin_cos(v); s.f.on(Dot3 { x: x * r * s.a, y: y * r * s.a, z: z * s.a }) }
+        't' => { let (y, x) = std.f64.sin_cos(u); let (z, c) = std.f64.sin_cos(v); let r = s.a + c * s.b; s.f.on(Dot3 { x: x * r, y: y * r, z: z * s.b }) }
+        'x' => s.bow.at(u).plus(s.dir.by(v))
+        'r' => { let (y, x) = std.f64.sin_cos(u); let q = s.inv.on(s.bow.at(v)); s.f.on(Dot3 { x: q.x * x - q.y * y, y: q.x * y + q.y * x, z: q.z }) }
+        _ => {
+            let a = std.f64.clamp(if s.round.0 > 0.0 && (u < s.low.0 || u > s.high.0) { s.low.0 + std.f64.rem_euclid(u - s.low.0, s.round.0) } else { u }, s.low.0, s.high.0)
+            let b = std.f64.clamp(if s.round.1 > 0.0 && (v < s.low.1 || v > s.high.1) { s.low.1 + std.f64.rem_euclid(v - s.low.1, s.round.1) } else { v }, s.low.1, s.high.1)
+            let (i0, j0) = (knot_span(s.ku, s.du, s.nu, a), knot_span(s.kv, s.dv, s.nv, b))
+            let (x, y) = (pulls(s.ku, s.du, i0, a), pulls(s.kv, s.dv, j0, b))
+            let (p, w): (Dot3, f64) = (Dot3 {}, 0.0)
+            for i in 0..s.du + 1 { for j in 0..s.dv + 1 {
+                let k = (i0 + i - s.du) * s.nv + j0 + j - s.dv
+                let h = if s.heft.len() > 0 { x[i] * y[j] * s.heft[k] } else { x[i] * y[j] }
+                p = p.plus(s.poles[k].by(h)); w += h
+            } }
+            if s.heft.len() > 0 && w != 0.0 { p.by(1.0 / w) } else { p }
+        }
+    }
+}
+/// How the place changes with each of the two numbers.
+priv fn Hull.slopes(s: Hull, u: f64, v: f64) -> (Dot3, Dot3) {
+    let hu = (if s.high.0 - s.low.0 < 1.0e8 { s.high.0 - s.low.0 } else { 1.0 }) * 1.0e-6
+    let hv = (if s.high.1 - s.low.1 < 1.0e8 { s.high.1 - s.low.1 } else { 1.0 }) * 1.0e-6
+    let (a, b) = (if s.round.0 > 0.0 { u - hu } else { std.f64.max(u - hu, s.low.0) }, if s.round.0 > 0.0 { u + hu } else { std.f64.min(u + hu, s.high.0) })
+    let (c, d) = (if s.round.1 > 0.0 { v - hv } else { std.f64.max(v - hv, s.low.1) }, if s.round.1 > 0.0 { v + hv } else { std.f64.min(v + hv, s.high.1) })
+    (if b > a { s.at(b, v).less(s.at(a, v)).by(1.0 / (b - a)) } else { Dot3 {} }, if d > c { s.at(u, d).less(s.at(u, c)).by(1.0 / (d - c)) } else { Dot3 {} })
+}
+fn Hull.lean(s: Hull, u: f64, v: f64) -> Dot3 {
+    let (y, x) = std.f64.sin_cos(u)
+    match s.kind {
+        'p' => s.f.along(Dot3 { z: 1.0 })
+        'c' => s.f.along(Dot3 { x, y })
+        'k' => { let q = s.f.along(Dot3 { x, y, z: 0.0 - s.b }).unit(); if s.a + v * s.b < 0.0 { q.by(-1.0) } else { q } }
+        's' => { let (z, r) = std.f64.sin_cos(v); s.f.along(Dot3 { x: x * r, y: y * r, z }) }
+        't' => { let (z, r) = std.f64.sin_cos(v); s.f.along(Dot3 { x: x * r, y: y * r, z }) }
+        _ => {
+            let (a, b) = s.slopes(u, v)
+            let n = a.cross(b)
+            if n.long() > 1.0e-9 * a.long() * b.long() && n.long() > 1.0e-30 { return n.unit() }
+            // At a tip there is no direction. A little further on there is.
+            let mid = (if s.high.0 - s.low.0 < 1.0e8 { (s.low.0 + s.high.0) / 2.0 } else { u + 1.0 }, if s.high.1 - s.low.1 < 1.0e8 { (s.low.1 + s.high.1) / 2.0 } else { v + 1.0 })
+            let (c, d) = s.slopes(u + (mid.0 - u) * 0.001, v + (mid.1 - v) * 0.001)
+            c.cross(d).unit()
+        }
+    }
+}
+
+fn Draft.hull(t: Draft, id: u64, size: f64, deep: u64) -> Option<Hull> {
+    if deep > 8 { return .None }
+    let (k, v) = t.woven(id, "SURFACE") ?? (t.kind(id), t.own(id))
+    let s = Hull { round: (0.0, 0.0), low: (-1.0e9, -1.0e9), high: (1.0e9, 1.0e9) }
+    let tau = std.f64.TAU
+    match k {
+        "PLANE" => s.f = t.frame(v_ref(v, 0))
+        "CYLINDRICALSURFACE" => { s.kind = 'c'; s.f = t.frame(v_ref(v, 0)); s.a = v_num(v, 1, 1.0); s.round = (tau, 0.0) }
+        "CONICALSURFACE" => {
+            s.kind = 'k'; s.f = t.frame(v_ref(v, 0)); s.a = v_num(v, 1, 1.0); s.round = (tau, 0.0)
+            let (y, x) = std.f64.sin_cos(v_num(v, 2, 0.5) * t.turn)
+            if x < 1.0e-9 && x > -1.0e-9 { return .None }
+            s.b = y / x
+        }
+        "SPHERICALSURFACE" => { s.kind = 's'; s.f = t.frame(v_ref(v, 0)); s.a = v_num(v, 1, 1.0); s.round = (tau, 0.0); s.low = (-1.0e9, 0.0 - std.f64.HALF_PI); s.high = (1.0e9, std.f64.HALF_PI) }
+        "TOROIDALSURFACE" | "DEGENERATETOROIDALSURFACE" => { s.kind = 't'; s.f = t.frame(v_ref(v, 0)); s.a = v_num(v, 1, 1.0); s.b = v_num(v, 2, 0.5); s.round = (tau, tau) }
+        "SURFACEOFLINEAREXTRUSION" => {
+            s.kind = 'x'
+            if t.named { s.bow = t.bow(v_ref(v, 0), deep)?; let w = t.own(v_ref(v, 1)); s.dir = t.dot(v_ref(w, 0)).unit().by(v_num(w, 1, 1.0)) } else {
+                s.bow = t.swept(v_ref(v, 0), t.frame(v_ref(v, 1)), deep)?
+                s.dir = t.frame(v_ref(v, 1)).along(t.dot(v_ref(v, 2)).unit().by(v_num(v, 3, 1.0)))
+            }
+            if s.dir.long() < 1.0e-300 { return .None }
+        }
+        "SURFACEOFREVOLUTION" => {
+            s.kind = 'r'
+            s.bow = if t.named { t.bow(v_ref(v, 0), deep)? } else { t.swept(v_ref(v, 0), t.frame(v_ref(v, 1)), deep)? }
+            let axis = t.frame(v_ref(v, if t.named { 1u64 } else { 2 }))
+            s.f = if t.named { axis } else { t.frame(v_ref(v, 1)).after(axis) }
+            s.round = (tau, s.bow.round)
+        }
+        "RECTANGULARTRIMMEDSURFACE" | "CURVEBOUNDEDPLANE" | "CURVEBOUNDEDSURFACE" => return t.hull(v_ref(v, 0), size, deep + 1)
+        "BSPLINESURFACEWITHKNOTS" | "RATIONALBSPLINESURFACEWITHKNOTS" | "BEZIERSURFACE" | "UNIFORMSURFACE" | "QUASIUNIFORMSURFACE" | "BSPLINESURFACE" => {
+            s.kind = 'b'
+            s.du = std.f64.clamp(v_num(v, 0, 1.0), 0.0, 100.0).to_u64(); s.dv = std.f64.clamp(v_num(v, 1, 1.0), 0.0, 100.0).to_u64()
+            let rows = t.v_list(v, 2)
+            s.nu = rows.len()
+            for i in 0..rows.len() { let r = t.v_refs(rows, i); if i == 0 { s.nv = r.len() }; if r.len() != s.nv { return .None }; for p in r { s.poles.push(t.dot(p)) } }
+            let more: u64 = 7
+            if k.ends_with("WITHKNOTS") { s.ku = all_knots(t.v_reals(v, 7), t.v_reals(v, 9)); s.kv = all_knots(t.v_reals(v, 8), t.v_reals(v, 10)); more = 12 } else { s.ku = plain_knots(k, s.du, s.nu); s.kv = plain_knots(k, s.dv, s.nv) }
+            s.heft = t.v_reals(v, more)
+            if s.heft.len() != s.poles.len() { s.heft = [] }
+            if !knots_fit(s.ku, s.du, s.nu) || !knots_fit(s.kv, s.dv, s.nv) { return .None }
+            s.low = (s.ku[s.du], s.kv[s.dv]); s.high = (s.ku[s.nu], s.kv[s.nv])
+            // Whether it closes on itself.
+            let (ru, rv) = (true, true)
+            for i in 0..9u64 {
+                let x = (s.low.0 + (s.high.0 - s.low.0) * i.to_f64() / 8.0, s.low.1 + (s.high.1 - s.low.1) * i.to_f64() / 8.0)
+                if s.at(s.low.0, x.1).less(s.at(s.high.0, x.1)).long() > size * 1.0e-6 { ru = false }
+                if s.at(x.0, s.low.1).less(s.at(x.0, s.high.1)).long() > size * 1.0e-6 { rv = false }
+            }
+            s.round = (if ru { s.high.0 - s.low.0 } else { 0.0 }, if rv { s.high.1 - s.low.1 } else { 0.0 })
+            let (n, m) = (std.num.min<u64>(s.nu * 2, 40), std.num.min<u64>(s.nv * 2, 40))
+            for i in 0..n + 1 { for j in 0..m + 1 { let (a, b) = (s.low.0 + (s.high.0 - s.low.0) * i.to_f64() / n.to_f64(), s.low.1 + (s.high.1 - s.low.1) * j.to_f64() / m.to_f64()); s.seeds.push((a, b, s.at(a, b))) } }
+        }
+        _ => return .None
+    }
+    if (s.kind == 'c' || s.kind == 's') && !(s.a > 0.0) { return .None }
+    s.inv = s.f.back()?
+    if s.kind == 'x' || s.kind == 'r' {
+        // Points on the curve to start looking from. A line has no ends, so take what the whole thing spans.
+        let c = s.bow
+        let (a, b) = if c.to - c.from < 1.0e8 { (c.from, c.to) } else { let mid = c.seat(s.f.on(Dot3 {})); let w = size * 4.0 / std.f64.max(c.at(1.0).less(c.at(0.0)).long(), 1.0e-9); (mid - w, mid + w) }
+        let n = std.num.min<u64>(std.num.max<u64>(c.poles.len() * 6, 64), 400)
+        for i in 0..n + 1 { let x = a + (b - a) * i.to_f64() / n.to_f64(); s.seeds.push((x, 0.0, c.at(x))) }
+        if s.kind == 'x' { s.round = (c.round, 0.0); s.low = (c.from, -1.0e9); s.high = (c.to, 1.0e9) } else { s.low = (-1.0e9, c.from); s.high = (1.0e9, c.to) }
+    }
+    .Some(move s)
+}
+/// In IFC such a curve lies in a flat outline, which has a place of its own.
+priv fn Draft.swept(t: Draft, id: u64, f: Move3, deep: u64) -> Option<Bow> {
+    let v = t.own(id)
+    let c = t.bow(v_ref(v, 2), deep)?
+    for i in 0..c.poles.len() { c.poles[i] = f.on(c.poles[i]) }
+    c.f = f.after(c.f)
+    c.inv = c.f.back() ?? Move3 {}
+    .Some(move c)
+}
+
+/// The two numbers of a point on the surface. The third tells which of them means nothing there: 0 none, 1 or 2.
+fn Hull.seat(s: Hull, p: Dot3, near_: Option<(f64, f64)>, tol: f64) -> (f64, f64, u64) {
+    let q = s.inv.on(p)
+    let around = std.f64.sqrt(q.x * q.x + q.y * q.y)
+    match s.kind {
+        'p' => (q.x, q.y, 0)
+        'c' => (std.f64.atan2(q.y, q.x), q.z, if around < tol { 1 } else { 0 })
+        'k' => { let r = s.a + q.z * s.b; (if r < 0.0 { std.f64.atan2(0.0 - q.y, 0.0 - q.x) } else { std.f64.atan2(q.y, q.x) }, q.z, if around < tol { 1 } else { 0 }) }
+        's' => (std.f64.atan2(q.y, q.x), std.f64.atan2(q.z, around), if around < tol { 1 } else { 0 })
+        't' => {
+            let u = std.f64.atan2(q.y, q.x)
+            // With a hole too small, the inner side lies across the middle.
+            (u, std.f64.atan2(q.z, around - s.a), if around < tol { 1 } else { 0 })
+        }
+        _ => {
+            let (u, v, off): (f64, f64, f64) = (0.0, 0.0, 1.0e300)
+            if near_ is .Some(g) { let r = s.settle(p, g.0, g.1); u = r.0; v = r.1; off = s.at(u, v).less(p).long() }
+            if off > tol {
+                let (best, gap): ((f64, f64), f64) = ((0.0, 0.0), 1.0e300)
+                let along = s.dir.unit()
+                for (a, b, x) in s.seeds {
+                    let d = p.less(x)
+                    let k = if s.kind == 'b' { d.dot(d) } else if s.kind == 'x' { let e = d.less(along.by(d.dot(along))); e.dot(e) } else { let y = s.inv.on(x); let e = std.f64.sqrt(y.x * y.x + y.y * y.y) - around; e * e + (y.z - q.z) * (y.z - q.z) }
+                    if k < gap {
+                        gap = k
+                        best = if s.kind == 'b' { (a, b) } else if s.kind == 'x' { (a, d.dot(along) / s.dir.long()) } else { let y = s.inv.on(x); (std.f64.atan2(q.y, q.x) - std.f64.atan2(y.y, y.x), a) }
+                    }
+                }
+                let r = s.settle(p, best.0, best.1)
+                if s.at(r.0, r.1).less(p).long() < off { u = r.0; v = r.1 }
+            }
+            let free: u64 = 0
+            if s.kind == 'r' { if around < tol { free = 1 } }
+            if s.kind == 'b' {
+                // At a side that is drawn together to one point.
+                let span = (s.high.0 - s.low.0, s.high.1 - s.low.1)
+                for e in [s.low.1, s.high.1] { if (v - e) * (v - e) < 1.0e-4 * span.1 * span.1 && s.at(s.low.0, e).less(p).long() < tol && s.at(s.low.0 + span.0 * 0.37, e).less(p).long() < tol && s.at(s.low.0 + span.0 * 0.5, e).less(p).long() < tol { free = 1; v = e } }
+                for e in [s.low.0, s.high.0] { if free == 0 && (u - e) * (u - e) < 1.0e-4 * span.0 * span.0 && s.at(e, s.low.1).less(p).long() < tol && s.at(e, s.low.1 + span.1 * 0.37).less(p).long() < tol && s.at(e, s.low.1 + span.1 * 0.5).less(p).long() < tol { free = 2; u = e } }
+            }
+            (u, v, free)
+        }
+    }
+}
+/// Steps down to the nearest place on the surface.
+priv fn Hull.settle(s: Hull, p: Dot3, u0: f64, v0: f64) -> (f64, f64) {
+    let (u, v) = (u0, v0)
+    let off = p.less(s.at(u, v))
+    for _ in 0..25u64 {
+        let (a, b) = s.slopes(u, v)
+        let (aa, ab, bb, ra, rb) = (a.dot(a), a.dot(b), b.dot(b), off.dot(a), off.dot(b))
+        let det = aa * bb - ab * ab
+        let (x, y): (f64, f64) = if det > 1.0e-14 * aa * bb { ((ra * bb - rb * ab) / det, (rb * aa - ra * ab) / det) } else if aa > bb { (ra / aa, 0.0) } else if bb > 0.0 { (0.0, rb / bb) } else { (0.0, 0.0) }
+        let (moved, k): (bool, f64) = (false, 1.0)
+        for _ in 0..12u64 {
+            let (c, d) = (u + x * k, v + y * k)
+            if s.round.0 <= 0.0 { c = std.f64.clamp(c, s.low.0, s.high.0) }
+            if s.round.1 <= 0.0 { d = std.f64.clamp(d, s.low.1, s.high.1) }
+            let to = p.less(s.at(c, d))
+            if to.dot(to) < off.dot(off) { moved = !(to.dot(to) > off.dot(off) * 0.999999); u = c; v = d; off = to; break }
+            k *= 0.4
+        }
+        if !moved { break }
+    }
+    (u, v)
+}
+
+/// How far to go each way before a flat piece is off by too much, within a stretch of the surface. Zero: any distance.
+fn Hull.steps(s: Hull, low: (f64, f64), high: (f64, f64), tol: f64) -> (f64, f64) {
+    match s.kind {
+        'p' => (0.0, 0.0)
+        'c' => (turn_step(s.a, tol), 0.0)
+        'k' => (turn_step(std.f64.max(std.f64.max(s.a + low.1 * s.b, s.a + high.1 * s.b), std.f64.max(0.0 - s.a - low.1 * s.b, 0.0 - s.a - high.1 * s.b)), tol), 0.0)
+        's' => (turn_step(s.a, tol), turn_step(s.a, tol))
+        't' => (turn_step(s.a + s.b, tol), turn_step(s.b, tol))
+        _ => {
+            let (n, m): (u64, u64) = (if s.kind == 'r' { 2 } else { 16 }, if s.kind == 'x' { 1 } else { 16 })
+            let (hu, hv) = ((high.0 - low.0) / 24.0, (high.1 - low.1) / 24.0)
+            let (su, sv) = (high.0 - low.0, high.1 - low.1)
+            let flat = (true, true)
+            for i in 0..n { for j in 0..m {
+                let (u, v) = (low.0 + (high.0 - low.0) * (i.to_f64() + 0.5) / n.to_f64(), low.1 + (high.1 - low.1) * (j.to_f64() + 0.5) / m.to_f64())
+                let p = s.at(u, v)
+                for way in 0..2u64 {
+                    let h = if way == 0 { hu } else { hv }
+                    if !(h > 0.0) || (way == 0 && s.kind == 'r') || (way == 1 && s.kind == 'x') { continue }
+                    let (a, b) = if way == 0 { (s.at(u - h, v), s.at(u + h, v)) } else { (s.at(u, v - h), s.at(u, v + h)) }
+                    let (l, r) = (p.less(a), b.less(p))
+                    let bend = r.less(l).long() / (h * h)
+                    let speed = (l.long() + r.long()) / (2.0 * h)
+                    if bend * h * h < 1.0e-9 * (l.long() + r.long()) || bend <= 0.0 { continue }
+                    let step = std.f64.min(std.f64.sqrt(8.0 * tol / bend), if speed * h > tol { 0.1745 * speed / bend } else { 1.0e300 })
+                    if way == 0 { su = std.f64.min(su, step); flat.0 = false } else { sv = std.f64.min(sv, step); flat.1 = false }
+                }
+            } }
+            if s.kind == 'r' {
+                let far = 0.0
+                for (_, _, p) in s.seeds { let q = s.inv.on(p); far = std.f64.max(far, std.f64.sqrt(q.x * q.x + q.y * q.y)) }
+                su = turn_step(far, tol); flat.0 = false
+            }
+            // A twisted patch has straight lines both ways and still bends.
+            if s.kind == 'b' {
+                let (a, b, c, d) = (s.at(low.0, low.1), s.at(high.0, low.1), s.at(low.0, high.1), s.at(high.0, high.1))
+                let twist = d.less(b).less(c).plus(a).long()
+                if twist > tol { let n = std.f64.sqrt(twist / (8.0 * tol)) + 1.0; su = std.f64.min(su, (high.0 - low.0) / n); sv = std.f64.min(sv, (high.1 - low.1) / n); flat = (false, false) }
+            }
+            (if flat.0 { 0.0 } else { std.f64.max(su, (high.0 - low.0) / 150.0) }, if flat.1 { 0.0 } else { std.f64.max(sv, (high.1 - low.1) / 150.0) })
+        }
+    }
+}

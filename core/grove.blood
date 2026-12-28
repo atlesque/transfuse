@@ -1,0 +1,91 @@
+/// A file of names within names, JSON or XML, laid out flat so that looking around in it is quick.
+/// Things have numbers. Zero is nothing: it has no name, no text and nothing below it, so asking it for more is safe.
+namespace transfuse
+
+struct Grove { names: Vec<str> = [""], texts: Vec<str> = [""], below: Vec<Vec<u32>> = [[]] }
+
+fn Grove.add(mut g: Grove, over: u64, name: str, text: str) -> u64 {
+    let n = g.names.len()
+    g.names.push(name.clone()); g.texts.push(text.clone()); g.below.push([])
+    if over > 0 { g.below[over].push(n.to_u32()) }
+    n
+}
+
+/// The first thing of this name right below `i`.
+fn Grove.get(g: Grove, i: u64, name: str) -> u64 {
+    for k in 0..g.below[i].len() { let n = g.below[i][k].to_u64(); if g.names[n] == name { return n } }
+    0
+}
+fn Grove.all(g: Grove, i: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in g.below[i] { if g.names[k.to_u64()] == name { out.push(k.to_u64()) } }
+    out
+}
+/// The `k`th thing in a list.
+fn Grove.nth(g: Grove, i: u64, k: u64) -> u64 { if k < g.below[i].len() { g.below[i][k].to_u64() } else { 0 } }
+fn Grove.size(g: Grove, i: u64) -> u64 { g.below[i].len() }
+fn Grove.text(g: Grove, i: u64) -> str { g.texts[i].clone() }
+fn Grove.word(g: Grove, i: u64, name: str) -> str { g.texts[g.get(i, name)].clone() }
+fn Grove.real(g: Grove, i: u64, or: f64) -> f64 { let at: u64 = 0; if i == 0 { or } else { real_at(std.bytes.of_str(g.texts[i]), mut at, true) ?? or } }
+/// A number that counts something, or `or` when there is none or it can't be one.
+fn Grove.count(g: Grove, i: u64, or: u64) -> u64 { if i == 0 { return or }; let v = whole_from(g.real(i, -1.0)); if v < 0 { or } else { v.to_u64() } }
+fn Grove.reals(g: Grove, i: u64) -> Vec<f64> { let out: Vec<f64> = []; for k in g.below[i] { out.push(g.real(k.to_u64(), 0.0)) }; out }
+
+fn json_grove(text: str) -> Option<Grove> {
+    let .Ok(v) = try std.json.Value.parse(text) else { return .None }
+    let g = Grove {}
+    g.plant(0, "", v)
+    .Some(move g)
+}
+
+priv fn Grove.plant(mut g: Grove, over: u64, name: str, v: std.json.Value) {
+    match v {
+        .Null => { let _ = g.add(over, name, "") }
+        .Bool { value } => { let _ = g.add(over, name, if value { "true" } else { "false" }) }
+        .Number { value } => { let _ = g.add(over, name, value.text) }
+        .Str { value } => { let _ = g.add(over, name, value) }
+        .List { items } => { let n = g.add(over, name, ""); for i in 0..items.len() { g.plant(n, "", items.get(i)) } }
+        .Object { keys, values } => { let n = g.add(over, name, ""); for i in 0..keys.len() { g.plant(n, keys.get(i), values.get(i)) } }
+    }
+}
+
+/// XML without the letters in front of names. Attributes stand below their thing as `@name`.
+fn xml_grove(d: [u8]) -> Option<Grove> {
+    let src = std.bytes.of_str(xml_letters(d))
+    let g = Grove {}
+    let open: Vec<(u64, std.bytes.Bytes)> = []
+    let s = xml_scan(src)
+    loop {
+        let .Ok(step) = try s.next() else { return .None }
+        let .Token { token: t } = step else { break }
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if open.len() >= 400 || g.names.len() > 20000000 { return .None }
+                let n = g.add(if open.len() > 0 { open[open.len() - 1].0 } else { 0 }, bare_name(std.text.from_utf8_lossy(t.qualified(b))), "")
+                let more = t.attrs(b)
+                while more.next(b) is .Some(a) { let _ = g.add(n, "@${bare_name(std.text.from_utf8_lossy(a.qualified(b)))}", a.value(b)) }
+                if t.kind is .StartTag { open.push((n, std.bytes.Bytes.new())) }
+            }
+            .Text => if open.len() > 0 { let at = open.len() - 1; xml.decode_into(t.content(b), mut open[at].1) }
+            .Cdata => if open.len() > 0 { let at = open.len() - 1; open[at].1.push_bytes(t.content(b)) }
+            .EndTag => { let .Some((n, words)) = open.try_pop() else { return .None }; g.texts[n] = words.to_str() ?? "" }
+            _ => {}
+        }
+    }
+    if g.names.len() < 2 { return .None }
+    while open.try_pop() is .Some((n, words)) { g.texts[n] = words.to_str() ?? "" }
+    .Some(move g)
+}
+priv fn bare_name(t: str) -> str { let k = t.len(); while k > 0 && t.byte(k - 1) != ':' { k -= 1 }; t[k..t.len()].clone() }
+
+/// All numbers in a text.
+fn reals_in(t: str) -> Vec<f64> {
+    let d = std.bytes.of_str(t)
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if real_at(d, mut at, true) is .Some(v) { out.push(v) } else { at += 1 }
+    }
+    out
+}

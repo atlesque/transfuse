@@ -1,0 +1,310 @@
+/// FBX, the scenes of Autodesk's programs, from version 7 (2011) on, as bytes and as text. For reading.
+namespace transfuse
+
+fn is_fbx(d: [u8]) -> bool { starts(d, b"Kaydara FBX Binary") || (starts(d, b";") && has_word(d[0..std.num.min<u64>(d.len(), 400)], b"FBX")) }
+
+/// What stands behind a name: a number, words, or a row of numbers. Names of things are whole numbers too long for a fraction.
+priv enum Said { Num(f64), Id(i64), Word(str), Row(Vec<f64>), Bytes(Vec<u8>) }
+
+/// All names in a file, flat. Zero is the top.
+priv struct Tale { names: Vec<str> = [""], said: Vec<Vec<Said>> = [[]], below: Vec<Vec<u32>> = [[]] }
+
+priv fn Tale.add(mut t: Tale, over: u64, name: str, move said: Vec<Said>) -> u64 {
+    let n = t.names.len()
+    t.names.push(name.clone()); t.said.push(move said); t.below.push([])
+    t.below[over].push(n.to_u32())
+    n
+}
+priv fn Tale.get(t: Tale, i: u64, name: str) -> u64 { for k in t.below[i] { if t.names[k.to_u64()] == name { return k.to_u64() } }; 0 }
+priv fn Tale.id(t: Tale, i: u64, k: u64) -> i64 { if k >= t.said[i].len() { return 0 }; match t.said[i][k] { .Id(v) => v, .Num(v) => whole_from(v), _ => 0 } }
+priv fn Tale.num(t: Tale, i: u64, k: u64, or: f64) -> f64 { if k >= t.said[i].len() { return or }; match t.said[i][k] { .Id(v) => v.to_f64(), .Num(v) => v, _ => or } }
+priv fn Tale.word(t: Tale, i: u64, k: u64) -> str { if k >= t.said[i].len() { return "" }; if t.said[i][k] is .Word(v) { v.clone() } else { "" } }
+priv fn Tale.row(t: Tale, i: u64) -> Vec<f64> {
+    if t.said[i].len() > 0 { if t.said[i][0] is .Row(v) { return v.clone() } }
+    let out: Vec<f64> = []
+    for k in 0..t.said[i].len() { out.push(t.num(i, k, 0.0)) }
+    out
+}
+/// The numbers of a trait, from the list that names them.
+priv fn Tale.trait_(t: Tale, i: u64, name: str) -> Option<Vec<f64>> {
+    for k in t.below[t.get(i, "Properties70")] {
+        let n = k.to_u64()
+        if t.word(n, 0) != name { continue }
+        let out: Vec<f64> = []
+        for q in 4..std.num.max<u64>(t.said[n].len(), 4) { out.push(t.num(n, q, 0.0)) }
+        return .Some(move out)
+    }
+    .None
+}
+priv fn Tale.trait3(t: Tale, i: u64, name: str, or: Dot3) -> Dot3 { let .Some(v) = t.trait_(i, name) else { return or }; if v.len() >= 3 { three_at(v, 0) } else { or } }
+
+priv fn fbx_values(d: [u8], mut at: u64, kind: u8) -> Option<Said> {
+    let size: u64 = match kind { 'i' | 'f' => 4, 'd' | 'l' => 8, _ => 1 }
+    let (n, packed, long) = (LOW.u32(d, at), LOW.u32(d, at + 4), LOW.u32(d, at + 8))
+    at += 12
+    if n > MOST_CORNERS * 3 { return .None }
+    let full = n * size
+    if packed == 0 { long = full }
+    if at + long > d.len() { return .None }
+    let raw: Vec<u8> = if packed == 0 { d[at..at + long].to_vec() } else { std.compress.deflate.inflate_zlib(d[at..at + long], std.compress.deflate.Options { max_out: full }) ?? [] }
+    at += long
+    if raw.len() < full { return .None }
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(match kind { 'f' => real4(raw, i * 4, LOW), 'd' => real8(raw, i * 8, LOW), 'i' => signed_at(raw, i * 4, 4).to_f64(), 'l' => signed_at(raw, i * 8, 8).to_f64(), _ => raw[i].to_f64() }) }
+    .Some(.Row(move out))
+}
+
+priv fn fbx_bytes(d: [u8]) -> Tale fails { Error } {
+    let t = Tale {}
+    let wide = LOW.u32(d, 23) >= 7500
+    // A stretch still to read, and whom it belongs to.
+    let roads: Vec<(u64, u64, u64, u64)> = [(27, d.len(), 0, 0)]
+    while roads.try_pop() is .Some((from, stop, over, deep)) {
+        let head: u64 = if wide { 25 } else { 13 }
+        if from + head > stop || deep > 60 { continue }
+        let (end, count) = if wide { (LOW.u64(d, from), LOW.u64(d, from + 8)) } else { (LOW.u32(d, from), LOW.u32(d, from + 4)) }
+        if end == 0 { continue }
+        if end <= from || end > stop { fail shape_bad("FBX") }
+        let long = d[from + head - 1].to_u64()
+        let at = from + head + long
+        if at > end { fail shape_bad("FBX") }
+        let name = std.text.from_utf8_lossy(d[from + head..at])
+        let said: Vec<Said> = []
+        for _ in 0..count {
+            if at >= end { break }
+            let kind = d[at]
+            at += 1
+            match kind {
+                'Y' => { said.push(.Num(signed_at_(d, at, 2).to_f64())); at += 2 }
+                'C' | 'B' => { said.push(.Num(if at < d.len() { d[at].to_f64() } else { 0.0 })); at += 1 }
+                'I' => { said.push(.Id(signed_at_(d, at, 4))); at += 4 }
+                'L' => { said.push(.Id(signed_at_(d, at, 8))); at += 8 }
+                'F' => { said.push(.Num(real4(d, at, LOW))); at += 4 }
+                'D' => { said.push(.Num(real8(d, at, LOW))); at += 8 }
+                'S' | 'R' => {
+                    let n = LOW.u32(d, at)
+                    at += 4
+                    if at + n > end { fail shape_bad("FBX") }
+                    said.push(if kind == 'S' { .Word(std.text.from_utf8_lossy(d[at..at + n])) } else { .Bytes(d[at..at + n].to_vec()) })
+                    at += n
+                }
+                'f' | 'd' | 'l' | 'i' | 'b' | 'c' => { let .Some(v) = fbx_values(d, mut at, kind) else { fail shape_bad("FBX") }; said.push(move v) }
+                _ => fail shape_bad("FBX")
+            }
+        }
+        let me = t.add(over, name, move said)
+        if t.names.len() > 5000000 { fail shape_bad("FBX") }
+        roads.push((end, stop, over, deep))
+        if at < end { roads.push((at, end, me, deep + 1)) }
+    }
+    t
+}
+priv fn signed_at_(d: [u8], at: u64, size: u64) -> i64 { if at + size > d.len() { 0 } else { signed_at(d, at, size) } }
+
+priv fn fbx_text(d: [u8]) -> Tale fails { Error } {
+    let t = Tale {}
+    let open: Vec<u64> = [0]
+    let at: u64 = 0
+    loop {
+        skip_gap(d, mut at, true)
+        if at >= d.len() { break }
+        if d[at] == ';' { at = line_end(d, at); continue }
+        if d[at] == '}' { at += 1; if open.len() > 1 { let _ = open.try_pop() }; continue }
+        let from = at
+        while at < d.len() && d[at] != ':' && d[at] > 32 && d[at] != '{' && d[at] != '}' { at += 1 }
+        if at >= d.len() || d[at] != ':' { fail shape_bad("FBX") }
+        let name = std.text.from_utf8_lossy(d[from..at])
+        at += 1
+        let said: Vec<Said> = []
+        let below = false
+        loop {
+            while at < d.len() && (d[at] == ' ' || d[at] == 9 || d[at] == 13) { at += 1 }
+            if at >= d.len() { break }
+            let c = d[at]
+            if c == 10 {
+                // A row goes on after a comma, on this line or the next.
+                let k = at
+                while k < d.len() && d[k] <= 32 { k += 1 }
+                let q = at
+                while q > from && d[q - 1] <= 32 { q -= 1 }
+                if (k < d.len() && d[k] == ',') || (q > from && d[q - 1] == ',') { at = k; continue }
+                break
+            }
+            if c == ',' { at += 1; continue }
+            if c == '{' { at += 1; below = true; break }
+            if c == '}' { break }
+            if c == '"' { let q = at + 1; while q < d.len() && d[q] != '"' { q += 1 }; said.push(.Word(std.text.from_utf8_lossy(d[at + 1..q]).replace("&quot;", "\""))); at = std.num.min<u64>(q + 1, d.len()); continue }
+            if c == '*' { at += 1; let _ = real_at(d, mut at, false); continue }
+            let q = at
+            while q < d.len() && d[q] > 32 && d[q] != ',' && d[q] != '{' && d[q] != '}' { q += 1 }
+            let word = std.text.from_utf8_lossy(d[at..q])
+            let whole: Option<i64> = try std.num.parse_i64(word)
+            if whole is .Some(v) { said.push(.Id(v)) } else { let k = at; if real_at(d, mut k, false) is .Some(v) { said.push(.Num(v)) } else { said.push(.Word(word)) } }
+            at = q
+        }
+        if t.names.len() > 5000000 || open.len() > 60 { fail shape_bad("FBX") }
+        let over = open[open.len() - 1]
+        // Long rows stand in braces as `a: 1,2,3`.
+        if name == "a" && t.names[over] != "Objects" && over > 0 {
+            let row: Vec<f64> = []
+            for x in said { row.push(match x { .Num(v) => v, .Id(v) => v.to_f64(), _ => 0.0 }) }
+            t.said[over] = [.Row(move row)]
+            continue
+        }
+        let me = t.add(over, name, move said)
+        if below { open.push(me) }
+    }
+    t
+}
+
+/// The angles of a turn in degrees, in the order that the thing names.
+priv fn fbx_turn(v: Dot3, order: u64) -> Move3 {
+    let (x, y, z) = (Move3.spin(Dot3 { x: 1.0 }, v.x * DEGREE), Move3.spin(Dot3 { y: 1.0 }, v.y * DEGREE), Move3.spin(Dot3 { z: 1.0 }, v.z * DEGREE))
+    match order { 1 => y.after(z).after(x), 2 => x.after(z).after(y), 3 => z.after(x).after(y), 4 => y.after(x).after(z), 5 => x.after(y).after(z), _ => z.after(y).after(x) }
+}
+
+/// Which value of a layer a corner has. `own`: numbers that say which, when the layer has them.
+priv fn fbx_seat(how: str, own: [f64], point: u64, corner: u64, face: u64) -> u64 {
+    let k = match how { "ByVertice" | "ByVertex" => point, "ByPolygon" => face, "AllSame" => 0, _ => corner }
+    if own.len() == 0 { return k }
+    if k < own.len() && own[k] >= 0.0 { std.num.min<u64>(own[k].to_u64(), 0xffffffff) } else { 0xffffffff }
+}
+
+fn read_fbx(d: [u8]) -> Model fails { Error } {
+    let t = if starts(d, b"Kaydara") { fbx_bytes(d)? } else { fbx_text(d)? }
+    let version = t.num(t.get(t.get(0, "FBXHeaderExtension"), "FBXVersion"), 0, 7400.0)
+    if version < 7000.0 { fail Error { message: "This FBX is from before 2011 (version 6), which isn't supported." } }
+    let settings = t.get(0, "GlobalSettings")
+    let m = Model { step: 0.01, up: 'y' }
+    if t.trait_(settings, "UnitScaleFactor") is .Some(v) { if v.len() > 0 && v[0] > 0.0 && v[0] < 1.0e12 { m.step = v[0] / 100.0 } }
+    if t.trait_(settings, "UpAxis") is .Some(v) { if v.len() > 0 && v[0] == 2.0 { m.up = 'z' } }
+    let objects = t.get(0, "Objects")
+    let seats = Map.new<i64, u64>()
+    for k in t.below[objects] { seats.insert(t.id(k.to_u64(), 0), k.to_u64()) }
+    // Who belongs to whom.
+    let kids = Map.new<i64, Vec<(i64, str)>>()
+    for k in t.below[t.get(0, "Connections")] {
+        let c = k.to_u64()
+        if t.names[c] != "C" && t.names[c] != "Connect" { continue }
+        let (child, over) = (t.id(c, 1), t.id(c, 2))
+        let list = kids.get_cloned(over) ?? []
+        list.push((child, t.word(c, 3)))
+        kids.insert(over, move list)
+    }
+    // Blender writes colours as light, others as they are seen.
+    let light = t.word(t.get(0, "Creator"), 0).contains("Blender")
+    let skins = Map.new<i64, u32>()
+    for k in t.below[objects] {
+        let i = k.to_u64()
+        if t.names[i] != "Material" { continue }
+        let id = t.id(i, 0)
+        let s = Finish { name: fbx_name(t.word(i, 1)) }
+        let share = (t.trait_(i, "DiffuseFactor") ?? [1.0])
+        let c = t.trait3(i, "DiffuseColor", t.trait3(i, "Diffuse", Dot3 { x: 0.8, y: 0.8, z: 0.8 })).by(if share.len() > 0 { share[0] } else { 1.0 })
+        let clear = 1.0
+        if t.trait_(i, "Opacity") is .Some(v) { if v.len() > 0 { clear = v[0] } }
+        else if t.trait_(i, "TransparencyFactor") is .Some(v) { let q = t.trait3(i, "TransparentColor", Dot3 { x: 1.0, y: 1.0, z: 1.0 }); if v.len() > 0 { clear = 1.0 - v[0] * (q.x + q.y + q.z) / 3.0 } }
+        if !(clear > 0.0) { clear = 1.0 }
+        s.colour = if light { [from_straight(c.x), from_straight(c.y), from_straight(c.z), std.f64.min(clear, 1.0)] } else { [c.x, c.y, c.z, std.f64.min(clear, 1.0)] }
+        let g = t.trait3(i, "EmissiveColor", Dot3 {}).by((t.trait_(i, "EmissiveFactor") ?? [1.0]).get_cloned(0) ?? 1.0)
+        s.glow = [g.x, g.y, g.z]
+        // A picture hangs below a texture, which hangs below the finish.
+        for (tex, what) in kids.get_cloned(id) ?? [] {
+            if what != "DiffuseColor" && what != "Maya|baseColor" && what != "3dsMax|Parameters|base_color_map" { continue }
+            for (video, _) in kids.get_cloned(tex) ?? [] { if seats.get_cloned(video) is .Some(v) {
+                let b = t.get(v, "Content")
+                let bytes: Vec<u8> = []
+                if t.said[b].len() > 0 {
+                    if t.said[b][0] is .Bytes(x) { bytes = x.clone() }
+                    if t.said[b][0] is .Word(x) { if (try std.enc.base64_decode_vec(std.bytes.of_str(x), .Standard)) is .Ok(y) { bytes = move y } }
+                }
+                if bytes.len() > 100 && s.picture is .None { s.picture = .Some(m.pictures.len()); s.colour = [1.0, 1.0, 1.0, s.colour[3]]; m.pictures.push(move bytes) }
+            } }
+        }
+        skins.insert(id, m.finishes.len().to_u32())
+        m.finishes.push(move s)
+    }
+    // From the top down, each thing in its place.
+    let roads: Vec<(i64, Move3, u64)> = [(0, Move3 {}, 0)]
+    let steps: u64 = 0
+    while roads.try_pop() is .Some((id, over, deep)) {
+        steps += 1
+        if deep > 100 || steps > 300000 { continue }
+        let list = kids.get_cloned(id) ?? []
+        let worn: Vec<u32> = []
+        for (k, _) in list { if skins.get_cloned(k) is .Some(s) { worn.push(s) } }
+        let me = seats.get_cloned(id) ?? 0
+        for (k, _) in list {
+            let .Some(i) = seats.get_cloned(k) else { continue }
+            if t.names[i] == "Model" { roads.push((k, over.after(t.fbx_place(i)), deep + 1)) }
+            if t.names[i] == "Geometry" && t.word(i, 2) == "Mesh" && me > 0 {
+                let own = Move3.shift(t.trait3(me, "GeometricTranslation", Dot3 {})).after(fbx_turn(t.trait3(me, "GeometricRotation", Dot3 {}), 0)).after(Move3.stretch(t.trait3(me, "GeometricScaling", Dot3 { x: 1.0, y: 1.0, z: 1.0 })))
+                let e = t.fbx_body(i, worn)
+                e.name = fbx_name(t.word(me, 1))
+                e.shift(over.after(own))
+                if m.triangle_count() + e.ends.len() < MOST_CORNERS / 3 { m.meshes.push(move e) }
+            }
+        }
+    }
+    m
+}
+/// Names have their kind behind a zero, or in front of two colons.
+priv fn fbx_name(t: str) -> str {
+    for i in 0..t.len() { if t.byte(i) == 0 { return t[0..i].clone() } }
+    if (try t.find("::")) is .Ok(k) { t[k + 2..t.len()].clone() } else { t.clone() }
+}
+
+priv fn Tale.fbx_place(t: Tale, i: u64) -> Move3 {
+    let one = Dot3 { x: 1.0, y: 1.0, z: 1.0 }
+    let order = (t.trait_(i, "RotationOrder") ?? [0.0]).get_cloned(0) ?? 0.0
+    let (rp, sp) = (t.trait3(i, "RotationPivot", Dot3 {}), t.trait3(i, "ScalingPivot", Dot3 {}))
+    Move3.shift(t.trait3(i, "Lcl Translation", Dot3 {}).plus(t.trait3(i, "RotationOffset", Dot3 {})).plus(rp))
+        .after(fbx_turn(t.trait3(i, "PreRotation", Dot3 {}), 0))
+        .after(fbx_turn(t.trait3(i, "Lcl Rotation", Dot3 {}), std.f64.clamp(order, 0.0, 6.0).to_u64()))
+        .after(fbx_turn(t.trait3(i, "PostRotation", Dot3 {}), 0).back() ?? Move3 {})
+        .after(Move3.shift(t.trait3(i, "ScalingOffset", Dot3 {}).plus(sp).less(rp)))
+        .after(Move3.stretch(t.trait3(i, "Lcl Scaling", one)))
+        .after(Move3.shift(sp.by(-1.0)))
+}
+
+priv fn Tale.fbx_body(t: Tale, i: u64, worn: [u32]) -> Mesh {
+    let e = Mesh {}
+    let (at, list) = (t.row(t.get(i, "Vertices")), t.row(t.get(i, "PolygonVertexIndex")))
+    let (l1, l2, l3, l4) = (t.get(i, "LayerElementNormal"), t.get(i, "LayerElementUV"), t.get(i, "LayerElementColor"), t.get(i, "LayerElementMaterial"))
+    let (lean, lean_at, how1) = (t.row(t.get(l1, "Normals")), t.row(t.get(l1, "NormalsIndex")), t.word(t.get(l1, "MappingInformationType"), 0))
+    let (spot, spot_at, how2) = (t.row(t.get(l2, "UV")), t.row(t.get(l2, "UVIndex")), t.word(t.get(l2, "MappingInformationType"), 0))
+    let (tint, tint_at, how3) = (t.row(t.get(l3, "Colors")), t.row(t.get(l3, "ColorIndex")), t.word(t.get(l3, "MappingInformationType"), 0))
+    let (skin, how4) = (t.row(t.get(l4, "Materials")), t.word(t.get(l4, "MappingInformationType"), 0))
+    if t.word(t.get(l1, "ReferenceInformationType"), 0) == "Direct" { lean_at = [] }
+    let (has_lean, has_spot, has_tint) = (lean.len() >= 3, spot.len() >= 2, tint.len() >= 4)
+    let points = at.len() / 3
+    let (f, ways) = (Finder {}, Finder {})
+    let ring: Vec<u32> = []
+    let face: u64 = 0
+    for k in 0..list.len() {
+        let last = list[k] < 0.0
+        let v = if last { 0.0 - list[k] - 1.0 } else { list[k] }
+        if v >= 0.0 && v < points.to_f64() {
+            let p = v.to_u64()
+            let (a, b, c) = (if has_lean { fbx_seat(how1, lean_at, p, k, face) } else { 0 }, if has_spot { fbx_seat(how2, spot_at, p, k, face) } else { 0 }, if has_tint { fbx_seat(how3, tint_at, p, k, face) } else { 0 })
+            // Corners that say the same are one corner, though most programs write each by itself.
+            let key = three_at(lean, a * 3)
+            let (to, first) = f.place((p | (b << 32), if has_lean { ways.place(dot_key(key)).0.to_u64() } else { 0 }, c))
+            if first {
+                e.at.push(three_at(at, p * 3))
+                if has_lean { e.lean.push(key) }
+                if has_spot { let q = three_at(spot, b * 2); e.spot.push((q.x, q.y)) }
+                if has_tint { let q = three_at(tint, c * 4); e.tint.push(packed_tint(q.x, q.y, q.z, if c * 4 + 3 < tint.len() { tint[c * 4 + 3] } else { 1.0 })) }
+            }
+            ring.push(to)
+        }
+        if last {
+            let s = if how4 == "AllSame" || skin.len() == 0 { 0 } else if face < skin.len() { std.num.max<i64>(whole_from(skin[face]), 0).to_u64() } else { 0 }
+            if how4 == "AllSame" && skin.len() > 0 { s = std.num.max<i64>(whole_from(skin[0]), 0).to_u64() }
+            e.face_in(ring, if s < worn.len() { worn[s] } else { NO_SKIN })
+            ring.clear()
+            face += 1
+        }
+    }
+    e
+}

@@ -12,12 +12,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Names |
 |---|---|
-| Transfuse knows them | 212 |
-| New in stage 1 or 2 below | 200 |
+| Transfuse knows them | 245 |
+| New in stage 1 or 2 below | 167 |
 | Rare, to look at later | 619 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF and the files of GIMP, Krita, OpenRaster, Aseprite and Piskel can only be opened, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,12 +28,11 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. 3D models
-2. More sound
-3. Markup and references
-4. Word and PowerPoint from before 2007, e-books, e-mail
-5. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
-6. Video
+1. More sound
+2. Markup and references
+3. Word and PowerPoint from before 2007, e-books, e-mail
+4. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
+5. Video
 
 ## Stage 1: what people use every day
 
@@ -208,20 +207,21 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | STL | stl stlb | open, save | S | both |
-| ☐ | OBJ | obj objnomtl | open, save | S | both |
-| ☐ | PLY | ply plyb | open, save | S | both |
-| ☐ | glTF | glb gltf glb2 gltf2 | open, save | M | both |
-| ☐ | 3D printing | 3mf | open, save | M | both |
-| ☐ | OFF | off | open, save | S | ConvertX |
-| ☐ | AMF | amf | open, save | S | both |
-| ☐ | Collada | dae collada | open, save | M | both |
-| ☐ | Web 3D | x3d vrml wrl x3db | open, save | M | both |
-| ☐ | 3D Studio | 3ds | open | M | both |
-| ☐ | USD | usdz usda usdc usd | open | L | both |
-| ☐ | FBX | fbx fbxa | open | L | both |
-| ☐ | CAD | step stp ifc | open | L | both |
-| ☐ | Others that three.js opens | kmz pcd xyz vox md2 | open | M | both |
+| ☑ | STL | stl stlb | open, save | S | both |
+| ☑ | OBJ | obj objnomtl | open, save | S | both |
+| ☑ | PLY | ply plyb | open, save | S | both |
+| ☑ | glTF | glb gltf glb2 gltf2 | open, save | M | both |
+| ☑ | 3D printing | 3mf | open, save | M | both |
+| ☑ | OFF | off | open, save | S | ConvertX |
+| ☑ | AMF | amf | open, save | S | both |
+| ☑ | Collada | dae collada | open, save | M | both |
+| ☑ | Web 3D | x3d vrml wrl | open, save | M | both |
+| ☐ | Web 3D, packed (Fast Infoset) | x3db | open | M | both |
+| ☑ | 3D Studio | 3ds | open | M | both |
+| ☑ | USD | usdz usda usdc usd | open | L | both |
+| ☑ | FBX | fbx fbxa | open | L | both |
+| ☑ | CAD | step stp ifc | open | L | both |
+| ☑ | Others that three.js opens | kmz pcd xyz vox md2 | open | M | both |
 
 ### Subtitles
 

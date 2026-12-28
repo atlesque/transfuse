@@ -1,0 +1,187 @@
+/// 3D models: what goes in comes out, samples from other programs, and damaged files.
+namespace transfuse
+
+/// Written by OpenUSD, Assimp and OpenCascade, packed.
+const USDC_SAMPLE: str = "eNqtVEtPE1EUPjPTJ61tKS0UMUaXNbIw3RgMcJu2CsqjpVODEBIHehtGh844MzXFxGR+ggsTg3HBT3Dn1h+ACYkLt+7EqBEVDfKqd6Z32itx6Zmcc8/rO/d15hbn54Yr5XwOAuDQkBf+C/F0tMv5CHuoHSIcJnyGcITGbeolHCfcRzhB4zEG49ATW3B2NUQ9593Qol2owEEeuNaRAInjIETDIBSJxbVIaPCfq7TGbflma2qMDKitbxEdufooyXH05xsbYyymPVrjXaytu1hHp1hrvIsFxNRAzLyImRcx86IuFjFYxGARg0UMFjFYi8FaDNZisBaDtTpY7tRZueT6w6fsBHMpA9R55IL2pq4NpwEWoKFlm7IBa9jEulHEeqUumzANOdB0eS23KitVHdfB0PCKXJOxDrnGMgZzXcMz0hoGQ36EoVlT9bVZbURXTcnE83cW4lCa1atYn4Rd7qGkGyNV2dAUaT2nKmo/HPSpGtZNGRswjY1V0FS5bhpQk1bwbeLHzZza6AVzsl6VV7CxBN+DI6Yu1Q2FFAeSurgEVVyTGop5E+5masRcuQdcD7ytqo1lBUNNUSUzE4FdfwZM9T6ukwyyCllalhXZXO+cm9uHF13HbtQ+wkqllM+LnEA+3nvoPYQ9h/p+wzM38QJPDvllCLVvIojmo6RI2gdFgEso6IcshNBqAK6kIUZkCFmOnnT0FwHICJuvAtA74Ng7RKaslKNfeACZlDUYa/dhE5JnY2AMEz2FhmLwlOMF+yrRuRhwJP8yujoBmyFrwvnBQ1aarm64s58h+9az2UIpWSglvOSXPPYceIT94K8g/zP8I/It9jX+JfGpf6ef/xA+1URRt8i2XaM3UQQvv+/h+zq1uRahSlHkvJ+F+Ef+2O8+EfDeFkkRtXyHJxx34lbs6XQvR5s04npe2/uqkF17CLn5sGmLAoC/deijLnH2VmGm3G19kb5tCdreZXFucuZGN2FVaI/0RYXrk4WpPIPXaHz7r3hBdFMQfStHqV3MihMMHB7T+AK1y8VCjo2/o/E8tf8A9qkA3A=="
+const FBX_SAMPLE: str = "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"
+const STUDIO_SAMPLE: str = "eNqFUcFKw0AQfdk2sVYPi3hQTzl7kNWDt9oEeg34BzXRiEqhIhE8evIf7EH6B+4fxreTBJJg6MLM5L15s5uZSZIvBcxmmr78/QHP9oRukT+m76siSYv87TldLQ1C4TWO6Dffp/PGTItvHz3A3241/SWmNf4c0EU9HaLMAx6q/1pnL/l9sewiA8Q31Oj4ifJJ57JWjPoPDeCoZ30OYbyhP6R54PgwoikxD2PGMRklZT4ZIKg1ATGkyhfdHtlK7/Pb4UB0PqPDJr76dyPNyyOpdNoJ9jmvA9zF19Vs593WdmBv2rD21fVhz9xm7DF9tv644JglX5bKhpJx+c4O6ouUNZI/x86NSQ9/iA1Pzw=="
+const STEP_RING: str = "eNqNVV1vqzAMfe/f4KHdFaA4dkiiigcG6R0SgwrYtDf+/7+4JkC3jg9dtRZSfHzsHGxTdk0EAgVGEq6nN5cVrr2ebmXlhi5/c+/Z5XLO7hLo/PJyPbm66Fx+PRVZn11PAaTvWV3emqoYuqYqi+G1dffL+RwGksGBTPOq6Rw731xVjeeXAMOAwkCNZAGmWfGZ1TkjblnuJkDyEgY6jPt4RNAWwjDCLgi1hQDBEIAFk6Sja3htPurCVwdycem0b9qmLLJq6D7ahSEADEHEIXqMWYXTEm7Te5XVc4waT0Cs0MmCBvgJ1/5Ipq7464aqae5z7YZ9lhUUbOB1Ahbqq+zkwNG5e3d1P+DELSUbSyrJ4+g3mZyEBrVLkLBpNuNxyYrATgR6jwC5TAQ2/8bBpE1bsptfx8g0Qv7wL0B8iGD3IKzqzUOk2IOoBwQOWKZEktsva3vXlVk93Juy7v2V+LX6v7+XxLQoW5f3ZVP/8MLspV9eeIpVB3edq0wOSojUzKN/ZYl8BY805rBEeyDVpAOK/ygCYfOq0VwEyqMiEKe2yT/az6m5MZntMclIK4yZMY9ZRrWJYSPxwCTpp+PbfH1fJSDwHp3mZZtXUyTJeXrRbASg99inAAphiiDxdK5mIoJNHTkojDAGQ8JAorU26CJQYaRjJG2M0JaMIT5LvFgk90aJWAziWSQ/i4Sb6XRsEyEFgSVSZmQNfQV72Wg3G+8YxcOrvHi0uyEUrxjFK0b5FUPbHT0uy0jGRFZaVNZIq7wIc/vQqsVX2CSMvnuezLobt0IWuD3q8B1llDhqaXU8D2p3t8D3glB4zEEHBSwfWn5G5dMn+h9eMqwD"
+const STEP_VASE: str = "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"
+
+const USDA_SAMPLE: str = "#usda 1.0\n(\n    upAxis = \"Z\"\n    metersPerUnit = 0.5\n)\ndef Xform \"A\" {\n    double3 xformOp:translate = (1, 2, 3)\n    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n    def Cube \"Box\" (\n        doc = \"\"\"with \"quotes\" \"\"\"\n    ) { double size = 1 }\n    def Mesh \"Flat\" {\n        int[] faceVertexCounts = [4]\n        int[] faceVertexIndices = [0, 1, 2, 3]\n        point3f[] points.timeSamples = { 1: [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0)], 2: [(9, 9, 9)] }\n        color3f[] primvars:displayColor = [(1, 0, 0)] ( interpolation = \"constant\" )\n    }\n}\ndef PointInstancer \"Many\" {\n    int[] protoIndices = [0, 0, 0]\n    point3f[] positions = [(10, 0, 0), (20, 0, 0), (30, 0, 0)]\n    rel prototypes = </Many/One>\n    def Cube \"One\" { double size = 2 }\n}\nclass \"Never\" { def Cube \"C\" {} }\n"
+const IFC_SAMPLE: str = "ISO-10303-21;\nHEADER;FILE_SCHEMA(('IFC4'));ENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);#2=IFCUNITASSIGNMENT((#1));\n#3=IFCCARTESIANPOINT((0.,0.,0.));#4=IFCAXIS2PLACEMENT3D(#3,$,$);#5=IFCDIRECTION((0.,0.,1.));\n#6=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2000.,200.);#7=IFCEXTRUDEDAREASOLID(#6,#4,#5,1000.);\n/* a slope */ #8=IFCDIRECTION((1.,0.,1.));#9=IFCCARTESIANPOINT((0.,0.,1000.));#10=IFCAXIS2PLACEMENT3D(#9,#8,$);#11=IFCPLANE(#10);#12=IFCHALFSPACESOLID(#11,.F.);\n#13=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#7,#12);#14=IFCSHAPEREPRESENTATION($,'Body','Clipping',(#13));#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));\n#16=IFCCARTESIANPOINT((5000.,0.,0.));#17=IFCAXIS2PLACEMENT3D(#16,$,$);#18=IFCLOCALPLACEMENT($,#17);#19=IFCWALL('a',$,'It''s a (wall) \\X2\\00E9\\X0\\\\X\\E8;',$,$,#18,#15,$,$);\n#20=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,400.,400.);#21=IFCEXTRUDEDAREASOLID(#20,#4,#5,300.);#22=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#21));#23=IFCPRODUCTDEFINITIONSHAPE($,$,(#22));\n#24=IFCCARTESIANPOINT((-500.,0.,100.));#25=IFCAXIS2PLACEMENT3D(#24,$,$);#26=IFCLOCALPLACEMENT(#18,#25);#27=IFCOPENINGELEMENT('b',$,$,$,$,#26,#23,$,$);#28=IFCRELVOIDSELEMENT('c',$,$,$,#19,#27);\n#30=IFCCOLOURRGB($,1.,0.5,0.);#31=IFCSURFACESTYLERENDERING(#30,0.25,$,$,$,$,$,$,.FLAT.);#32=IFCSURFACESTYLE($,.BOTH.,(#31));#33=IFCSTYLEDITEM(#7,(#32),$);\n#40=IFCCIRCLE(#41,100.);#41=IFCAXIS2PLACEMENT2D(#3,$);#42=IFCCIRCLEPROFILEDEF(.AREA.,$,$,50.);#43=IFCAXIS1PLACEMENT(#44,#45);#44=IFCCARTESIANPOINT((-200.,0.,0.));#45=IFCDIRECTION((0.,1.,0.));\n#46=IFCREVOLVEDAREASOLID(#42,#4,#43,6.283185307);#47=IFCRIGHTCIRCULARCONE(#4,300.,100.);#48=IFCCSGSOLID(#47);#49=IFCSHAPEREPRESENTATION($,'Body','CSG',(#46));#50=IFCPRODUCTDEFINITIONSHAPE($,$,(#49));#51=IFCBEAM('d',$,'Ring',$,$,$,#50,$,$);\n#52=IFCSHAPEREPRESENTATION($,'Body','CSG',(#48));#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));#54=IFCBEAM('e',$,'Cone',$,$,$,#53,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
+
+priv fn swell(text: str) -> Vec<u8> { std.compress.deflate.inflate_zlib(unbase(text), std.compress.deflate.Options { max_out: 100000 }) ?? [] }
+priv fn put_i16(mut b: Vec<u8>, v: u64) { push_low(mut b, v, 2) }
+
+/// Files for the kinds that no writer of ours makes.
+fn model_sample(f: Format) -> Vec<u8> {
+    match f {
+        .ThreeDs => swell(STUDIO_SAMPLE)
+        .Fbx => swell(FBX_SAMPLE)
+        .Usd => swell(USDC_SAMPLE)
+        .Usdz => zipped([("a.usda", USDA_SAMPLE)])
+        .Step => swell(STEP_RING)
+        .Ifc => std.bytes.of_str(IFC_SAMPLE)
+        .Kmz => {
+            let scene = convert(write_model(box_model(), .Stl) ?? [], .Stl, .Dae) ?? []
+            write_bundle([Packed { name: "doc.kml", data: std.bytes.of_str("<kml><Placemark><Model><Link><href>files/m.dae</href></Link></Model></Placemark></kml>") }, Packed { name: "files/m.dae", data: move scene }], .Zip) ?? []
+        }
+        .Vox => {
+            // Two blocks next to each other, both in the first colour.
+            let b: Vec<u8> = b"VOX \x96\0\0\0MAIN\0\0\0\0\x34\0\0\0SIZE\x0c\0\0\0\0\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0XYZI\x0c\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\x01\x01\0\0\x01".to_vec()
+            b
+        }
+        .Md2 => {
+            // One triangle in one frame.
+            let b: Vec<u8> = b"IDP2".to_vec()
+            for v in [8u64, 64, 64, 52, 1, 3, 3, 1, 0, 1, 68, 68, 80, 92, 144, 144] { push_low(mut b, v, 4) }
+            for v in [0u64, 0, 63, 0, 0, 63, 0, 1, 2, 0, 1, 2] { put_i16(mut b, v) }
+            for v in [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0] { put_f32(mut b, v.to_f64()) }
+            for _ in 0..16u64 { b.push(0) }
+            for p in [[0u8, 0, 0, 0], [4, 0, 0, 0], [0, 4, 0, 0]] { b.push_bytes(p) }
+            b
+        }
+        .Xyz => std.bytes.of_str("0 0 0\n1 0 0\n0 2 0\n0 0 3\n")
+        .Pcd => std.bytes.of_str("# .PCD v0.7\nVERSION 0.7\nFIELDS x y z rgb\nSIZE 4 4 4 4\nTYPE F F F U\nCOUNT 1 1 1 1\nWIDTH 3\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 3\nDATA ascii\n0 0 0 16711680\n1 0 0 65280\n0 1 0 255\n")
+        _ => []
+    }
+}
+
+/// A block of 2 by 4 by 6 with one red side.
+priv fn box_model() -> Model {
+    let e = box_mesh(Dot3 { x: 2.0, y: 4.0, z: 6.0 })
+    e.skin = Vec.filled(e.ends.len(), 1u32)
+    e.skin[0] = 0
+    Model { meshes: [e], finishes: [Finish { name: "red", colour: [1.0, 0.0, 0.0, 1.0] }, Finish { name: "grey", colour: [0.5, 0.5, 0.5, 1.0] }] }
+}
+priv fn bulk(m: Model) -> f64 {
+    // From one point for all: a body may come in open parts.
+    let v = 0.0
+    for e in m.meshes { let list = e.triangles().0; for i in 0..list.len() / 3 { v += e.at[list[i * 3].to_u64()].dot(e.at[list[i * 3 + 1].to_u64()].cross(e.at[list[i * 3 + 2].to_u64()])) } }
+    v / 6.0
+}
+priv fn near_part(a: f64, b: f64, part: f64) -> bool { let d = a - b; d <= part * b && d >= 0.0 - part * b }
+/// Whether every edge has a face on both sides, by where the points are.
+priv fn sealed(e: Mesh) -> bool {
+    let f = Finder {}
+    let ways = Map.new<u64, i64>()
+    let list = e.triangles().0
+    let seat: Vec<u64> = []
+    for p in e.at { seat.push(f.place(dot_key(p)).0.to_u64()) }
+    for i in 0..list.len() / 3 { for k in 0..3u64 {
+        let (a, b) = (seat[list[i * 3 + k].to_u64()], seat[list[i * 3 + (k + 1) % 3].to_u64()])
+        if a == b { continue }
+        let (key, d): (u64, i64) = if a < b { (a << 32 | b, 1) } else { (b << 32 | a, -1) }
+        ways.insert(key, (ways.get_cloned(key) ?? 0) + d)
+    } }
+    let open: i64 = 0
+    for a in ways.values() { if a != 0 { open += 1 } }
+    open == 0
+}
+
+test "a model comes back from every kind of file that we write" {
+    for f in [Format.Glb, Format.Gltf, Format.Stl, Format.Obj, Format.ThreeMf, Format.Ply, Format.Dae, Format.X3d, Format.Wrl, Format.Amf, Format.Off] {
+        let back = read_model(write_model(box_model(), f)?, f)?
+        if back.triangle_count() != 12 || !near_part(bulk(back), 48.0, 0.0001) { std.r#test.fail_msg("${f.code()}: ${back.triangle_count()} ${bulk(back)}") }
+        // The red side is still red, except where there is no place for it.
+        if f != .Stl && f != .Obj { let red: u64 = 0; let grey: u64 = 0; for e in back.meshes { for i in 0..e.ends.len() { let s = e.skin_of(i); let c: [f64; 4] = if s != NO_SKIN { back.finishes[s.to_u64()].colour } else if e.tint.len() > 0 { [tint_part(e.tint[e.loops[e.start(i)].to_u64()], 0).to_f64() / 255.0, tint_part(e.tint[e.loops[e.start(i)].to_u64()], 1).to_f64() / 255.0, 0.0, 1.0] } else { [0.0, 0.0, 0.0, 0.0] }; if c[0] > 0.9 && c[1] < 0.1 { red += 1 } else if c[0] > 0.4 && c[0] < 0.6 { grey += 1 } } }; if red == 0 || grey == 0 { std.r#test.fail_msg("${f.code()} lost its colours") } }
+    }
+}
+
+test "sizes and the way up are kept between files that say them" {
+    // A metre in glTF is a thousand steps in STL, and up is another axis.
+    let glb = read_model(write_model(Model { meshes: [box_mesh(Dot3 { x: 1.0, y: 2.0, z: 3.0 })], step: 1.0, up: 'y' }, .Glb)?, .Glb)?
+    let (low, high) = read_model(write_model(glb, .Stl)?, .Stl)?.box3()
+    assert near_part(high.x - low.x, 1000.0, 0.001) && near_part(high.z - low.z, 2000.0, 0.001) && near_part(high.y - low.y, 3000.0, 0.001)
+}
+
+test "models of other programs have the right shape" {
+    let crate_ = read_model(model_sample(.Usd), .Usd)?
+    assert crate_.meshes.len() == 2 && crate_.up == 'z' && crate_.step == 1.0
+    assert crate_.triangle_count() == 32 + 12
+    assert near_part(crate_.meshes[1].volume(), 8.0, 0.0001) || near_part(crate_.meshes[0].volume(), 8.0, 0.0001)
+    let text = read_model(std.bytes.of_str(USDA_SAMPLE), .Usd)?
+    assert text.meshes.len() == 5 && text.step == 0.5
+    // Three blocks and one, and the loose square as seen from the middle.
+    assert near_part(bulk(text), 24.0 + 1.0 + 4.0, 0.0001)
+    assert text.meshes[1].at[2] == (Dot3 { x: 3.0, y: 4.0, z: 3.0 })
+    assert text.meshes[1].tint[0] == 0xff0000ffu32
+    let fbx = read_model(model_sample(.Fbx), .Fbx)?
+    assert fbx.triangle_count() == 12 && near_part(bulk(fbx), 8.0, 0.0001) && fbx.step == 0.01
+    let old = read_model(model_sample(.ThreeDs), .ThreeDs)?
+    assert old.triangle_count() == 12 && near_part(bulk(old), 8.0, 0.0001)
+    assert near_part(bulk(read_model(model_sample(.Kmz), .Kmz)?), 48.0, 0.0001)
+    assert near_part(bulk(read_model(model_sample(.Vox), .Vox)?), 2.0, 0.0001)
+    assert read_model(model_sample(.Md2), .Md2)?.triangle_count() == 1
+    assert read_model(model_sample(.Xyz), .Xyz)?.meshes[0].at.len() == 4
+    assert read_model(model_sample(.Pcd), .Pcd)?.meshes[0].tint == [0xff0000ffu32, 0xff00ff00u32, 0xffff0000u32]
+}
+
+test "bodies of STEP are closed and as large as OpenCascade says" {
+    for (text, size) in [(STEP_RING, 1332.3966f64), (STEP_VASE, 419.1712f64)] {
+        let m = read_model(swell(text), .Step)?
+        assert m.meshes.len() == 1 && m.step == 0.001 && m.up == 'z'
+        assert sealed(m.meshes[0])
+        if !near_part(bulk(m), size, 0.01) { std.r#test.fail_msg("${bulk(m)} is not ${size}") }
+    }
+}
+
+test "a wall of IFC has its slope and its window" {
+    let m = read_model(std.bytes.of_str(IFC_SAMPLE), .Ifc)?
+    assert m.meshes.len() == 3 && m.meshes[0].name == "It's a (wall) éè;"
+    // The wall less what is above the slope, less the window.
+    assert near_part(m.meshes[0].volume(), 2000.0 * 200.0 * 1000.0 - 500.0 * 1000.0 * 200.0 - 400.0 * 200.0 * 300.0, 0.0001)
+    assert m.finishes[0].colour == [1.0, 0.5, 0.0, 0.75]
+    let (low, high) = m.box3()
+    assert near_part(high.x - low.x, 6450.0, 0.001) && low.z >= -250.0001 && high.z <= 1000.0001
+    // Pappus: the round outline times the way its middle goes.
+    assert near_part(m.meshes[1].volume(), std.f64.PI * 50.0 * 50.0 * std.f64.TAU * 200.0, 0.015)
+    assert near_part(m.meshes[2].volume(), std.f64.PI * 100.0 * 100.0 * 300.0 / 3.0, 0.01)
+}
+
+priv fn hoop(r: f64, n: u64) -> Vec<(f64, f64)> { let out: Vec<(f64, f64)> = []; for i in 0..n { let (y, x) = std.f64.sin_cos(i.to_f64() * std.f64.TAU / n.to_f64()); out.push((x * r + 10.0, y * r)) }; out }
+test "a shape with a hole is cut into triangles that fill it" {
+    for grid in [false, true] {
+        let c = cut_plate([hoop(9.0, 40), hoop(4.0, 24)], grid) ?? Cuts {}
+        let a = 0.0
+        for i in 0..c.v.len() / 3 { let x = lies(c.p[c.v[i * 3].to_u64()], c.p[c.v[i * 3 + 1].to_u64()], c.p[c.v[i * 3 + 2].to_u64()]) / 2.0; assert x > 0.0; a += x }
+        let whole = 20.0 * 81.0 * std.f64.sin(std.f64.TAU / 40.0) - 12.0 * 16.0 * std.f64.sin(std.f64.TAU / 24.0)
+        assert near_part(a, whole, 1.0e-9)
+        assert if grid { c.v.len() > 3 * 150 } else { c.v.len() == 3 * 64 }
+    }
+}
+
+test "bodies are cut, joined and shared" {
+    let (a, b) = (box_mesh(Dot3 { x: 2.0, y: 2.0, z: 2.0 }), box_mesh(Dot3 { x: 2.0, y: 2.0, z: 2.0 }))
+    b.shift(Move3.shift(Dot3 { x: 1.0, y: 1.0, z: 0.0 }))
+    for (how, size) in [(100u8, 6.0f64), (117u8, 14.0f64), (105u8, 2.0f64)] { assert near_part(from_chips(carve(chips(a), chips(b), how, 1.0e-6), 1.0e-6).volume(), size, 1.0e-6) }
+}
+
+test "messages name what is not supported" {
+    for (text, f, word) in [("#VRML V1.0 ascii\nSeparator {}\n", Format.Wrl, "VRML"), ("; FBX 6.1.0 project file\nFBXHeaderExtension: {\nFBXVersion: 6100\n}\n", Format.Fbx, "2011"), ("#usda 1.0\ndef \"A\" ( references = @other.usd@ ) {}\n", Format.Usd, "other files")] {
+        let said: str = ""
+        if (try read_model(std.bytes.of_str(text), f)) is .Err(e) { said = e.message.clone() }
+        if !said.contains(word) { std.r#test.fail_msg("${f.code()} says: ${said}") }
+    }
+}
+
+priv fn spoil_models(from: u64, to: u64) needs { std.test.Asserts } fails { Error, image.Error } {
+    let kinds = [Format.Glb, Format.Gltf, Format.Stl, Format.Obj, Format.ThreeMf, Format.Ply, Format.Dae, Format.X3d, Format.Wrl, Format.Amf, Format.Off, Format.Usdz, Format.Usd, Format.Fbx, Format.Step, Format.Ifc, Format.ThreeDs, Format.Kmz, Format.Vox, Format.Md2, Format.Xyz, Format.Pcd]
+    let whole: Vec<(Format, Vec<u8>)> = []
+    // The text kind goes in bare: in its ZIP the sum would tell on every change.
+    for k in from..to { let f = kinds[k]; whole.push(if f == .Usdz { (Format.Usd, std.bytes.of_str(USDA_SAMPLE)) } else if model_sample(f).len() == 0 { (f, write_model(box_model(), f)?) } else { (f, model_sample(f)) }) }
+    verify.property(seed: 5 + from, trials: 500) { mut t =>
+        let n = t.pick(whole.len())
+        let f = whole[n].0
+        let d = whole[n].1.clone()
+        for _ in 0..t.pick(5) + 1 { let at = t.pick(d.len()); d[at] = if t.pick(2) == 0 { t.pick(256).to_u8() } else { 40u8 + t.pick(18).to_u8() } }
+        if t.pick(5) == 0 { d.truncate(t.pick(d.len())) }
+        // Whatever comes of it, it must come to an end by itself, and what is read must be fit to write.
+        if (try read_model(d, f)) is .Ok(m) { let _ = try write_model(m, .Glb) }
+        true
+    }
+}
+test "damaged models are refused or read, first part" { spoil_models(0, 11)? }
+test "damaged models are refused or read, second part" { spoil_models(11, 14)? }
+test "damaged models are refused or read, third part" { spoil_models(14, 22)? }

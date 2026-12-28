@@ -1,0 +1,706 @@
+/// USD scenes: as text (USDA), as bytes (USDC), and with their pictures in one file (USDZ). For reading.
+namespace transfuse
+
+/// One thing in a scene, with its values by name. Numbers and words are kept apart.
+priv struct Prim {
+    kind: u8 = 'd', type_: str = "", name: str = "", path: str = ""
+    kids: Vec<u64> = []
+    nums: Map<str, Vec<f64>> = Map.new<str, Vec<f64>>()
+    words: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// How the values of a list go with points, corners or faces.
+    spread: Map<str, str> = Map.new<str, str>()
+}
+priv fn Prim.one(p: Prim, name: str, or: f64) -> f64 { let .Some(v) = p.nums.get_view(name) else { return or }; if v.len() > 0 { v[0] } else { or } }
+priv fn Prim.word(p: Prim, name: str) -> str { let .Some(v) = p.words.get_view(name) else { return "" }; if v.len() > 0 { v[0].clone() } else { "" } }
+priv fn Prim.list(p: Prim, name: str) -> Vec<f64> { p.nums.get_cloned(name) ?? [] }
+
+priv struct UsdScene { prims: Vec<Prim> = [Prim {}], up: u8 = 'y', step: f64 = 0.01, points_away: bool = false }
+
+fn is_usdc(d: [u8]) -> bool { starts(d, b"PXR-USDC") }
+fn is_usda(d: [u8]) -> bool { starts(d, b"#usda ") }
+
+fn read_usd(d: [u8]) -> Model fails { Error } {
+    if starts(d, b"PK\x03\x04") {
+        let files = read_zip(d)?
+        for f in files { if is_usdc(f.data) || is_usda(f.data) { let s = usd_scene(f.data)?; return usd_model(s, files)? } }
+        fail shape_bad("USDZ")
+    }
+    let s = usd_scene(d)?
+    usd_model(s, [])?
+}
+priv fn usd_scene(d: [u8]) -> UsdScene fails { Error } {
+    if is_usdc(d) { read_crate(d)? } else if is_usda(d) { read_usda(d)? } else { fail shape_bad("USD") }
+}
+
+// --- As text ---
+
+priv struct UsdText { d: Vec<u8>, at: u64 = 0, s: UsdScene }
+
+priv fn UsdText.skip(mut t: UsdText) {
+    loop {
+        while t.at < t.d.len() && (t.d[t.at] <= 32 || t.d[t.at] == ',' || t.d[t.at] == ';') { t.at += 1 }
+        if t.at < t.d.len() && t.d[t.at] == '#' { t.at = line_end(t.d, t.at) } else { return }
+    }
+}
+priv fn UsdText.now(mut t: UsdText) -> u8 { t.skip(); if t.at < t.d.len() { t.d[t.at] } else { 0u8 } }
+priv fn UsdText.take(mut t: UsdText, c: u8) -> bool { if t.now() == c { t.at += 1; true } else { false } }
+priv fn UsdText.name(mut t: UsdText) -> str {
+    t.skip()
+    let from = t.at
+    while t.at < t.d.len() { let c = t.d[t.at]; if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.' || c == '!' || c >= 128 { t.at += 1 } else { break } }
+    std.text.from_utf8_lossy(t.d[from..t.at])
+}
+/// Text in one of the four kinds of quotes, a file between `@`, or a path between `<` and `>`.
+priv fn UsdText.quoted(mut t: UsdText) -> str {
+    let c = t.now()
+    if c != '"' && c != '\'' && c != '@' && c != '<' { return "" }
+    let end: u8 = if c == '<' { '>' } else { c }
+    let long = t.at + 2 < t.d.len() && c != '<' && t.d[t.at + 1] == c && t.d[t.at + 2] == c
+    t.at += if long { 3u64 } else { 1 }
+    let out: Vec<u8> = []
+    while t.at < t.d.len() {
+        let x = t.d[t.at]
+        if x == end && (!long || (t.at + 2 < t.d.len() && t.d[t.at + 1] == end && t.d[t.at + 2] == end)) { t.at += if long { 3u64 } else { 1 }; break }
+        if x == '\\' && c != '@' && t.at + 1 < t.d.len() { t.at += 1; out.push(t.d[t.at]) } else { out.push(x) }
+        t.at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// Any value. Lists in lists come out as one row.
+priv fn UsdText.value(mut t: UsdText, mut nums: Vec<f64>, mut words: Vec<str>, deep: u64) -> bool {
+    if deep > 20 { return false }
+    let c = t.now()
+    if c == '(' || c == '[' {
+        t.at += 1
+        let end: u8 = if c == '(' { ')' } else { ']' }
+        loop { if t.take(end) { return true }; if t.at >= t.d.len() { return false }; if !t.value(mut nums, mut words, deep + 1) { return false } }
+    }
+    if c == '{' { return t.over() }
+    if c == '"' || c == '\'' || c == '@' {
+        let w = t.quoted()
+        // A file can have a place in it behind.
+        if c == '@' && t.at < t.d.len() && t.d[t.at] == '<' { let _ = t.quoted() }
+        words.push(w)
+        return true
+    }
+    if c == '<' { words.push(t.quoted()); return true }
+    if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+        let .Some(v) = real_at(t.d, mut t.at, true) else { return false }
+        nums.push(v)
+        return true
+    }
+    let w = t.name()
+    if w == "" { return false }
+    if w == "true" { nums.push(1.0) } else if w == "false" || w == "inf" || w == "nan" { nums.push(0.0) } else if w != "None" { words.push(w) }
+    true
+}
+/// Steps over braces and all in them.
+priv fn UsdText.over(mut t: UsdText) -> bool {
+    let deep: u64 = 0
+    loop {
+        let c = t.now()
+        if c == 0 { return false }
+        if c == '"' || c == '\'' || c == '@' { let _ = t.quoted(); continue }
+        t.at += 1
+        if c == '{' || c == '(' || c == '[' { deep += 1 }
+        if c == '}' || c == ')' || c == ']' { if deep <= 1 { return true }; deep -= 1 }
+    }
+}
+/// What stands between parentheses behind a name: more about it.
+priv fn UsdText.about(mut t: UsdText, i: u64, attr: str) -> bool {
+    if !t.take('(') { return true }
+    loop {
+        if t.take(')') { return true }
+        let c = t.now()
+        if c == 0 { return false }
+        if c == '"' || c == '\'' { let _ = t.quoted(); continue }
+        let word = t.name()
+        if word == "" { return false }
+        if word == "prepend" || word == "append" || word == "delete" || word == "add" || word == "reorder" { word = t.name() }
+        if !t.take('=') { continue }
+        let (nums, words): (Vec<f64>, Vec<str>) = ([], [])
+        let from = t.at
+        if !t.value(mut nums, mut words, 0) { return false }
+        if i == 0 {
+            if word == "upAxis" && words.len() > 0 && words[0] == "Z" { t.s.up = 'z' }
+            if word == "metersPerUnit" && nums.len() > 0 { t.s.step = nums[0] }
+        } else if attr == "" {
+            if word == "references" || word == "payload" || word == "inherits" || word == "specializes" {
+                if words.len() > 0 && words[0].starts_with("/") { t.s.prims[i].words.insert("references", [words[0].clone()]) } else if has_word(t.d[from..t.at], b"@") { t.s.points_away = true }
+            }
+            if word == "active" && nums.len() > 0 && nums[0] == 0.0 { t.s.prims[i].kind = 'c' }
+        } else if word == "interpolation" && words.len() > 0 { t.s.prims[i].spread.insert(attr.clone(), words[0].clone()) }
+    }
+}
+priv fn UsdText.prim(mut t: UsdText, over: u64, kind: u8, deep: u64) -> bool {
+    if deep > 100 || t.s.prims.len() > 2000000 { return false }
+    let type_ = if t.now() == '"' { "" } else { t.name() }
+    let name = t.quoted()
+    let i = t.s.prims.len()
+    let path = "${t.s.prims[over].path}/${name}"
+    t.s.prims.push(Prim { kind, type_, name, path })
+    t.s.prims[over].kids.push(i)
+    if !t.about(i, "") || !t.take('{') { return false }
+    loop {
+        if t.take('}') { return true }
+        let word = t.name()
+        match word {
+            "" => return false
+            "def" => if !t.prim(i, 'd', deep + 1) { return false }
+            "over" => if !t.prim(i, 'o', deep + 1) { return false }
+            "class" => if !t.prim(i, 'c', deep + 1) { return false }
+            "variantSet" => { let _ = t.quoted(); if !t.take('=') || !t.over() { return false } }
+            "reorder" => { let _ = t.name(); if t.take('=') { let (n, w): (Vec<f64>, Vec<str>) = ([], []); if !t.value(mut n, mut w, 0) { return false } } }
+            _ => {
+                while word == "custom" || word == "uniform" || word == "varying" || word == "prepend" || word == "append" || word == "delete" || word == "add" || word == "config" { word = t.name() }
+                // The kind of value, and with brackets a list of them.
+                if t.take('[') { if !t.take(']') { return false } }
+                let name = t.name()
+                if name == "" { return false }
+                let (nums, words): (Vec<f64>, Vec<str>) = ([], [])
+                if t.take('=') {
+                    if name.ends_with(".timeSamples") {
+                        // The first moment stands for all.
+                        name = name[0..name.len() - 12].clone()
+                        if t.now() != '{' { return false }
+                        let from = t.at
+                        t.at += 1
+                        if t.now() != '}' { let _ = real_at(t.d, mut t.at, true); if t.take(':') { let _ = t.value(mut nums, mut words, 0) } }
+                        t.at = from
+                        if !t.over() { return false }
+                    } else if !t.value(mut nums, mut words, 0) { return false }
+                }
+                if !t.about(i, name) { return false }
+                if nums.len() > 0 { t.s.prims[i].nums.insert(name.clone(), move nums) }
+                if words.len() > 0 { t.s.prims[i].words.insert(name.clone(), move words) }
+            }
+        }
+    }
+}
+
+priv fn read_usda(d: [u8]) -> UsdScene fails { Error } {
+    let t = UsdText { d: d.to_vec(), s: UsdScene {} }
+    t.at = line_end(d, 0)
+    if t.now() == '(' { if !t.about(0, "") { fail shape_bad("USD") } }
+    while t.now() != 0 {
+        let word = t.name()
+        let ok = match word { "def" => t.prim(0, 'd', 0), "over" => t.prim(0, 'o', 0), "class" => t.prim(0, 'c', 0), "reorder" => { let _ = t.name(); let (n, w): (Vec<f64>, Vec<str>) = ([], []); t.take('=') && t.value(mut n, mut w, 0) }, _ => false }
+        if !ok { fail shape_bad("USD") }
+    }
+    t.s
+}
+
+// --- As bytes ---
+
+/// One block of LZ4.
+priv fn unlz4(d: [u8], most: u64, mut out: Vec<u8>) -> bool {
+    let (i, base): (u64, u64) = (0, out.len())
+    while i < d.len() {
+        let c = d[i].to_u64()
+        i += 1
+        let n = c >> 4
+        if n == 15 { loop { if i >= d.len() { return false }; let b = d[i].to_u64(); i += 1; n += b; if b != 255 { break } } }
+        if n > d.len() - i || out.len() - base + n > most { return false }
+        out.push_bytes(d[i..i + n])
+        i += n
+        if i >= d.len() { return true }
+        if i + 2 > d.len() { return false }
+        let back = LOW.u16(d, i)
+        i += 2
+        let m = (c & 15) + 4
+        if m == 19 { loop { if i >= d.len() { return false }; let b = d[i].to_u64(); i += 1; m += b; if b != 255 { break } } }
+        if back == 0 || back > out.len() - base || out.len() - base + m > most { return false }
+        let from = out.len() - back
+        for k in 0..m { let b = out[from + k]; out.push(b) }
+    }
+    true
+}
+/// The packing around it: one block, or several with their sizes in front.
+priv fn unpack_usd(d: [u8], most: u64) -> Option<Vec<u8>> {
+    if d.len() < 1 { return .None }
+    let out: Vec<u8> = []
+    if d[0] == 0 { return if unlz4(d[1..d.len()], most, mut out) { .Some(move out) } else { .None } }
+    let at: u64 = 1
+    for _ in 0..d[0] {
+        let n = LOW.u32(d, at)
+        if at + 4 + n > d.len() || !unlz4(d[at + 4..at + 4 + n], most - out.len(), mut out) { return .None }
+        at += 4 + n
+    }
+    .Some(move out)
+}
+/// Whole numbers, each as the step from the one before.
+priv fn unstep(d: [u8], n: u64, long: bool) -> Option<Vec<i64>> {
+    let size: u64 = if long { 8 } else { 4 }
+    let codes = (n * 2 + 7) / 8
+    let .Some(raw) = unpack_usd(d, size + codes + n * size) else { return .None }
+    if raw.len() < size + codes { return .None }
+    let common = signed_at(raw, 0, size)
+    let (at, v): (u64, i64) = (size + codes, 0)
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        let c = (raw[size + i / 4] >> ((i % 4) * 2).to_u8()) & 3u8
+        let w: u64 = if c == 0u8 { 0 } else if long { 1u64 << c.to_u64() } else { 1u64 << (c.to_u64() - 1) }
+        if at + w > raw.len() { return .None }
+        let step = if w == 0 { common } else { signed_at(raw, at, w) }
+        at += w
+        // Counts that run over start again from below, as in the program that wrote them.
+        let sum = v / 2 + step / 2
+        if sum > 2305843009213693952 || sum < -2305843009213693952 { return .None }
+        v += step
+        if !long { if v > 2147483647 { v -= 4294967296 } else if v < -2147483648 { v += 4294967296 } }
+        out.push(v)
+    }
+    .Some(move out)
+}
+priv fn signed_at(d: [u8], at: u64, size: u64) -> i64 {
+    let v = match size { 1 => d[at].to_u64(), 2 => LOW.u16(d, at), 4 => LOW.u32(d, at), _ => LOW.u64(d, at) }
+    if size == 8 { return if v >> 63 == 1 { -1 - (v ^ 0xffffffffffffffff).to_i64() } else { v.to_i64() } }
+    if v >> (size * 8 - 1) == 1 { v.to_i64() - (1i64 << (size * 8).to_i64()) } else { v.to_i64() }
+}
+
+priv struct Crate { d: Vec<u8>, new: u64, tokens: Vec<str> = [], strings: Vec<u64> = [], paths: Vec<str> = [] }
+
+priv fn Crate.ints(c: Crate, mut at: u64, n: u64) -> Vec<i64> fails { Error } {
+    let size = LOW.u64(c.d, at)
+    if size > c.d.len() || at + 8 + size > c.d.len() || n / 1100 > size { fail shape_bad("USD") }
+    let .Some(v) = unstep(c.d[at + 8..at + 8 + size], n, false) else { fail shape_bad("USD") }
+    at += 8 + size
+    v
+}
+priv fn Crate.token(c: Crate, i: u64) -> str { if i < c.tokens.len() { c.tokens[i].clone() } else { "" } }
+
+/// Kinds of values that are rows of numbers: how many, how many bytes each, and 'f', 'i' or 'u'.
+priv fn crate_shape(kind: u64) -> (u64, u64, u8) {
+    match kind {
+        1 | 2 => (1, 1, 'u'), 3 => (1, 4, 'i'), 4 => (1, 4, 'u'), 5 => (1, 8, 'i'), 6 => (1, 8, 'u')
+        7 => (1, 2, 'f'), 8 => (1, 4, 'f'), 9 => (1, 8, 'f')
+        13 => (4, 8, 'f'), 14 => (9, 8, 'f'), 15 => (16, 8, 'f'), 16 => (4, 8, 'f'), 17 => (4, 4, 'f'), 18 => (4, 2, 'f')
+        19 => (2, 8, 'f'), 20 => (2, 4, 'f'), 21 => (2, 2, 'f'), 22 => (2, 4, 'i'), 23 => (3, 8, 'f'), 24 => (3, 4, 'f'), 25 => (3, 2, 'f'), 26 => (3, 4, 'i')
+        27 => (4, 8, 'f'), 28 => (4, 4, 'f'), 29 => (4, 2, 'f'), 30 => (4, 4, 'i')
+        _ => (0, 0, ' ')
+    }
+}
+priv fn crate_number(d: [u8], at: u64, size: u64, how: u8) -> f64 {
+    if at + size > d.len() { return 0.0 }
+    if how == 'f' { return if size == 2 { half_of(LOW.u16(d, at)) } else if size == 4 { real4(d, at, LOW) } else { real8(d, at, LOW) } }
+    if how == 'i' { signed_at(d, at, size).to_f64() } else { (match size { 1 => d[at].to_u64(), 4 => LOW.u32(d, at), _ => LOW.u64(d, at) }).to_f64() }
+}
+
+/// Reads one value to numbers and words.
+priv fn Crate.value(c: Crate, rep: u64, mut nums: Vec<f64>, mut words: Vec<str>, deep: u64) {
+    if deep > 4 { return }
+    let (many, inline_, packed, kind, at) = (rep >> 63 == 1, (rep >> 62) & 1 == 1, (rep >> 61) & 1 == 1, (rep >> 48) & 255, rep & 0xffffffffffff)
+    let d = c.d
+    let (ways, size, how) = crate_shape(kind)
+    let from = nums.len()
+    if ways > 0 {
+        if inline_ {
+            if kind == 9 || kind == 8 { let b: Vec<u8> = []; push_low(mut b, at, 4); nums.push(real4(b, 0, LOW)); return }
+            if kind == 7 { nums.push(half_of(at & 0xffff)); return }
+            if kind <= 6 { nums.push(if how == 'i' && at & 0x80000000 != 0 { (at & 0xffffffff).to_f64() - 4294967296.0 } else { (at & 0xffffffff).to_f64() }); return }
+            // Small whole numbers fit in single bytes. Of a table only the slanting line is there.
+            let side: u64 = match kind { 13 => 2, 14 => 3, 15 => 4, _ => 0 }
+            for i in 0..ways { let k = if side > 0 { if i / side == i % side { i / side } else { 9 } } else { i }; if k == 9 { nums.push(0.0) } else { let b = (at >> (k * 8)) & 255; nums.push(if b > 127 { b.to_f64() - 256.0 } else { b.to_f64() }) } }
+            return
+        }
+        let (n, p): (u64, u64) = (1, at)
+        if many {
+            if at == 0 { return }
+            if c.new < 5 { p += 4 }
+            if c.new < 7 { n = LOW.u32(d, p); p += 4 } else { n = LOW.u64(d, p); p += 8 }
+            if n > MOST_CORNERS { return }
+        }
+        if many && packed && n >= 16 {
+            if kind == 3 || kind == 4 || kind == 5 || kind == 6 {
+                let long = LOW.u64(d, p)
+                if long > d.len() || p + 8 + long > d.len() { return }
+                if unstep(d[p + 8..p + 8 + long], n, size == 8) is .Some(v) { for x in v { nums.push(if how == 'u' && x < 0 { x.to_f64() + 4294967296.0 } else { x.to_f64() }) } }
+            } else if p < d.len() {
+                let code = d[p]
+                p += 1
+                let table: Vec<f64> = []
+                if code == 't' { let k = LOW.u32(d, p); p += 4; if k * size > d.len() - std.num.min<u64>(p, d.len()) { return }; for i in 0..k { table.push(crate_number(d, p + i * size, size, how)) }; p += k * size }
+                let long = LOW.u64(d, p)
+                if long > d.len() || p + 8 + long > d.len() { return }
+                if unstep(d[p + 8..p + 8 + long], n, false) is .Some(v) { for x in v { if code == 't' { let k = x & 0xffffffff; nums.push(if k.to_u64() < table.len() { table[k.to_u64()] } else { 0.0 }) } else { nums.push(x.to_f64()) } } }
+            }
+        } else {
+            if p > d.len() || n * ways * size > d.len() - p { return }
+            for i in 0..n * ways { nums.push(crate_number(d, p + i * size, size, how)) }
+        }
+        // Turns have their first number last here.
+        if kind >= 16 && kind <= 18 { for i in 0..(nums.len() - from) / 4 { let o = from + i * 4; let w = nums[o + 3]; nums[o + 3] = nums[o + 2]; nums[o + 2] = nums[o + 1]; nums[o + 1] = nums[o]; nums[o] = w } }
+        return
+    }
+    match kind {
+        10 | 11 | 12 => {
+            if inline_ { words.push(if kind == 10 { if at < c.strings.len() { c.token(c.strings[at]) } else { "" } } else { c.token(at) }); return }
+            if !many || at == 0 { return }
+            let p = if c.new < 5 { at + 4 } else { at }
+            let n = if c.new < 7 { LOW.u32(d, p) } else { LOW.u64(d, p) }
+            p += if c.new < 7 { 4u64 } else { 8 }
+            for i in 0..std.num.min<u64>(n, d.len() / 4) { let k = LOW.u32(d, p + i * 4); words.push(if kind == 10 { if k < c.strings.len() { c.token(c.strings[k]) } else { "" } } else { c.token(k) }) }
+        }
+        32 | 34 | 40 | 41 => {
+            // Lists of words or paths, the first two with notes on how they change what was there.
+            let (p, rounds): (u64, u64) = (at, 1)
+            if kind < 40 {
+                if at >= d.len() { return }
+                let head = d[at]
+                p += 1
+                rounds = 0
+                for bit in [2u8, 4u8, 32u8, 64u8, 8u8, 16u8] {
+                    if head & bit == 0u8 { continue }
+                    let n = LOW.u64(d, p); p += 8
+                    if p > d.len() || n > (d.len() - p) / 4 { return }
+                    if bit != 8u8 && bit != 16u8 { for i in 0..n { let k = LOW.u32(d, p + i * 4); words.push(if kind == 34 { if k < c.paths.len() { c.paths[k].clone() } else { "" } } else { c.token(k) }) } }
+                    p += n * 4
+                }
+                return
+            }
+            let _ = rounds
+            let n = LOW.u64(d, p); p += 8
+            if p > d.len() || n > (d.len() - p) / 4 { return }
+            for i in 0..n { let k = LOW.u32(d, p + i * 4); words.push(if kind == 40 { if k < c.paths.len() { c.paths[k].clone() } else { "" } } else { c.token(k) }) }
+        }
+        35 => {
+            // What this thing is a copy of. Only the first counts, and only when it is in this file.
+            if at + 17 > d.len() { return }
+            let (file, path) = (LOW.u32(d, at + 9), LOW.u32(d, at + 13))
+            let name = if file < c.strings.len() { c.token(c.strings[file]) } else { "" }
+            if name.len() > 0 { words.push("@") } else if path < c.paths.len() { words.push(c.paths[path].clone()) }
+        }
+        46 => {
+            // The first moment stands for all.
+            let p = at + LOW.u64(d, at) + 8
+            if p > d.len() || at > d.len() { return }
+            let q = p + LOW.u64(d, p)
+            if q > d.len() || LOW.u64(d, q) == 0 { return }
+            c.value(LOW.u64(d, q + 8), mut nums, mut words, deep + 1)
+        }
+        _ => {}
+    }
+}
+
+priv fn read_crate(d: [u8]) -> UsdScene fails { Error } {
+    if d.len() < 88 { fail shape_bad("USD") }
+    let c = Crate { d: d.to_vec(), new: d[9].to_u64() }
+    if d[8] != 0 || c.new < 4 { fail Error { message: "This USD file is of a very early version, which isn't supported." } }
+    let toc = LOW.u64(d, 16)
+    if toc > d.len() { fail shape_bad("USD") }
+    let sections = Map.new<str, u64>()
+    for i in 0..std.num.min<u64>(LOW.u64(d, toc), 50) {
+        let p = toc + 8 + i * 32
+        if p + 32 > d.len() { fail shape_bad("USD") }
+        sections.insert(std.text.from_utf8_lossy(zero_name(d[p..p + 16])), LOW.u64(d, p + 16))
+    }
+    let part = Vec.new<u64>()
+    for name in ["TOKENS", "STRINGS", "FIELDS", "FIELDSETS", "PATHS", "SPECS"] { let at = sections.get_cloned(name) ?? d.len(); if at + 8 > d.len() { fail shape_bad("USD") }; part.push(at) }
+    let at = part[0]
+    let long = LOW.u64(d, at + 16)
+    if long > d.len() || at + 24 + long > d.len() { fail shape_bad("USD") }
+    let .Some(all) = unpack_usd(d[at + 24..at + 24 + long], LOW.u64(d, at + 8)) else { fail shape_bad("USD") }
+    let from: u64 = 0
+    for i in 0..all.len() { if all[i] == 0 { c.tokens.push(std.text.from_utf8_lossy(all[from..i])); from = i + 1 } }
+    at = part[1]
+    let n = LOW.u64(d, at)
+    if n > d.len() / 4 { fail shape_bad("USD") }
+    for i in 0..n { c.strings.push(LOW.u32(d, at + 8 + i * 4)) }
+    // Fields: a name and a value.
+    at = part[2]
+    let count = LOW.u64(d, at); at += 8
+    if count > 100000000 { fail shape_bad("USD") }
+    let names = c.ints(mut at, count)?
+    let size = LOW.u64(d, at)
+    if size > d.len() || at + 8 + size > d.len() { fail shape_bad("USD") }
+    let .Some(reps) = unpack_usd(d[at + 8..at + 8 + size], count * 8) else { fail shape_bad("USD") }
+    if reps.len() < count * 8 { fail shape_bad("USD") }
+    at = part[3]
+    let sets_n = LOW.u64(d, at); at += 8
+    if sets_n > 100000000 { fail shape_bad("USD") }
+    let sets = c.ints(mut at, sets_n)?
+    // Paths, written as a walk through the tree.
+    at = part[4]
+    let (paths_n, coded) = (LOW.u64(d, at), LOW.u64(d, at + 8))
+    at += 16
+    if paths_n > 100000000 || coded > paths_n { fail shape_bad("USD") }
+    let (which, last, jumps) = (c.ints(mut at, coded)?, c.ints(mut at, coded)?, c.ints(mut at, coded)?)
+    c.paths = Vec.filled(paths_n, "")
+    let roads: Vec<(u64, str)> = [(0, "")]
+    let room: u64 = 200000000
+    let walked: Vec<bool> = Vec.filled(coded, false)
+    while roads.try_pop() is .Some((start, over)) {
+        let (i, up) = (start, over)
+        while i < coded {
+            // Every place is walked once, or the file goes in circles.
+            if walked[i] { break }
+            walked[i] = true
+            let k = last[i]
+            let name = c.token((if k < 0 { 0 - k } else { k }).to_u64())
+            let path = if i == 0 { "" } else { "${up}${if k < 0 { "." } else { "/" }}${name}" }
+            if path.len() > room { fail shape_bad("USD") }
+            room -= path.len()
+            if which[i] >= 0 && which[i].to_u64() < paths_n { c.paths[which[i].to_u64()] = path.clone() }
+            let j = jumps[i]
+            let (child, next) = (j > 0 || j == -1, j >= 0)
+            if child {
+                if next { roads.push((i + j.to_u64(), up.clone())) }
+                up = path
+            } else if !next { break }
+            i += 1
+        }
+    }
+    at = part[5]
+    let specs = LOW.u64(d, at); at += 8
+    if specs > 100000000 { fail shape_bad("USD") }
+    let (at_path, at_set, types) = (c.ints(mut at, specs)?, c.ints(mut at, specs)?, c.ints(mut at, specs)?)
+    let s = UsdScene {}
+    let seats = Map.new<str, u64>()
+    seats.insert("", 0)
+    let children: Vec<(u64, Vec<str>)> = []
+    // First the things, then what is told about them.
+    for round in 0..2u64 { for i in 0..specs {
+        if at_path[i] < 0 || at_path[i].to_u64() >= paths_n || at_set[i] < 0 { continue }
+        let path = c.paths[at_path[i].to_u64()].clone()
+        let thing = types[i] == 6 || types[i] == 7
+        if thing != (round == 0) || (!thing && types[i] != 1 && types[i] != 8) || path.contains("{") { continue }
+        let (me, attr): (u64, str) = (0, "")
+        if thing {
+            if types[i] == 6 { me = s.prims.len(); s.prims.push(Prim { path: path.clone(), name: path[last_slash(path)..path.len()].clone() }); seats.insert(path.clone(), me) }
+        } else {
+            let k = last_slash(path)
+            while k < path.len() && path.byte(k) != '.' { k += 1 }
+            if k >= path.len() { continue }
+            attr = path[k + 1..path.len()].clone()
+            let .Some(n) = seats.get_cloned(path[0..k].clone()) else { continue }
+            me = n
+        }
+        let k = at_set[i].to_u64()
+        while k < sets_n && sets[k] >= 0 && sets[k].to_u64() < count {
+            let f = sets[k].to_u64()
+            k += 1
+            let name = c.token(std.num.max<i64>(names[f], 0).to_u64())
+            let rep = LOW.u64(reps, f * 8)
+            let (nums, words): (Vec<f64>, Vec<str>) = ([], [])
+            if thing {
+                if name == "specifier" { let v = rep & 255; s.prims[me].kind = if v == 0 { 'd' } else if v == 1 { 'o' } else { 'c' } }
+                if name == "typeName" || name == "primChildren" || name == "upAxis" || name == "metersPerUnit" || name == "references" || name == "active" || name == "inheritPaths" { c.value(rep, mut nums, mut words, 0) }
+                if name == "typeName" && words.len() > 0 { s.prims[me].type_ = words[0].clone() }
+                if name == "primChildren" { children.push((me, words.clone())) }
+                if name == "upAxis" && words.len() > 0 && words[0] == "Z" { s.up = 'z' }
+                if name == "metersPerUnit" && nums.len() > 0 { s.step = nums[0] }
+                if (name == "references" || name == "inheritPaths") && words.len() > 0 { if words[0] == "@" { s.points_away = true } else { s.prims[me].words.insert("references", [words[0].clone()]) } }
+                if name == "active" && nums.len() > 0 && nums[0] == 0.0 { s.prims[me].kind = 'c' }
+            } else {
+                let to = if name == "connectionPaths" { "${attr}.connect" } else { attr.clone() }
+                if name == "default" || (name == "timeSamples" && !s.prims[me].nums.contains(attr)) || name == "connectionPaths" || name == "targetPaths" {
+                    c.value(rep, mut nums, mut words, 0)
+                    if nums.len() > 0 { s.prims[me].nums.insert(to.clone(), move nums) }
+                    if words.len() > 0 { s.prims[me].words.insert(to, move words) }
+                } else if name == "interpolation" { c.value(rep, mut nums, mut words, 0); if words.len() > 0 { s.prims[me].spread.insert(attr.clone(), words[0].clone()) } }
+            }
+        }
+    } }
+    for (i, list) in children { for name in list { if seats.get_cloned("${s.prims[i].path}/${name}") is .Some(k) { s.prims[i].kids.push(k) } } }
+    s
+}
+
+// --- What the scene shows ---
+
+priv struct UsdWork { s: UsdScene, seats: Map<str, u64>, skins: Map<u64, u32>, files: Vec<Packed>, left: u64 = 500000 }
+
+priv fn usd_model(s: UsdScene, files: [Packed]) -> Model fails { Error } {
+    let m = Model { step: if s.step > 0.0 && s.step < 1.0e9 { s.step } else { 0.01 }, up: s.up }
+    let seats = Map.new<str, u64>()
+    for i in 1..s.prims.len() { seats.insert(s.prims[i].path.clone(), i) }
+    let w = UsdWork { s: s.clone(), seats: move seats, skins: Map.new<u64, u32>(), files: files.to_vec() }
+    for k in s.prims[0].kids { w.stand(mut m, k, Move3 {}, NO_SKIN, 0) }
+    if m.meshes.len() == 0 && s.points_away { fail Error { message: "This USD only points to other files, which hold the shapes. A USDZ holds everything in one file." } }
+    m
+}
+
+priv fn turned_(v: [f64], i: u64) -> Move3 {
+    if i + 16 > v.len() { return Move3 {} }
+    Move3 { m: [v[i], v[i + 4], v[i + 8], v[i + 12], v[i + 1], v[i + 5], v[i + 9], v[i + 13], v[i + 2], v[i + 6], v[i + 10], v[i + 14]] }
+}
+const DEGREE: f64 = 0.017453292519943295
+priv fn axis_of(c: u8) -> Dot3 { if c == 'X' { Dot3 { x: 1.0 } } else if c == 'Y' { Dot3 { y: 1.0 } } else { Dot3 { z: 1.0 } } }
+
+/// One step of how a thing is put in its place.
+priv fn usd_move(p: Prim, op: str) -> Move3 {
+    let v = p.list(op)
+    let kind: str = ""
+    for x in ["translate", "scale", "orient", "transform", "rotate"] { if op.starts_with("xformOp:${x}") { kind = x.clone() } }
+    match kind {
+        "translate" => Move3.shift(three_at(v, 0))
+        "scale" => if v.len() >= 3 { Move3.stretch(three_at(v, 0)) } else { Move3 {} }
+        "transform" => turned_(v, 0)
+        "orient" => if v.len() >= 4 { Move3.quaternion(v[1], v[2], v[3], v[0]) } else { Move3 {} }
+        "rotate" => {
+            let t = Move3 {}
+            let from: u64 = 14
+            let axes: u64 = 0
+            while from + axes < op.len() && op.byte(from + axes) >= 'X' && op.byte(from + axes) <= 'Z' { axes += 1 }
+            // The first letter turns first.
+            for i in 0..axes {
+                let c = op.byte(from + i)
+                let k = if axes == 1 { 0 } else { (c - 'X').to_u64() }
+                if k < v.len() { t = Move3.spin(axis_of(c), v[k] * DEGREE).after(t) }
+            }
+            t
+        }
+        _ => Move3 {}
+    }
+}
+
+priv fn UsdWork.stand(mut w: UsdWork, mut m: Model, i: u64, over: Move3, skin0: u32, deep: u64) {
+    if deep > 100 || w.left == 0 || i >= w.s.prims.len() { return }
+    w.left -= 1
+    let p = w.s.prims[i].clone()
+    if p.kind == 'c' || (p.kind == 'o' && p.type_ == "") { return }
+    if p.word("visibility") == "invisible" || p.word("purpose") == "guide" || p.word("purpose") == "proxy" { return }
+    let t = over
+    for op in p.words.get_cloned("xformOpOrder") ?? [] {
+        if op == "!resetXformStack!" { t = Move3 {}; continue }
+        if op.starts_with("!invert!") { t = t.after(usd_move(p, op[8..op.len()].clone()).back() ?? Move3 {}) } else { t = t.after(usd_move(p, op)) }
+    }
+    let skin = w.finish(mut m, p, skin0)
+    let r = p.one("radius", 1.0)
+    let h = p.one("height", 2.0)
+    // Round bodies lie along an axis, which is Z when they don't say.
+    let lay = match p.word("axis") { "X" => Move3.spin(Dot3 { z: 1.0 }, -90.0 * DEGREE), "Y" => Move3 {}, _ => Move3.spin(Dot3 { x: 1.0 }, 90.0 * DEGREE) }
+    match p.type_.clone() {
+        "Mesh" => w.body(mut m, p, t, skin)
+        "Cube" => { let s = p.one("size", 2.0); usd_add(mut m, box_mesh(Dot3 { x: s, y: s, z: s }), p, t, skin) }
+        "Sphere" => usd_add(mut m, ball_mesh(r), p, t, skin)
+        "Cylinder" => usd_add(mut m, tube_mesh(r, r, h, true, true, true), p, t.after(lay), skin)
+        "Cone" => usd_add(mut m, tube_mesh(r, 0.0, h, true, true, false), p, t.after(lay), skin)
+        "Capsule" => { let e = ball_mesh(p.one("radius", 0.5)); let up = p.one("height", 1.0) / 2.0; for k in 0..e.at.len() { e.at[k].y += if e.at[k].y > 0.0 { up } else { 0.0 - up } }; usd_add(mut m, e, p, t.after(lay), skin) }
+        "Plane" => { let e = Mesh {}; let (a, b) = (p.one("width", 2.0) / 2.0, p.one("length", 2.0) / 2.0); for (x, z) in [(0.0 - a, b), (a, b), (a, 0.0 - b), (0.0 - a, 0.0 - b)] { e.at.push(Dot3 { x, z }) }; e.face([0u32, 1, 2, 3]); usd_add(mut m, e, p, t.after(lay), skin) }
+        "Points" => {
+            let e = Mesh {}
+            let v = p.list("points")
+            for k in 0..v.len() / 3 { e.at.push(three_at(v, k * 3)) }
+            usd_add(mut m, e, p, t, NO_SKIN)
+        }
+        "PointInstancer" => {
+            let (at, which, turn, size) = (p.list("positions"), p.list("protoIndices"), p.list("orientations"), p.list("scales"))
+            let kinds = p.words.get_cloned("prototypes") ?? []
+            for k in 0..std.num.min<u64>(at.len() / 3, which.len()) {
+                let n = std.f64.clamp(which[k], 0.0, 1.0e9).to_u64()
+                if n >= kinds.len() { continue }
+                let q = Move3.shift(three_at(at, k * 3))
+                if turn.len() >= (k + 1) * 4 { q = q.after(Move3.quaternion(turn[k * 4 + 1], turn[k * 4 + 2], turn[k * 4 + 3], turn[k * 4])) }
+                if size.len() >= (k + 1) * 3 { q = q.after(Move3.stretch(three_at(size, k * 3))) }
+                if w.seats.get_cloned(kinds[n]) is .Some(to) { w.stand(mut m, to, t.after(q), skin, deep + 1) }
+            }
+            return
+        }
+        "Material" | "Shader" | "GeomSubset" | "Skeleton" | "SkelAnimation" => return
+        _ => {}
+    }
+    for k in p.kids { w.stand(mut m, k, t, skin, deep + 1) }
+    // A copy shows what the thing has that it is a copy of.
+    let from = p.word("references")
+    if from.len() > 0 { if w.seats.get_cloned(from) is .Some(to) { if to != i { let kids = w.s.prims[to].kids.clone(); if w.s.prims[to].type_ == "Mesh" && p.type_ != "Mesh" { let q = w.s.prims[to].clone(); w.body(mut m, q, t, skin) }; for k in kids { w.stand(mut m, k, t, skin, deep + 1) } } } }
+}
+
+priv fn usd_add(mut m: Model, move e: Mesh, p: Prim, t: Move3, skin: u32) {
+    let e = e.clone()
+    e.name = p.name.clone()
+    let c = p.list("primvars:displayColor")
+    if skin != NO_SKIN { e.skin = Vec.filled(e.ends.len(), skin) } else if c.len() >= 3 && e.tint.len() == 0 {
+        for k in 0..e.at.len() { let o = if c.len() >= e.at.len() * 3 { k * 3 } else { 0 }; e.tint.push(packed_tint(from_straight(c[o]), from_straight(c[o + 1]), from_straight(c[o + 2]), 1.0)) }
+    }
+    e.shift(t)
+    if m.triangle_count() + e.ends.len() < MOST_CORNERS / 3 { m.meshes.push(move e) }
+}
+
+/// The finish that a thing names, or the one it got from above.
+priv fn UsdWork.finish(mut w: UsdWork, mut m: Model, p: Prim, or: u32) -> u32 {
+    let link = p.word("material:binding")
+    if link == "" { return or }
+    let .Some(i) = w.seats.get_cloned(link) else { return or }
+    if w.skins.get_cloned(i) is .Some(s) { return s }
+    let s = Finish { name: w.s.prims[i].name.clone(), colour: [from_straight(0.18), from_straight(0.18), from_straight(0.18), 1.0], rough: 0.5 }
+    let to = w.s.prims[i].word("outputs:surface.connect")
+    let k = w.seats.get_cloned(before_dot(to)) ?? 0
+    // Without a pointer, any shader below that knows a colour will do.
+    if k == 0 { for q in w.s.prims[i].kids { if w.s.prims[q].word("info:id") == "UsdPreviewSurface" { k = q } } }
+    let q = w.s.prims[k].clone()
+    let c = q.list("inputs:diffuseColor")
+    if c.len() >= 3 { s.colour = [from_straight(c[0]), from_straight(c[1]), from_straight(c[2]), 1.0] }
+    s.colour[3] = std.f64.clamp(q.one("inputs:opacity", 1.0), 0.0, 1.0)
+    s.metal = q.one("inputs:metallic", 0.0)
+    s.rough = q.one("inputs:roughness", 0.5)
+    let g = q.list("inputs:emissiveColor")
+    if g.len() >= 3 { s.glow = [from_straight(g[0]), from_straight(g[1]), from_straight(g[2])] }
+    let from = q.word("inputs:diffuseColor.connect")
+    if from.len() > 0 { if w.seats.get_cloned(before_dot(from)) is .Some(x) {
+        let file = lower(w.s.prims[x].word("inputs:file"))
+        while file.starts_with("./") { file = file[2..file.len()].clone() }
+        s.colour = [1.0, 1.0, 1.0, s.colour[3]]
+        if file.len() > 0 { for f in w.files { if lower(f.name).ends_with(file) { s.picture = .Some(m.pictures.len()); m.pictures.push(f.data.clone()); break } } }
+    } }
+    let n = m.finishes.len().to_u32()
+    m.finishes.push(move s)
+    w.skins.insert(i, n)
+    n
+}
+priv fn before_dot(t: str) -> str { let k: u64 = 0; while k < t.len() && t.byte(k) != '.' { k += 1 }; t[0..k].clone() }
+
+/// Which value of a list a corner has.
+priv fn usd_seat(spread: str, own: [f64], point: u64, corner: u64, face: u64) -> u64 {
+    let k = match spread { "faceVarying" => corner, "uniform" => face, "constant" => 0, _ => point }
+    if own.len() == 0 { return k }
+    if k < own.len() { std.f64.clamp(own[k], 0.0, 4.0e9).to_u64() } else { 0xffffffff }
+}
+
+priv fn UsdWork.body(mut w: UsdWork, mut m: Model, p: Prim, t: Move3, skin: u32) {
+    let (at, sizes, list) = (p.list("points"), p.list("faceVertexCounts"), p.list("faceVertexIndices"))
+    let points = at.len() / 3
+    if points == 0 { return }
+    let near = if p.nums.contains("primvars:normals") { "primvars:normals" } else { "normals" }
+    let uv: str = ""
+    for name in ["primvars:st", "primvars:UVMap", "primvars:st0", "primvars:uv", "primvars:map1"] { if uv == "" && p.nums.contains(name) { uv = name.clone() } }
+    let (lean, lean_at, spot, spot_at) = (p.list(near), p.list("${near}:indices"), p.list(uv), p.list("${uv}:indices"))
+    let (tint, tint_at) = (p.list("primvars:displayColor"), p.list("primvars:displayColor:indices"))
+    if skin != NO_SKIN { tint = [] }
+    let (how_lean, how_spot, how_tint) = (p.spread.get_cloned(near) ?? "vertex", p.spread.get_cloned(uv) ?? "constant", p.spread.get_cloned("primvars:displayColor") ?? "constant")
+    let (has_lean, has_spot, has_tint) = (lean.len() >= 3, spot.len() >= 2, tint.len() >= 3)
+    let faces: Vec<u32> = Vec.filled(sizes.len(), skin)
+    for k in p.kids { if w.s.prims[k].type_ == "GeomSubset" {
+        let q = w.s.prims[k].clone()
+        let s = w.finish(mut m, q, NO_SKIN)
+        if s != NO_SKIN { for x in q.list("indices") { if x >= 0.0 && x < sizes.len().to_f64() { faces[x.to_u64()] = s } } }
+    } }
+    let e = Mesh {}
+    let f = Finder {}
+    let corner: u64 = 0
+    for i in 0..sizes.len() {
+        let n = std.f64.clamp(sizes[i], 0.0, 1.0e9).to_u64()
+        if corner + n > list.len() { break }
+        let ring: Vec<u32> = []
+        for k in corner..corner + n {
+            if list[k] < 0.0 || list[k] >= points.to_f64() { ring.push(NO_SKIN); continue }
+            let v = list[k].to_u64()
+            let (a, b, c) = (if has_lean { usd_seat(how_lean, lean_at, v, k, i) } else { 0 }, if has_spot { usd_seat(how_spot, spot_at, v, k, i) } else { 0 }, if has_tint { usd_seat(how_tint, tint_at, v, k, i) } else { 0 })
+            // Faces that each have a direction of their own look the same without.
+            if how_lean == "uniform" { a = i }
+            let (to, first) = f.place((v | (a << 32), b, c))
+            if first {
+                e.at.push(three_at(at, v * 3))
+                if has_lean { e.lean.push(three_at(lean, a * 3)) }
+                if has_spot { let q = three_at(spot, b * 2); e.spot.push((q.x, q.y)) }
+                if has_tint { let q = three_at(tint, c * 3); e.tint.push(packed_tint(from_straight(q.x), from_straight(q.y), from_straight(q.z), 1.0)) }
+            }
+            ring.push(to)
+        }
+        corner += n
+        e.face_in(ring, faces[i])
+    }
+    if p.word("orientation") == "leftHanded" { e.turn_over() }
+    e.name = p.name.clone()
+    e.shift(t)
+    if m.triangle_count() + e.ends.len() < MOST_CORNERS / 3 { m.meshes.push(move e) }
+}

@@ -3,16 +3,16 @@
 ///
 /// To add a format:
 /// 1. Name it in `Format` and give it a row below. Its place among the rows is its place in the lists.
-/// 2. Read it: a line in `decode_image`, `read_data`, `read_prose`, `read_audio`, `read_cues`, `read_bundle` or `read_font`, whichever fits its family.
-/// 3. Write it: a line in `encode_image`, `write_data`, `write_prose`, `write_audio`, `write_cues`, `write_bundle` or `write_font`.
+/// 2. Read it: a line in `decode_image`, `read_data`, `read_prose`, `read_audio`, `read_cues`, `read_bundle`, `read_font` or `read_model`, whichever fits its family.
+/// 3. Write it: a line in `encode_image`, `write_data`, `write_prose`, `write_audio`, `write_cues`, `write_bundle`, `write_font` or `write_model`.
 /// The test "every row of the table does what it says" fails until the row and the code agree.
 namespace transfuse
 
 @derive(Copy, Eq, Show)
-pub enum Family { Image, Data, Document, Audio, Subtitle, Archive, Font }
+pub enum Family { Image, Data, Document, Audio, Subtitle, Archive, Font, Model }
 
 /// The families in the order of the opening panel.
-pub const FAMILIES: [Family; 7] = [.Image, .Data, .Document, .Audio, .Subtitle, .Archive, .Font]
+pub const FAMILIES: [Family; 8] = [.Image, .Data, .Document, .Audio, .Subtitle, .Archive, .Font, .Model]
 
 @derive(Copy, Eq, Show)
 pub enum Format {
@@ -25,6 +25,7 @@ pub enum Format {
     Srt, Vtt, Ass, Ssa, Sub, SubViewer, Mpsub, Mpl2, Lrc, Sbv, Smi, Ttml, Scc,
     Zip, SevenZip, Rar, Tar, Tgz, Tbz, Txz, Tzst, Gz, Bz2, Xz, Zst, Lha, Cbz, Cbr, Cb7, Cbt,
     Ttf, Otf, Woff, Woff2, Ttc,
+    Glb, Gltf, Stl, Obj, ThreeMf, Ply, Dae, X3d, Wrl, Off, Amf, ThreeDs, Usdz, Usd, Fbx, Step, Ifc, Kmz, Vox, Md2, Xyz, Pcd,
 }
 
 struct Kind {
@@ -57,9 +58,9 @@ struct Kind {
     single: bool = false
 }
 
-const FORMATS: [Kind; 118] = [
-    Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image) }
-    Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image) }
+const FORMATS: [Kind; 140] = [
+    Kind { format: .Jpeg, family: .Image, code: "JPG", ext: "jpg", also: "jpeg jpe jfif", sign: "ffd8ff", from: .Some(.Image), and_from: .Some(.Model) }
+    Kind { format: .Png, family: .Image, code: "PNG", ext: "png", also: "apng", sign: "89504e47", from: .Some(.Image), and_from: .Some(.Model) }
     Kind { format: .Heic, family: .Image, code: "HEIC", ext: "heic", also: "heif hif", from: .Some(.Image), graded: true, slow: true }
     Kind { format: .WebP, family: .Image, code: "WEBP", ext: "webp", sign: "57454250", at: 8, from: .Some(.Image) }
     Kind { format: .Pdf, family: .Document, code: "PDF", ext: "pdf", sign: "255044462d", from: .Some(.Image), and_from: .Some(.Document), or_from: .Some(.Data) }
@@ -176,4 +177,26 @@ const FORMATS: [Kind; 118] = [
     Kind { format: .Woff2, family: .Font, code: "WOFF2", ext: "woff2", from: .Some(.Font) }
     Kind { format: .Woff, family: .Font, code: "WOFF", ext: "woff", from: .Some(.Font) }
     Kind { format: .Ttc, family: .Font, code: "TTC", ext: "ttc", also: "otc" }
+    Kind { format: .Glb, family: .Model, code: "GLB", ext: "glb", also: "glb2", from: .Some(.Model) }
+    Kind { format: .Gltf, family: .Model, code: "GLTF", ext: "gltf", also: "gltf2", from: .Some(.Model) }
+    Kind { format: .Stl, family: .Model, code: "STL", ext: "stl", also: "stlb", from: .Some(.Model) }
+    Kind { format: .Obj, family: .Model, code: "OBJ", ext: "obj", also: "objnomtl", from: .Some(.Model), by_name: true }
+    Kind { format: .ThreeMf, family: .Model, code: "3MF", ext: "3mf", from: .Some(.Model) }
+    Kind { format: .Ply, family: .Model, code: "PLY", ext: "ply", also: "plyb", sign: "706c790a 706c790d", from: .Some(.Model) }
+    Kind { format: .Dae, family: .Model, code: "DAE", ext: "dae", also: "collada", from: .Some(.Model) }
+    Kind { format: .X3d, family: .Model, code: "X3D", ext: "x3d", from: .Some(.Model) }
+    Kind { format: .Wrl, family: .Model, code: "WRL", ext: "wrl", also: "vrml", sign: "2356524d4c", from: .Some(.Model) }
+    Kind { format: .Amf, family: .Model, code: "AMF", ext: "amf", from: .Some(.Model) }
+    Kind { format: .Off, family: .Model, code: "OFF", ext: "off", from: .Some(.Model) }
+    Kind { format: .Usdz, family: .Model, code: "USDZ", ext: "usdz", slow: true }
+    Kind { format: .Usd, family: .Model, code: "USD", ext: "usd", also: "usda usdc", slow: true }
+    Kind { format: .Fbx, family: .Model, code: "FBX", ext: "fbx", also: "fbxa", slow: true }
+    Kind { format: .Step, family: .Model, code: "STEP", ext: "step", also: "stp p21", slow: true }
+    Kind { format: .Ifc, family: .Model, code: "IFC", ext: "ifc", slow: true }
+    Kind { format: .ThreeDs, family: .Model, code: "3DS", ext: "3ds" }
+    Kind { format: .Kmz, family: .Model, code: "KMZ", ext: "kmz" }
+    Kind { format: .Vox, family: .Model, code: "VOX", ext: "vox", sign: "564f5820" }
+    Kind { format: .Md2, family: .Model, code: "MD2", ext: "md2", sign: "49445032" }
+    Kind { format: .Xyz, family: .Model, code: "XYZ", ext: "xyz", by_name: true }
+    Kind { format: .Pcd, family: .Model, code: "PCD", ext: "pcd" }
 ]

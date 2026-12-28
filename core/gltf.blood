@@ -1,0 +1,405 @@
+/// glTF 2, as text and in one piece (GLB).
+namespace transfuse
+
+fn is_glb(d: [u8]) -> bool { starts(d, b"glTF") && d.len() > 20 }
+fn is_gltf(d: [u8]) -> bool {
+    let head = d[0..std.num.min<u64>(d.len(), 200)]
+    let k: u64 = 0
+    while k < head.len() && (head[k] <= 32 || head[k] == 0xef || head[k] == 0xbb || head[k] == 0xbf) { k += 1 }
+    if k >= d.len() || d[k] != '{' { return false }
+    has_word(d, b"\"asset\"") && (has_word(d, b"\"meshes\"") || has_word(d, b"\"nodes\""))
+}
+
+struct Gltf { g: Grove, root: u64 = 1, stores: Vec<Vec<u8>> = [] }
+
+priv fn data_uri(t: str) -> Option<Vec<u8>> {
+    if !t.starts_with("data:") { return .None }
+    let .Ok(at) = try t.find(",") else { return .None }
+    if !t[0..at].ends_with(";base64") { return .None }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(t[at + 1..t.len()]), .Standard) else { return .None }
+    .Some(move bytes)
+}
+
+/// The stretch of a store that a view stands for, and its step.
+priv fn Gltf.view_(f: Gltf, i: u64) -> Option<(u64, u64, u64, u64)> {
+    let v = f.g.nth(f.g.get(f.root, "bufferViews"), i)
+    if v == 0 { return .None }
+    let (store, from, long) = (f.g.count(f.g.get(v, "buffer"), 0), f.g.count(f.g.get(v, "byteOffset"), 0), f.g.count(f.g.get(v, "byteLength"), 0))
+    if store >= f.stores.len() || from > f.stores[store].len() { return .None }
+    .Some((store, from, std.num.min<u64>(long, f.stores[store].len() - from), f.g.count(f.g.get(v, "byteStride"), 0)))
+}
+
+priv fn piece_size(kind: u64) -> u64 { match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, _ => 4 } }
+
+/// The numbers of an accessor, `ways` for each thing, or none.
+priv fn Gltf.numbers(f: Gltf, i: u64) -> Option<(Vec<f64>, u64)> {
+    let a = f.g.nth(f.g.get(f.root, "accessors"), i)
+    if a == 0 { return .None }
+    let ways: u64 = match f.g.word(a, "type") { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "MAT4" => 16, _ => 4 }
+    let kind = f.g.count(f.g.get(a, "componentType"), 5126)
+    let count = f.g.count(f.g.get(a, "count"), 0)
+    let share = f.g.word(a, "normalized") == "true"
+    if count * ways > MOST_CORNERS { return .None }
+    let out: Vec<f64> = []
+    let whose = f.g.get(a, "bufferView")
+    if whose > 0 {
+        let .Some((store, from, long, step)) = f.view_(f.g.count(whose, 1000000000)) else { return .None }
+        let size = piece_size(kind)
+        if step == 0 { step = size * ways }
+        let start = f.g.count(f.g.get(a, "byteOffset"), 0)
+        if count > 0 && (start > long || (count - 1) * step + size * ways > long - start) { return .None }
+        for k in 0..count { for w in 0..ways { out.push(gltf_number(f.stores[store], from + start + k * step + w * size, kind, share)) } }
+    } else {
+        // Without a stretch everything is zero, so it takes no more room in the file however long it says to be.
+        if count > 4000000 { return .None }
+        out = Vec.filled(count * ways, 0.0)
+    }
+    let few = f.g.get(a, "sparse")
+    if few > 0 {
+        let (at, new) = (f.g.get(few, "indices"), f.g.get(few, "values"))
+        let (.Some((s1, o1, l1, _)), .Some((s2, o2, l2, _))) = (f.view_(f.g.count(f.g.get(at, "bufferView"), 1000000000)), f.view_(f.g.count(f.g.get(new, "bufferView"), 1000000000))) else { return .None }
+        let (p, q) = (f.g.count(f.g.get(at, "byteOffset"), 0), f.g.count(f.g.get(new, "byteOffset"), 0))
+        let k1 = f.g.count(f.g.get(at, "componentType"), 5125)
+        for k in 0..f.g.count(f.g.get(few, "count"), 0) {
+            if p + (k + 1) * piece_size(k1) > l1 || q + (k + 1) * ways * piece_size(kind) > l2 { break }
+            let to = std.num.max<f64>(gltf_number(f.stores[s1], o1 + p + k * piece_size(k1), k1, false), 0.0).to_u64()
+            if to < count { for w in 0..ways { out[to * ways + w] = gltf_number(f.stores[s2], o2 + q + (k * ways + w) * piece_size(kind), kind, share) } }
+        }
+    }
+    .Some((move out, ways))
+}
+priv fn gltf_number(d: [u8], at: u64, kind: u64, share: bool) -> f64 {
+    let v = number_from(d, at, piece_size(kind), kind == 5126, kind == 5120 || kind == 5122, LOW)
+    if !share { return v }
+    match kind { 5120 => std.f64.max(v / 127.0, -1.0), 5121 => v / 255.0, 5122 => std.f64.max(v / 32767.0, -1.0), 5123 => v / 65535.0, _ => v }
+}
+
+priv fn Gltf.dots(f: Gltf, i: u64) -> Vec<Dot3> {
+    let out: Vec<Dot3> = []
+    if f.numbers(i) is .Some((v, ways)) { if ways == 3 { for k in 0..v.len() / 3 { out.push(Dot3 { x: v[k * 3], y: v[k * 3 + 1], z: v[k * 3 + 2] }) } } }
+    out
+}
+
+priv fn Gltf.move_of(f: Gltf, n: u64) -> Move3 {
+    let m = f.g.reals(f.g.get(n, "matrix"))
+    if m.len() == 16 { return Move3 { m: [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]] } }
+    let (t, r, s) = (f.g.reals(f.g.get(n, "translation")), f.g.reals(f.g.get(n, "rotation")), f.g.reals(f.g.get(n, "scale")))
+    let out = Move3 {}
+    if s.len() == 3 { out = Move3.stretch(Dot3 { x: s[0], y: s[1], z: s[2] }) }
+    if r.len() == 4 { out = Move3.quaternion(r[0], r[1], r[2], r[3]).after(out) }
+    if t.len() == 3 { out = Move3.shift(Dot3 { x: t[0], y: t[1], z: t[2] }).after(out) }
+    out
+}
+
+fn read_gltf(d: [u8]) -> Model fails { Error } {
+    let kind: str = if is_glb(d) { "GLB" } else { "GLTF" }
+    let (text, inside): (str, Vec<u8>) = ("", [])
+    if is_glb(d) {
+        if LOW.u32(d, 4) != 2 { fail Error { message: "This GLB is from before version 2, which isn't supported." } }
+        let at: u64 = 12
+        while at + 8 <= d.len() {
+            let (long, tag) = (LOW.u32(d, at), LOW.u32(d, at + 4))
+            let part = d[at + 8..std.num.min<u64>(at + 8 + long, d.len())]
+            if tag == 0x4e4f534a && text.len() == 0 { text = std.text.from_utf8_lossy(part) }
+            if tag == 0x004e4942 && inside.len() == 0 { inside = part.to_vec() }
+            at += 8 + (long + 3) / 4 * 4
+        }
+    } else { text = letters_of(d) }
+    let .Some(g) = json_grove(text) else { fail shape_bad(kind) }
+    if g.names.len() < 2 { fail shape_bad(kind) }
+    for x in g.below[g.get(1, "extensionsRequired")] {
+        let name = g.text(x.to_u64())
+        if name == "KHR_draco_mesh_compression" || name.ends_with("_meshopt_compression") { fail Error { message: "The shapes in this ${kind} are packed with ${if name.contains("draco") { "Draco" } else { "meshopt" }}, which can't be read yet." } }
+    }
+    let f = Gltf { g: move g }
+    let away = false
+    for x in f.g.below[f.g.get(1, "buffers")] {
+        let uri = f.g.word(x.to_u64(), "uri")
+        if uri.len() == 0 { f.stores.push(inside.clone()) }
+        else if data_uri(uri) is .Some(b) { f.stores.push(move b) }
+        else { away = true; f.stores.push([]) }
+    }
+    if away { fail Error { message: "The shapes of this GLTF are in a second file next to it. Save it as GLB, which holds everything in one file." } }
+    let m = Model { step: 1.0, up: 'y' }
+    // Pictures by their number in the file, and where they came to stand here.
+    let seats: Vec<Option<u64>> = []
+    for x in f.g.below[f.g.get(1, "images")] {
+        let i = x.to_u64()
+        let bytes: Vec<u8> = []
+        if data_uri(f.g.word(i, "uri")) is .Some(b) { bytes = move b }
+        else if f.g.get(i, "bufferView") > 0 { if f.view_(f.g.count(f.g.get(i, "bufferView"), 1000000000)) is .Some((s, from, long, _)) { bytes = f.stores[s][from..from + long].to_vec() } }
+        if bytes.len() > 0 { seats.push(.Some(m.pictures.len())); m.pictures.push(move bytes) } else { seats.push(Option<u64>.None) }
+    }
+    let bends: Vec<Option<[f64; 5]>> = []
+    for x in f.g.below[f.g.get(1, "materials")] {
+        let i = x.to_u64()
+        let s = Finish { name: f.g.word(i, "name"), both: f.g.word(i, "doubleSided") == "true" }
+        let p = f.g.get(i, "pbrMetallicRoughness")
+        let old = f.g.get(f.g.get(i, "extensions"), "KHR_materials_pbrSpecularGlossiness")
+        let c = f.g.reals(if old > 0 { f.g.get(old, "diffuseFactor") } else { f.g.get(p, "baseColorFactor") })
+        s.colour = [1.0, 1.0, 1.0, 1.0]
+        if c.len() == 4 { s.colour = [from_straight(c[0]), from_straight(c[1]), from_straight(c[2]), c[3]] }
+        if f.g.word(i, "alphaMode") != "BLEND" { s.colour[3] = 1.0 }
+        s.metal = f.g.real(f.g.get(p, "metallicFactor"), 1.0)
+        s.rough = f.g.real(f.g.get(p, "roughnessFactor"), 1.0)
+        let e = f.g.reals(f.g.get(i, "emissiveFactor"))
+        if e.len() == 3 && f.g.get(i, "emissiveTexture") == 0 { s.glow = [from_straight(e[0]), from_straight(e[1]), from_straight(e[2])] }
+        let look = if old > 0 { f.g.get(old, "diffuseTexture") } else { f.g.get(p, "baseColorTexture") }
+        let bend: Option<[f64; 5]> = .None
+        if look > 0 {
+            let t = f.g.nth(f.g.get(1, "textures"), f.g.count(f.g.get(look, "index"), 1000000000))
+            let from = f.g.get(t, "source")
+            for e in f.g.below[f.g.get(t, "extensions")] { if f.g.get(e.to_u64(), "source") > 0 { from = f.g.get(e.to_u64(), "source") } }
+            let n = f.g.count(from, 1000000000)
+            if n < seats.len() { s.picture = seats[n] }
+            let shift = f.g.get(f.g.get(look, "extensions"), "KHR_texture_transform")
+            if shift > 0 {
+                let (o, k) = (f.g.reals(f.g.get(shift, "offset")), f.g.reals(f.g.get(shift, "scale")))
+                if o.len() != 2 { o = [0.0, 0.0] }
+                if k.len() != 2 { k = [1.0, 1.0] }
+                bend = .Some([o[0], o[1], k[0], k[1], f.g.real(f.g.get(shift, "rotation"), 0.0)])
+            }
+        }
+        m.finishes.push(move s)
+        bends.push(bend)
+    }
+    // Where every node stands in the world.
+    let nodes = f.g.get(1, "nodes")
+    let count = f.g.size(nodes)
+    let places: Vec<Option<Move3>> = Vec.filled(count, Option<Move3>.None)
+    let tops: Vec<u64> = []
+    let scene = f.g.nth(f.g.get(1, "scenes"), f.g.count(f.g.get(1, "scene"), 0))
+    if scene > 0 { for x in f.g.below[f.g.get(scene, "nodes")] { tops.push(f.g.count(x.to_u64(), 1000000000)) } }
+    else {
+        let child: Vec<bool> = Vec.filled(count, false)
+        for i in 0..count { for x in f.g.below[f.g.get(f.g.nth(nodes, i), "children")] { let k = f.g.count(x.to_u64(), 1000000000); if k < count { child[k] = true } } }
+        for i in 0..count { if !child[i] { tops.push(i) } }
+    }
+    let roads: Vec<(u64, Move3)> = []
+    for t in tops { roads.push((t, Move3 {})) }
+    let order: Vec<u64> = []
+    while roads.try_pop() is .Some((i, over)) {
+        if i >= count { continue }
+        // A node has one place. More would be a ring, or a mistake.
+        if places[i] is .Some(_) { continue }
+        let t = over.after(f.move_of(f.g.nth(nodes, i)))
+        places[i] = .Some(t)
+        order.push(i)
+        for x in f.g.below[f.g.get(f.g.nth(nodes, i), "children")] { roads.push((f.g.count(x.to_u64(), 1000000000), t)) }
+    }
+    let corners: u64 = 0
+    for i in order {
+        let n = f.g.nth(nodes, i)
+        let e = f.g.nth(f.g.get(1, "meshes"), f.g.count(f.g.get(n, "mesh"), 1000000000))
+        if e == 0 { continue }
+        let bones: Vec<Move3> = []
+        let skin = f.g.nth(f.g.get(1, "skins"), f.g.count(f.g.get(n, "skin"), 1000000000))
+        if skin > 0 {
+            let back: Vec<f64> = []
+            if f.numbers(f.g.count(f.g.get(skin, "inverseBindMatrices"), 1000000000)) is .Some((v, _)) { back = move v }
+            let list = f.g.get(skin, "joints")
+            for k in 0..f.g.size(list) {
+                let j = f.g.count(f.g.nth(list, k), 1000000000)
+                let t: Move3 = if j < count { places[j] ?? Move3 {} } else { Move3 {} }
+                if (k + 1) * 16 <= back.len() { let o = k * 16; t = t.after(Move3 { m: [back[o], back[o + 4], back[o + 8], back[o + 12], back[o + 1], back[o + 5], back[o + 9], back[o + 13], back[o + 2], back[o + 6], back[o + 10], back[o + 14]] }) }
+                bones.push(t)
+            }
+        }
+        for x in f.g.below[f.g.get(e, "primitives")] {
+            let p = x.to_u64()
+            let has = f.g.get(p, "attributes")
+            let mode = f.g.count(f.g.get(p, "mode"), 4)
+            if mode == 1 || mode == 2 || mode == 3 { continue }
+            let b = Mesh { name: f.g.word(n, "name"), at: f.dots(f.g.count(f.g.get(has, "POSITION"), 1000000000)) }
+            if b.name.len() == 0 { b.name = f.g.word(e, "name") }
+            let size = b.at.len()
+            if size == 0 { continue }
+            if f.g.get(has, "NORMAL") > 0 { b.lean = f.dots(f.g.count(f.g.get(has, "NORMAL"), 1000000000)) }
+            let s = f.g.count(f.g.get(p, "material"), 1000000000)
+            let bend: Option<[f64; 5]> = if s < bends.len() { bends[s] } else { Option<[f64; 5]>.None }
+            if f.g.get(has, "TEXCOORD_0") > 0 { if f.numbers(f.g.count(f.g.get(has, "TEXCOORD_0"), 1000000000)) is .Some((v, 2)) { for k in 0..v.len() / 2 {
+                let (u, w) = (v[k * 2], v[k * 2 + 1])
+                if bend is .Some(q) {
+                    let (sin, cos) = std.f64.sin_cos(q[4])
+                    let (a, b) = (u * q[2], w * q[3])
+                    u = cos * a + sin * b + q[0]
+                    w = cos * b - sin * a + q[1]
+                }
+                b.spot.push((u, 1.0 - w))
+            } } }
+            if f.g.get(has, "COLOR_0") > 0 { if f.numbers(f.g.count(f.g.get(has, "COLOR_0"), 1000000000)) is .Some((v, ways)) { if ways >= 3 { for k in 0..v.len() / ways {
+                b.tint.push(packed_tint(from_straight(v[k * ways]), from_straight(v[k * ways + 1]), from_straight(v[k * ways + 2]), if ways == 4 { v[k * ways + 3] } else { 1.0 }))
+            } } } }
+            let order_: Vec<u32> = []
+            if f.g.get(p, "indices") > 0 {
+                let .Some((v, _)) = f.numbers(f.g.count(f.g.get(p, "indices"), 1000000000)) else { fail shape_bad(kind) }
+                for k in v { order_.push(if k >= 0.0 && k < 4294967295.0 { k.to_u32() } else { NO_SKIN }) }
+            } else { for k in 0..size { order_.push(k.to_u32()) } }
+            corners += order_.len() + size
+            if corners > MOST_CORNERS { fail Error { message: "This ${kind} holds too many shapes to open." } }
+            if mode >= 4 {
+                let c = order_
+                if mode == 4 { for k in 0..c.len() / 3 { b.face([c[k * 3], c[k * 3 + 1], c[k * 3 + 2]]) } }
+                else { for k in 2..std.num.max<u64>(c.len(), 2) { if mode == 6 { b.face([c[0], c[k - 1], c[k]]) } else if k % 2 == 0 { b.face([c[k - 2], c[k - 1], c[k]]) } else { b.face([c[k - 1], c[k - 2], c[k]]) } } }
+                if s < m.finishes.len() { b.skin = Vec.filled(b.ends.len(), s.to_u32()) }
+            }
+            // Bones move the points, and then the place of the node itself doesn't count.
+            let (jo, we) = (f.g.get(has, "JOINTS_0"), f.g.get(has, "WEIGHTS_0"))
+            let placed = false
+            if bones.len() > 0 && jo > 0 && we > 0 { if f.numbers(f.g.count(jo, 1000000000)) is .Some((j, 4)) { if f.numbers(f.g.count(we, 1000000000)) is .Some((w, 4)) { if j.len() == size * 4 && w.len() == size * 4 {
+                placed = true
+                for k in 0..size {
+                    let t: [f64; 12] = [0.0; 12]
+                    let sum = 0.0f64
+                    for q in 0..4u64 { let (bone, share) = (j[k * 4 + q].to_u64(), w[k * 4 + q]); if share != 0.0 && bone < bones.len() { sum += share; for r in 0..12u64 { t[r] += bones[bone].m[r] * share } } }
+                    if sum <= 0.0 { continue }
+                    for r in 0..12u64 { t[r] /= sum }
+                    let to = Move3 { m: t }
+                    b.at[k] = to.on(b.at[k])
+                    if k < b.lean.len() { b.lean[k] = to.upright().along(b.lean[k]).unit() }
+                }
+            } } } }
+            if !placed { if places[i] is .Some(t) { b.shift(t) } }
+            m.meshes.push(move b)
+        }
+    }
+    m
+}
+
+// --- Writing ---
+
+priv struct Store { bytes: Vec<u8> = [], views: Vec<u8> = [], reads: Vec<u8> = [], n: u64 = 0, reads_n: u64 = 0 }
+
+/// Closes a stretch that began at `from` and gives its number.
+priv fn Store.view_(mut s: Store, from: u64, target: u64) -> u64 {
+    let long = s.bytes.len() - from
+    while s.bytes.len() % 4 != 0 { s.bytes.push(0u8) }
+    if s.n > 0 { s.views.push(',') }
+    put_words(mut s.views, "{\"buffer\":0,\"byteOffset\":${from},\"byteLength\":${long}${if target > 0 { ",\"target\":${target}" } else { "" }}}")
+    s.n += 1
+    s.n - 1
+}
+priv fn Store.read(mut s: Store, view_: u64, kind: u64, type_: str, count: u64, more: str) -> u64 {
+    if s.reads_n > 0 { s.reads.push(',') }
+    put_words(mut s.reads, "{\"bufferView\":${view_},\"componentType\":${kind},\"type\":\"${type_}\",\"count\":${count}${more}}")
+    s.reads_n += 1
+    s.reads_n - 1
+}
+
+fn write_gltf(m: Model, packed: bool) -> Vec<u8> {
+    let s = Store {}
+    let (nodes, meshes, skins, images): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [], [])
+    let pictures: Vec<Option<u64>> = []
+    let n: u64 = 0
+    for p in m.pictures {
+        let kind = detect("", p)
+        let bytes: Vec<u8> = []
+        if kind == .Some(.Png) || kind == .Some(.Jpeg) { bytes = p.clone() }
+        else if kind is .Some(k) { if k.family() == .Image && k != .Eps { if (try convert(p, k, .Png)) is .Ok(made) { bytes = move made } } }
+        if bytes.len() == 0 { pictures.push(Option<u64>.None); continue }
+        let from = s.bytes.len()
+        s.bytes.push_bytes(bytes)
+        let v = s.view_(from, 0)
+        if n > 0 { images.push(',') }
+        put_words(mut images, "{\"bufferView\":${v},\"mimeType\":\"${if kind == .Some(.Jpeg) { "image/jpeg" } else { "image/png" }}\"}")
+        pictures.push(.Some(n))
+        n += 1
+    }
+    for i in 0..m.finishes.len() {
+        let f = m.finishes[i].clone()
+        if i > 0 { skins.push(',') }
+        put_words(mut skins, "{${if f.name.len() > 0 { "\"name\":${std.json.encode(f.name)}," } else { "" }}\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+        for k in 0..3u64 { put_real(mut skins, to_straight(f.colour[k])); skins.push(',') }
+        put_real(mut skins, f.colour[3])
+        put_words(mut skins, "],\"metallicFactor\":"); put_real(mut skins, std.f64.clamp(f.metal, 0.0, 1.0))
+        put_words(mut skins, ",\"roughnessFactor\":"); put_real(mut skins, std.f64.clamp(f.rough, 0.0, 1.0))
+        if f.picture is .Some(p) { if pictures[p] is .Some(k) { put_words(mut skins, ",\"baseColorTexture\":{\"index\":${k}}") } }
+        skins.push('}')
+        if f.glow[0] + f.glow[1] + f.glow[2] > 0.0 { put_words(mut skins, ",\"emissiveFactor\":["); for k in 0..3u64 { if k > 0 { skins.push(',') }; put_real(mut skins, to_straight(std.f64.clamp(f.glow[k], 0.0, 1.0))) }; skins.push(']') }
+        if f.colour[3] < 0.999 { put_words(mut skins, ",\"alphaMode\":\"BLEND\"") }
+        if f.both { put_words(mut skins, ",\"doubleSided\":true") }
+        skins.push('}')
+    }
+    for i in 0..m.meshes.len() {
+        let e = m.meshes[i]
+        let count = e.at.len()
+        let (lo, hi) = (Dot3 { x: 1.0e300, y: 1.0e300, z: 1.0e300 }, Dot3 { x: -1.0e300, y: -1.0e300, z: -1.0e300 })
+        let from = s.bytes.len()
+        for p in e.at {
+            put_f32(mut s.bytes, p.x); put_f32(mut s.bytes, p.y); put_f32(mut s.bytes, p.z)
+            lo = Dot3 { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y), z: std.f64.min(lo.z, p.z) }
+            hi = Dot3 { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y), z: std.f64.max(hi.z, p.z) }
+        }
+        let v = s.view_(from, 34962)
+        let ends: Vec<u8> = []
+        put_words(mut ends, ",\"min\":["); put_real(mut ends, lo.x); ends.push(','); put_real(mut ends, lo.y); ends.push(','); put_real(mut ends, lo.z)
+        put_words(mut ends, "],\"max\":["); put_real(mut ends, hi.x); ends.push(','); put_real(mut ends, hi.y); ends.push(','); put_real(mut ends, hi.z); ends.push(']')
+        let has = "\"POSITION\":${s.read(v, 5126, "VEC3", count, std.text.from_utf8_lossy(ends))}"
+        let whole = e.lean.len() > 0
+        for p in e.lean { if p == (Dot3 {}) { whole = false; break } }
+        if whole {
+            let from = s.bytes.len()
+            for p in e.lean { put_f32(mut s.bytes, p.x); put_f32(mut s.bytes, p.y); put_f32(mut s.bytes, p.z) }
+            let v = s.view_(from, 34962)
+            has = "${has},\"NORMAL\":${s.read(v, 5126, "VEC3", count, "")}"
+        }
+        if e.spot.len() > 0 {
+            let from = s.bytes.len()
+            for p in e.spot { put_f32(mut s.bytes, p.0); put_f32(mut s.bytes, 1.0 - p.1) }
+            let v = s.view_(from, 34962)
+            has = "${has},\"TEXCOORD_0\":${s.read(v, 5126, "VEC2", count, "")}"
+        }
+        if e.tint.len() > 0 {
+            let from = s.bytes.len()
+            for t in e.tint { for k in 0..4u64 { let v = tint_part(t, k).to_f64() / 255.0; push_low(mut s.bytes, ((if k < 3 { to_straight(v) } else { v }) * 65535.0 + 0.5).to_u64(), 2) } }
+            let v = s.view_(from, 34962)
+            has = "${has},\"COLOR_0\":${s.read(v, 5123, "VEC4", count, ",\"normalized\":true")}"
+        }
+        if i > 0 { meshes.push(','); nodes.push(',') }
+        let name: str = if e.name.len() > 0 { "\"name\":${std.json.encode(e.name)}," } else { "" }
+        put_words(mut nodes, "{${name}\"mesh\":${i}}")
+        put_words(mut meshes, "{${name}\"primitives\":[")
+        if e.ends.len() == 0 { put_words(mut meshes, "{\"attributes\":{${has}},\"mode\":0}") } else {
+            let (tri, whose) = e.triangles()
+            // One part for each finish, all with the same points.
+            let kinds: Vec<u32> = []
+            for f in 0..e.ends.len() { let k = e.skin_of(f); if !kinds.contains(k) { kinds.push(k) } }
+            for j in 0..kinds.len() {
+                let from = s.bytes.len()
+                let n: u64 = 0
+                for t in 0..whose.len() { if e.skin_of(whose[t].to_u64()) == kinds[j] { for c in 0..3u64 { push_low(mut s.bytes, tri[t * 3 + c].to_u64(), 4) }; n += 3 } }
+                let v = s.view_(from, 34963)
+                let r = s.read(v, 5125, "SCALAR", n, "")
+                put_words(mut meshes, "${if j > 0 { "," } else { "" }}{\"attributes\":{${has}},\"indices\":${r}${if kinds[j] != NO_SKIN { ",\"material\":${kinds[j]}" } else { "" }}}")
+            }
+        }
+        put_words(mut meshes, "]}")
+    }
+    let out: Vec<u8> = []
+    put_words(mut out, "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Transfuse\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+    for i in 0..m.meshes.len() { if i > 0 { out.push(',') }; put_count(mut out, i) }
+    put_words(mut out, "]}],\"nodes\":["); out.push_bytes(nodes)
+    put_words(mut out, "],\"meshes\":["); out.push_bytes(meshes)
+    if skins.len() > 0 { put_words(mut out, "],\"materials\":["); out.push_bytes(skins) }
+    if n > 0 {
+        put_words(mut out, "],\"images\":["); out.push_bytes(images)
+        put_words(mut out, "],\"textures\":[")
+        for i in 0..n { put_words(mut out, "${if i > 0 { "," } else { "" }}{\"source\":${i}}") }
+    }
+    put_words(mut out, "],\"accessors\":["); out.push_bytes(s.reads)
+    put_words(mut out, "],\"bufferViews\":["); out.push_bytes(s.views)
+    put_words(mut out, "],\"buffers\":[{\"byteLength\":${s.bytes.len()}")
+    if !packed {
+        put_words(mut out, ",\"uri\":\"data:application/octet-stream;base64,")
+        put_words(mut out, std.enc.base64_str(s.bytes, .Standard))
+        out.push('"')
+    }
+    put_words(mut out, "}]}")
+    if !packed { return out }
+    while out.len() % 4 != 0 { out.push(' ') }
+    let glb = b"glTF".to_vec()
+    push_low(mut glb, 2, 4); push_low(mut glb, 12 + 8 + out.len() + 8 + s.bytes.len(), 4)
+    push_low(mut glb, out.len(), 4); glb.push_bytes(b"JSON"); glb.push_bytes(out)
+    push_low(mut glb, s.bytes.len(), 4); glb.push_bytes(b"BIN\0"); glb.push_bytes(s.bytes)
+    glb
+}

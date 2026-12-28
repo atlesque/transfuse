@@ -25,6 +25,9 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | ZIP (also JAR, APK, IPA and XPI), TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, 7Z, RAR, LZH | ZIP, TAR, TGZ, TBZ2, TXZ or TZST. One file by itself also GZ, BZ2, XZ or ZST |
 | CBZ, CBR, CB7, CBT (comic books) | PDF, or any of the archives above |
 | TTF, OTF, WOFF, WOFF2, TTC (font collections) | TTF, OTF, WOFF or WOFF2 |
+| GLB and GLTF, STL, OBJ, 3MF, PLY, DAE (Collada), X3D, WRL (VRML), AMF, OFF | any of the others, or a PNG or JPG of the model |
+| STEP (CAD), IFC (buildings), FBX, USD and USDZ, 3DS, KMZ (Google Earth), VOX (MagicaVoxel), MD2 (Quake II) | any of the 3D models above, or a PNG or JPG |
+| XYZ, PCD (loose points) | PLY, GLB, GLTF, OBJ, OFF, or a PNG or JPG |
 
 HEIC photos come out the right way up, in standard sRGB colours. Transparency is kept; depth maps and extra pictures in the same file are left out. MP3, M4A, OGG, OPUS and HEIC come in three qualities: small, good and best. For stereo music, MP3 uses 128, 192 or 320 kbit/s. M4A and OGG use what the sound needs, for most music around 100, 160 or 240 kbit/s. OPUS does too, around 85, 140 or 240, and always at 48,000 samples a second. HE-AAC is only read: an M4A is saved as ordinary AAC. All of these save mono or stereo, so surround sound is mixed down. JPG, HEIC, MP3, M4A, OGG, OPUS and GIF lose some detail by design, and an ICO is at most 256 pixels wide. A JPG goes into a PDF unchanged. Animated GIFs keep their first frame, TIFFs their first page and workbooks their first sheet. Songs keep their title, artist, album, other tags and one cover picture. Documents keep their text, headings, lists, tables and links, but not their pictures or page layout.
 
@@ -50,6 +53,12 @@ In a browser on an Apple Silicon Mac, a 12-megapixel photo or a four-minute song
 - **Archives** ([`lzma.blood`](core/lzma.blood), [`ppmd.blood`](core/ppmd.blood), [`packing.blood`](core/packing.blood), [`lha.blood`](core/lha.blood), [`sevenzip.blood`](core/sevenzip.blood), [`rar.blood`](core/rar.blood)): 7Z from 7-Zip in 17 ways of packing, RAR from versions 3 to 7 and LZH from jLHA in 9 ways give back the same files, names and dates. What Transfuse saves, 7-Zip, unzip, tar and bsdtar open.
 - **Fonts** ([`font.blood`](core/font.blood), [`outlines.blood`](core/outlines.blood), [`brotli_write.blood`](core/brotli_write.blood)): between TTF or OTF and the web fonts, every table stays the same. A WOFF2 is 7 to 10% larger than with Google's packer, a WOFF about 5% smaller than with fontTools. From TTF to OTF or back the curves are drawn anew, and FreeType shows both the same to within 3% of the ink.
 
+## Its own 3D models
+
+- **Open and save** ([`gltf.blood`](core/gltf.blood), [`mesh_files.blood`](core/mesh_files.blood), [`scene_files.blood`](core/scene_files.blood), [`world_files.blood`](core/world_files.blood)): trimesh, Assimp, MeshLab and lib3mf read back the same bodies, and the makers of glTF have a checker that finds no errors or warnings in GLB and GLTF.
+- **STEP and IFC** ([`drafting.blood`](core/drafting.blood), [`solids.blood`](core/solids.blood), [`building.blood`](core/building.blood)): these hold exact curves, which become triangles. On 22 test files the volume is within 1% of what OpenCascade measures, and every body is closed. In a building, windows and doors are cut out of the walls. Of 36 kinds of parts, the ones that IfcOpenShell opens came out with the same size, except for a Z-beam and models placed by way of another origin, where we follow the text of the standard.
+- **USD and FBX** ([`usd.blood`](core/usd.blood), [`fbx.blood`](core/fbx.blood)): scenes from Blender, Assimp and OpenUSD have the same triangles in the same places.
+
 ## Its own PDF
 
 - **Writing** ([`pdf_write.blood`](core/pdf_write.blood)): documents and tables become pages of A4 with headings, lists, tables, links, code and quotes, page numbers, and the headings as a list beside the pages. The letters travel inside the file, so it looks the same everywhere. A table that is too wide lies on its side, gets smaller letters, and is cut in parts when that isn't enough. Its first row comes back on every page. Poppler, qpdf and the PDF engine of Chrome open the files without a remark.
@@ -64,8 +73,8 @@ The [roadmap](ROADMAP.md) lists the formats that other open source converters kn
 Every format is one row in [`kinds.blood`](core/kinds.blood). That row says how to recognise it, what can be saved as it, and where it stands in the lists. The interface, the command line and the sizes all follow from the table.
 
 1. Add the name to `Format` and a row to `FORMATS`.
-2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown, sound samples, timed lines, packed files or font tables. A writer does the reverse.
-3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood), [`sound.blood`](core/sound.blood), [`subtitles.blood`](core/subtitles.blood), [`bundle.blood`](core/bundle.blood) or [`font.blood`](core/font.blood).
+2. Write a reader, a writer or both. A reader turns the file into what its family shares: pixels, rows, Markdown, sound samples, timed lines, packed files, font tables or triangles. A writer does the reverse.
+3. Point to them in the family's file: [`picture.blood`](core/picture.blood), [`data.blood`](core/data.blood), [`paper.blood`](core/paper.blood), [`sound.blood`](core/sound.blood), [`subtitles.blood`](core/subtitles.blood), [`bundle.blood`](core/bundle.blood), [`font.blood`](core/font.blood) or [`models.blood`](core/models.blood).
 
 Writers of documents can start from [`parts.blood`](core/parts.blood), which takes any document apart into headings, paragraphs, lists and tables.
 
@@ -96,7 +105,7 @@ You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-
 ```bash
 blood test                          # unit tests
 scripts/build-native.sh             # build/transfuse, plus Transfuse.app (macOS) or transfuse-studio (Linux)
-scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, 7-Zip, RAR, jLHA and the libraries in scripts/checks when they are there
+scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, 7-Zip, RAR, jLHA, Assimp and the libraries in scripts/checks when they are there
 scripts/build-web.sh                # the site, in dist/
 ```
 
@@ -137,6 +146,10 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Pictures with more light than a screen can show (HDR, PFM, EXR, FITS and some DDS) are turned into ordinary ones, and saving as HDR or PFM doesn't bring that light back. EXR with DWA packing or with only separate depth samples is refused.
 - Of a moving pointer, a scan with several slices and pixel art with several frames, the first picture is taken. Scans packed with JPEG 2000 are refused, and a scan is shown with the brightness its file asks for. Don't use the result to judge a scan.
 - An EPS is run as the little program it is, and only its first page is drawn. CMYK colours follow PostScript's own simple rule, not a printer's profile. Letters whose font isn't in the file are drawn with a plain font of ours, at the widths of Times when they ask for that. Fonts in the CFF form and Asian fonts named by an outside table are refused or left out.
+- 3D models keep their shape, names, colours and plain finishes. Pictures on them are kept between GLB, GLTF, USDZ and FBX when they are inside the file, and saved only in GLB and GLTF. Movement, bones, cameras and lamps are left out. Of something that moves you get one moment.
+- STL, 3MF and AMF count in millimetres and GLB, GLTF, X3D and WRL in metres, and Transfuse converts between those. OBJ, PLY, OFF and the loose points don't say what they count in, or which way is up, so their numbers stay as they are.
+- Bodies in STEP and IFC are cut into flat pieces that are off by about a thousandth of their size at most. Sketches, dimensions, layers and the properties of a building are left out. Where a hole is cut out of an IFC wall, the triangles around it fit but don't share all their corners.
+- GLTF files that need a second file, or that are packed with Draco or meshopt, are refused, and so are VRML 1 and FBX from before 2011. A USD that only points to other files can't be opened by itself; a USDZ can.
 - EMF files with only the newer EMF+ drawing inside are refused. Text in an EMF or WMF has been tested in Latin letters only.
 - Krita and OpenRaster give the finished picture their program stored inside. They were tested with files made by hand after the description, not with ones saved by those programs.
 - FLAC files hold 16 or 24 bits per sample. 8-bit sound becomes 16-bit, and 32-bit whole-number sound is refused.

@@ -1,0 +1,114 @@
+/// Draws a 3D model, seen from a little above and to the side, in the colours it has.
+namespace transfuse
+
+/// `fine`: how many dots stand for one on each side, against stairs along the edges.
+fn draw_model(src: Model, wide: u64, tall: u64, fine: u64) -> image.Image {
+    let (w, h) = (wide * fine, tall * fine)
+    let (lo, hi) = src.box3()
+    let mid = lo.plus(hi).by(0.5)
+    let far = std.f64.max(hi.less(lo).long() / 2.0, 1.0e-30)
+    // Everything in a ball of size one, with y up.
+    let t = Move3.stretch(Dot3 { x: 1.0 / far, y: 1.0 / far, z: 1.0 / far }).after(Move3.shift(mid.by(-1.0)))
+    if src.up == 'z' { t = (Move3 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0] }).after(t) }
+    let view = Move3.spin(Dot3 { x: 1.0 }, 0.42).after(Move3.spin(Dot3 { y: 1.0 }, -0.6)).after(t)
+    let turn = view.upright()
+    let away = 4.0
+    let (x0, x1, y0, y1): (f64, f64, f64, f64) = (1.0e9, -1.0e9, 1.0e9, -1.0e9)
+    for e in src.meshes { for p in e.at {
+        let q = view.on(p)
+        let (x, y) = (q.x / (away - q.z), q.y / (away - q.z))
+        x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y)
+    } }
+    let k = std.f64.min(w.to_f64() * 0.9 / std.f64.max(x1 - x0, 1.0e-6), h.to_f64() * 0.9 / std.f64.max(y1 - y0, 1.0e-6))
+    let (cx, cy) = (w.to_f64() / 2.0 - (x0 + x1) / 2.0 * k, h.to_f64() / 2.0 + (y0 + y1) / 2.0 * k)
+    let near: Vec<f32> = Vec.filled(w * h, -1000.0f32)
+    let ink: Vec<u32> = Vec.filled(w * h, 0u32)
+    let pictures: Vec<Option<image.Image>> = []
+    for p in src.pictures {
+        let f = detect("", p)
+        pictures.push(if f is .Some(kind) { if kind.family() == .Image && kind != .Eps { if (try decode_image(p, kind)) is .Ok(made) { .Some(made) } else { Option<image.Image>.None } } else { Option<image.Image>.None } } else { Option<image.Image>.None })
+    }
+    let (sun, sky) = ((Dot3 { x: 0.45, y: 0.75, z: 0.65 }).unit(), (Dot3 { x: -0.8, y: 0.1, z: 0.35 }).unit())
+    let plain = Finish {}
+    // What light shines through comes last.
+    for pass in 0..2u64 { for e in src.meshes {
+        let seen: Vec<Dot3> = Vec.with_capacity<Dot3>(e.at.len())
+        for p in e.at { let q = view.on(p); seen.push(Dot3 { x: cx + q.x / (away - q.z) * k, y: cy - q.y / (away - q.z) * k, z: q.z }) }
+        if e.ends.len() == 0 {
+            if pass == 1 { continue }
+            let r = std.num.max<i64>(h.to_i64() / 500, if e.at.len() < 5000 { 2 } else { 1 })
+            for i in 0..seen.len() {
+                let c = if e.tint.len() > 0 { e.tint[i] | 0xff000000u32 } else { 0xffd0d0d0u32 }
+                let (x, y) = (seen[i].x.to_i64(), seen[i].y.to_i64())
+                for dy in 0..r { for dx in 0..r { let (px, py) = (x + dx, y + dy); if px >= 0 && py >= 0 && px < w.to_i64() && py < h.to_i64() { let o = py.to_u64() * w + px.to_u64(); if seen[i].z.to_f32() > near[o] { near[o] = seen[i].z.to_f32(); ink[o] = c } } } }
+            }
+            continue
+        }
+        let (tri, whose) = e.triangles()
+        for i in 0..whose.len() {
+            let v: [u64; 3] = [tri[i * 3].to_u64(), tri[i * 3 + 1].to_u64(), tri[i * 3 + 2].to_u64()]
+            let skin = e.skin_of(whose[i].to_u64())
+            let s = if skin == NO_SKIN { plain.clone() } else { src.finishes[skin.to_u64()].clone() }
+            if (s.colour[3] < 0.99) != (pass == 1) { continue }
+            let (a, b, c) = (seen[v[0]], seen[v[1]], seen[v[2]])
+            let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+            if !(area > 1.0e-9 || area < -1.0e-9) { continue }
+            let flat = turn.along(e.at[v[1]].less(e.at[v[0]]).cross(e.at[v[2]].less(e.at[v[0]]))).unit()
+            // One light for each corner, or one for all.
+            let light: [f64; 3] = [0.0; 3]
+            for j in 0..3u64 {
+                let n = if e.lean.len() > 0 { turn.along(e.lean[v[j]]).unit() } else { flat }
+                if n == (Dot3 {}) { n = flat }
+                if (if e.lean.len() > 0 { flat.z } else { n.z }) < 0.0 { n = n.by(-1.0) }
+                light[j] = 0.3 + 0.62 * std.f64.max(n.dot(sun), 0.0) + 0.22 * std.f64.max(n.dot(sky), 0.0)
+            }
+            let (left, right) = (std.f64.min(a.x, std.f64.min(b.x, c.x)), std.f64.max(a.x, std.f64.max(b.x, c.x)))
+            let (top, low) = (std.f64.min(a.y, std.f64.min(b.y, c.y)), std.f64.max(a.y, std.f64.max(b.y, c.y)))
+            let (px, py) = (std.f64.clamp(left, 0.0, w.to_f64()).to_u64(), std.f64.clamp(top, 0.0, h.to_f64()).to_u64())
+            let (qx, qy) = (std.num.min<u64>(std.f64.clamp(right, 0.0, w.to_f64()).to_u64() + 1, w), std.num.min<u64>(std.f64.clamp(low, 0.0, h.to_f64()).to_u64() + 1, h))
+            for y in py..qy { for x in px..qx {
+                let (fx, fy) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+                let g1 = ((fx - a.x) * (c.y - a.y) - (fy - a.y) * (c.x - a.x)) / area
+                let g2 = ((b.x - a.x) * (fy - a.y) - (b.y - a.y) * (fx - a.x)) / area
+                let g0 = 1.0 - g1 - g2
+                if g0 < 0.0 || g1 < 0.0 || g2 < 0.0 { continue }
+                // What is further away takes less room, also within one triangle.
+                let (d0, d1, d2) = (g0 / (away - a.z), g1 / (away - b.z), g2 / (away - c.z))
+                let far = d0 + d1 + d2
+                g0 = d0 / far; g1 = d1 / far; g2 = d2 / far
+                let z = (a.z * g0 + b.z * g1 + c.z * g2).to_f32()
+                let o = y * w + x
+                if z <= near[o] { continue }
+                let colour: [f64; 4] = s.colour
+                if e.tint.len() > 0 { for j in 0..4u64 { colour[j] = (if skin == NO_SKIN { 1.0 } else { colour[j] }) * (tint_part(e.tint[v[0]], j).to_f64() * g0 + tint_part(e.tint[v[1]], j).to_f64() * g1 + tint_part(e.tint[v[2]], j).to_f64() * g2) / 255.0 } }
+                if s.picture is .Some(p) { if e.spot.len() > 0 { if pictures[p] is .Some(img) {
+                    let (tx, ty) = (e.spot[v[0]].0 * g0 + e.spot[v[1]].0 * g1 + e.spot[v[2]].0 * g2, 1.0 - (e.spot[v[0]].1 * g0 + e.spot[v[1]].1 * g1 + e.spot[v[2]].1 * g2))
+                    let sx = std.num.min<u64>(((tx - std.f64.floor(tx)) * img.w.to_f64()).to_u64(), img.w.to_u64() - 1)
+                    let sy = std.num.min<u64>(((ty - std.f64.floor(ty)) * img.h.to_f64()).to_u64(), img.h.to_u64() - 1)
+                    let q = (sy * img.w.to_u64() + sx) * 4
+                    // Holes in a picture are holes in what it is on.
+                    if img.pixels[q + 3] < 128u8 { continue }
+                    for j in 0..3u64 { colour[j] = colour[j] * img.pixels[q + j].to_f64() / 255.0 }
+                } } }
+                let l = light[0] * g0 + light[1] * g1 + light[2] * g2
+                let (r, gr, bl) = (colour[0] * l + s.glow[0], colour[1] * l + s.glow[1], colour[2] * l + s.glow[2])
+                if pass == 0 { near[o] = z; ink[o] = packed_tint(r, gr, bl, 1.0) } else {
+                    let (f, under) = (std.f64.clamp(colour[3], 0.0, 1.0), ink[o])
+                    let base = tint_part(under, 3).to_f64() / 255.0
+                    let all = f + base * (1.0 - f)
+                    if all <= 0.0 { continue }
+                    let rest = base * (1.0 - f) / 255.0
+                    ink[o] = packed_tint((r * f + tint_part(under, 0).to_f64() * rest) / all, (gr * f + tint_part(under, 1).to_f64() * rest) / all, (bl * f + tint_part(under, 2).to_f64() * rest) / all, all)
+                }
+            } }
+        }
+    } }
+    let px: Vec<u8> = Vec.with_capacity<u8>(wide * tall * 4)
+    for y in 0..tall { for x in 0..wide {
+        let sum: [u64; 4] = [0, 0, 0, 0]
+        for j in 0..fine { for i in 0..fine { let c = ink[(y * fine + j) * w + x * fine + i]; let a = tint_part(c, 3).to_u64(); for q in 0..3u64 { sum[q] += tint_part(c, q).to_u64() * a }; sum[3] += a } }
+        for q in 0..3u64 { px.push(if sum[3] > 0 { (sum[q] / sum[3]).to_u8() } else { 0u8 }) }
+        px.push((sum[3] / (fine * fine)).to_u8())
+    } }
+    image.Image { w: wide.to_u32(), h: tall.to_u32(), pixels: move px }
+}

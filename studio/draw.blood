@@ -188,7 +188,7 @@ priv fn welcome(s: State, mut v: ui.View<Msg>, w: f32, wide: bool) {
 /// What one family of files can come from, and what it can become.
 priv fn kind(s: State, mut v: ui.View<Msg>, i: u64, w: f32, wide: bool) {
     let family = transfuse.FAMILIES[i]
-    let name = match family { .Image => "Pictures", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles", .Archive => "Archives", .Font => "Fonts" }
+    let name = match family { .Image => "Pictures", .Data => "Tables and data", .Document => "Documents", .Audio => "Sound", .Subtitle => "Subtitles", .Archive => "Archives", .Font => "Fonts", .Model => "3D models" }
     v.col_ix(i, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v =>
         line(mut v, "name", name, 15.0, s.bold, BONE, .Left)
         if !wide { short_list(s, mut v, "opens", transfuse.opens(family), w); return }

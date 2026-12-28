@@ -5,7 +5,7 @@ namespace transfuse
 /// who needs it more than once. None for other formats, and for files that can't be read.
 pub fn quicken(data: [u8], from: Format) -> Option<(Vec<u8>, Format)> {
     if !FORMATS[from.row()].slow { return .None }
-    let to: Format = match from.family() { .Image => .Qoi, .Archive => .Tar, _ => .Wav }
+    let to: Format = match from.family() { .Image => .Qoi, .Archive => .Tar, .Model => .Glb, _ => .Wav }
     let .Ok(made) = try convert(data, from, to) else { return .None }
     .Some((move made, to))
 }
@@ -37,6 +37,7 @@ pub fn convert_as(data: [u8], from: Format, to: Format, quality: Quality) -> Vec
         .Audio => read_notes(data, from).onto(write_audio(read_audio(data, from)?, to, quality)?, to)
         .Archive => if to == .Pdf { comic_pdf(data, from)? } else { write_bundle(read_bundle(data, from)?, to)? }
         .Font => write_font(read_font(data)?, to)?
+        .Model => if to.family() == .Image { encode_image(draw_model(read_model(data, from)?, 1200, 900, 2), to, quality)? } else { write_model(read_model(data, from)?, to)? }
         .Subtitle => write_cues(read_cues(data, from)?, to)?
         .Document => match from {
             .Pdf => pdf_text(data)?

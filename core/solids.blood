@@ -1,0 +1,540 @@
+/// Turns the exact bodies of STEP and IFC into triangles, and puts the parts of a STEP file together. For reading.
+namespace transfuse
+
+/// Works through a drawing and keeps what it has already worked out.
+struct Smith {
+    t: Draft
+    /// How big everything is about, how far off a flat piece may be, and when two points are one.
+    size: f64 = 1.0, tol: f64 = 0.001, tiny: f64 = 0.0000001
+    /// Each edge is cut up once, so that the faces on both sides of it fit.
+    edges: Map<u64, Vec<Dot3>> = Map.new<u64, Vec<Dot3>>()
+    paints: Map<u64, u32> = Map.new<u64, u32>(), finishes: Vec<Finish> = []
+    left: u64 = 20000000
+}
+
+fn is_step(d: [u8]) -> bool { let h = d[0..std.num.min<u64>(d.len(), 4000)]; has_word(h, b"ISO-10303-21") && !is_ifc(d) }
+fn is_ifc(d: [u8]) -> bool { let h = d[0..std.num.min<u64>(d.len(), 8000)]; has_word(h, b"ISO-10303-21") && (has_word(h, b"'IFC") || has_word(h, b"( 'IFC")) }
+
+fn smith_of(move t: Draft) -> Smith {
+    let s = Smith { t: t.clone() }
+    s.t.measure()
+    // The size, from the points that are written down.
+    let (low, high, n) = (Dot3 { x: 1.0e300, y: 1.0e300, z: 1.0e300 }, Dot3 { x: -1.0e300, y: -1.0e300, z: -1.0e300 }, 0u64)
+    for id in s.t.order { if s.t.kind(id) == "VERTEXPOINT" || (n == 0 && s.t.kind(id) == "CARTESIANPOINT") {
+        let k = if s.t.kind(id) == "VERTEXPOINT" { v_ref(s.t.own(id), 0) } else { id }
+        let p = s.t.dot(k)
+        if k != id && n > 0 && low.x == high.x { n = 1 }
+        low = Dot3 { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y), z: std.f64.min(low.z, p.z) }
+        high = Dot3 { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y), z: std.f64.max(high.z, p.z) }
+    } }
+    s.resize(high.less(low).long())
+    s
+}
+fn Smith.resize(mut s: Smith, size: f64) { s.size = if size > 1.0e-9 && size < 1.0e12 { size } else { 1.0 }; s.tol = s.size / 1500.0; s.tiny = s.size * 1.0e-6 }
+
+/// The points along an edge, from its first corner to its last.
+priv fn Smith.edge(mut s: Smith, id: u64) -> Vec<Dot3> {
+    if s.edges.get_cloned(id) is .Some(p) { return p }
+    let v = s.t.own(id)
+    let k = s.t.kind(id)
+    if k == "SUBEDGE" { return s.edge(v_ref(v, 2)) }
+    let a = s.t.dot(v_ref(s.t.own(v_ref(v, 0)), 0))
+    let b = s.t.dot(v_ref(s.t.own(v_ref(v, 1)), 0))
+    let out: Vec<Dot3> = [a]
+    if s.t.bow(v_ref(v, 2), 0) is .Some(c) {
+        let same = v_true(v, 3)
+        let (x, y) = (c.seat(a), c.seat(b))
+        if c.kind == 's' && c.round == 0.0 && v_ref(v, 0) == v_ref(v, 1) { x = if same { c.from } else { c.to }; y = if same { c.to } else { c.from } }
+        if c.round > 0.0 {
+            let slack = c.round * 1.0e-7
+            if v_ref(v, 0) == v_ref(v, 1) { y = x }
+            if same { while y <= x + slack { y += c.round } } else { while y >= x - slack { y -= c.round } }
+        }
+        let w = c.walk(x, y, s.tol)
+        for i in 1..w.len() - 1 { out.push(c.at(w[i])) }
+    }
+    out.push(b)
+    s.edges.insert(id, out.clone())
+    out
+}
+
+/// The corners of an outline, without the first one again at the end. `back`: for each stretch the edge it is from, and which way.
+priv fn Smith.outline(mut s: Smith, id: u64) -> Vec<Dot3> {
+    let v = s.t.own(id)
+    let out: Vec<Dot3> = []
+    match s.t.kind(id) {
+        "POLYLOOP" => for p in s.t.v_refs(v, 0) { out.push(s.t.dot(p)) }
+        "VERTEXLOOP" => { out.push(s.t.dot(v_ref(s.t.own(v_ref(v, 0)), 0))); return out }
+        _ => for e in s.t.v_refs(v, 0) {
+            // STEP leaves places open that IFC leaves open too: two stars, then the edge.
+            let w = s.t.own(e)
+            let p = s.edge(v_ref(w, 2))
+            if !v_true(w, 3) { p.reverse() }
+            for i in 0..p.len() - 1 { out.push(p[i]) }
+        }
+    }
+    let clean: Vec<Dot3> = []
+    for p in out { if clean.len() == 0 || clean[clean.len() - 1] != p { clean.push(p) } }
+    while clean.len() > 1 && clean[0] == clean[clean.len() - 1] { let _ = clean.try_pop() }
+    clean
+}
+
+/// A corner on a surface: its two numbers and the point itself.
+@derive(Copy)
+priv struct Nail { u: f64, v: f64, p: Dot3 }
+
+priv fn wrap_near(x: f64, to: f64, round: f64) -> f64 { if round > 0.0 { x + round * std.f64.round((to - x) / round) } else { x } }
+
+/// Lays an outline out on the surface without jumps. Also how often it goes round, each way.
+priv fn unroll(h: Hull, ring: [Dot3], ccw: bool, tiny: f64) -> (Vec<Nail>, f64, f64) {
+    let raw: Vec<(Nail, u64)> = []
+    let last: Option<(f64, f64)> = .None
+    for p in ring { let (u, v, free) = h.seat(p, last, tiny); raw.push((Nail { u, v, p }, free)); if free == 0 { last = .Some((u, v)) } }
+    let n = raw.len()
+    let out: Vec<Nail> = []
+    if n == 0 { return (out, 0.0, 0.0) }
+    // Start at a corner that knows where it is.
+    let first: u64 = 0
+    while first < n && raw[first].1 != 0 { first += 1 }
+    if first == n { return (out, 0.0, 0.0) }
+    let at = raw[first].0
+    out.push(at)
+    let i: u64 = 1
+    while i <= n {
+        let (q, free) = raw[(first + i) % n]
+        if free == 0 {
+            q.u = wrap_near(q.u, at.u, h.round.0); q.v = wrap_near(q.v, at.v, h.round.1)
+            at = q
+            out.push(q)
+            i += 1
+            continue
+        }
+        // At a tip: come in, go along the tip, and leave.
+        let (next, k) = (raw[(first + i + 1) % n].0, i + 1)
+        while k < n && raw[(first + k) % n].1 != 0 { k += 1; next = raw[(first + k) % n].0 }
+        let one = q
+        if free == 1 {
+            // With the inside on the left one goes up along a lower tip and down along an upper one.
+            q.v = wrap_near(q.v, at.v, h.round.1)
+            let up = (at.v > q.v) == ccw
+            let to = wrap_near(next.u, at.u, h.round.0)
+            if h.round.0 > 0.0 { let eps = h.round.0 * 1.0e-6; if up { while to <= at.u + eps { to += h.round.0 }; while to > at.u + h.round.0 + eps { to -= h.round.0 } } else { while to >= at.u - eps { to -= h.round.0 }; while to < at.u - h.round.0 - eps { to += h.round.0 } } }
+            one = Nail { u: at.u, v: q.v, p: q.p }
+            at = Nail { u: to, v: q.v, p: q.p }
+        } else {
+            q.u = wrap_near(q.u, at.u, h.round.0)
+            one = Nail { u: q.u, v: at.v, p: q.p }
+            at = Nail { u: q.u, v: wrap_near(next.v, at.v, h.round.1), p: q.p }
+        }
+        out.push(one)
+        out.push(at)
+        i = k
+    }
+    // The first corner stands at the end again, now where the way round has led.
+    let end = out[out.len() - 1]
+    let _ = out.try_pop()
+    (out, end.u - out[0].u, end.v - out[0].v)
+}
+
+priv fn area2(r: [Nail]) -> f64 { let a = 0.0; for i in 0..r.len() { let (p, q) = (r[i], r[(i + 1) % r.len()]); a += (p.u - r[0].u) * (q.v - r[0].v) - (q.u - r[0].u) * (p.v - r[0].v) }; a }
+priv fn reach(r: [Nail]) -> ((f64, f64), (f64, f64)) {
+    let (a, b): ((f64, f64), (f64, f64)) = ((1.0e300, 1.0e300), (-1.0e300, -1.0e300))
+    for q in r { a = (std.f64.min(a.0, q.u), std.f64.min(a.1, q.v)); b = (std.f64.max(b.0, q.u), std.f64.max(b.1, q.v)) }
+    (a, b)
+}
+priv fn height_of(r: [Nail]) -> f64 { let a = 0.0; for q in r { a += q.v }; a / r.len().to_f64() }
+priv fn shove(mut r: Vec<Nail>, u: f64, v: f64) { for i in 0..r.len() { r[i].u += u; r[i].v += v } }
+
+/// Cuts one face and adds it to a body. `flip` turns it over.
+fn Smith.face(mut s: Smith, id: u64, flip: bool, skin: u32, mut m: Mesh) -> bool {
+    let k = s.t.kind(id)
+    if k == "ORIENTEDFACE" { let v = s.t.own(id); return s.face(v_ref(v, 1), flip != !v_true(v, 2), skin, mut m) }
+    let v = s.t.own(id)
+    let rings: Vec<Vec<Dot3>> = []
+    for b in s.t.v_refs(v, 0) {
+        let w = s.t.own(b)
+        let r = s.outline(v_ref(w, 0))
+        if !v_true(w, 1) { r.reverse() }
+        if r.len() > 1 { rings.push(move r) }
+    }
+    let to = v_ref(v, 1)
+    let same = v_true(v, 2)
+    if to == 0 || k == "FACE" || k == "FACEOUTERBOUND" { return s.flat_face(rings, flip, skin, mut m) }
+    let .Some(h) = s.t.hull(to, s.size, 0) else { return false }
+    s.lay_face(h, rings, same, flip, skin, mut m)
+}
+
+/// A face with straight sides that names no surface.
+fn Smith.flat_face(mut s: Smith, all: [Vec<Dot3>], flip: bool, skin: u32, mut m: Mesh) -> bool {
+    let rings: Vec<Vec<Dot3>> = []
+    for r in all { if r.len() > 2 { rings.push(r.clone()) } }
+    // The outline that spans most tells which way it looks.
+    let n = Dot3 {}
+    for r in rings { let q = Dot3 {}; for i in 1..r.len() - 1 { q = q.plus(r[i].less(r[0]).cross(r[i + 1].less(r[0]))) }; if q.long() > n.long() { n = q } }
+    if n.long() < 1.0e-300 || rings.len() == 0 { return true }
+    if rings.len() == 1 && rings[0].len() == 3 { s.add_face(rings[0], [n.unit(), n.unit(), n.unit()], [0, 1, 2], flip, skin, mut m); return true }
+    let f = axes_at(rings[0][0], n, rings[0][1].less(rings[0][0]))
+    let h = Hull { kind: 'p', f, inv: f.back() ?? Move3 {}, round: (0.0, 0.0), low: (-1.0e9, -1.0e9), high: (1.0e9, 1.0e9) }
+    s.lay_face(h, rings, true, flip, skin, mut m)
+}
+priv fn Smith.add_face(mut s: Smith, at: [Dot3], lean: [Dot3], list: [u32], flip: bool, skin: u32, mut m: Mesh) {
+    if s.left < list.len() { return }
+    s.left -= list.len()
+    let from = m.at.len().to_u32()
+    for p in at { m.at.push(p) }
+    for p in lean { m.lean.push(if flip { p.by(-1.0) } else { p }) }
+    for i in 0..list.len() / 3 {
+        let (a, b, c) = (list[i * 3], list[i * 3 + 1], list[i * 3 + 2])
+        // Two corners on one tip make no triangle.
+        if at[a.to_u64()] == at[b.to_u64()] || at[b.to_u64()] == at[c.to_u64()] || at[a.to_u64()] == at[c.to_u64()] { continue }
+        if flip { m.face_in([from + a, from + c, from + b], skin) } else { m.face_in([from + a, from + b, from + c], skin) }
+    }
+}
+
+priv fn Smith.lay_face(mut s: Smith, h: Hull, rings: [Vec<Dot3>], same: bool, flip: bool, skin: u32, mut m: Mesh) -> bool {
+    let (tau_u, tau_v) = h.round
+    let loops: Vec<Vec<Nail>> = []
+    // Outlines that go all the way round, the ones with the inside above them and the ones with it below.
+    let (under, over_): (Vec<Vec<Nail>>, Vec<Vec<Nail>>) = ([], [])
+    let turned = false
+    let laid: Vec<(Vec<Nail>, f64, f64)> = []
+    for r in rings {
+        let (n, wu, wv) = unroll(h, r, same, s.tiny * 10.0)
+        if n.len() == 0 { continue }
+        if tau_v > 0.0 && (wv > tau_v / 2.0 || wv < 0.0 - tau_v / 2.0) { turned = true }
+        laid.push((move n, wu, wv))
+    }
+    for (n, wu, wv) in laid {
+        let r = n.clone()
+        // Seen from the side, what goes round upwards goes round to the right.
+        let w = if turned { wv } else { wu }
+        let tau = if turned { tau_v } else { tau_u }
+        if turned { for i in 0..r.len() { r[i] = Nail { u: n[i].v, v: 0.0 - n[i].u, p: n[i].p } } }
+        if tau > 0.0 && (w > tau / 2.0 || w < 0.0 - tau / 2.0) { if (w > 0.0) == same { under.push(move r) } else { over_.push(move r) } } else { loops.push(move r) }
+    }
+    let (ru, rv) = if turned { (tau_v, tau_u) } else { (tau_u, tau_v) }
+    if under.len() + over_.len() > 0 {
+        // Pair them from below to above, and put a tip or an end where one is missing.
+        while under.len() + over_.len() > 0 {
+            let low: Option<Vec<Nail>> = under.try_pop()
+            let high: Option<Vec<Nail>> = over_.try_pop()
+            let a: Vec<Nail> = low ?? []
+            let b: Vec<Nail> = high ?? []
+            if a.len() == 0 || b.len() == 0 {
+                let known = if a.len() > 0 { a.clone() } else { b.clone() }
+                let .Some(v) = h.tip(height_of(known), a.len() > 0, turned, s.tiny * 10.0) else { continue }
+                let p = if turned { h.at(0.0 - v, known[0].u) } else { h.at(known[0].u, v) }
+                let made: Vec<Nail> = [Nail { u: known[0].u, v, p }]
+                if a.len() > 0 { b = move made } else { a = move made }
+            }
+            // The way from one to the other must not run through a hole.
+            let start: u64 = 0
+            for i in 0..a.len() {
+                let free = true
+                for r in loops { let (l, g) = reach(r); let x = l.0 + std.f64.rem_euclid(a[i].u - l.0, ru); if x < g.0 + ru * 0.002 || x > l.0 + ru * 0.998 { free = false } }
+                if free { start = i; break }
+            }
+            if a.len() == 1 { a[0].u = b[0].u }
+            let ring: Vec<Nail> = []
+            for i in 0..a.len() + 1 { let q = a[(start + i) % a.len()]; q.u = if i == 0 { q.u } else if a.len() == 1 { a[0].u + ru } else { let x = wrap_near(q.u, ring[ring.len() - 1].u, ru); x }; ring.push(q) }
+            // Round exactly once.
+            let last = ring.len() - 1
+            ring[last].u = ring[0].u + ru
+            if rv > 0.0 { let (x, y) = (height_of(a), height_of(b)); let up = 0.0; while y + up <= x + rv * 1.0e-6 { up += rv }; while y + up > x + rv * 1.000001 { up -= rv }; shove(mut b, 0.0, up) }
+            // The other one starts as nearly above the end as it can.
+            let (best, gap): (u64, f64) = (0, 1.0e300)
+            for i in 0..b.len() { let d = b[i].u - ring[last].u; let e = d - ru * std.f64.round(d / ru); if e * e < gap { gap = e * e; best = i } }
+            let top: Vec<Nail> = []
+            for i in 0..b.len() + 1 { let q = b[(best + i) % b.len()]; q.u = wrap_near(q.u, if i == 0 { ring[last].u } else { top[top.len() - 1].u }, ru); top.push(q) }
+            let end = top.len() - 1
+            top[end].u = top[0].u - ru
+            // Both sides of the cut stop at the same places.
+            let (p, q) = (ring[last], top[0])
+            let sv = if turned { h.steps((0.0 - q.v, p.u - ru), (0.0 - p.v, p.u), s.tol).0 } else { h.steps((p.u - ru, p.v), (p.u, q.v), s.tol).1 }
+            let parts = if sv > 0.0 { std.f64.clamp(std.f64.ceil((q.v - p.v) / sv), 1.0, 500.0).to_u64() } else { 1 }
+            for i in 1..parts { let k = i.to_f64() / parts.to_f64(); let (u, v) = (p.u + (q.u - p.u) * k, p.v + (q.v - p.v) * k); ring.push(Nail { u, v, p: if turned { h.at(0.0 - v, u) } else { h.at(u, v) } }) }
+            for x in top { ring.push(x) }
+            for i in 1..parts { let k = 1.0 - i.to_f64() / parts.to_f64(); let (u, v) = (p.u + (q.u - p.u) * k, p.v + (q.v - p.v) * k); ring.push(Nail { u: u - ru, v, p: if turned { h.at(0.0 - v, u) } else { h.at(u, v) } }) }
+            loops.push(move ring)
+        }
+    }
+    // Everything but a few holes, or everything.
+    let whole = loops.len() == 0
+    let ends = h.high.0 - h.low.0 < 1.0e8 || tau_u > 0.0
+    let closed = ends && (h.high.1 - h.low.1 < 1.0e8 || tau_v > 0.0) && h.kind != 'p' && h.shuts(s.tiny * 10.0)
+    // An outline that spans a full turn follows the seam, and then it holds the face, whichever way it runs.
+    if !whole && closed && !turned && loops.len() == rings.len() {
+        let (a, seam): (f64, bool) = (0.0, false)
+        for r in loops {
+            let x = area2(r)
+            if x * x > a * a { a = x }
+            let (l, g) = reach(r)
+            if (tau_u > 0.0 && g.0 - l.0 > tau_u * 0.999) || (tau_v > 0.0 && g.1 - l.1 > tau_v * 0.999) { seam = true }
+        }
+        if !seam && (a > 0.0) != same { whole = true }
+    }
+    if whole {
+        if !closed { return loops.len() > 0 }
+        let (u0, v0) = (h.low.0, h.low.1)
+        if tau_u > 0.0 { u0 = 0.0 }
+        if tau_v > 0.0 { v0 = 0.0 }
+        if loops.len() > 0 { let (l, g) = reach(loops[0]); if tau_u > 0.0 { u0 = (l.0 + g.0 - tau_u) / 2.0 }; if tau_v > 0.0 { v0 = (l.1 + g.1 - tau_v) / 2.0 } }
+        let (u1, v1) = (if tau_u > 0.0 { u0 + tau_u } else { h.high.0 }, if tau_v > 0.0 { v0 + tau_v } else { h.high.1 })
+        let (a, b) = h.steps((u0, v0), (u1, v1), s.tol)
+        let (n, k) = (if a > 0.0 { std.f64.ceil((u1 - u0) / a).to_u64() } else { 4 }, if b > 0.0 { std.f64.ceil((v1 - v0) / b).to_u64() } else { 4 })
+        // A tip is one point, whatever the numbers round to.
+        let (sharp0, sharp1) = (h.shrunk((u0, v0), (u0 + (u1 - u0) * 0.4, v0), s.tiny), h.shrunk((u0, v1), (u0 + (u1 - u0) * 0.4, v1), s.tiny))
+        let r: Vec<Nail> = []
+        for i in 0..n { let u = u0 + (u1 - u0) * i.to_f64() / n.to_f64(); r.push(Nail { u, v: v0, p: h.at(if sharp0 { u0 } else { u }, v0) }) }
+        for i in 0..k { let v = v0 + (v1 - v0) * i.to_f64() / k.to_f64(); r.push(Nail { u: u1, v, p: h.at(if tau_u > 0.0 || (i == 0 && sharp0) { u0 } else { u1 }, v) }) }
+        for i in 0..n { let u = u1 - (u1 - u0) * i.to_f64() / n.to_f64(); r.push(Nail { u, v: v1, p: h.at(if sharp1 { u0 } else { u0 + (u1 - u0) * (n - i).to_f64() / n.to_f64() }, if tau_v > 0.0 { v0 } else { v1 }) }) }
+        for i in 0..k { let v = v1 - (v1 - v0) * i.to_f64() / k.to_f64(); r.push(Nail { u: u0, v, p: h.at(u0, v0 + (v1 - v0) * (k - i).to_f64() / k.to_f64()) }) }
+        let all: Vec<Vec<Nail>> = [r]
+        for q in loops { all.push(q.clone()) }
+        loops = move all
+    }
+    // Holes on the same turn as the biggest outline.
+    let (most, big): (u64, f64) = (0, -1.0)
+    for i in 0..loops.len() { let a = area2(loops[i]); let b = if a < 0.0 { 0.0 - a } else { a }; if b > big { big = b; most = i } }
+    let (low, high) = reach(loops[most])
+    for i in 0..loops.len() { if i != most {
+        let (l, g) = reach(loops[i])
+        let (cu, cv) = ((l.0 + g.0) / 2.0, (l.1 + g.1) / 2.0)
+        let du = if ru > 0.0 { low.0 + std.f64.rem_euclid(cu - low.0, ru) - cu } else { 0.0 }
+        let dv = if rv > 0.0 { low.1 + std.f64.rem_euclid(cv - low.1, rv) - cv } else { 0.0 }
+        // An outline that spans more than one turn may have it on the next.
+        if ru > 0.0 && cu + du > high.0 && cu + du - ru >= low.0 { du -= ru }
+        shove(mut loops[i], du, dv)
+    } }
+    let (sx, sy) = if turned { let q = h.steps((0.0 - high.1, low.0), (0.0 - low.1, high.0), s.tol); (q.1, q.0) } else { h.steps(low, high, s.tol) }
+    let wide = std.f64.max(std.f64.max(high.0 - low.0, high.1 - low.1), 1.0e-300)
+    let grid = sx > 0.0 && sy > 0.0
+    // Steps of one: as far as it may go each way. A straight way has no steps, so its whole length is one.
+    let kx = if h.kind == 'p' { 100.0 / wide } else if sx > 0.0 { 1.0 / sx } else { 1.0 / std.f64.max(high.0 - low.0, 1.0e-300) }
+    let ky = if h.kind == 'p' { 100.0 / wide } else if sy > 0.0 { 1.0 / sy } else { 1.0 / std.f64.max(high.1 - low.1, 1.0e-300) }
+    let flat: Vec<Vec<(f64, f64)>> = []
+    let at: Vec<Dot3> = []
+    for r in loops { let q: Vec<(f64, f64)> = []; for x in r { q.push(((x.u - low.0) * kx, (x.v - low.1) * ky)); at.push(x.p) }; flat.push(move q) }
+    let .Some(c) = cut_plate(flat, grid) else { return false }
+    let lean: Vec<Dot3> = []
+    for i in 0..c.p.len() {
+        let (u, v) = (c.p[i].0 / kx + low.0, c.p[i].1 / ky + low.1)
+        let (a, b) = if turned { (0.0 - v, u) } else { (u, v) }
+        if i >= at.len() { at.push(h.at(a, b)) }
+        lean.push(h.lean(a, b))
+    }
+    if !same { for i in 0..lean.len() { lean[i] = lean[i].by(-1.0) } }
+    let list = c.v.clone()
+    if !same { for i in 0..list.len() / 3 { let x = list[i * 3 + 1]; list[i * 3 + 1] = list[i * 3 + 2]; list[i * 3 + 2] = x } }
+    s.add_face(at, lean, list, flip, skin, mut m)
+    c.v.len() > 0
+}
+
+/// Whether a side of it is all one point.
+priv fn Hull.shrunk(h: Hull, a: (f64, f64), b: (f64, f64), tiny: f64) -> bool { h.at(a.0, a.1).less(h.at(b.0, b.1)).long() < tiny && h.at(a.0, a.1).less(h.at((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)).long() < tiny }
+/// Whether the surface has no rim: it runs into itself or into a tip on every side.
+priv fn Hull.shuts(h: Hull, tiny: f64) -> bool {
+    if h.kind == 's' || h.kind == 't' { return true }
+    if h.kind == 'r' && h.high.1 - h.low.1 < 1.0e8 { return h.round.1 > 0.0 || (h.shrunk((0.0, h.low.1), (2.0, h.low.1), tiny) && h.shrunk((0.0, h.high.1), (2.0, h.high.1), tiny)) }
+    if h.kind != 'b' { return false }
+    let u = h.round.0 > 0.0 || (h.shrunk((h.low.0, h.low.1), (h.low.0, h.high.1), tiny) && h.shrunk((h.high.0, h.low.1), (h.high.0, h.high.1), tiny))
+    let v = h.round.1 > 0.0 || (h.shrunk((h.low.0, h.low.1), (h.high.0, h.low.1), tiny) && h.shrunk((h.low.0, h.high.1), (h.high.0, h.high.1), tiny))
+    u && v
+}
+
+/// Where the surface comes together above or below an outline that goes round it.
+priv fn Hull.tip(h: Hull, from: f64, up: bool, turned: bool, tiny: f64) -> Option<f64> {
+    if turned {
+        if h.kind != 'b' { return .None }
+        // Seen from the side, up is towards the lower numbers.
+        let e = if up { h.low.0 } else { h.high.0 }
+        return if h.at(e, h.low.1).less(h.at(e, h.low.1 + (h.high.1 - h.low.1) * 0.4)).long() < tiny { .Some(0.0 - e) } else { .None }
+    }
+    match h.kind {
+        's' => .Some(if up { std.f64.HALF_PI } else { 0.0 - std.f64.HALF_PI })
+        'k' => { if h.b == 0.0 { return .None }; let v = 0.0 - h.a / h.b; if (v > from) == up { .Some(v) } else { .None } }
+        'r' | 'b' => {
+            let e = if up { h.high.1 } else { h.low.1 }
+            let (a, b): (f64, f64) = if h.kind == 'r' { (0.0, 2.0) } else { (h.low.0, h.low.0 + (h.high.0 - h.low.0) * 0.4) }
+            if e > -1.0e8 && e < 1.0e8 && h.at(a, e).less(h.at(b, e)).long() < tiny { .Some(e) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// A corner by its number in the file, which may go by way of a list.
+priv fn mesh_corner(x: f64, which: [f64], from: u64, last: u64) -> u32 {
+    let k = std.f64.clamp(x, 0.0, 4.0e9).to_u64()
+    let y = if which.len() == 0 { k } else if k >= 1 && k <= which.len() { std.f64.clamp(which[k - 1], 0.0, 4.0e9).to_u64() } else { 0 }
+    if y >= 1 && y <= last { (from + y - 1).to_u32() } else { NO_SKIN }
+}
+/// The finish for a colour, each only once.
+fn Smith.paint(mut s: Smith, c: [f64; 4], name: str) -> u32 {
+    let key = packed_tint(c[0], c[1], c[2], c[3]).to_u64()
+    if s.paints.get_cloned(key | (1 << 40)) is .Some(n) { return n }
+    let n = s.finishes.len().to_u32()
+    s.finishes.push(Finish { name: name.clone(), colour: c, rough: 0.5 })
+    s.paints.insert(key | (1 << 40), n)
+    n
+}
+
+/// A body, a shell or a loose face, with the colours that are given to them. `false` when it is something else.
+fn Smith.solid(mut s: Smith, id: u64, skin0: u32, colours: Map<u64, u32>, flip: bool, mut m: Mesh, deep: u64) -> bool {
+    if deep > 8 { return false }
+    let skin = colours.get_cloned(id) ?? skin0
+    let v = s.t.own(id)
+    match s.t.kind(id) {
+        "MANIFOLDSOLIDBREP" | "FACETEDBREP" | "ADVANCEDBREP" => return s.solid(v_ref(v, 0), skin, colours, flip, mut m, deep + 1)
+        "BREPWITHVOIDS" | "FACETEDBREPWITHVOIDS" | "ADVANCEDBREPWITHVOIDS" => {
+            let ok = s.solid(v_ref(v, 0), skin, colours, flip, mut m, deep + 1)
+            for q in s.t.v_refs(v, 1) { let _ = s.solid(q, skin, colours, flip, mut m, deep + 1) }
+            return ok
+        }
+        "ORIENTEDCLOSEDSHELL" | "ORIENTEDOPENSHELL" => return s.solid(v_ref(v, 1), skin, colours, flip != !v_true(v, 2), mut m, deep + 1)
+        "CLOSEDSHELL" | "OPENSHELL" | "CONNECTEDFACESET" => { for f in s.t.v_refs(v, 0) { let _ = s.face(f, flip, colours.get_cloned(f) ?? skin, mut m) }; return true }
+        "SHELLBASEDSURFACEMODEL" | "FACEBASEDSURFACEMODEL" | "GEOMETRICSET" | "GEOMETRICCURVESET" => { for f in s.t.v_refs(v, 0) { let _ = s.solid(f, skin, colours, flip, mut m, deep + 1) }; return true }
+        "ADVANCEDFACE" | "FACESURFACE" | "FACE" => return s.face(id, flip, skin, mut m)
+        "TESSELLATEDSOLID" | "TESSELLATEDSHELL" => { for f in s.t.v_refs(v, 0) { let _ = s.solid(f, skin, colours, flip, mut m, deep + 1) }; return true }
+        "TRIANGULATEDFACE" | "COMPLEXTRIANGULATEDFACE" | "TRIANGULATEDSURFACESET" | "COMPLEXTRIANGULATEDSURFACESET" => {
+            // Points, how many, directions, then (for a face) the surface, which points it uses, and the triangles.
+            let face: u64 = if s.t.kind(id).ends_with("FACE") { 1 } else { 0 }
+            let p = s.t.v_reals(s.t.own(v_ref(v, 0)), 1)
+            let which = s.t.v_reals(v, 3 + face)
+            let from = m.at.len()
+            for i in 0..p.len() / 3 { m.at.push(three_at(p, i * 3)) }
+            m.lean.clear()
+            let last = p.len() / 3
+            if s.t.kind(id).starts_with("COMPLEX") {
+                for (way, list) in [(0u64, s.t.v_list(v, 4 + face)), (1u64, s.t.v_list(v, 5 + face))] { for i in 0..list.len() {
+                    let r = s.t.v_reals(list, i)
+                    for k in 2..std.num.max<u64>(r.len(), 2) { let (a, b, c) = if way == 1 { (r[0], r[k - 1], r[k]) } else if k % 2 == 0 { (r[k - 2], r[k - 1], r[k]) } else { (r[k - 1], r[k - 2], r[k]) }; if flip { m.face_in([mesh_corner(a, which, from, last), mesh_corner(c, which, from, last), mesh_corner(b, which, from, last)], skin) } else { m.face_in([mesh_corner(a, which, from, last), mesh_corner(b, which, from, last), mesh_corner(c, which, from, last)], skin) } }
+                } }
+            } else { let r = s.t.v_reals(v, 4 + face); for i in 0..r.len() / 3 { let (a, b, c) = (r[i * 3], r[i * 3 + 1], r[i * 3 + 2]); if flip { m.face_in([mesh_corner(a, which, from, last), mesh_corner(c, which, from, last), mesh_corner(b, which, from, last)], skin) } else { m.face_in([mesh_corner(a, which, from, last), mesh_corner(b, which, from, last), mesh_corner(c, which, from, last)], skin) } } }
+            return true
+        }
+        _ => return false
+    }
+}
+
+// --- A STEP file as a whole ---
+
+priv struct Yard {
+    s: Smith, colours: Map<u64, u32> = Map.new<u64, u32>()
+    /// The things in each drawing, what is the same as it, and which others stand in it.
+    same: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>(), below: Map<u64, Vec<(u64, Move3)>> = Map.new<u64, Vec<(u64, Move3)>>()
+    names: Map<u64, str> = Map.new<u64, str>()
+    /// Bodies that are cut already.
+    done: Map<u64, Mesh> = Map.new<u64, Mesh>()
+    left: u64 = 100000
+}
+
+fn read_step(d: [u8]) -> Model fails { Error } {
+    let y = Yard { s: smith_of(read_draft(d, "STEP")?) }
+    let t = y.s.t.clone()
+    let m = Model { step: t.step, up: 'z' }
+    let (reps, drawn): (Vec<u64>, Vec<u64>) = ([], [])
+    let (part_of, rep_of) = (Map.new<u64, u64>(), Map.new<u64, u64>())
+    let placed: Vec<u64> = []
+    for id in t.order {
+        let k = t.kind(id)
+        if k == "STYLEDITEM" || k == "OVERRIDINGSTYLEDITEM" {
+            let v = t.own(id)
+            for q in t.v_refs(v, 0) { if t.colour_from(q, 0) is .Some(c) { let n = y.s.paint(c, ""); if k == "OVERRIDINGSTYLEDITEM" || !y.colours.contains(v_ref(v, 1)) { y.colours.insert(v_ref(v, 1), n) }; break } }
+        } else if k.ends_with("REPRESENTATION") && k != "SHAPEDEFINITIONREPRESENTATION" && k != "CONTEXTDEPENDENTSHAPEREPRESENTATION" && k != "PROPERTYDEFINITIONREPRESENTATION" && !k.contains("PRESENTATIONREPRESENTATION") { if k.contains("SHAPE") || k.contains("BREP") || k.contains("SURFACE") || k.contains("TESSELLATED") { drawn.push(id) }
+        } else if k == "SHAPEDEFINITIONREPRESENTATION" {
+            let v = t.part(id, k)
+            // What it draws: a product, by way of a note on its shape.
+            let what = v_ref(t.part(v_ref(v, 0), "PRODUCTDEFINITIONSHAPE"), 2)
+            if what > 0 && t.kind(what).starts_with("PRODUCTDEFINITION") {
+                rep_of.insert(what, v_ref(v, 1)); part_of.insert(v_ref(v, 1), what); reps.push(v_ref(v, 1))
+                let f = v_ref(t.part(what, t.kind(what)), 2)
+                let p = v_ref(t.part(f, t.kind(f)), 2)
+                let w = t.part(p, "PRODUCT")
+                y.names.insert(v_ref(v, 1), if v_word(w, 1) != "" { v_word(w, 1) } else { v_word(w, 0) })
+            }
+        } else if k == "SHAPEREPRESENTATIONRELATIONSHIP" {
+            let v = t.part(id, k)
+            y.twin(v_ref(v, 2), v_ref(v, 3))
+        } else if k == "CONTEXTDEPENDENTSHAPEREPRESENTATION" { placed.push(id) }
+    }
+    let child = Map.new<u64, bool>()
+    for id in placed {
+        let v = t.part(id, "CONTEXTDEPENDENTSHAPEREPRESENTATION")
+        let r = v_ref(v, 0)
+        let w = t.part(r, "REPRESENTATIONRELATIONSHIP")
+        let (a, b) = (v_ref(w, 2), v_ref(w, 3))
+        let move_ = v_ref(t.part(r, "REPRESENTATIONRELATIONSHIPWITHTRANSFORMATION"), 0)
+        let q = t.own(move_)
+        // In both kinds of name the two places are the last values.
+        let list: Vec<u64> = []
+        for x in t.part(move_, t.kind(move_)) { if x is .Ref(n) { list.push(n) } }
+        if a == 0 || b == 0 || (q.len() == 0 && list.len() < 2) { continue }
+        let (one, two) = if list.len() >= 2 { (t.frame(list[0]), t.frame(list[1])) } else { (Move3 {}, Move3 {}) }
+        // Who stands in whom is told by the products. Most programs name the part first.
+        let use_ = v_ref(t.part(v_ref(v, 1), "PRODUCTDEFINITIONSHAPE"), 2)
+        let part = rep_of.get_cloned(v_ref(t.part(use_, t.kind(use_)), 4)) ?? 0
+        let turned = part > 0 && part == b && part != a
+        let (over, under, to) = if turned { (a, b, one.after(two.back() ?? Move3 {})) } else { (b, a, two.after(one.back() ?? Move3 {})) }
+        let has = y.below.get_cloned(over) ?? []
+        has.push((under, to))
+        y.below.insert(over, move has)
+        child.insert(under, true)
+    }
+    if reps.len() == 0 { reps = drawn.clone() }
+    let shown = Map.new<u64, bool>()
+    for r in reps {
+        let is_child = false
+        for q in y.alike(r) { if child.contains(q) || shown.contains(q) { is_child = true } }
+        if is_child { continue }
+        for q in y.alike(r) { shown.insert(q, true) }
+        y.show(r, Move3 {}, mut m, 0)
+    }
+    // Bodies that no product names.
+    if m.triangle_count() == 0 { for r in drawn { y.show(r, Move3 {}, mut m, 0) } }
+    if m.triangle_count() == 0 { let e = Mesh {}; for id in t.order { let k = t.kind(id); if k.contains("BREP") || k.contains("SHELLBASED") { let _ = y.s.solid(id, NO_SKIN, y.colours, false, mut e, 0) } }; m.meshes.push(move e) }
+    m.finishes = y.s.finishes.clone()
+    m
+}
+priv fn Yard.twin(mut y: Yard, a: u64, b: u64) {
+    if a == 0 || b == 0 || a == b { return }
+    for (x, z) in [(a, b), (b, a)] { let l = y.same.get_cloned(x) ?? []; l.push(z); y.same.insert(x, move l) }
+}
+/// A drawing and all that are the same.
+priv fn Yard.alike(y: Yard, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = [id]
+    let head: u64 = 0
+    while head < out.len() && out.len() < 1000 { for q in y.same.get_cloned(out[head]) ?? [] { if !out.contains(q) { out.push(q) } }; head += 1 }
+    out
+}
+priv fn Yard.show(mut y: Yard, id: u64, at: Move3, mut m: Model, deep: u64) {
+    if deep > 60 || y.left == 0 { return }
+    y.left -= 1
+    let all = y.alike(id)
+    let name: str = ""
+    for q in all { if name == "" { name = y.names.get_cloned(q) ?? "" } }
+    for q in all {
+        let v = y.s.t.own(q)
+        for i in y.s.t.v_refs(v, 0) { y.item(i, name, at, mut m, deep) }
+        for (k, move_) in y.below.get_cloned(q) ?? [] { y.show(k, at.after(move_), mut m, deep + 1) }
+    }
+}
+priv fn Yard.item(mut y: Yard, i: u64, name: str, at: Move3, mut m: Model, deep: u64) {
+    if y.s.t.kind(i) == "MAPPEDITEM" {
+        // A drawing by its own origin, stood up elsewhere.
+        let v = y.s.t.own(i)
+        let w = y.s.t.part(v_ref(v, 0), "REPRESENTATIONMAP")
+        let (from, to) = (y.s.t.frame(v_ref(w, 0)), y.s.t.frame(v_ref(v, 1)))
+        y.show(v_ref(w, 1), at.after(to).after(from.back() ?? Move3 {}), mut m, deep + 1)
+        return
+    }
+    if !y.done.contains(i) {
+        let e = Mesh {}
+        let _ = y.s.solid(i, NO_SKIN, y.colours, false, mut e, 0)
+        y.done.insert(i, move e)
+    }
+    let e = y.done.get_cloned(i) ?? Mesh {}
+    if e.ends.len() == 0 { return }
+    e.name = name.clone()
+    e.shift(at)
+    if m.triangle_count() + e.ends.len() < MOST_CORNERS / 3 { m.meshes.push(move e) }
+}
