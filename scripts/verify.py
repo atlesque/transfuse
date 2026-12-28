@@ -481,7 +481,8 @@ check("refuses a broken file", run("broken.png", "b.jpg").returncode == 1, run("
 for ext in ["odt", "rtf", "epub", "pptx", "odp"]:
     if not (make("report.md", f"report.{ext}") and make(f"report.{ext}", f"report-{ext}.md")):
         continue
-    words = lambda t: re.sub(r"[#\s\\]", "", t).replace("Report", "")  # slides repeat their title
+    # Slides repeat their title, and web pages count their lists out.
+    words = lambda t: re.sub(r"[#\s\\]", "", re.sub(r"(?m)^\d+\. ", "1. ", t)).replace("Report", "")
     got, want = words(open(f"report-{ext}.md").read()), words(open("report.md").read())
     check(f"md -> {ext} -> md", got == want, "" if got == want else repr(got))
     if ext == "rtf":

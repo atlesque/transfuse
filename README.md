@@ -17,12 +17,13 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | EPS, EMF and WMF (drawings), EXR (OpenEXR), DCM (medical scans), XCF (GIMP), KRA (Krita), ORA (OpenRaster), ASEPRITE and PISKEL (pixel art) | any of the pictures above, or PDF |
 | SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
 | XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, a PDF, or a Markdown table |
+| BIB (BibTeX and BibLaTeX), RIS, CSL JSON, EndNote XML (references) | any of the others, or any of the tables above. A table with titles or authors also becomes references |
 | XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, a PDF, or a Markdown table |
 | MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis or FLAC), OPUS, FLAC, WAV, AIFF, AU, QOA, CAF (Apple), W64 and RF64 (large WAV), TTA (True Audio), VOC, 8SVX, GSM | any of the others, or a ringtone |
 | RTTTL and Nokia ringtones | any of the sounds above |
 | AC3 and EAC3 (Dolby), WMA, AMR (phone recordings), APE (Monkey's Audio), WV (WavPack), MP2, SPX (Speex), DSF and DFF (DSD) | any of the sounds above |
 | MOD, S3M, XM, IT, MPTM, MTM, MED, 669, STM, ULT, OKT, FAR (tracker music), MID (MIDI) | any of the sounds above |
-| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown, PDF or plain text |
+| DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, XHTML, Markdown, RST (reStructuredText), TEX (LaTeX), ORG, ADOC (AsciiDoc), IPYNB (Jupyter notebooks), MediaWiki, DokuWiki, Jira and Textile (wikis), DBK (DocBook), OPML (outlines), MAN and MS (Unix manuals) | any of the others, TYP (Typst), PDF or plain text |
 | PDF | plain text |
 | SRT, VTT, ASS, SSA, SUB (MicroDVD, SubViewer and MPsub), MPL2, LRC (song words), SBV, SAMI, TTML, SCC (American TV captions) | any of the others, or plain text |
 | ZIP (also JAR, APK, IPA and XPI), TAR, TGZ, TBZ2, TXZ, TZST, GZ, BZ2, XZ, ZST, 7Z, RAR, LZH | ZIP, TAR, TGZ, TBZ2, TXZ or TZST. One file by itself also GZ, BZ2, XZ or ZST |
@@ -108,7 +109,7 @@ You need an Apple Silicon Mac or 64-bit Linux, and [Blood 0.0.19](https://blood-
 ```bash
 blood test                          # unit tests
 scripts/build-native.sh             # build/transfuse, plus Transfuse.app (macOS) or transfuse-studio (Linux)
-scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, 7-Zip, RAR, jLHA, Assimp and the libraries in scripts/checks when they are there
+scripts/verify.py build/transfuse   # checks the output; needs ffmpeg and libtiff, and uses LibreOffice, pandoc, Asciidoctor, groff, mandoc, LaTeX, 7-Zip, RAR, jLHA, Assimp and the libraries in scripts/checks when they are there
 scripts/build-web.sh                # the site, in dist/
 ```
 
@@ -129,6 +130,11 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - Blood is at version 0.0.19, and so is much of what Transfuse relies on. Keep your originals.
 - AVIF, copy-protected songs, and Word and PowerPoint files from before 2007 can't be read yet. Transfuse says so when you open one.
 - Documents keep their words, headings, lists, tables, links, bold and italics. Pictures and page layout are left out. Notes appear in brackets where they are mentioned, and speaker notes as quotes.
+- LaTeX, AsciiDoc and Org are small programming languages. Transfuse knows their usual commands, and macros without conditions. Files that a document includes are not read, and commands it doesn't know give only the words in them.
+- LaTeX saved here is meant for any LaTeX, but letters beyond Latin, such as Chinese or emoji, need XeLaTeX or LuaLaTeX with a font that has them.
+- Formulas go along as LaTeX writes them. AsciiDoc, Org, notebooks, wikis and web pages show those; the formulas of Typst and of old Unix manuals (eqn) are another language, and stay as they are typed.
+- Of a wiki page, templates and links to other pages of the same wiki become plain words. A notebook keeps its code, text, pictures and what was printed; a document becomes a notebook with a cell for every piece of code in its main language.
+- References keep who, what, when and where, by the names of the Citation Style Language. Fields it has no name for are left out. Titles keep the capitals they were written with.
 - A document saved as slides starts a new one at every heading of the first two levels, and goes on on the next when a slide is full.
 - Of a spreadsheet, only the first sheet is read, and only the values, not the formulas.
 - A SQLite database becomes all its tables in JSON, YAML, XML and the like. In a table such as CSV or XLSX only the first table with rows fits. Views and made-up tables are left out, and so is what still stands in a separate `-wal` file.

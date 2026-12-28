@@ -160,6 +160,7 @@ fn rows_in(n: Node, from: Format) -> Node {
     match from {
         .GeoJson => return map_rows(n)
         .Har => return web_rows(n)
+        .Bib | .Ris | .Csljson | .EndnoteXml => return reference_rows(n)
         .Sqlite => {
             // As with the sheets of a workbook, the first that holds something.
             if n is .Map(tables) { for t in tables { if t.value is .List(rows) { if rows.len() > 0 { return t.value.clone() } } } }

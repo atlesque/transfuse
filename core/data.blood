@@ -30,6 +30,10 @@ pub fn read_data(data: [u8], from: Format) -> Node fails { Error } {
         .Toon => read_toon(utf8(data)?)?
         .Vcf => read_vcf(data)?
         .Ics => read_ics(data)?
+        .Bib => read_bib(letters_of(data))?
+        .Ris => read_ris(letters_of(data))?
+        .Csljson => read_csl(utf8(data)?)?
+        .EndnoteXml => read_endnote(data)?
         .Fods => rows_of(read_fods(data)?)
         .Bson => read_bson(data)?
         .Nbt => node_of_tag(read_nbt(data)?.1)
@@ -64,6 +68,10 @@ pub fn write_data(n: Node, to: Format) -> Vec<u8> fails { Error } {
         .Toon => return write_toon(n)
         .Vcf => return write_vcf(n)?
         .Ics => return write_ics(n)?
+        .Bib => return write_bib(n)?
+        .Ris => return write_ris(n)?
+        .Csljson => return write_csl(n)?
+        .EndnoteXml => return write_endnote(n)?
         .Bson => return write_bson(n)?
         .Nbt => return write_nbt("", root_tag(n))?
         .Snbt => return write_snbt(root_tag(n))

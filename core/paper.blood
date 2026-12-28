@@ -22,7 +22,19 @@ pub fn read_prose(data: [u8], from: Format) -> str fails { Error } {
         .Odp => read_odf(data, "ODP")?
         .Epub => read_epub(data)?
         .Rtf => read_rtf(data)?
-        .Html => read_html(utf8(data)?)
+        .Html | .Xhtml => read_html(utf8(data)?)
+        .Rst => read_rst(utf8(data)?)
+        .Org => read_org(utf8(data)?)
+        .Latex => read_latex(utf8(data)?)
+        .Asciidoc => read_asciidoc(utf8(data)?)
+        .MediaWiki => read_mediawiki(utf8(data)?)
+        .Dokuwiki => read_dokuwiki(utf8(data)?)
+        .Jira => read_jira(utf8(data)?)
+        .Man | .Ms => one_name(read_roff(utf8(data)?))
+        .Docbook => read_docbook(utf8(data)?)
+        .Opml => read_opml(utf8(data)?)?
+        .Textile => read_textile(utf8(data)?)
+        .Ipynb => read_ipynb(utf8(data)?)?
         _ => utf8(data)?
     }
 }
@@ -38,6 +50,9 @@ pub fn write_prose(text: str, to: Format) -> Vec<u8> fails { Error } {
         .Odp => write_odp(text)?
         .Pdf => write_pdf(text)?
         .Text => std.bytes.of_str(plain(text))
+        .Latex | .Typst | .Rst | .Org | .Asciidoc | .MediaWiki | .Dokuwiki | .Jira | .Textile | .Docbook | .Man | .Ms | .Xhtml => write_markup(dollars(text), to)?
+        .Ipynb => write_ipynb(text)
+        .Opml => std.bytes.of_str(write_opml(text))
         _ => std.bytes.of_str(text)
     }
 }

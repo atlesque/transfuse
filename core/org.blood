@@ -1,0 +1,360 @@
+/// Org, the outlines and notes of Emacs, read as Markdown.
+namespace transfuse
+
+priv struct OrgBook {
+    p: Page
+    notes: Map<str, str>
+    /// A document with a title has its headings one level lower.
+    under: u64 = 0
+    /// Two and three hyphens stand for longer ones, unless the document says not.
+    long: bool = true
+}
+
+pub fn read_org(text: str) -> str {
+    let lines = clean_lines(text, 8)
+    let b = OrgBook { p: Page.new(), notes: Map.new() }
+    let title: str = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i].clone()
+        i += 1
+        if l.starts_with("[fn:") && l.contains("]") {
+            let end = l.find("]") ?? 0
+            let said = l[end + 1..l.len()].trim()
+            while i < lines.len() && lines[i].len() > 0 && !lines[i].starts_with("[fn:") && !lines[i].starts_with("*") { said.push(" "); said.push(lines[i].trim()); i += 1 }
+            b.notes.insert(l[4..std.num.max<u64>(end, 4)].clone(), said)
+        }
+        if lower(l).starts_with("#+options:") && l.contains("-:nil") { b.long = false }
+        if lower(l).starts_with("#+title:") { if title.len() > 0 { title.push(" ") }; title.push(l[8..l.len()].trim()) }
+    }
+    if title.len() > 0 { b.under = 1; b.p.q.heading(1); b.ink(title, 0); b.p.q.end() }
+    b.blocks(lines, 0)
+    b.p.q.finish()
+}
+
+priv fn org_before(c: u8) -> bool { c <= 32 || c == '-' || c == '(' || c == '{' || c == '\'' || c == '"' || c == '[' || c == '*' || c == '/' || c == '_' || c == '+' }
+priv fn org_after(c: u8) -> bool { c <= 32 || c == '-' || c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '\'' || c == '"' || c == ')' || c == '}' || c == '[' || c == ']' || c == '\\' || c == '*' || c == '/' || c == '_' || c == '+' }
+
+/// No width at all, but Org needs it between a letter and a sign.
+priv fn thin_before(t: [u8], i: u64) -> bool { i >= 3 && t[i - 3] == 0xe2 && t[i - 2] == 0x80 && t[i - 1] == 0x8b }
+priv fn thin_at(t: [u8], i: u64) -> bool { i + 2 < t.len() && t[i] == 0xe2 && t[i + 1] == 0x80 && t[i + 2] == 0x8b }
+
+priv fn is_picture(to: str) -> bool { let l = lower(to); if l.contains("?") { l = l[0..l.find("?") ?? 0].clone() }; l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".svg") || l.ends_with(".webp") || l.ends_with(".bmp") || l.ends_with(".avif") || l.ends_with(".tif") || l.ends_with(".tiff") }
+
+priv fn OrgBook.flush(mut b: OrgBook, mut run: std.bytes.Bytes) { if run.len() > 0 { b.p.words(str_of(run.view_of())); run.clear() } }
+
+priv fn OrgBook.ink(mut b: OrgBook, text: str, deep: u64) {
+    let t = std.bytes.of_str(text)
+    if deep > 12 { b.p.words(text); return }
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let before: u8 = if i > 0 { t[i - 1] } else { 32 }
+        let next = sign_at(t, i + 1)
+        if thin_at(t, i) { i += 3; continue }
+        if (c == '*' || c == '/' || c == '_' || c == '+' || c == '=' || c == '~') && next > 32 && (org_before(before) || thin_before(t, i)) {
+            let end = i + 1
+            let turns: u64 = 0
+            while end < t.len() {
+                if t[end] == '\n' { turns += 1; if turns > 1 { end = t.len(); break } }
+                if t[end] == c && end > i + 1 && sign_at(t, end + 1) != c && t[end - 1] > 32 && (org_after(sign_at(t, end + 1)) || thin_at(t, end + 1)) { break }
+                end += 1
+            }
+            if end < t.len() {
+                b.flush(mut run)
+                let inside = str_of(t[i + 1..end])
+                match c {
+                    '*' => { b.p.q.bold += 1; b.ink(inside, deep + 1); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+                    '/' => { b.p.q.slant += 1; b.ink(inside, deep + 1); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+                    '+' => { b.p.q.struck += 1; b.ink(inside, deep + 1); b.p.q.struck -= std.num.min<u64>(b.p.q.struck, 1) }
+                    '_' => b.ink(inside, deep + 1)
+                    _ => b.p.q.mono(inside)
+                }
+                i = end + 1
+                continue
+            }
+        }
+        if c == '[' && next == '[' {
+            let end = sign_from(t, i + 2, b"]]")
+            if end < t.len() {
+                b.flush(mut run)
+                let whole = str_of(t[i + 2..end])
+                let cut = whole.find("][") ?? whole.len()
+                let to = whole[0..cut].clone()
+                let said = if cut < whole.len() { whole[cut + 2..whole.len()].clone() } else { "" }
+                b.goes(to, said, deep)
+                i = end + 2
+                continue
+            }
+        }
+        if c == '[' && starts(t[i..t.len()], b"[fn:") {
+            // A note may hold brackets of its own.
+            let end = i + 1
+            let open: u64 = 1
+            while end < t.len() && open > 0 { if t[end] == '[' { open += 1 }; if t[end] == ']' { open -= 1 }; end += 1 }
+            if open == 0 {
+                let whole = str_of(t[i + 4..end - 1])
+                let cut = whole.find(":") ?? whole.len()
+                let said = if cut < whole.len() { whole[cut + 1..whole.len()].clone() } else { looked(b.notes, whole) }
+                if said.len() > 0 && deep < 4 { b.p.words("${str_of(run.view_of()).trim_end()} ("); run.clear(); b.ink(said, deep + 4); b.p.words(")") }
+                i = end
+                continue
+            }
+        }
+        if c == '<' {
+            let end = sign_from(t, i, b">")
+            if end < t.len() {
+                let inside = str_of(t[i + 1..end])
+                if inside.starts_with("<") { i = std.num.min<u64>(end + 2, t.len()); continue }
+                if inside.contains(":") && !inside.contains(" ") && !inside.contains("\n") && inside.byte(0) > '9' { b.flush(mut run); b.goes(inside, "", deep); i = end + 1; continue }
+                if inside.len() > 9 && inside.byte(0) <= '9' && inside.byte(4) == '-' { run.push_str(inside); i = end + 1; continue }
+            }
+        }
+        if web_at(t, i) && !is_word(before) {
+            let end = link_end(t, i)
+            run.push_bytes(t[i..end])
+            i = end
+            continue
+        }
+        if c == '\\' {
+            if next == '\\' && (i + 2 == t.len() || t[i + 2] == '\n') { b.flush(mut run); b.p.q.turn(); i += 3; continue }
+            if next == '(' { let end = sign_from(t, i, b"\\)"); if end < t.len() { b.flush(mut run); b.p.q.formula(str_of(t[i + 2..end])); i = end + 2; continue } }
+            if next == '[' { let end = sign_from(t, i, b"\\]"); if end < t.len() { b.flush(mut run); b.p.q.formula(str_of(t[i + 2..end])); i = end + 2; continue } }
+            if is_word(next) {
+                let end = i + 1
+                while end < t.len() && letter(t[end]) { end += 1 }
+                let sign = latex_sign(str_of(t[i + 1..end]))
+                if sign.len() > 0 { run.push_str(sign); i = end; if starts(t[i..t.len()], b"{}") { i += 2 }; continue }
+            }
+        }
+        if c == '$' && next == '$' { let end = sign_from(t, i + 2, b"$$"); if end < t.len() { b.flush(mut run); b.p.q.formula(str_of(t[i + 2..end])); i = end + 2; continue } }
+        if c == '$' && next > 32 && !is_word(before) {
+            let end = i + 1
+            while end < t.len() && !(t[end] == '$' && t[end - 1] > 32 && !is_word(sign_at(t, end + 1))) { end += 1 }
+            if end < t.len() && end > i + 1 { b.flush(mut run); b.p.q.formula(str_of(t[i + 1..end])); i = end + 1; continue }
+        }
+        if (c == '^' || c == '_') && next == '{' && before > 32 {
+            let end = sign_from(t, i, b"}")
+            if end < t.len() { run.push_str(raised(str_of(t[i + 2..end]), c == '^')); i = end + 1; continue }
+        }
+        if c == '-' && next == '-' && b.long && before != '-' {
+            let n: u64 = 2
+            while sign_at(t, i + n) == '-' { n += 1 }
+            if n < 4 { run.push_str(if n == 2 { "–" } else { "—" }) } else { run.push_bytes(t[i..i + n]) }
+            i += n
+            continue
+        }
+        if c == '{' && starts(t[i..t.len()], b"{{{") {
+            // A macro: what it is given stays.
+            let end = sign_from(t, i, b"}}}")
+            if end < t.len() {
+                let call = str_of(t[i + 3..end])
+                let open = call.find("(") ?? 0
+                if open > 0 && call.ends_with(")") { let said = call[open + 1..call.len() - 1].clone(); b.flush(mut run); if call.starts_with("kbd") || call.starts_with("samp") || call.starts_with("file") { b.p.q.mono(said) } else if call.starts_with("var") { b.p.q.slant += 1; b.ink(said, deep + 1); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) } else if !call.starts_with("cindex") && !call.starts_with("kindex") && !call.starts_with("findex") && !call.starts_with("vindex") { b.ink(said, deep + 1) } }
+                i = end + 3
+                continue
+            }
+        }
+        if c == '@' && next == '@' { let end = sign_from(t, i + 2, b"@@"); if end < t.len() { i = end + 2; continue } }
+        run.push_byte(c)
+        i += 1
+    }
+    b.flush(mut run)
+}
+
+priv fn OrgBook.goes(mut b: OrgBook, to: str, said: str, deep: u64) {
+    let at = to.clone()
+    if at.starts_with("file:") { at = at[5..at.len()].clone() }
+    if at.contains("::") && !at.starts_with("info:") { at = at[0..at.find("::") ?? 0].clone() }
+    if at.starts_with("//") && !at.starts_with("///") { at = "https:${at}" }
+    let web = at.contains(":") || at.contains("/") || to.starts_with("file:") || to.starts_with("./")
+    if is_picture(at) && said.len() == 0 { b.p.q.picture("", at); return }
+    if at.starts_with("#") || at.starts_with("*") || at.starts_with("id:") || at.starts_with("(") || !web { if said.len() > 0 { b.ink(said, deep + 1) } else { b.p.words(if at.starts_with("#") || at.starts_with("*") { at[1..at.len()].clone() } else { at }) }; return }
+    // A picture that leads somewhere.
+    let shown = if said.starts_with("file:") { said[5..said.len()].clone() } else { said.clone() }
+    b.p.q.link_open()
+    if is_picture(shown) && !shown.contains(" ") { b.p.q.picture("", shown) } else if said.len() > 0 { b.ink(said, deep + 1) } else { b.p.words(at.replace("mailto:", "")) }
+    b.p.q.link_close(at)
+}
+
+/// The sign of a list item, how wide it is, and its number, if any.
+priv fn org_item(l: str) -> Option<(u64, bool, u64)> {
+    let from = indent_of(l)
+    if from == l.len() { return .None }
+    let c = l.byte(from)
+    if c == '-' || c == '+' || (c == '*' && from > 0) { return if from + 1 == l.len() || l.byte(from + 1) == ' ' { .Some((from + 2, false, 1)) } else { .None } }
+    let i = from
+    while i < l.len() && i < from + 9 && l.byte(i) >= '0' && l.byte(i) <= '9' { i += 1 }
+    if i == from || i >= l.len() || (l.byte(i) != '.' && l.byte(i) != ')') || (i + 1 < l.len() && l.byte(i + 1) != ' ') { return .None }
+    .Some((i + 2, true, std.text.parse_u64(l[from..i]) ?? 1))
+}
+
+priv fn org_heading(l: str) -> u64 { let n: u64 = 0; while n < l.len() && l.byte(n) == '*' { n += 1 }; if n > 0 && n < l.len() && l.byte(n) == ' ' { n } else { 0 } }
+
+priv fn OrgBook.blocks(mut b: OrgBook, lines: [str], deep: u64) {
+    if deep > 24 { b.ink(joined(lines, "\n"), 0); b.p.q.end(); return }
+    let i: u64 = 0
+    let gone: str = ""
+    while i < lines.len() {
+        let l = lines[i].clone()
+        let bare = l.trim_start()
+        if bare.len() == 0 { i += 1; continue }
+        let n = org_heading(l)
+        if n > 0 && deep == 0 {
+            let said = l[n + 1..l.len()].trim()
+            // Labels stand at the end, between colons.
+            if said.ends_with(":") && said.contains(" :") {
+                let at = said.rfind(" :") ?? 0
+                if !said[at + 1..said.len()].contains(" ") { said = said[0..at].trim_end() }
+            }
+            b.p.q.heading(n + b.under)
+            b.ink(said, 0)
+            b.p.q.end()
+            i += 1
+            while i < lines.len() && (lines[i].trim_start().starts_with("SCHEDULED:") || lines[i].trim_start().starts_with("DEADLINE:") || lines[i].trim_start().starts_with("CLOSED:")) { i += 1 }
+            continue
+        }
+        let low = lower(bare)
+        if low.starts_with("#+begin_") || low.starts_with("#+begin:") {
+            let word = low.split_whitespace()[0].clone()
+            let name = if low.starts_with("#+begin:") { "" } else { word[8..word.len()].clone() }
+            let close: str = if name.len() > 0 { "#+end_${name}" } else { "#+end:" }
+            // An end that was not found before isn't further on either.
+            if close == gone { i += 1; continue }
+            let to = i + 1
+            while to < lines.len() && !lower(lines[to].trim_start()).starts_with(close) { to += 1 }
+            if to == lines.len() { gone = close.clone(); i += 1; continue }
+            let inside = lines[i + 1..to].to_vec()
+            i = to + 1
+            let words = bare.split_whitespace()
+            match name {
+                "src" | "example" => {
+                    let (code, _) = moved_out(inside, 0, least_indent(inside))
+                    for k in 0..code.len() { if code[k].starts_with(",*") || code[k].starts_with(",#+") || code[k].starts_with(",,") { code[k] = code[k][1..code[k].len()].clone() } }
+                    b.p.q.block_of_code(if name == "src" && words.len() > 1 { words[1].clone() } else { "" }, joined(code, "\n"))
+                }
+                "quote" => { b.p.q.quote_open(); b.blocks(inside, deep + 1); b.p.q.quote_close() }
+                "verse" => { for v in inside { b.ink(v.trim(), 0); b.p.q.turn() }; b.p.q.end() }
+                "comment" | "export" | "html" | "latex" => {}
+                _ => b.blocks(inside, deep + 1)
+            }
+            continue
+        }
+        if low.starts_with(":") && low.ends_with(":") && low.len() > 2 && !low.contains(" ") {
+            // A drawer with settings.
+            let to = i + 1
+            while to < lines.len() && lower(lines[to].trim()) != ":end:" && org_heading(lines[to]) == 0 { to += 1 }
+            if to < lines.len() && org_heading(lines[to]) == 0 { if low != ":properties:" && low != ":logbook:" { b.blocks(lines[i + 1..to], deep + 1) }; i = to + 1; continue }
+        }
+        if bare == ":" || bare.starts_with(": ") {
+            let code: Vec<str> = []
+            while i < lines.len() && (lines[i].trim_start() == ":" || lines[i].trim_start().starts_with(": ")) { let k = lines[i].trim_start(); code.push(if k.len() > 2 { k[2..k.len()].clone() } else { "" }); i += 1 }
+            b.p.q.block_of_code("", joined(code, "\n"))
+            continue
+        }
+        if low.starts_with("#+caption:") { b.p.q.bold += 1; b.ink(bare[10..bare.len()].trim(), 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.q.end(); i += 1; continue }
+        if bare == "#" || bare.starts_with("# ") || bare.starts_with("#+") { i += 1; continue }
+        if bare.starts_with("-----") && ruled(bare) == '-' { b.p.q.rule(); i += 1; continue }
+        if bare.starts_with("|") {
+            let from = i
+            while i < lines.len() && lines[i].trim_start().starts_with("|") { i += 1 }
+            b.table(lines[from..i])
+            continue
+        }
+        if low.starts_with("\\begin{") {
+            let name = bare[7..bare.find("}") ?? bare.len()].clone()
+            let to = i
+            while to < lines.len() && !lines[to].contains("\\end{${name}}") { to += 1 }
+            if to < lines.len() { b.p.q.block_of_code("math", formula_of(name, joined(lines[i..to + 1], "\n"))); i = to + 1; continue }
+        }
+        if bare == "\\[" || (bare.starts_with("\\[") && bare.ends_with("\\]")) {
+            let to = i
+            while to < lines.len() && !lines[to].contains("\\]") { to += 1 }
+            if to < lines.len() { b.p.q.block_of_code("math", joined(lines[i..to + 1], "\n").replace("\\[", "").replace("\\]", "").trim()); i = to + 1; continue }
+        }
+        if l.starts_with("[fn:") && l.contains("]") { i += 1; while i < lines.len() && lines[i].len() > 0 && !lines[i].starts_with("[fn:") && org_heading(lines[i]) == 0 { i += 1 }; continue }
+        if org_item(l) is .Some(first) { i = b.list(lines, i, first.1, first.2, deep); continue }
+        let from = i
+        i += 1
+        while i < lines.len() && lines[i].len() > 0 && !b.starts_block(lines[i], deep) { i += 1 }
+        let said: Vec<str> = []
+        for k in from..i { said.push(lines[k].trim_start()) }
+        b.ink(joined(said, "\n"), 0)
+        b.p.q.end()
+    }
+    b.p.q.end()
+}
+
+priv fn OrgBook.starts_block(b: OrgBook, l: str, deep: u64) -> bool {
+    let _ = b
+    let t = l.trim_start()
+    (deep == 0 && org_heading(l) > 0) || t.starts_with("#+") || t.starts_with("|") || t.starts_with(": ") || t == ":" || t.starts_with("# ") || org_item(l) is .Some(_) || (t.starts_with("-----") && ruled(t) == '-') || t.starts_with("\\begin{") || t == "\\["
+}
+
+priv fn OrgBook.list(mut b: OrgBook, lines: [str], at: u64, ordered: bool, start: u64, deep: u64) -> u64 {
+    let i = at
+    let wide = indent_of(lines[at])
+    let first = start
+    let opening = lines[at][std.num.min<u64>((org_item(lines[at]) ?? (0, false, 1)).0, lines[at].len())..lines[at].len()].trim_start()
+    if opening.starts_with("[@") { first = std.text.parse_u64(opening[2..opening.find("]") ?? 2].clone()) ?? 1 }
+    b.p.q.list_open(ordered, first)
+    while i < lines.len() {
+        if lines[i].len() == 0 {
+            // Two empty lines end every list.
+            if i + 1 < lines.len() && lines[i + 1].len() == 0 { break }
+            i += 1
+            continue
+        }
+        if indent_of(lines[i]) != wide { break }
+        let .Some(sign) = org_item(lines[i]) else { break }
+        if sign.1 != ordered { break }
+        let rest = if lines[i].len() > sign.0 { lines[i][sign.0..lines[i].len()].trim_start() } else { "" }
+        let to = i + 1
+        while to < lines.len() && (lines[to].len() == 0 || indent_of(lines[to]) > wide) { if lines[to].len() == 0 && to + 1 < lines.len() && lines[to + 1].len() == 0 { break }; to += 1 }
+        let inside = lines[i + 1..to].to_vec()
+        let (body, _) = moved_out(inside, 0, least_indent(inside))
+        i = to
+        b.p.q.item()
+        if rest.starts_with("[@") && rest.contains("]") { rest = rest[(rest.find("]") ?? 0) + 1..rest.len()].trim_start() }
+        if rest.starts_with("[ ] ") || rest.starts_with("[X] ") || rest.starts_with("[x] ") || rest.starts_with("[-] ") { b.p.q.task(rest.byte(1) == 'X' || rest.byte(1) == 'x'); rest = rest[4..rest.len()].clone() }
+        let cut = rest.find(" :: ") ?? 0
+        if rest.ends_with(" ::") { cut = rest.len() - 3 }
+        if cut > 0 {
+            b.p.q.bold += 1; b.ink(rest[0..cut].clone(), 0); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1)
+            b.p.q.end()
+            rest = if cut + 4 <= rest.len() { rest[cut + 4..rest.len()].clone() } else { "" }
+        }
+        // The first lines go on where the sign left off.
+        let k: u64 = 0
+        let said = rest.clone()
+        while k < body.len() && body[k].len() > 0 && rest.len() > 0 && !b.starts_block(body[k], 1) { said.push("\n"); said.push(body[k].trim_start()); k += 1 }
+        if said.trim_start().starts_with("#+") || said.trim_start().starts_with("|") { let all = body.clone(); let _ = try all.insert(0, said); b.blocks(all, deep + 1) }
+        else { b.ink(said, 0); b.p.q.end(); b.blocks(body[k..body.len()], deep + 1) }
+    }
+    b.p.q.list_close()
+    i
+}
+
+priv fn OrgBook.table(mut b: OrgBook, lines: [str]) {
+    b.p.q.table_open()
+    for l in lines {
+        let t = l.trim()
+        if t.starts_with("|-") { continue }
+        if t.ends_with("|") && t.len() > 1 { t = t[1..t.len() - 1].clone() } else { t = t[1..t.len()].clone() }
+        let cells = t.split("|")
+        // A row with only `<l>`, `<r10>` and the like says how columns stand.
+        let marks = true
+        let any = false
+        for c in cells { let k = c.trim(); if k.len() == 0 { continue }; any = true; if !(k.starts_with("<") && k.ends_with(">") && k.len() > 2 && k.len() < 7 && !k.contains(" ")) { marks = false } }
+        if marks && any {
+            let at: u64 = 0
+            for c in cells { let k = c.trim(); if k.len() > 2 { match k.byte(1) { 'l' => b.p.q.aligned(at, .Left), 'r' => b.p.q.aligned(at, .Right), 'c' => b.p.q.aligned(at, .Center), _ => {} } }; at += 1 }
+            continue
+        }
+        b.p.q.row_open()
+        for c in cells { b.p.q.cell_open(1, 1); b.ink(c.trim().replace("\\vert{}", "|").replace("\\vert", "|"), 0); b.p.q.cell_close() }
+        b.p.q.row_close()
+    }
+    b.p.q.table_close()
+}

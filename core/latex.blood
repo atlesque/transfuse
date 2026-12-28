@@ -1,0 +1,645 @@
+/// LaTeX, read as Markdown. It is a language to program in, so this reads what texts use of it, and lets go of the rest.
+namespace transfuse
+
+const ACCENT_GRAVE: str = "AÀEÈIÌOÒUÙaàeèiìoòuùnǹNǸ"
+const ACCENT_ACUTE: str = "AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýcćCĆnńNŃsśSŚzźZŹlĺLĹrŕRŔ"
+const ACCENT_HAT: str = "AÂEÊIÎOÔUÛaâeêiîoôuûcĉCĈgĝGĜhĥHĤjĵJĴsŝSŜwŵWŴyŷYŶ"
+const ACCENT_TILDE: str = "AÃNÑOÕaãnñoõIĨiĩUŨuũ"
+const ACCENT_DOTS: str = "AÄEËIÏOÖUÜYŸaäeëiïoöuüyÿ"
+const ACCENT_CEDILLA: str = "CÇcçSŞsşTŢtţGĢgģKĶkķLĻlļNŅnņRŖrŗ"
+const ACCENT_CARON: str = "CČcčSŠsšZŽzžEĚeěRŘrřNŇnňDĎdďTŤtťAǍaǎGǦgǧ"
+const ACCENT_BAR: str = "AĀaāEĒeēIĪiīOŌoōUŪuū"
+const ACCENT_BREVE: str = "AĂaăGĞgğUŬuŭEĔeĕIĬiĭOŎoŏ"
+const ACCENT_DOT: str = "ZŻzżEĖeėIİCĊcċGĠgġ"
+const ACCENT_LONG: str = "OŐoőUŰuű"
+const ACCENT_RING: str = "AÅaåUŮuů"
+const ACCENT_HOOK: str = "AĄaąEĘeęIĮiįUŲuų"
+
+/// A letter with an accent, by the sign that LaTeX has for it.
+fn accented(sign: str, base: str) -> str {
+    let table: str = match sign {
+        "`" => ACCENT_GRAVE.clone(), "'" => ACCENT_ACUTE.clone(), "^" => ACCENT_HAT.clone(), "~" => ACCENT_TILDE.clone(), "\"" => ACCENT_DOTS.clone()
+        "c" => ACCENT_CEDILLA.clone(), "v" => ACCENT_CARON.clone(), "=" => ACCENT_BAR.clone(), "u" => ACCENT_BREVE.clone(), "." => ACCENT_DOT.clone()
+        "H" => ACCENT_LONG.clone(), "r" => ACCENT_RING.clone(), "k" => ACCENT_HOOK.clone(), _ => ""
+    }
+    let word = base.replace("\\i", "i").replace("\\j", "j").replace("{", "").replace("}", "").trim()
+    if word.len() == 0 { return "" }
+    let want = word.byte(0)
+    let found = false
+    let at: u64 = 0
+    for c in table.chars() {
+        let code: u32 = c
+        if found { let out: str = ""; out.push_scalar(code); out.push(word[1..word.len()]); return out }
+        if at % 2 == 0 && want < 128 && code == want.to_u32() { found = true }
+        at += 1
+    }
+    word
+}
+
+/// The signs that have a name, in and out of formulas.
+fn latex_sign(name: str) -> str {
+    match name {
+        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ", "epsilon" | "varepsilon" => "ε", "zeta" => "ζ", "eta" => "η", "theta" => "θ", "iota" => "ι", "kappa" => "κ", "lambda" => "λ", "mu" => "μ"
+        "nu" => "ν", "xi" => "ξ", "pi" => "π", "rho" => "ρ", "sigma" => "σ", "tau" => "τ", "upsilon" => "υ", "phi" | "varphi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω"
+        "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ", "Pi" => "Π", "Sigma" => "Σ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω"
+        "rightarrow" | "to" | "textrightarrow" | "rarr" => "→", "leftarrow" | "gets" | "textleftarrow" | "larr" => "←", "leftrightarrow" => "↔", "uparrow" => "↑", "downarrow" => "↓", "Rightarrow" => "⇒", "Leftarrow" => "⇐", "Leftrightarrow" => "⇔"
+        "times" | "texttimes" => "×", "div" | "textdiv" => "÷", "pm" | "textpm" => "±", "cdot" | "textperiodcentered" => "·", "leq" | "le" => "≤", "geq" | "ge" => "≥", "neq" | "ne" => "≠", "approx" => "≈", "equiv" => "≡", "infty" => "∞"
+        "sum" => "∑", "int" => "∫", "partial" => "∂", "nabla" => "∇", "forall" => "∀", "exists" => "∃", "in" => "∈", "notin" => "∉", "subset" => "⊂", "cup" => "∪", "cap" => "∩", "emptyset" => "∅", "sqrt" => "√", "sim" => "∼", "star" => "⋆", "circ" => "∘", "bullet" | "textbullet" => "•"
+        "ldots" | "dots" | "textellipsis" | "hellip" | "dotsc" => "…", "textendash" | "ndash" => "–", "textemdash" | "mdash" => "—", "textbackslash" => "\\", "textasciitilde" => "~", "textasciicircum" => "^", "textbar" => "|", "textless" => "<", "textgreater" => ">", "textunderscore" => "_", "textasciigrave" => "`", "textquotesingle" => "'", "textquotedbl" => "\"", "textdollar" => "$$", "textbraceleft" => "{", "textbraceright" => "}", "textpercent" => "%"
+        "textquotedblleft" | "ldquo" => "“", "textquotedblright" | "rdquo" => "”", "textquoteleft" | "lsquo" => "‘", "textquoteright" | "rsquo" => "’", "guillemotleft" | "guillemetleft" => "«", "guillemotright" | "guillemetright" => "»", "quotedblbase" | "glqq" => "„", "quotesinglbase" | "glq" => "‚", "grqq" => "“", "textexclamdown" => "¡", "textquestiondown" => "¿"
+        "S" | "textsection" => "§", "P" | "textparagraph" => "¶", "copyright" | "textcopyright" => "©", "textregistered" | "circledR" => "®", "texttrademark" => "™", "pounds" | "textsterling" => "£", "euro" | "texteuro" | "EUR" => "€", "textyen" => "¥", "textcent" => "¢", "degree" | "textdegree" => "°", "dag" | "dagger" | "textdagger" => "†", "ddag" | "textdaggerdbl" => "‡", "textmu" | "textmugreek" => "µ", "checkmark" => "✓", "square" | "Box" => "☐", "boxtimes" => "☑"
+        "ss" => "ß", "o" => "ø", "O" => "Ø", "ae" => "æ", "AE" => "Æ", "oe" => "œ", "OE" => "Œ", "aa" => "å", "AA" => "Å", "l" => "ł", "L" => "Ł", "i" => "ı", "j" => "ȷ", "dh" => "ð", "DH" => "Ð", "th" => "þ", "TH" => "Þ", "dj" => "đ", "DJ" => "Đ", "ng" => "ŋ"
+        "LaTeX" => "LaTeX", "TeX" => "TeX", "LaTeXe" => "LaTeX2e", "XeTeX" => "XeTeX", "XeLaTeX" => "XeLaTeX", "LuaLaTeX" => "LuaLaTeX", "BibTeX" => "BibTeX", "nbsp" => " "
+        _ => ""
+    }
+}
+
+/// A formula from its surroundings: only the names of plain ones go.
+fn formula_of(name: str, text: str) -> str {
+    let t = text.clone()
+    if name == "equation" || name == "equation*" || name == "displaymath" || name == "math" { t = t.replace("\\begin{${name}}", "").replace("\\end{${name}}", "") }
+    // Labels only mean something to LaTeX.
+    while t.contains("\\label{") { let at = t.find("\\label{") ?? 0; let end = std.text.find_from(t, "}", at) ?? 0; if end <= at { break }; t = "${t[0..at]}${t[end + 1..t.len()]}" }
+    let out: Vec<str> = []
+    for l in t.split("\n") { if l.trim().len() > 0 { out.push(l.trim_end()) } }
+    joined(out, "\n").trim()
+}
+
+priv struct Macro { args: u64 = 0, first: str = "", optional: bool = false, body: str = "" }
+
+priv struct TexBook {
+    p: Page
+    names: Map<str, u64>
+    macros: Vec<Macro> = []
+    run: std.bytes.Bytes
+    title: str = ""
+    author: str = ""
+    date: str = ""
+    level: u64 = 1
+    /// What macros may still add, so that none goes on forever.
+    left: u64 = 4000000
+    lists: Vec<u8> = []
+}
+
+pub fn read_latex(text: str) -> str {
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    let b = TexBook { p: Page.new(), names: Map.new(), run: std.bytes.Bytes.new() }
+    let t = std.bytes.of_str(clean)
+    let from = sign_from(t, 0, b"\\begin{document}")
+    let (first, last) = (0u64, t.len())
+    if from < t.len() {
+        b.learn(t[0..from])
+        let end = sign_from(t, from, b"\\end{document}")
+        first = from + 16
+        last = std.num.max<u64>(end, first)
+    }
+    b.level = 1 + (if clean.contains("\\part{") { 1 } else { 0 }) + (if clean.contains("\\chapter") { 1 } else { 0 })
+    if clean.contains("\\maketitle") && (b.title.len() > 0 || clean.contains("\\title{")) { b.level += 1 }
+    b.go(t[first..last], 0)
+    b.end()
+    b.p.q.finish()
+}
+
+priv fn TexBook.flush(mut b: TexBook) { if b.run.len() > 0 { b.p.words(str_of(b.run.view_of())); b.run.clear() } }
+priv fn TexBook.end(mut b: TexBook) { b.flush(); b.p.q.end() }
+
+/// What stands before the document: names of its own, and the title.
+priv fn TexBook.learn(mut b: TexBook, t: [u8]) {
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '%' { while i < t.len() && t[i] != '\n' { i += 1 }; continue }
+        if t[i] != '\\' { i += 1; continue }
+        let (name, to) = tex_name(t, i)
+        i = to
+        match name {
+            "newcommand" | "renewcommand" | "providecommand" | "newcommand*" | "renewcommand*" | "DeclareRobustCommand" | "def" | "gdef" | "title" | "author" | "date" | "DeclareMathOperator" => i = b.command(t, i, name, 0)
+            _ => {}
+        }
+    }
+}
+
+/// The name after a backslash, and where it ends. Spaces behind a word belong to it.
+priv fn tex_name(t: [u8], at: u64) -> (str, u64) {
+    let i = at + 1
+    if i >= t.len() { return ("", i) }
+    if !letter(t[i]) && t[i] != '@' { return if t[i] >= 128 { ("", i) } else { (str_of(t[i..i + 1]), i + 1) } }
+    while i < t.len() && (letter(t[i]) || t[i] == '@') { i += 1 }
+    if i < t.len() && t[i] == '*' { i += 1 }
+    (str_of(t[at + 1..i]), i)
+}
+
+priv fn tex_space(t: [u8], at: u64) -> u64 {
+    let i = at
+    let lines: u64 = 0
+    while i < t.len() && (t[i] <= 32 || t[i] == '%') { if t[i] == '%' { while i < t.len() && t[i] != '\n' { i += 1 }; if i < t.len() { i += 1 }; continue }; if t[i] == '\n' { lines += 1; if lines > 1 { return at } }; i += 1 }
+    i
+}
+
+/// Where the brace or bracket that opens at `at` closes.
+priv fn tex_close(t: [u8], at: u64, open: u8, shut: u8) -> u64 {
+    let deep: u64 = 0
+    let braces: u64 = 0
+    let i = at
+    while i < t.len() {
+        let c = t[i]
+        if c == '\\' { i += 2; continue }
+        if c == '%' && i > at { while i < t.len() && t[i] != '\n' { i += 1 }; continue }
+        if open != '{' { if c == '{' { braces += 1 } else if c == '}' { if braces == 0 { return t.len() }; braces -= 1 } }
+        if braces == 0 || open == '{' { if c == open { deep += 1 } else if c == shut { deep -= 1; if deep == 0 { return i } } }
+        i += 1
+    }
+    t.len()
+}
+
+/// The next argument: what stands in braces, or else one sign. Gives where it is, and moves on.
+priv fn tex_arg(t: [u8], mut i: u64) -> (u64, u64) {
+    let at = tex_space(t, i)
+    if at >= t.len() { i = t.len(); return (t.len(), t.len()) }
+    if t[at] == '{' { let end = tex_close(t, at, '{', '}'); i = std.num.min<u64>(end + 1, t.len()); return (at + 1, std.num.max<u64>(end, at + 1)) }
+    if t[at] == '\\' { let (_, to) = tex_name(t, at); i = to; return (at, to) }
+    let to = at + 1
+    while to < t.len() && t[to] >= 128 && t[to] < 192 { to += 1 }
+    i = to
+    (at, to)
+}
+/// An argument in brackets, if there is one.
+priv fn tex_option(t: [u8], mut i: u64) -> str {
+    let at = tex_space(t, i)
+    if at >= t.len() || t[at] != '[' { return "" }
+    let end = tex_close(t, at, '[', ']')
+    if end >= t.len() { return "" }
+    i = end + 1
+    str_of(t[at + 1..end])
+}
+priv fn tex_text(t: [u8], mut i: u64) -> str { let a = tex_arg(t, mut i); str_of(t[a.0..std.num.max<u64>(a.0, a.1)]) }
+
+/// The value of `key` in `a=b, c={d e}`.
+priv fn tex_option_of(all: str, key: str) -> str {
+    for part in all.split(",") { let at = part.find("=") ?? 0; if at > 0 && part[0..at].clone().trim() == key { return part[at + 1..part.len()].clone().replace("{", "").replace("}", "").trim() } }
+    ""
+}
+
+priv fn TexBook.go(mut b: TexBook, t: [u8], deep: u64) {
+    if deep > 48 { return }
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let next = sign_at(t, i + 1)
+        if c == '\\' {
+            let (name, to) = tex_name(t, i)
+            i = b.command(t, to, name, deep)
+            continue
+        }
+        if c == '%' { while i < t.len() && t[i] != '\n' { i += 1 }; i += 1; while i < t.len() && t[i] == ' ' { i += 1 }; continue }
+        if c == '{' {
+            let end = tex_close(t, i, '{', '}')
+            b.group(t[i + 1..std.num.max<u64>(end, i + 1)], deep + 1)
+            i = end + 1
+            continue
+        }
+        if c == '$' {
+            let two = next == '$'
+            let from = i + (if two { 2 } else { 1 })
+            let end = from
+            while end < t.len() && t[end] != '$' { end += if t[end] == '\\' { 2 } else { 1 } }
+            if end >= t.len() { i += 1; continue }
+            let math = b.spelled_out(str_of(t[from..end]), 0)
+            if two { b.end(); b.p.q.block_of_code("math", formula_of("", math)) } else { b.flush(); b.p.q.formula(math) }
+            i = end + (if two { 2 } else { 1 })
+            continue
+        }
+        if c == '\n' {
+            let k = i + 1
+            while k < t.len() && t[k] == ' ' { k += 1 }
+            if k < t.len() && t[k] == '\n' { b.end(); i = k + 1; while i < t.len() && t[i] <= 32 { i += 1 }; continue }
+        }
+        if c == '~' { b.run.push_str(" "); i += 1; continue }
+        if c == '-' && next == '-' { if sign_at(t, i + 2) == '-' { b.run.push_str("—"); i += 3 } else { b.run.push_str("–"); i += 2 }; continue }
+        if c == '`' { if next == '`' { b.run.push_str("“"); i += 2 } else { b.run.push_str("‘"); i += 1 }; continue }
+        if c == '\'' { if next == '\'' { b.run.push_str("”"); i += 2 } else { b.run.push_str("’"); i += 1 }; continue }
+        if c == '}' || c == '&' { i += 1; continue }
+        b.run.push_byte(c)
+        i += 1
+    }
+}
+
+/// Whatever style is chosen within braces ends with them.
+priv fn TexBook.group(mut b: TexBook, t: [u8], deep: u64) {
+    let from = tex_space(t, 0)
+    if starts(t[from..t.len()], b"\\tt") && !starts(t[from..t.len()], b"\\ttt") { let (_, to) = tex_name(t, from); b.flush(); b.p.q.mono(b.plain_words(t[to..t.len()], deep)); return }
+    b.flush()
+    let (bold, slant) = (b.p.q.bold, b.p.q.slant)
+    b.go(t, deep)
+    b.flush()
+    b.p.q.bold = bold
+    b.p.q.slant = slant
+}
+
+/// Text only, for code and links.
+priv fn TexBook.plain_words(mut b: TexBook, t: [u8], deep: u64) -> str {
+    if deep > 40 { return "" }
+    let out: str = ""
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '\\' {
+            let (name, to) = tex_name(t, i)
+            i = to
+            if name.len() == 1 && !letter(name.byte(0)) {
+                if name == "\\" { run.push_byte(' ') } else if (name == "^" || name == "~" || name == "'" || name == "\"" || name == "`") && sign_at(t, i) == '{' { let a = tex_text(t, mut i); run.push_str(if a.len() == 0 { name } else { accented(name, a) }) } else if name != "/" && name != "-" && name != "," { run.push_str(name) }
+                continue
+            }
+            let sign = latex_sign(name)
+            if sign.len() > 0 { run.push_str(sign); if starts(t[i..t.len()], b"{}") { i += 2 } else if sign_at(t, i) == ' ' { i += 1 } }
+            continue
+        }
+        if c == '%' { while i < t.len() && t[i] != '\n' { i += 1 }; continue }
+        if c == '~' { run.push_byte(' '); i += 1; continue }
+        if c != '{' && c != '}' { run.push_byte(c) }
+        i += 1
+    }
+    out.push(str_of(run.view_of()))
+    out
+}
+
+/// A formula with the names of the document's own put in full.
+priv fn TexBook.spelled_out(mut b: TexBook, text: str, deep: u64) -> str {
+    if b.macros.len() == 0 || deep > 12 || !text.contains("\\") { return text.clone() }
+    let t = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] != '\\' { out.push_byte(t[i]); i += 1; continue }
+        let (name, to) = tex_name(t, i)
+        let k = b.names.get(name) ?? 1000000
+        if k >= b.macros.len() { out.push_bytes(t[i..to]); i = std.num.max<u64>(to, i + 1); continue }
+        i = to
+        let body = b.filled(k, t, mut i)
+        out.push_str(body)
+        if body.len() > 0 && letter(body.byte(body.len() - 1)) && body.contains("\\") && letter(sign_at(t, i)) { out.push_byte(' ') }
+        changed = true
+    }
+    let made = str_of(out.view_of())
+    if changed && b.left > 0 { b.spelled_out(made, deep + 1) } else { made }
+}
+
+/// The body of a macro, with its arguments filled in.
+priv fn TexBook.filled(mut b: TexBook, k: u64, t: [u8], mut i: u64) -> str {
+    let m = b.macros[k].clone()
+    let args: Vec<str> = []
+    if m.optional { let at = i; let o = tex_option(t, mut i); args.push(if i > at { o } else { m.first.clone() }) }
+    while args.len() < m.args { args.push(tex_text(t, mut i)) }
+    if m.args == 0 && starts(t[std.num.min<u64>(i, t.len())..t.len()], b"{}") { i += 2 }
+    let d = std.bytes.of_str(m.body)
+    let out = std.bytes.Bytes.new()
+    let j: u64 = 0
+    while j < d.len() {
+        if d[j] == '#' && j + 1 < d.len() && d[j + 1] >= '1' && d[j + 1] <= '9' { let n = (d[j + 1] - '1').to_u64(); if n < args.len() { out.push_str(args[n]) }; j += 2; continue }
+        if d[j] == '\\' && j + 1 < d.len() { out.push_byte(d[j]); j += 1 }
+        out.push_byte(d[j])
+        j += 1
+    }
+    if out.len() > b.left { b.left = 0; return "" }
+    b.left -= out.len()
+    str_of(out.view_of())
+}
+
+priv fn TexBook.keep(mut b: TexBook, name: str, m: Macro) { b.names.insert(name.clone(), b.macros.len()); b.macros.push(m.clone()) }
+
+/// Does what a command says, and gives where the text goes on.
+priv fn TexBook.command(mut b: TexBook, t: [u8], at: u64, name: str, deep: u64) -> u64 {
+    let i = at
+    if name.len() == 0 { return i }
+    let known = b.names.get(name) ?? 1000000
+    if known < b.macros.len() {
+        let word = letter(name.byte(0))
+        let body = b.filled(known, t, mut i)
+        // The space behind a name without arguments belongs to it.
+        if word && b.macros[known].args == 0 && i == at { while i < t.len() && t[i] == ' ' { i += 1 } }
+        if deep < 40 && b.left > 0 { b.go(std.bytes.of_str(body), deep + 1) }
+        return i
+    }
+    if !letter(name.byte(0)) {
+        match name {
+            "\\" => { let _ = tex_option(t, mut i); if i < t.len() && t[i] == '*' { i += 1 }; b.flush(); b.p.q.turn() }
+            "(" => { let end = sign_from(t, i, b"\\)"); b.flush(); b.p.q.formula(b.spelled_out(str_of(t[i..end]), 0)); return std.num.min<u64>(end + 2, t.len()) }
+            "[" => { let end = sign_from(t, i, b"\\]"); b.end(); b.p.q.block_of_code("math", formula_of("", b.spelled_out(str_of(t[i..end]), 0))); return std.num.min<u64>(end + 2, t.len()) }
+            "'" | "`" | "^" | "~" | "\"" | "=" | "." => { let a = tex_text(t, mut i); b.run.push_str(if a.len() == 0 { name.clone() } else { accented(name, a) }) }
+            " " | "\n" | "," | ";" | ":" => b.run.push_str(" ")
+            "/" | "-" | "@" | ")" | "]" | "!" | ">" | "<" | "+" => {}
+            _ => b.run.push_str(name)
+        }
+        return i
+    }
+    let base = name.replace("*", "")
+    // Letters that are commands of their own, such as `\c{c}`.
+    if base.len() == 1 && (base == "c" || base == "v" || base == "u" || base == "H" || base == "r" || base == "k" || base == "d" || base == "b" || base == "t") { let a = tex_text(t, mut i); b.run.push_str(accented(base, a)); return i }
+    let sign = latex_sign(base)
+    if sign.len() > 0 { b.run.push_str(sign); if starts(t[i..t.len()], b"{}") { return i + 2 }; while i < t.len() && t[i] == ' ' { i += 1 }; return i }
+    match base {
+        "begin" => return b.stage(t, i, deep)
+        "end" => { let _ = tex_arg(t, mut i) }
+        "textbf" | "strong" | "bm" => { let a = tex_arg(t, mut i); b.flush(); b.p.q.bold += 1; b.go(t[a.0..a.1], deep + 1); b.flush(); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1) }
+        "textit" | "emph" | "textsl" => { let a = tex_arg(t, mut i); b.flush(); b.p.q.slant += 1; b.go(t[a.0..a.1], deep + 1); b.flush(); b.p.q.slant -= std.num.min<u64>(b.p.q.slant, 1) }
+        "sout" | "st" | "xout" => { let a = tex_arg(t, mut i); b.flush(); b.p.q.struck += 1; b.go(t[a.0..a.1], deep + 1); b.flush(); b.p.q.struck -= std.num.min<u64>(b.p.q.struck, 1) }
+        "bf" | "bfseries" => { b.flush(); b.p.q.bold += 1; while i < t.len() && t[i] == ' ' { i += 1 } }
+        "it" | "em" | "itshape" | "sl" | "slshape" => { b.flush(); b.p.q.slant += 1; while i < t.len() && t[i] == ' ' { i += 1 } }
+        "rm" | "normalfont" | "mdseries" | "upshape" => { b.flush(); b.p.q.bold = 0; b.p.q.slant = 0; while i < t.len() && t[i] == ' ' { i += 1 } }
+        "texttt" | "path" | "lstinline" | "code" => {
+            if base == "lstinline" { let _ = tex_option(t, mut i); if i < t.len() && t[i] != '{' { return b.verb(t, i) } }
+            let a = tex_arg(t, mut i)
+            b.flush()
+            b.p.q.mono(b.plain_words(t[a.0..a.1], deep))
+        }
+        "verb" => return b.verb(t, i)
+        "mintinline" => { let _ = tex_option(t, mut i); let _ = tex_arg(t, mut i); if i < t.len() && t[i] != '{' { return b.verb(t, i) }; let code = tex_text(t, mut i); b.flush(); b.p.q.mono(code) }
+        "textsuperscript" | "textsubscript" => { let a = tex_arg(t, mut i); b.run.push_str(raised(b.plain_words(t[a.0..a.1], deep), base == "textsuperscript")) }
+        "ensuremath" => { let a = tex_text(t, mut i); b.flush(); b.p.q.formula(b.spelled_out(a, 0)) }
+        "footnote" | "footnotetext" | "thanks" => {
+            let _ = tex_option(t, mut i)
+            let a = tex_arg(t, mut i)
+            let so_far = str_of(b.run.view_of()).trim_end()
+            b.run.clear(); b.run.push_str("${so_far} (")
+            b.go(t[a.0..a.1], deep + 1)
+            b.run.push_str(")")
+        }
+        "href" => { let _ = tex_option(t, mut i); let u = tex_arg(t, mut i); let to = b.plain_words(t[u.0..u.1], deep); let a = tex_arg(t, mut i); b.flush(); b.p.q.link_open(); b.go(t[a.0..a.1], deep + 1); b.flush(); b.p.q.link_close(to) }
+        "url" | "nolinkurl" => { let a = tex_arg(t, mut i); let to = str_of(t[a.0..a.1]).replace("\\", ""); b.flush(); if web_at(std.bytes.of_str("${to} "), 0) { b.p.words(to) } else { b.p.q.link(to, to) } }
+        "texorpdfstring" => { let a = tex_arg(t, mut i); let _ = tex_arg(t, mut i); b.go(t[a.0..a.1], deep + 1) }
+        // The first part is the name that links go to.
+        "hypertarget" => { let _ = tex_arg(t, mut i); let a = tex_arg(t, mut i); b.go(t[a.0..a.1], deep + 1) }
+        "hyperref" => { let _ = tex_option(t, mut i); let a = tex_arg(t, mut i); b.go(t[a.0..a.1], deep + 1) }
+        "includegraphics" | "includesvg" => { let o = tex_option(t, mut i); let to = tex_text(t, mut i); b.flush(); b.p.q.picture(tex_option_of(o, "alt"), to.replace("\\_", "_")) }
+        "part" | "chapter" | "section" | "subsection" | "subsubsection" | "paragraph" | "subparagraph" => {
+            let _ = tex_option(t, mut i)
+            let a = tex_arg(t, mut i)
+            b.end()
+            let n: u64 = match base { "part" => 0, "chapter" => 1, "section" => 2, "subsection" => 3, "subsubsection" => 4, "paragraph" => 5, _ => 6 }
+            b.p.q.bold = 0; b.p.q.slant = 0
+            b.p.q.heading(std.num.max<u64>(b.level + n, 3) - 2)
+            b.go(t[a.0..a.1], deep + 1)
+            b.end()
+        }
+        "title" => { let _ = tex_option(t, mut i); b.title = tex_text(t, mut i) }
+        "author" => { let _ = tex_option(t, mut i); b.author = tex_text(t, mut i) }
+        "date" => b.date = tex_text(t, mut i)
+        "maketitle" => {
+            b.end()
+            let (title, author, date) = (b.title.clone(), b.author.clone(), b.date.clone())
+            if title.len() > 0 { b.p.q.heading(1); b.go(std.bytes.of_str(title), deep + 1); b.end() }
+            if author.len() > 0 { b.go(std.bytes.of_str(author), deep + 1); b.end() }
+            if date.len() > 0 && !date.contains("\\today") { b.go(std.bytes.of_str(date), deep + 1); b.end() }
+        }
+        "and" => { b.flush(); b.p.q.turn() }
+        "item" => {
+            b.end()
+            if b.lists.len() == 0 { b.p.q.list_open(false, 1); b.lists.push('u') }
+            b.p.q.item()
+            let from = i
+            let o = tex_option(t, mut i)
+            if i > from { b.p.q.bold += 1; b.go(std.bytes.of_str(o), deep + 1); b.flush(); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); if b.lists[b.lists.len() - 1] == 'd' { b.p.q.end() } else { b.p.words(" ") } }
+        }
+        "bibitem" => { b.end(); b.p.q.item(); let _ = tex_option(t, mut i); let key = tex_text(t, mut i); b.p.words("[${key}] ") }
+        "par" | "newpage" | "clearpage" | "cleardoublepage" | "pagebreak" | "smallskip" | "medskip" | "bigskip" => b.end()
+        "newline" | "linebreak" => { let _ = tex_option(t, mut i); b.flush(); b.p.q.turn() }
+        "hrule" | "hrulefill" => { b.end(); b.p.q.rule() }
+        "rule" => { let _ = tex_option(t, mut i); let wide = tex_text(t, mut i); let _ = tex_arg(t, mut i); if wide.contains("width") { b.end(); b.p.q.rule() } }
+        "caption" | "captionof" => { if base == "captionof" { let _ = tex_arg(t, mut i) }; let _ = tex_option(t, mut i); let a = tex_arg(t, mut i); if b.p.q.depth == 0 { b.end(); b.p.q.bold += 1; b.go(t[a.0..a.1], deep + 1); b.flush(); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.end() } }
+        "ref" | "eqref" | "pageref" | "autoref" | "cref" | "Cref" | "nameref" | "vref" => { let a = tex_text(t, mut i); b.run.push_str(if base == "eqref" { "(${a})" } else { "[${a}]" }) }
+        "cite" | "citep" | "citet" | "parencite" | "textcite" | "autocite" | "footcite" | "citeauthor" | "citeyear" | "citealp" | "nocite" => { let one = tex_option(t, mut i); let two = tex_option(t, mut i); let keys = tex_text(t, mut i); if base != "nocite" { let more = if two.len() > 0 { two } else { one }; b.run.push_str("[${keys.replace(",", ", ").replace("  ", " ")}${if more.len() > 0 { ", ${more}" } else { "" }}]") } }
+        "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand" => {
+            let key = tex_text(t, mut i).trim()
+            let count = tex_option(t, mut i)
+            let from = i
+            let first = tex_option(t, mut i)
+            let optional = i > from
+            let body = tex_text(t, mut i)
+            let n = std.text.parse_u64(count.trim()) ?? 0
+            if key.starts_with("\\") && key.len() > 1 && n < 10 && latex_sign(key[1..key.len()].clone()).len() == 0 { b.keep(key[1..key.len()].clone(), Macro { args: n, first, optional, body }) }
+        }
+        "DeclareMathOperator" => { let key = tex_text(t, mut i).trim(); let body = tex_text(t, mut i); if key.len() > 1 { b.keep(key[1..key.len()].clone(), Macro { body: "\\operatorname{${body}}" }) } }
+        "def" | "gdef" | "edef" => {
+            let k = tex_space(t, i)
+            if k >= t.len() || t[k] != '\\' { return i }
+            let (key, to) = tex_name(t, k)
+            i = to
+            let n: u64 = 0
+            while i < t.len() && t[i] != '{' && t[i] != '\n' { if t[i] == '#' { n += 1 }; i += 1 }
+            let body = tex_text(t, mut i)
+            if key.len() > 0 && n < 10 { b.keep(key, Macro { args: n, body }) }
+        }
+        "let" => { while i < t.len() && t[i] != '\n' { i += 1 } }
+        "textcolor" | "colorbox" | "raisebox" | "parbox" | "scalebox" | "resizebox" | "rotatebox" | "fontsize" | "SI" | "qty" => {
+            let _ = tex_option(t, mut i)
+            let first = tex_text(t, mut i)
+            if base == "resizebox" { let _ = tex_arg(t, mut i) }
+            if base == "fontsize" { let _ = tex_arg(t, mut i); return i }
+            if base == "SI" || base == "qty" { let u = tex_text(t, mut i); b.run.push_str("${first} ${u.replace("\\", "")}"); return i }
+            let a = tex_arg(t, mut i)
+            b.group(t[a.0..a.1], deep + 1)
+        }
+        "multicolumn" | "multirow" => { let _ = tex_arg(t, mut i); let _ = tex_arg(t, mut i); let a = tex_arg(t, mut i); b.group(t[a.0..a.1], deep + 1) }
+        "documentclass" | "usepackage" | "RequirePackage" | "bibliographystyle" | "bibliography" | "input" | "include" | "label" | "vspace" | "hspace" | "setlength" | "addtolength" | "setcounter" | "addtocounter" | "pagestyle" | "thispagestyle" | "pagenumbering" | "color" | "definecolor" | "hypersetup" | "geometry" | "newtheorem" | "theoremstyle" | "newenvironment" | "renewenvironment" | "newlength" | "newcounter" | "graphicspath" | "lstset" | "index" | "phantom" | "vphantom" | "hphantom" | "addbibresource" | "markboth" | "markright" | "addcontentsline" | "cline" | "cmidrule" | "specialrule" | "arraystretch" | "tabcolsep" | "selectlanguage" | "enlargethispage" | "usetikzlibrary" | "newcolumntype" | "titleformat" | "hyphenation" | "DeclareUnicodeCharacter" | "newtcolorbox" | "captionsetup" | "sisetup" => {
+            // Settings go, with all that belongs to them.
+            if base == "cmidrule" && i < t.len() && t[i] == '(' { while i < t.len() && t[i] != ')' { i += 1 }; i = std.num.min<u64>(i + 1, t.len()) }
+            while i < t.len() {
+                if t[i] == '[' { let from = i; let _ = tex_option(t, mut i); if i == from { break } } else if t[i] == '{' { let _ = tex_arg(t, mut i) } else { break }
+            }
+        }
+        _ => {
+            // Of what isn't known only its settings go; its words stay.
+            if base.starts_with("index") { while i < t.len() && (t[i] == '[' || t[i] == '{') { let from = i; if t[i] == '[' { let _ = tex_option(t, mut i) } else { let _ = tex_arg(t, mut i) }; if i == from { break } } }
+            else if i < t.len() && t[i] == '[' { let _ = tex_option(t, mut i) }
+            else if name.len() > 1 { while i < t.len() && t[i] == ' ' { i += 1 } }
+        }
+    }
+    i
+}
+
+priv fn TexBook.verb(mut b: TexBook, t: [u8], at: u64) -> u64 {
+    if at >= t.len() { return at }
+    let shut: u8 = if t[at] == '{' { '}' } else { t[at] }
+    let end = at + 1
+    while end < t.len() && t[end] != shut && t[end] != '\n' { end += 1 }
+    b.flush()
+    b.p.q.mono(str_of(t[at + 1..end]))
+    std.num.min<u64>(end + 1, t.len())
+}
+
+/// The end of the surroundings `name`, counting those of the same name within.
+priv fn tex_end(t: [u8], at: u64, name: str) -> u64 {
+    let open = std.bytes.of_str("\\begin{${name}}")
+    let shut = std.bytes.of_str("\\end{${name}}")
+    let deep: u64 = 1
+    let i = at
+    while i < t.len() {
+        if t[i] == '\\' {
+            if starts(t[i..t.len()], shut) { deep -= 1; if deep == 0 { return i } } else if starts(t[i..t.len()], open) { deep += 1 }
+        }
+        i += 1
+    }
+    t.len()
+}
+
+/// Reads what stands between `\begin` and `\end`.
+priv fn TexBook.stage(mut b: TexBook, t: [u8], at: u64, deep: u64) -> u64 {
+    let i = at
+    let name = tex_text(t, mut i)
+    let raw = name.starts_with("verbatim") || name.starts_with("Verbatim") || name == "lstlisting" || name == "minted" || name == "comment" || name == "alltt" || name == "Highlighting"
+    let end = if raw { sign_from(t, i, std.bytes.of_str("\\end{${name}}")) } else { tex_end(t, i, name) }
+    let after_ = std.num.min<u64>(end + name.len() + 6, t.len())
+    let kind = name.replace("*", "")
+    match kind {
+        "itemize" | "enumerate" | "description" | "compactitem" | "compactenum" => {
+            let _ = tex_option(t, mut i)
+            b.end()
+            b.lists.push(match kind { "description" => 'd', "enumerate" | "compactenum" => 'o', _ => 'u' })
+            b.p.q.list_open(kind == "enumerate" || kind == "compactenum", 1)
+            if i < end { b.go(t[i..end], deep + 1) }
+            b.end()
+            b.p.q.list_close()
+            let _ = b.lists.truncate(b.lists.len() - 1)
+        }
+        "quote" | "quotation" | "displayquote" | "verse" => { b.end(); b.p.q.quote_open(); if i < end { b.group(t[i..end], deep + 1) }; b.end(); b.p.q.quote_close() }
+        "Highlighting" => { b.end(); let _ = tex_option(t, mut i); b.p.q.block_of_code("", uncolored(t[std.num.min<u64>(i, end)..end])) }
+        "verbatim" | "Verbatim" | "lstlisting" | "minted" | "alltt" | "comment" => {
+            let o = tex_option(t, mut i)
+            let lang = if kind == "minted" { tex_text(t, mut i) } else { tex_option_of(o, "language") }
+            if kind == "comment" { return after_ }
+            b.end()
+            b.p.q.block_of_code(lower(lang), str_of(t[std.num.min<u64>(i, end)..end]))
+        }
+        "equation" | "displaymath" | "align" | "alignat" | "gather" | "multline" | "eqnarray" | "flalign" | "math" => {
+            let text = b.spelled_out(str_of(t[i..end]), 0)
+            if kind == "math" { b.flush(); b.p.q.formula(text) }
+            else { b.end(); b.p.q.block_of_code("math", formula_of(name, "\\begin{${name}}${text}\\end{${name}}")) }
+        }
+        "tabular" | "tabularx" | "longtable" | "tabulary" | "tabu" | "supertabular" | "xltabular" | "array" => {
+            if kind == "tabularx" || kind == "tabulary" || name == "tabular*" || kind == "xltabular" { let _ = tex_arg(t, mut i) }
+            let _ = tex_option(t, mut i)
+            let sides = tex_text(t, mut i)
+            b.flush()
+            if i < end { b.table(t[i..end], sides, deep + 1) }
+        }
+        "tikzpicture" | "picture" | "filecontents" | "pspicture" | "axis" => { b.end() }
+        "thebibliography" => { let _ = tex_arg(t, mut i); b.end(); b.p.q.list_open(false, 1); if i < end { b.go(t[i..end], deep + 1) }; b.end(); b.p.q.list_close() }
+        _ => {
+            let o = tex_option(t, mut i)
+            if kind == "minipage" || kind == "multicols" || kind == "adjustbox" || kind == "wrapfigure" || kind == "spacing" { let _ = tex_arg(t, mut i) }
+            if kind == "wrapfigure" { let _ = tex_arg(t, mut i) }
+            b.end()
+            let title: str = match kind { "abstract" => "Abstract", "theorem" | "thm" => "Theorem", "lemma" | "lem" => "Lemma", "proof" => "Proof", "definition" | "defn" => "Definition", "corollary" | "cor" => "Corollary", "proposition" | "prop" => "Proposition", "example" => "Example", "remark" => "Remark", _ => "" }
+            if title.len() > 0 { b.p.q.bold += 1; b.p.words(title); if kind != "abstract" && o.len() > 0 { b.p.words(" ("); b.go(std.bytes.of_str(o), deep + 1); b.flush(); b.p.words(")") }; b.p.words("."); b.p.q.bold -= std.num.min<u64>(b.p.q.bold, 1); b.p.words(" ") }
+            if i < end { b.group(t[i..end], deep + 1) }
+            b.end()
+        }
+    }
+    after_
+}
+
+priv fn TexBook.table(mut b: TexBook, all: [u8], sides: str, deep: u64) {
+    let t = all
+    // Long tables say their first row twice, for the pages after the first.
+    let once = sign_from(t, 0, b"\\endfirsthead")
+    let head = sign_from(t, 0, b"\\endhead")
+    let start: u64 = 0
+    if once < t.len() && head < t.len() && head > once { let kept = t[0..once].to_vec(); for c in t[head + 8..t.len()] { kept.push(c) }; let foot = kept.clone(); b.table_rows(foot, sides, deep); return }
+    b.table_rows(t[start..t.len()], sides, deep)
+}
+
+priv fn TexBook.table_rows(mut b: TexBook, t: [u8], sides: str, deep: u64) {
+    b.p.q.table_open()
+    if b.p.q.depth == 1 {
+        let s = std.bytes.of_str(sides)
+        let k: u64 = 0
+        let at: u64 = 0
+        let times: u64 = 1
+        while k < s.len() && at < 100 {
+            let c = s[k]
+            if c == '*' { k += 1; times = std.num.min<u64>(std.text.parse_u64(tex_text(s, mut k)) ?? 1, 50); k = tex_space(s, k); if k < s.len() && s[k] == '{' { k += 1 }; continue }
+            if c == '@' || c == '!' || c == '>' || c == '<' { k += 1; let _ = tex_arg(s, mut k); continue }
+            let to: md.Align = match c { 'l' => .Left, 'r' => .Right, 'c' => .Center, _ => .None }
+            if c == 'l' || c == 'r' || c == 'c' || c == 'p' || c == 'm' || c == 'b' || c == 'X' || c == 'S' || c == 'L' || c == 'C' || c == 'R' { for _ in 0..times { if to != .None && to != .Left { b.p.q.aligned(at, to) }; at += 1 }; times = 1 }
+            k += 1
+            if c == 'p' || c == 'm' || c == 'b' { let _ = tex_arg(s, mut k) }
+        }
+    }
+    let from: u64 = 0
+    let i: u64 = 0
+    let open = false
+    while i <= t.len() {
+        let c: u8 = if i < t.len() { t[i] } else { 0 }
+        let row = i >= t.len() || (c == '\\' && sign_at(t, i + 1) == '\\') || (c == '\\' && starts(t[i..t.len()], b"\\tabularnewline"))
+        if row || c == '&' {
+            // What only holds lines is no row.
+            let cell = without_rules(t[from..std.num.min<u64>(i, t.len())])
+            if open || !row || i < t.len() || str_of(cell).trim().len() > 0 {
+                if !open { b.p.q.row_open(); open = true }
+                b.cell(cell, deep)
+            }
+            if row && open { b.p.q.row_close(); open = false }
+            if i >= t.len() { break }
+            if c == '&' { i += 1 } else if sign_at(t, i + 1) == '\\' { i += 2; let _ = tex_option(t, mut i); if i < t.len() && t[i] == '*' { i += 1 } } else { i += 15 }
+            from = i
+            continue
+        }
+        if c == '\\' {
+            if starts(t[i..t.len()], b"\\begin{") { let k = i + 6; let name = tex_text(t, mut k); i = std.num.min<u64>(tex_end(t, k, name) + name.len() + 6, t.len()); continue }
+            i += 2
+            continue
+        }
+        if c == '{' { i = std.num.min<u64>(tex_close(t, i, '{', '}') + 1, t.len()); continue }
+        if c == '%' { while i < t.len() && t[i] != '\n' { i += 1 }; continue }
+        i += 1
+    }
+    b.p.q.table_close()
+}
+
+/// A cell without the lines drawn above and below its row.
+priv fn without_rules(t: [u8]) -> Vec<u8> {
+    let i: u64 = 0
+    while true {
+        i = tex_space(t, i)
+        while i < t.len() && t[i] <= 32 { i += 1 }
+        if i >= t.len() || t[i] != '\\' { break }
+        let (name, to) = tex_name(t, i)
+        if name == "hline" || name == "toprule" || name == "midrule" || name == "bottomrule" || name == "endhead" || name == "endfirsthead" || name == "endfoot" || name == "endlastfoot" || name == "centering" || name == "addlinespace" { i = to; let _ = tex_option(t, mut i); continue }
+        if name == "cline" || name == "cmidrule" || name == "rowcolor" { i = to; let _ = tex_option(t, mut i); if i < t.len() && t[i] == '(' { while i < t.len() && t[i] != ')' { i += 1 }; i = std.num.min<u64>(i + 1, t.len()) }; let _ = tex_arg(t, mut i); continue }
+        break
+    }
+    t[std.num.min<u64>(i, t.len())..t.len()].to_vec()
+}
+
+priv fn TexBook.cell(mut b: TexBook, t: [u8], deep: u64) {
+    let wide: u64 = 1
+    let tall: u64 = 1
+    let at = tex_space(t, 0)
+    if starts(t[at..t.len()], b"\\multicolumn") { let k = at + 12; wide = std.text.parse_u64(tex_text(t, mut k).trim()) ?? 1 }
+    // A cell over several rows leaves empty ones below, that are written out in full.
+    b.p.q.cell_open(wide, tall)
+    b.group(t, deep + 1)
+    b.flush()
+    b.p.q.cell_close()
+}
+
+/// Code that pandoc colored: every word stands in a command for its color.
+priv fn uncolored(t: [u8]) -> str {
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '{' || c == '}' { i += 1; continue }
+        if c != '\\' || i + 1 >= t.len() { run.push_byte(c); i += 1; continue }
+        let from = i + 1
+        i = from
+        while i < t.len() && letter(t[i]) { i += 1 }
+        if i == from { run.push_byte(t[i]); i += 1; continue }
+        let name = str_of(t[from..i])
+        if name.ends_with("Tok") { continue }
+        run.push_str(latex_sign(name))
+        if starts(t[i..t.len()], b"{}") { i += 2 } else if i < t.len() && t[i] == ' ' { i += 1 }
+    }
+    str_of(std.bytes.Bytes.into_vec(move run))
+}

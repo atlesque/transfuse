@@ -11,6 +11,8 @@ pub struct Run {
     under: bool = false
     code: bool = false
     link: str = ""
+    /// Where a picture is; the text describes it.
+    image: str = ""
     /// A new line within the paragraph, without text.
     brk: bool = false
 }
@@ -35,6 +37,8 @@ pub struct Part {
     /// The cells of a table. The first row holds the headings.
     rows: Vec<Vec<Vec<Run>>> = []
     aligns: Vec<md.Align> = []
+    /// What a piece of code is written in.
+    lang: str = ""
 }
 
 @derive(Copy)
@@ -60,11 +64,11 @@ priv fn settle(mut out: Vec<Part>, quote: u64, mut levels: Vec<Level>) {
 }
 
 /// Adds what the reader of a line of Markdown reports.
-priv struct Ink { runs: Vec<Run> = [], bold: u64 = 0, slant: u64 = 0, struck: u64 = 0, link: str = "" }
+priv struct Ink { runs: Vec<Run> = [], bold: u64 = 0, slant: u64 = 0, struck: u64 = 0, link: str = "", image: str = "", shown: u64 = 0 }
 
 priv fn Ink.say(mut k: Ink, text: [u8], code: bool) {
     if text.len() == 0 { return }
-    k.runs.push(Run { text: std.text.from_utf8_lossy(text), bold: k.bold > 0, slant: k.slant > 0, struck: k.struck > 0, code, link: k.link.clone() })
+    k.runs.push(Run { image: k.image.clone(), text: std.text.from_utf8_lossy(text), bold: k.bold > 0, slant: k.slant > 0, struck: k.struck > 0, code, link: k.link.clone() })
 }
 
 priv fn Ink.take(mut k: Ink, piece: md.Inline) {
@@ -83,8 +87,9 @@ priv fn Ink.take(mut k: Ink, piece: md.Inline) {
         .Close { tag } => match tag { .Em => k.slant -= 1, .Strong => k.bold -= 1, .Del => k.struck -= 1 }
         .Link { dest, safe, .. } => if safe { k.link = std.text.from_utf8_lossy(dest) }
         .EndLink => k.link = ""
-        // Of a picture only its description is left.
-        .Image { .. } | .EndImage => {}
+        .Image { dest, safe, .. } => { if safe { k.image = std.text.from_utf8_lossy(dest) }; k.shown = k.runs.len() }
+        // One without a description still stands somewhere.
+        .EndImage => { if k.image.len() > 0 && k.runs.len() == k.shown { k.runs.push(Run { text: "", image: k.image.clone(), link: k.link.clone() }) }; k.image = "" }
         .Break { kind } => if kind == .Hard { k.runs.push(Run { text: "", brk: true }) } else { k.say(b" ", false) }
     }
 }
@@ -136,6 +141,7 @@ pub fn parts_of(markdown: str) -> Vec<Part> {
                     settle(mut out, quote, mut levels)
                     let shape: Shape = if event is .Raw { .. } { .Para } else { .Code }
                     let p = placed(shape, quote, mut levels)
+                    if event is .Code { info, .. } { p.lang = std.text.from_utf8_lossy(info.slice(batch.text)).trim().split(" ")[0].clone() }
                     let first = true
                     for line in std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().split("\n") {
                         if !first { p.runs.push(Run { text: "", brk: true }) }

@@ -1,0 +1,455 @@
+/// Pages of the Unix manual and other papers for roff, read as Markdown.
+namespace transfuse
+
+@derive(Copy, Eq)
+priv enum Letters { Plain, Bold, Slant, Both, Mono }
+
+priv struct RoffBook {
+    p: Page
+    face: Letters = .Plain
+    last: Letters = .Plain
+    /// What stands around formulas in a line.
+    delim: str = ""
+    /// Words in the letters of a typewriter wait for each other.
+    mono: str = ""
+    /// Every level that stands in: the list open there, or a quote.
+    levels: Vec<u8> = [0]
+    title: str = ""
+    under: u64 = 0
+    name: str = ""
+    /// A line that stands for something else, such as `.ds`.
+    words: Map<str, str>
+    code: bool = false
+    lines: Vec<str> = []
+    /// The kinds of the lists of a page for BSD.
+    kinds: Vec<str> = []
+    link: str = ""
+    tag: bool = false
+    skip: bool = false
+    long_tag: bool = false
+    joined_up: bool = false
+    /// Between `.Sm off` and `.Sm on` words stand without spaces.
+    close: bool = false
+}
+
+const ROFF_SIGNS: str = "bu • em — en – hy - lq “ rq ” oq ‘ cq ’ aq ' dq \" co © rg ® tm ™ de ° mu × di ÷ +- ± <= ≤ >= ≥ != ≠ -> → <- ← ua ↑ da ↓ rs \\ ti ~ ha ^ ga ` at @ sh # Do $ ct ¢ Eu € eu € Po £ Ye ¥ sc § ps ¶ ss ß ae æ AE Æ oe œ OE Œ :a ä :o ö :u ü :A Ä :O Ö :U Ü :e ë :i ï 'a á 'e é 'i í 'o ó 'u ú `a à `e è `i ì `o ò `u ù ^a â ^e ê ^i î ^o ô ^u û 'E É ~n ñ ~N Ñ ~a ã ~o õ ,c ç ,C Ç oa å oA Å /o ø /O Ø 12 ½ 14 ¼ 34 ¾ S1 ¹ S2 ² S3 ³ if ∞ mo ∈ *a α *b β *g γ *d δ *p π *m μ *l λ *S Σ *D Δ *W Ω sq □ ba | or | br │ ul _ rn ‾ sl / bs \\ lB [ rB ] lC { rC } la ⟨ ra ⟩ Fo « Fc » fo ‹ fc › r! ¡ r? ¿ dg † dd ‡ OK ✓ lh ☜ rh ☞ fm ′ sd ″ ~~ ≈ == ≡ mc µ .i ı bq ‚ Bq „"
+
+priv fn roff_sign(name: str) -> str {
+    if name.starts_with("u") && name.len() >= 5 { return xml.decode(std.bytes.of_str("&#x${name[1..name.find("_") ?? name.len()].clone()};")) }
+    let want = true
+    let found = false
+    for w in ROFF_SIGNS.clone().split(" ") { if want { found = w == name } else if found { return w.clone() }; want = !want }
+    ""
+}
+
+pub fn read_roff(text: str) -> str {
+    let b = RoffBook { p: Page.new(), words: Map.new() }
+    for (k, v) in [("lq", "“"), ("rq", "”"), ("R", "®"), ("Tm", "™"), ("L\"", "“"), ("R\"", "”"), ("C`", ""), ("C'", ""), ("-", "—"), ("Q", "“"), ("U", "”"), ("Lq", "“"), ("Rq", "”"), ("Ba", "|"), ("Ge", "≥"), ("Le", "≤"), ("Pm", "±"), ("Gt", ">"), ("Lt", "<"), ("Am", "&"), ("Na", "NaN"), ("Pi", "π"), ("Ne", "≠"), ("If", "∞"), ("Aa", "´"), ("Ga", "`"), ("q", "\"")] { b.words.insert(k.clone(), v.clone()) }
+    // Lines go on after a backslash at their end.
+    let held: str = ""
+    for l in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if l.ends_with("\\") && !l.ends_with("\\\\") { held.push(l[0..l.len() - 1]); continue }
+        b.lines.push("${held}${l}")
+        held = ""
+    }
+    // The title, unless the first heading says the same.
+    let first: str = ""
+    for l in b.lines { if first.len() == 0 && (l.starts_with(".SH ") || l.starts_with(".Sh ")) { let a = roff_args(l[4..l.len()].clone()); first = joined(a, " ") }; if b.title.len() == 0 && (l.starts_with(".TH ") || l.starts_with(".Dt ")) { let a = roff_args(l[4..l.len()].clone()); if a.len() > 0 { b.title = if a.len() > 1 && a[0].len() > 0 && a[1].len() > 0 { "${a[0]}(${a[1]})" } else { a[0].clone() }; b.name = a[0].clone() } } }
+    if b.title.len() > 0 && lower(b.title[0..b.title.rfind("(") ?? b.title.len()].clone()) != lower(first) { b.under = 1; b.p.q.heading(1); let t = b.title.clone(); b.ink(t); b.end() }
+    let i: u64 = 0
+    while i < b.lines.len() { i = b.line(i) }
+    b.shut_code()
+    b.end()
+    b.p.q.finish()
+}
+
+priv fn RoffBook.end(mut b: RoffBook) { b.let_go(); b.p.q.end() }
+priv fn RoffBook.let_go(mut b: RoffBook) { if b.mono.len() > 0 { let m = b.mono.clone(); b.mono = ""; b.p.q.mono(m) } }
+
+/// The words behind a request. Quotes hold several together.
+priv fn roff_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < t.len() {
+        while i < t.len() && t[i] <= 32 { i += 1 }
+        if i >= t.len() || starts(t[i..t.len()], b"\\\"") { break }
+        let run = std.bytes.Bytes.new()
+        if t[i] == '"' {
+            i += 1
+            while i < t.len() { if t[i] == '"' { if sign_at(t, i + 1) == '"' { run.push_byte('"'); i += 2; continue }; break }; run.push_byte(t[i]); i += 1 }
+            i += 1
+        } else { while i < t.len() && t[i] > 32 { if t[i] == '\\' && i + 1 < t.len() { run.push_byte(t[i]); i += 1 }; run.push_byte(t[i]); i += 1 } }
+        out.push(str_of(run.view_of()))
+    }
+    out
+}
+
+/// What stands after `\(`, `\[` and the like: a name of one, two or more letters.
+priv fn roff_name(t: [u8], at: u64) -> (str, u64) {
+    if at >= t.len() { return ("", at) }
+    if t[at] == '(' { let to = std.num.min<u64>(at + 3, t.len()); return (str_of(t[at + 1..to]), to) }
+    if t[at] == '[' { let end = sign_from(t, at, b"]"); return (str_of(t[at + 1..end]), std.num.min<u64>(end + 1, t.len())) }
+    (str_of([t[at]]), at + 1)
+}
+
+priv fn RoffBook.set_face(mut b: RoffBook, name: str) {
+    let to: Letters = match name { "B" | "3" => .Bold, "I" | "2" => .Slant, "BI" | "4" => .Both, "CR" | "CW" | "C" | "CB" | "CI" | "CO" | "L" | "V" => .Mono, "P" | "" => b.last, _ => .Plain }
+    if to != .Mono { b.let_go() }
+    b.last = b.face
+    b.face = to
+}
+
+priv fn RoffBook.say(mut b: RoffBook, text: str) {
+    if text.len() == 0 { return }
+    if b.code { b.p.held.push_str(text); return }
+    if b.face == .Mono { b.mono.push(text); return }
+    b.p.q.bold = if b.face == .Bold || b.face == .Both { 1 } else { 0 }
+    b.p.q.slant = if b.face == .Slant || b.face == .Both { 1 } else { 0 }
+    b.p.q.words(if b.p.high != b.p.small { raised(text, b.p.high > b.p.small) } else { text.clone() })
+    b.p.q.bold = 0
+    b.p.q.slant = 0
+}
+
+/// Text with its signs, letters and changes of face.
+priv fn RoffBook.ink(mut b: RoffBook, text: str) {
+    let t = std.bytes.of_str(text)
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] != '\\' || i + 1 >= t.len() { run.push_byte(t[i]); i += 1; continue }
+        let c = t[i + 1]
+        i += 2
+        match c {
+            'f' | 'F' => { let (name, to) = roff_name(t, i); i = to; b.say(str_of(run.view_of())); run.clear(); if c == 'f' { b.set_face(name) } }
+            '(' | '[' => { let (name, to) = roff_name(t, i - 1); i = to; run.push_str(roff_sign(name)) }
+            '*' => { let (name, to) = roff_name(t, i); i = to; let v = looked(b.words, name); if !v.contains("\\*") { b.say(str_of(run.view_of())); run.clear(); b.ink(v) } }
+            '-' => run.push_byte('-')
+            'e' | 'E' | '\\' => run.push_byte('\\')
+            ' ' | '~' | '0' => run.push_byte(' ')
+            '\'' => run.push_byte('\'')
+            '`' => run.push_byte('`')
+            '.' => run.push_byte('.')
+            '&' | '|' | '^' | '%' | ')' | '/' | ',' | ':' | 'c' | 'd' | 'u' | '{' | '}' | 'p' | 'r' | 't' | 'a' => {}
+            's' => {
+                // A size: a sign, and one or two digits.
+                if i < t.len() && (t[i] == '[' || t[i] == '(' || t[i] == '\'') { if t[i] == '\'' { i = std.num.min<u64>(sign_from(t, i + 1, b"'") + 1, t.len()) } else if t[i] == '[' { let open: u64 = 0; while i < t.len() { if t[i] == '[' { open += 1 }; if t[i] == ']' { open -= std.num.min<u64>(open, 1); if open == 0 { break } }; i += 1 }; i = std.num.min<u64>(i + 1, t.len()) } else { i = roff_name(t, i).1 } }
+                else { if i < t.len() && (t[i] == '+' || t[i] == '-') { i += 1; if i < t.len() && (t[i] == '[' || t[i] == '(') { i = roff_name(t, i).1; continue } }; let n: u64 = 0; while i < t.len() && t[i] >= '0' && t[i] <= '9' && n < 2 { if n == 1 && t[i - 1] > '3' { break }; i += 1; n += 1 } }
+            }
+            'h' | 'v' | 'w' | 'o' | 'l' | 'L' | 'D' | 'N' | 'x' | 'b' | 'X' | 'A' | 'Z' | 'C' | 'S' | 'H' | 'R' | 'B' => {
+                if i < t.len() {
+                    let shut = t[i]
+                    let end = i + 1
+                    while end < t.len() && t[end] != shut { end += 1 }
+                    let inside = str_of(t[i + 1..end])
+                    if c == 'N' { run.push_scalar((std.text.parse_u64(inside) ?? 0).to_u32()) }
+                    // Up or down by part of a line: small signs above or below the others.
+                    if c == 'v' && (inside.starts_with("0.") || inside.starts_with(".") || inside.starts_with("-0.") || inside.starts_with("-.")) {
+                        b.say(str_of(run.view_of()))
+                        run.clear()
+                        if inside.starts_with("-") { if b.p.small > 0 { b.p.small = 0 } else { b.p.high = 1 } } else if b.p.high > 0 { b.p.high = 0 } else { b.p.small = 1 }
+                    }
+                    if c == 'C' { run.push_str(roff_sign(inside)) }
+                    i = std.num.min<u64>(end + 1, t.len())
+                }
+            }
+            'm' | 'M' | 'n' | 'g' | 'k' | 'Y' | 'V' | 'O' => { if i < t.len() && (t[i] == '+' || t[i] == '-') { i += 1 }; i = roff_name(t, i).1 }
+            '"' | '#' => i = t.len()
+            '$' => { i = roff_name(t, i).1 }
+            _ => run.push_byte(c)
+        }
+    }
+    b.say(str_of(run.view_of()))
+}
+
+/// Words that take turns in two faces, without spaces between them.
+priv fn RoffBook.turns(mut b: RoffBook, args: [str], one: str, two: str) {
+    let odd = false
+    b.gap()
+    for a in args { b.set_face(if odd { two } else { one }); b.ink(a); odd = !odd }
+    b.set_face("R")
+    b.let_go()
+    b.last = .Plain
+}
+/// Lines of text have a space between them.
+priv fn RoffBook.gap(mut b: RoffBook) { if b.code { return }; if b.joined_up || b.close { b.joined_up = false; return }; if b.mono.len() > 0 { if b.face == .Mono { b.mono.push(" ") } else { b.let_go() } } else { b.p.q.words(" ") } }
+
+priv fn RoffBook.level(b: RoffBook) -> u8 { b.levels[b.levels.len() - 1] }
+priv fn RoffBook.shut_list(mut b: RoffBook) { b.end(); let n = b.levels.len() - 1; if b.levels[n] == 'u' || b.levels[n] == 'o' || b.levels[n] == 't' { b.p.q.list_close(); b.levels[n] = 0 } }
+priv fn RoffBook.item(mut b: RoffBook, kind: u8, start: u64) {
+    b.end()
+    let n = b.levels.len() - 1
+    if b.levels[n] != kind { b.shut_list(); b.p.q.list_open(kind == 'o', start); b.levels[n] = kind }
+    b.p.q.item()
+}
+priv fn RoffBook.deeper(mut b: RoffBook) { b.end(); if b.levels.len() > 24 { return }; let quote = b.level() == 0; if quote { b.p.q.quote_open() }; b.levels.push(0) }
+priv fn RoffBook.higher(mut b: RoffBook) { if b.levels.len() < 2 { b.shut_list(); return }; b.shut_list(); b.levels.truncate(b.levels.len() - 1); if b.level() == 0 { b.p.q.quote_close() } }
+priv fn RoffBook.to_top(mut b: RoffBook) { while b.levels.len() > 1 { b.higher() }; b.shut_list(); b.face = .Plain; b.last = .Plain }
+
+priv fn RoffBook.open_code(mut b: RoffBook) { b.end(); b.code = true; b.p.held.clear(); b.face = .Plain }
+priv fn RoffBook.shut_code(mut b: RoffBook) { if !b.code { return }; b.code = false; b.face = .Plain; let t = str_of(b.p.held.view_of()); b.p.held.clear(); b.p.q.block_of_code("", t) }
+
+priv fn RoffBook.heading(mut b: RoffBook, level: u64, words: str) { b.shut_code(); b.to_top(); b.p.q.heading(level + b.under); b.ink(words); b.end(); b.face = .Plain }
+
+/// Reads one line, and any that belong to it. Gives where the next one is.
+priv fn RoffBook.line(mut b: RoffBook, at: u64) -> u64 {
+    let l = b.lines[at].clone()
+    let next = at + 1
+    if l.len() == 0 { if b.code { b.p.held.push_byte('\n') } else if b.levels.len() == 1 && b.level() == 0 { b.end() } else { b.end() }; return next }
+    let c = l.byte(0)
+    if (c != '.' && c != '\'') || l.len() < 2 && c == '\'' {
+        if b.code { b.ink(l); b.p.held.push_byte('\n'); return next }
+        if c == ' ' { b.let_go(); b.p.q.turn() } else { b.gap() }
+        b.ink(if b.delim.len() > 0 { l.replace(b.delim, "") } else { l.clone() })
+        if l.ends_with("\\c") { b.joined_up = true }
+        if b.tag { b.tag = false; b.end() }
+        return next
+    }
+    let body = l[1..l.len()].clone().trim_start()
+    if body.len() == 0 || body.starts_with("\\\"") { return next }
+    let t = std.bytes.of_str(body)
+    let cut: u64 = 0
+    while cut < t.len() && t[cut] > 32 && t[cut] != '\\' { cut += 1 }
+    let name = body[0..cut].clone()
+    let rest = body[cut..body.len()].clone()
+    let args = roff_args(rest)
+    let one: str = if args.len() > 0 { args[0].clone() } else { "" }
+    let tagged = b.tag
+    let after_ = b.request(name, rest, args, one, next)
+    if b.code && (name == "B" || name == "I" || name == "BR" || name == "IR" || name == "BI" || name == "RB" || name == "RI" || name == "IB" || name == "Nm" || name == "Fl") { b.p.held.push_byte('\n') }
+    if tagged && b.tag && name != "PD" { b.tag = false; b.end() }
+    after_
+}
+
+priv fn RoffBook.request(mut b: RoffBook, name: str, rest: str, args: [str], one: str, next: u64) -> u64 {
+    match name {
+        "TH" | "Dd" | "Dt" | "Os" | "so" | "ad" | "na" | "hy" | "nh" | "ne" | "ft" | "ps" | "vs" | "ll" | "in" | "ta" | "nr" | "rm" | "rn" | "ev" | "fam" | "color" | "PD" | "UC" | "AT" | "DT" | "KS" | "KE" | "KF" | "LG" | "NL" | "SM" | "RP" | "ND" | "DA" | "OH" | "EH" | "OF" | "EF" | "cs" | "tr" | "mk" | "rt" | "ls" | "IX" | "XS" | "XE" | "XA" | "PX" | "TC" | "Bk" | "Ek" | "hw" | "warn" | "eo" | "ec" | "ss" | "Db" | "Bx" | "pdfview" | "pdfinfo" | "ul" | "cu" | "lf" | "nop" => {
+            if name == "nop" { b.gap(); b.ink(rest.trim()) }
+            if name == "SM" && args.len() > 0 { b.turns([joined(args, " ")], "R", "R") }
+            if name == "ft" { b.set_face(one) }
+        }
+        "ds" | "as" => { let v = if rest.trim().len() > one.len() { rest.trim()[one.len()..rest.trim().len()].clone().trim_start() } else { "" }; if v.starts_with("\"") { v = v[1..v.len()].clone() }; v = v.replace("\\\\", "\\"); if one.len() > 0 { b.words.insert(one.clone(), v) } }
+        "de" | "de1" | "am" | "ig" => { let to = next; let shut: str = if name == "ig" && one.len() > 0 { ".${one}" } else if args.len() > 1 { ".${args[1]}" } else { ".." }; while to < b.lines.len() && b.lines[to].trim() != shut { to += 1 }; return std.num.min<u64>(to + 1, b.lines.len()) }
+        "if" | "ie" | "el" | "while" => {
+            let what = rest.trim_start()
+            let yes = if name == "el" { !b.skip } else { let k = what.starts_with("n") || what.starts_with("!t") || what.starts_with("!'"); k }
+            if name == "ie" { b.skip = yes }
+            if name != "el" { let k: u64 = 0; let d = std.bytes.of_str(what); let quote = false; while k < d.len() && (d[k] > 32 || quote) { if d[k] == '\'' { quote = !quote }; k += 1 }; what = what[k..what.len()].clone().trim_start() }
+            if what.starts_with("\\{") {
+                let to = next
+                let open: u64 = 1
+                let first = what[2..what.len()].clone().trim_start()
+                if first.contains("\\}") { open = 0 }
+                while to < b.lines.len() && open > 0 { let k = b.lines[to].clone(); open += k.count("\\{"); let shuts = k.count("\\}"); open -= std.num.min<u64>(shuts, open); if !yes { b.lines[to] = "" } else { b.lines[to] = b.lines[to].replace("\\}", "") }; if b.lines[to] == "." { b.lines[to] = "" }; to += 1 }
+                if yes && first.len() > 0 { b.lines[next - 1] = first; return next - 1 }
+                return if yes { next } else { to }
+            }
+            if yes && what.len() > 0 && !what.contains("if ") { b.lines[next - 1] = what; return next - 1 }
+        }
+        "SH" if args.len() == 1 && one.len() == 1 && one.byte(0) >= '1' && one.byte(0) <= '9' => { b.shut_code(); b.to_top(); b.p.q.heading(std.num.min<u64>(std.num.max<u64>(std.text.parse_u64(one) ?? 1, 1), 6)); b.tag = true }
+        "SH" | "Sh" => { b.heading(1, joined(args, " ")); if args.len() == 0 { b.p.q.heading(1 + b.under); b.tag = true } }
+        "SS" | "Ss" => { b.heading(2, joined(args, " ")); if args.len() == 0 { b.p.q.heading(2 + b.under); b.tag = true } }
+        "NH" => { let n = std.text.parse_u64(one) ?? 1; b.shut_code(); b.to_top(); b.p.q.heading(std.num.min<u64>(std.num.max<u64>(n, 1), 6)); b.tag = true }
+        "TL" => { b.end(); b.p.q.heading(1); b.under = 1 }
+        "AU" | "AI" => b.end()
+        "AB" => { b.end(); b.p.q.quote_open(); if one != "no" { b.set_face("B"); b.ink("Abstract"); b.set_face("R") }; b.end() }
+        "AE" => { b.end(); b.p.q.quote_close() }
+        "PP" | "LP" | "P" | "HP" | "Pp" | "XP" | "Lp" => { if name == "Pp" { b.end() } else { b.shut_list() }; b.face = .Plain }
+        "QP" => { b.shut_list(); b.p.q.quote_open(); let to = next; while to < b.lines.len() && !b.lines[to].starts_with(".") { to = b.line(to) }; b.end(); b.p.q.quote_close(); return to }
+        "QS" | "RS" => { if name == "QS" { b.shut_list() }; b.deeper() }
+        "QE" | "RE" => b.higher()
+        "TP" | "TQ" => { b.item('t', 1); b.tag = true }
+        "IP" => {
+            b.face = .Plain
+            if one.len() == 0 { b.end(); if b.level() == 0 { b.p.q.words("") }; return next }
+            let plain_ = roff_plain(one)
+            if plain_ == "•" || plain_ == "*" || plain_ == "-" || plain_ == "o" || plain_ == "·" || plain_ == "–" || plain_ == "+" || plain_ == "◦" { b.item('u', 1) }
+            else if numbered(plain_, plain_.len() < 6 && (plain_.starts_with("(") || plain_.ends_with(".") || plain_.len() == 2)) is .Some(n) { b.item('o', n.0) }
+            else { b.item('t', 1); b.ink(one); b.end() }
+        }
+        "B" | "I" | "R" | "SB" | "CW" | "BX" | "UL" | "C" => {
+            let face: str = match name { "I" => "I", "R" => "R", "CW" | "C" => "CR", "UL" => "R", _ => "B" }
+            // In papers a second word follows without the face, and a third goes before.
+            let paper = b.name.len() == 0 && args.len() > 1 && args.len() < 4 && rest.contains("\"")
+            if args.len() == 0 { if name == "R" { b.set_face("R") } else { let to = next; if to < b.lines.len() && !b.lines[to].starts_with(".") { let k = b.lines[to].clone(); b.gap(); b.set_face(face); b.ink(k); b.set_face("R"); b.let_go(); if b.tag { b.tag = false; b.end() }; return to + 1 } } }
+            else if paper { b.gap(); if args.len() > 2 { b.ink(args[2]) }; b.set_face(face); b.ink(args[0]); b.set_face("R"); b.let_go(); b.ink(args[1]) }
+            else { b.turns([joined(args, " ")], face, face) }
+        }
+        "BI" => b.turns(args, "B", "I")
+        "BR" => b.turns(args, "B", "R")
+        "IB" => b.turns(args, "I", "B")
+        "IR" => b.turns(args, "I", "R")
+        "RB" => b.turns(args, "R", "B")
+        "RI" => b.turns(args, "R", "I")
+        "br" | "sp" => { if b.code { if name == "sp" { b.p.held.push_byte('\n') } } else if name == "sp" && b.level() == 0 { b.end() } else { b.let_go(); b.p.q.turn() } }
+        "ce" | "rj" | "ti" => { b.let_go(); b.p.q.turn(); if next < b.lines.len() && b.lines[next] == "* * *" { b.end(); b.p.q.rule(); return next + 1 } }
+        "nf" | "EX" | "DS" | "LD" | "ID" | "CD" | "Bd" | "BD" | "RD" => { if name == "Bd" && !rest.contains("literal") && !rest.contains("unfilled") { b.end(); return next }; if !b.code { b.open_code() } }
+        "fi" | "EE" | "DE" | "Ed" => { if name == "Ed" && !b.code { b.end() }; b.shut_code() }
+        "UR" | "MT" => { b.link = if name == "MT" { "mailto:${roff_plain(one)}" } else { roff_plain(one) }; b.gap(); b.p.q.link_open() }
+        "UE" | "ME" => { b.let_go(); if b.link.len() > 0 { let to = b.link.clone(); b.link = ""; b.p.q.link_close(to); b.ink(one) } }
+        "pdfhref" | "URL" => {
+            let to: str = ""
+            let words: str = ""
+            let k: u64 = 0
+            while k < args.len() { if args[k] == "-D" && k + 1 < args.len() { to = args[k + 1].clone(); k += 2; continue }; if (args[k] == "-A" || args[k] == "-P") && k + 1 < args.len() { k += 2; continue }; if args[k] == "--" { words = joined(args[k + 1..args.len()], " "); break }; if name == "URL" { if k == 0 { to = args[0].clone() } else if k == 1 { words = args[1].clone() } }; k += 1 }
+            if to.len() > 0 { b.gap(); b.p.q.link_open(); b.ink(if words.len() > 0 { words } else { to.clone() }); b.let_go(); b.p.q.link_close(roff_plain(to)) }
+        }
+        "SY" => { b.end(); b.set_face("B"); b.ink(one); b.set_face("R") }
+        "YS" => b.end()
+        "OP" => { b.gap(); b.ink("["); b.set_face("B"); b.ink(one); b.set_face("R"); if args.len() > 1 { b.ink(" "); b.set_face("I"); b.ink(args[1]); b.set_face("R") }; b.ink("]") }
+        "TS" => return b.table(next)
+        "EQ" => { b.end(); let all: Vec<str> = []; let to = next; while to < b.lines.len() && !b.lines[to].starts_with(".EN") { all.push(b.lines[to].clone()); to += 1 }; if all.len() == 1 && all[0].starts_with("delim ") { b.delim = if all[0].len() == 8 && all[0].byte(6) == all[0].byte(7) { all[0][6..7].clone() } else { "" } } else { b.p.q.block_of_code("eqn", joined(all, "\n")) }; return std.num.min<u64>(to + 1, b.lines.len()) }
+        "FS" => { b.let_go(); b.p.q.words(" ("); b.joined_up = true }
+        "FE" => { b.let_go(); b.p.q.words(")") }
+        "Bl" => { b.end(); let kind: str = if rest.contains("-enum") { "o" } else if rest.contains("-bullet") || rest.contains("-dash") || rest.contains("-hyphen") || rest.contains("-item") { "u" } else { "t" }; b.kinds.push(kind.clone()); b.p.q.list_open(kind == "o", 1); if b.levels.len() < 60 { b.levels.push('b') } }
+        "El" => { b.end(); if b.kinds.len() > 0 { b.kinds.truncate(b.kinds.len() - 1); b.p.q.list_close(); if b.level() == 'b' && b.levels.len() > 1 { b.levels.truncate(b.levels.len() - 1) } } }
+        "It" => { b.end(); if b.kinds.len() == 0 { return next }; b.p.q.item(); if b.kinds[b.kinds.len() - 1] == "t" { b.bsd(args); if rest.contains(" Xo") { b.long_tag = true } else { b.end() } } }
+        "Xc" => if b.long_tag { b.long_tag = false; b.end() } else { b.gap(); b.bsd(args) }
+        "Sm" => { if one == "off" { b.gap(); b.close = true } else { b.close = false } }
+        "Ex" => { b.gap(); let n = if args.len() > 1 { args[1].clone() } else { lower(b.name) }; b.ink("The "); b.set_face("B"); b.ink(n); b.set_face("R"); b.ink(" utility exits 0 on success, and >0 if an error occurs.") }
+        "At" => { b.gap(); b.ink(if one.starts_with("v") { "Version ${one[1..one.len()]} AT&T UNIX" } else { "AT&T UNIX" }); if args.len() > 1 { b.ink(args[1]) } else if one == "." { b.ink(".") } }
+        "Nd" => { b.gap(); b.ink("— ${joined(args, " ")}") }
+        _ => {
+            if name == "Xo" || bsd_face(name) is .Some(_) || bsd_pair(name).0.len() > 0 { let all: Vec<str> = [name.clone()]; for a in args { all.push(a.clone()) }; b.gap(); b.bsd(all) }
+        }
+    }
+    next
+}
+
+/// Text without faces, for tags and links.
+priv fn roff_plain(text: str) -> str { let b = RoffBook { p: Page.new(), words: Map.new() }; b.code = true; b.ink(text); str_of(b.p.held.view_of()).trim() }
+
+/// The faces of words on pages for BSD.
+priv fn bsd_face(name: str) -> Option<str> {
+    match name {
+        "Fl" | "Cm" | "Ic" | "Nm" | "Sy" | "Cd" | "In" | "Fn" | "Fd" | "Xc" => .Some("B")
+        "Ar" | "Em" | "Pa" | "Va" | "Vt" | "Fa" | "Ft" | "Ev" | "Dv" | "Er" | "Sx" | "An" | "Ad" | "Ms" => .Some("I")
+        "Li" | "Tn" | "Xr" | "No" | "Ns" | "Ux" | "Nx" | "Fx" | "Ox" | "St" | "Lb" | "Lk" | "Mt" | "Pf" | "Ap" | "Dl" | "D1" | "Ta" => .Some("R")
+        _ => .None
+    }
+}
+priv fn bsd_pair(name: str) -> (str, str) {
+    match name { "Op" | "Oo" | "Bq" | "Bo" => ("[", "]"), "Pq" | "Po" => ("(", ")"), "Dq" | "Do" | "Qq" | "Qo" => ("“", "”"), "Sq" | "So" | "Ql" => ("‘", "’"), "Aq" | "Ao" => ("<", ">"), "Brq" | "Bro" => ("{", "}"), "Oc" | "Bc" => (")", "]"), "Pc" => (")", ")"), "Dc" | "Qc" => (")", "”"), "Sc" => (")", "’"), "Ac" => (")", ">"), "Brc" => (")", "}"), _ => ("", "") }
+}
+
+/// A line of names and words, where a name changes how the words behind it look.
+priv fn RoffBook.bsd(mut b: RoffBook, all: [str]) {
+    let shuts: Vec<str> = []
+    let face: str = "R"
+    let tight = true
+    let close = b.close
+    let bare = false
+    let dash = false
+    let said = false
+    let i: u64 = 0
+    while i < all.len() {
+        let w = all[i].clone()
+        i += 1
+        let pair = bsd_pair(w)
+        if pair.0 == ")" { b.set_face("R"); b.ink(pair.1); tight = false; continue }
+        if pair.0.len() > 0 {
+            if !tight && !close { b.set_face("R"); b.ink(" ") }
+            b.set_face("R"); b.ink(pair.0)
+            if !(w == "Oo" || w == "Bo" || w == "Po" || w == "Do" || w == "Qo" || w == "So" || w == "Ao" || w == "Bro") { shuts.push(pair.1.clone()) }
+            tight = true
+            said = false
+            continue
+        }
+        if w == "Xo" || w == "Xc" { continue }
+        if bsd_face(w) is .Some(f) {
+            if w == "Ns" || w == "Pf" { tight = true; if w == "Pf" && i < all.len() { b.set_face("R"); b.ink(all[i]); i += 1 }; continue }
+            if w == "Ap" { b.set_face("R"); b.ink("'"); tight = true; continue }
+            face = f
+            let none = i >= all.len() || bsd_face(all[i]) is .Some(_) || bsd_pair(all[i]).0.len() > 0 || (all[i].len() == 1 && !is_word(all[i].byte(0)) && all[i] != "-")
+            dash = w == "Fl"
+            if dash && (i >= all.len() || bsd_face(all[i]) is .Some(_)) { if !tight && !close { b.set_face("R"); b.ink(" ") }; b.set_face("B"); b.ink("\\-"); tight = i < all.len(); dash = false; said = true; continue }
+            if w == "Nm" && none { if !tight && !close { b.set_face("R"); b.ink(" ") }; b.set_face("B"); let n = lower(b.name); b.ink(n); tight = false }
+            if w == "Nm" && !none && b.name.len() == 0 { b.name = all[i].clone() }
+            if w == "Ar" && none { if !tight && !close { b.set_face("R"); b.ink(" ") }; b.set_face("I"); b.ink("file ..."); tight = false }
+            if (w == "Xr") && i + 1 < all.len() { if !tight && !close { b.ink(" ") }; b.set_face("R"); b.ink("${all[i]}(${all[i + 1]})"); i += 2; tight = false }
+            if w == "Fn" && i < all.len() { if !tight && !close { b.ink(" ") }; b.set_face("B"); b.ink(all[i]); b.set_face("R"); b.ink("(${joined(all[i + 1..all.len()], ", ")})"); i = all.len() }
+            if (w == "Lk" || w == "Mt") && i < all.len() { let to = roff_plain(all[i]); let said = if i + 1 < all.len() && w == "Lk" { joined(all[i + 1..all.len()], " ") } else { to.clone() }; if !tight && !close { b.ink(" ") }; b.set_face("R"); b.p.q.link(roff_plain(said), if w == "Mt" { "mailto:${to}" } else { to }); i = all.len() }
+            if w == "Ux" || w == "St" || w == "Nx" || w == "Fx" || w == "Ox" { if !tight && !close { b.ink(" ") }; b.set_face("R"); b.ink(match w { "Ux" => "UNIX", "Nx" => "NetBSD", "Fx" => "FreeBSD", "Ox" => "OpenBSD", _ => "" }); tight = false }
+            if w == "St" && i < all.len() { let n = all[i].clone(); b.ink(if n.starts_with("-p") { "IEEE Std ${n[2..n.len()]}" } else if n.starts_with("-iso") || n.starts_with("-ansi") { upper(n[1..n.len()].clone()) } else { n[1..n.len()].clone() }); i += 1 }
+            bare = false
+            continue
+        }
+        let sign = w.len() == 1 && !is_word(w.byte(0)) && w != "-" && w != "=" && w != "*" && w != "+" && w != "/" && w != "\\"
+        // Signs at the end stand behind the brackets, unless they are all there is within them.
+        if sign && said && shuts.len() > 0 {
+            let only = true
+            for k in i..all.len() { if all[k].len() != 1 || is_word(all[k].byte(0)) { only = false } }
+            if only { b.set_face("R"); while shuts.len() > 0 { b.ink(shuts[shuts.len() - 1]); shuts.truncate(shuts.len() - 1) } }
+        }
+        said = true
+        let opens = sign && (w == "(" || w == "[")
+        if !tight && !close && !(sign && !opens) { b.set_face("R"); b.ink(" ") }
+        b.set_face(if sign { "R" } else { face })
+        b.ink(if dash && !sign { "\\-${w}" } else { w })
+        tight = opens
+    }
+    let _ = bare
+    b.set_face("R")
+    let n = shuts.len()
+    while n > 0 { n -= 1; b.ink(shuts[n]) }
+    b.let_go()
+}
+
+/// Tables: settings, how the columns stand, then the rows.
+priv fn RoffBook.table(mut b: RoffBook, from: u64) -> u64 {
+    b.end()
+    let i = from
+    let bar: str = "\t"
+    if i < b.lines.len() && b.lines[i].trim_end().ends_with(";") {
+        let o = b.lines[i].clone()
+        let at = o.find("tab(") ?? o.find("tab (") ?? o.len()
+        if at < o.len() { let open = std.text.find_from(o, "(", at) ?? 0; if open + 1 < o.len() && o.byte(open + 1) < 128 { bar = str_of([o.byte(open + 1)]) } }
+        i += 1
+    }
+    let sides: Vec<md.Align> = []
+    while i < b.lines.len() && !b.lines[i].starts_with(".TE") {
+        let l = b.lines[i].trim_end()
+        i += 1
+        let kinds: Vec<md.Align> = []
+        let inside = false
+        for c in std.bytes.of_str(l) { if c == '(' { inside = true }; if c == ')' { inside = false }; if inside { continue }; match c { 'l' | 'L' | 'a' | 'A' => kinds.push(.None), 'r' | 'R' | 'n' | 'N' => kinds.push(.Right), 'c' | 'C' => kinds.push(.Center), 's' | 'S' | '^' => kinds.push(.None), _ => {} } }
+        if kinds.len() > 0 { sides = move kinds }
+        if l.ends_with(".") { break }
+    }
+    b.p.q.table_open()
+    for c in 0..sides.len() { if sides[c] != .None { b.p.q.aligned(c, sides[c]) } }
+    while i < b.lines.len() && !b.lines[i].starts_with(".TE") {
+        let l = b.lines[i].clone()
+        i += 1
+        if l == "_" || l == "=" || l.starts_with(".") || l.len() == 0 { continue }
+        b.p.q.row_open()
+        b.p.q.cell_open(1, 1)
+        let rest = l
+        while true {
+            let at = rest.find(bar) ?? rest.len()
+            let cell = rest[0..at].clone()
+            if cell.trim() == "T{" {
+                // A cell of several lines.
+                while i < b.lines.len() && !b.lines[i].starts_with("T}") && !b.lines[i].starts_with(".TE") { i = b.line(i) }
+                rest = if i < b.lines.len() && b.lines[i].starts_with("T}") { b.lines[i][2..b.lines[i].len()].clone() } else { "" }
+                if i < b.lines.len() && b.lines[i].starts_with("T}") { i += 1 }
+                b.let_go()
+                if rest.len() == 0 { break }
+                rest = rest[std.num.min<u64>(1, rest.len())..rest.len()].clone()
+                b.p.q.cell_close(); b.p.q.cell_open(1, 1)
+                continue
+            }
+            b.ink(cell)
+            b.let_go()
+            b.p.q.cell_close()
+            if at == rest.len() { break }
+            rest = rest[at + 1..rest.len()].clone()
+            b.p.q.cell_open(1, 1)
+        }
+        b.p.q.cell_close()
+        b.p.q.row_close()
+        b.face = .Plain
+    }
+    b.p.q.table_close()
+    std.num.min<u64>(i + 1, b.lines.len())
+}

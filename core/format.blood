@@ -167,6 +167,9 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     // An archive that is one shows it.
     if f.family() == .Archive { return .None }
     if f == .Sub { return .Some(sub_kind(data)) }
+    // Many things hide behind these two names.
+    if f == .Xml { return .Some(if is_endnote(data) { .EndnoteXml } else { book_kind(data) ?? .Xml }) }
+    if f == .Json && is_csl(data) { return .Some(.Csljson) }
     // Binary formats that got this far carry the wrong extension.
     if FORMATS[f.row()].by_name { .Some(f) } else { .None }
 }
