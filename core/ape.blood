@@ -1,0 +1,290 @@
+/// Monkey's Audio (APE), from version 3.95 on. The way it works follows Matthew Ashland's library (see THIRD-PARTY.md).
+///
+/// What a sample adds to a chain of guesses is stored with a range coder. The guesses come from up to 1280 past samples,
+/// with weights that take a small step after every sample.
+namespace transfuse
+
+/// Where each count of whole steps starts, out of 65536; from the last one on they are one apart.
+const APE_OLD_STEPS: [u64; 22] = [0, 14824, 28224, 39348, 47855, 53994, 58171, 60926, 62682, 63786, 64463, 64878, 65126, 65276, 65365, 65419, 65450, 65469, 65480, 65487, 65491, 65493]
+const APE_STEPS: [u64; 22] = [0, 19578, 36160, 48417, 56323, 60899, 63265, 64435, 64971, 65232, 65351, 65416, 65447, 65466, 65476, 65482, 65485, 65488, 65490, 65491, 65492, 65493]
+
+/// Reads the coded numbers. The bytes come in groups of four, the last of each group first.
+struct ApeCode {
+    d: [u8], from: u64, at: u64 = 0
+    low: u64 = 0, range: u64 = 0, held: u64 = 0
+    old: bool = false
+}
+
+/// How large a channel's numbers are.
+@derive(Copy)
+struct ApeSize { k: u64 = 10, sum: u64 = 16384 }
+
+priv fn ape_bad() -> Error { Error { message: "This APE file is damaged and can't be read." } }
+
+@inline @overflow(wrap)
+priv fn ApeCode.byte(mut c: ApeCode) -> u64 {
+    let p = c.from + (c.at ^ 3)
+    c.at += 1
+    if p < c.d.len() { c.d[p].to_u64() } else { 0 }
+}
+
+priv fn ApeCode.word(mut c: ApeCode) -> u64 { let v: u64 = 0; for _ in 0..4u64 { v = (v << 8) | c.byte() }; v }
+
+/// Splits what is left of the range into `n` parts and says which one the number is in.
+@inline @overflow(wrap)
+priv fn ApeCode.part(mut c: ApeCode, n: u64) -> u64 {
+    while c.range <= 8388608 {
+        c.held = ((c.held << 8) | c.byte()) & 0xffff
+        c.low = ((c.low << 8) | ((c.held >> 1) & 255)) & 0xffffffff
+        c.range = c.range << 8
+        if c.range == 0 { c.range = 0x80000000 }
+    }
+    c.range = std.num.max<u64>(c.range / n, 1)
+    c.low / c.range
+}
+
+@inline @overflow(wrap)
+priv fn ApeCode.even(mut c: ApeCode, n: u64) -> u64 { let v = c.part(n); c.low -= v * c.range; v }
+
+@inline @overflow(wrap)
+priv fn ApeCode.steps(mut c: ApeCode) -> u64 fails { Error } {
+    let v = c.part(65536)
+    if v > 65535 { fail ape_bad() }
+    let (n, start, wide): (u64, u64, u64) = (0, 0, 0)
+    if v >= 65493 { n = v - 65472; start = v; wide = 1 } else {
+        let list = if c.old { APE_OLD_STEPS } else { APE_STEPS }
+        while list[n + 1] <= v { n += 1 }
+        start = list[n]; wide = list[n + 1] - start
+    }
+    c.low -= start * c.range
+    c.range = c.range * wide
+    n
+}
+
+@overflow(wrap)
+priv fn ApeCode.next(mut c: ApeCode, mut s: ApeSize) -> i64 fails { Error } {
+    let v: u64 = 0
+    if c.old {
+        let n = c.steps()?
+        let k = if s.k > 0 { s.k - 1 } else { 0 }
+        if n == 63 { k = c.even(32); n = 0 }
+        v = if k <= 16 { c.even(1u64 << k.to_u32()) } else { let low = c.even(65536); low | (c.even(1u64 << (k - 16).to_u32()) << 16) }
+        v += n << k.to_u32()
+    } else {
+        let wide = std.num.max<u64>(s.sum / 32, 1)
+        let n = c.steps()?
+        for _ in 0..2u64 {
+            if n != 63 { break }
+            n = c.even(65536) << 16
+            n |= c.even(65536)
+            if n != 1 { break }
+            wide = 32768
+            n = c.steps()?
+        }
+        if wide >= 65536 {
+            let shift = (48 - wide.leading_zeros()).to_u32()
+            let high = c.even((wide >> shift) + 1)
+            v = (high << shift) + c.even(1u64 << shift)
+        } else { v = c.even(wide) }
+        v += n * wide
+    }
+    s.sum = (s.sum + (v + 1) / 2 - ((s.sum + 16) >> 5)) & 0xffffffff
+    if s.k > 0 && s.sum < (1u64 << (s.k + 4).to_u32()) { s.k -= 1 } else if s.k < 27 && s.sum >= (1u64 << (s.k + 5).to_u32()) { s.k += 1 }
+    if (v & 1) == 1 { ((v >> 1) + 1).to_i64() } else { -((v >> 1).to_i64()) }
+}
+
+/// Many past samples, each with its own weight.
+struct ApeFilter {
+    order: u64, shift: i64
+    /// The past and the steps, each a window that slides through twice its room.
+    seen: Vec<i32>, step: Vec<i32>, weight: Vec<i32>
+    at: u64, usual: i64 = 0
+}
+
+priv fn ApeFilter.of(order: u64, shift: i64) -> ApeFilter {
+    ApeFilter { order, shift, seen: Vec.filled(order + 4096, 0i32), step: Vec.filled(order + 4096, 0i32), weight: Vec.filled(order, 0i32), at: order }
+}
+
+/// `wide` is for 32-bit sound, which needs larger numbers; `new` is how steps are chosen from version 3.98 on.
+@overflow(wrap)
+priv fn ApeFilter.undo(mut f: ApeFilter, x: i64, wide: bool, new: bool, long: bool) -> i64 {
+    let n = f.order
+    if f.at == f.seen.len() {
+        for i in 0..n { f.seen[i] = f.seen[f.at - n + i]; f.step[i] = f.step[f.at - n + i] }
+        f.at = n
+    }
+    let (p, end) = (f.at - n, f.at)
+    let sum: i64 = 0
+    if wide {
+        let (seen, weight) = (f.seen[p..end], f.weight.view_of())
+        for i in 0..n { sum += (seen[i] * weight[i]).to_i64() }
+    } else {
+        let short: i32 = 0i32
+        let (seen, weight) = (f.seen[p..end], f.weight.view_of())
+        for i in 0..n { short += seen[i] * weight[i] }
+        sum = short.to_i64()
+    }
+    let half: i64 = 1i64 << (f.shift - 1)
+    let v = if wide { x + ((sum + half) >> f.shift) } else if long { fold32(x + ((sum + half) >> f.shift)) } else { fold32(x + (fold32(sum + half) >> f.shift)) }
+    if x != 0 {
+        let step = f.step[p..end]
+        // The weights of all but 32-bit sound have 16 bits.
+        if x < 0 { for i in 0..n { f.weight[i] += step[i] } } else { for i in 0..n { f.weight[i] -= step[i] } }
+        if !wide { for i in 0..n { f.weight[i] = (f.weight[i] << 16i32) >> 16i32 } }
+    }
+    let size = if v < 0 { -v } else { v }
+    let sign: i32 = if (v & 0x80000000) != 0 { 1i32 } else { -1i32 }
+    if new {
+        f.step[end] = if size > f.usual * 3 { sign * 32i32 } else if size > f.usual * 4 / 3 { sign * 16i32 } else if size > 0 { sign * 8i32 } else { 0i32 }
+        f.usual += (size - f.usual) / 16
+        f.step[end - 1] = f.step[end - 1] >> 1i32; f.step[end - 2] = f.step[end - 2] >> 1i32; f.step[end - 8] = f.step[end - 8] >> 1i32
+    } else {
+        f.step[end] = if v == 0 { 0i32 } else { sign * 4i32 }
+        f.step[end - 4] = f.step[end - 4] >> 1i32; f.step[end - 8] = f.step[end - 8] >> 1i32
+    }
+    f.seen[end] = clip16(v).to_i32()
+    f.at += 1
+    v
+}
+
+struct ApeGuess {
+    filters: Vec<ApeFilter> = []
+    a: [i64; 4] = [0, 0, 0, 0], b: [i64; 5] = [0, 0, 0, 0, 0]
+    sign_a: [i64; 4] = [0, 0, 0, 0], sign_b: [i64; 5] = [0, 0, 0, 0, 0]
+    weight_a: [i64; 4] = [360, 317, -109, 98], weight_b: [i64; 5] = [0, 0, 0, 0, 0]
+    last: i64 = 0, smooth: i64 = 0, other: i64 = 0
+}
+
+priv fn ApeGuess.of(level: u64) -> ApeGuess {
+    let g = ApeGuess {}
+    match level {
+        2000 => { g.filters = [ApeFilter.of(16, 11)] }
+        3000 => { g.filters = [ApeFilter.of(64, 11)] }
+        4000 => { g.filters = [ApeFilter.of(32, 10), ApeFilter.of(256, 13)] }
+        5000 => { g.filters = [ApeFilter.of(16, 11), ApeFilter.of(256, 13), ApeFilter.of(1280, 15)] }
+        _ => {}
+    }
+    g
+}
+
+@inline
+priv fn way(v: i64) -> i64 { if v < 0 { 1 } else if v > 0 { -1 } else { 0 } }
+/// The same by bit 31, which 32-bit sound can grow past.
+@inline
+priv fn way_low(v: i64) -> i64 { if v == 0 { 0 } else if (v & 0x80000000) != 0 { 1 } else { -1 } }
+
+/// How the sound was made: its depth, the version, and whether the file is from the few weeks in which 24 bits went another way.
+@derive(Copy)
+struct ApeKind { bits: u64, new: bool, odd: bool }
+
+@overflow(wrap)
+priv fn ApeGuess.next(mut g: ApeGuess, was: i64, beside: i64, kind: ApeKind) -> i64 {
+    let wide = kind.bits == 32
+    let x = was
+    for i in 0..g.filters.len() { x = g.filters[i].undo(x, wide, kind.new, kind.odd) }
+    // Each line holds the newest value and then differences; the difference before it is worked out only now.
+    for i in 0..3u64 { g.a[3 - i] = g.a[2 - i]; g.sign_a[3 - i] = g.sign_a[2 - i] }
+    for i in 0..4u64 { g.b[4 - i] = g.b[3 - i]; g.sign_b[4 - i] = g.sign_b[3 - i] }
+    g.a[0] = g.last; g.a[1] = g.a[0] - g.a[1]
+    g.b[0] = beside - ((g.other * 31) >> 5); g.other = beside; g.b[1] = g.b[0] - g.b[1]
+    if !wide { g.a[1] = fold32(g.a[1]); g.b[1] = fold32(g.b[1]) }
+    let (one, two): (i64, i64) = (0, 0)
+    for i in 0..4u64 { one += g.a[i] * g.weight_a[i] }
+    for i in 0..5u64 { two += g.b[i] * g.weight_b[i] }
+    let v = if wide { x + ((one + (two >> 1)) >> 10) } else if kind.odd { fold32(x + ((one + (two >> 1)) >> 10)) } else { fold32(x + (fold32(fold32(one) + (fold32(two) >> 1)) >> 10)) }
+    for i in 0..2u64 { g.sign_a[i] = way_low(g.a[i]); g.sign_b[i] = way_low(g.b[i]) }
+    let to = way(x)
+    for i in 0..4u64 { g.weight_a[i] += g.sign_a[i] * to }
+    for i in 0..5u64 { g.weight_b[i] += g.sign_b[i] * to }
+    g.last = v
+    g.smooth = fold32(v + ((g.smooth * 31) >> 5))
+    g.smooth
+}
+
+/// One frame, as the bytes a WAV would hold. Nothing when they don't add up to the sum that the file gives.
+@overflow(wrap)
+priv fn ape_frame(mut c: ApeCode, ways: u64, count: u64, level: u64, kind: ApeKind) -> Option<Vec<u8>> fails { Error } {
+    let sum = c.word()
+    let flags: u64 = if sum >= 0x80000000 { c.word() } else { 0 }
+    c.byte(); c.held = c.byte(); c.low = c.held >> 1; c.range = 128
+    let g: Vec<ApeGuess> = []
+    for _ in 0..ways { g.push(ApeGuess.of(level)) }
+    let sizes: [ApeSize; 8] = [ApeSize {}; 8]
+    let size = kind.bits / 8
+    let out: Vec<u8> = Vec.with_capacity<u8>(count * ways * size)
+    let row: [i64; 8] = [0; 8]
+    let last: i64 = 0
+    let quiet = (ways == 2 && (flags & 3) == 3) || (ways == 1 && (flags & 1) == 1)
+    for _ in 0..count {
+        if !quiet {
+            if ways == 2 && (flags & 4) == 0 {
+                let y = c.next(mut sizes[1])?
+                let x = c.next(mut sizes[0])?
+                row[1] = g[1].next(y, last, kind)
+                row[0] = g[0].next(x, row[1], kind)
+                last = row[0]
+            } else { for k in 0..(if ways == 2 { 1u64 } else { ways }) { row[k] = g[k].next(c.next(mut sizes[k])?, 0, kind) } }
+        }
+        let v = row
+        for k in 0..ways / 2 {
+            // Pairs hold the middle and the difference, except for the centre and the bass.
+            if ways == 3 || ways == 5 || (ways >= 6 && k == 1) { continue }
+            v[k * 2] = row[k * 2] - row[k * 2 + 1] / 2
+            v[k * 2 + 1] = v[k * 2] + row[k * 2 + 1]
+        }
+        for k in 0..ways { put_sample(mut out, if size == 1 { v[k] + 128 } else { v[k] }, size) }
+        if c.at > c.d.len() + 64 { fail ape_bad() }
+    }
+    if (std.hash.crc32(out).to_u64() >> 1) != (sum & 0x7fffffff) { return .None }
+    .Some(move out)
+}
+
+fn read_ape(all: [u8]) -> flac.Audio fails { Error } {
+    let d = all[mp3_start(all)..all.len()]
+    if d.len() < 76 || !(starts(d, b"MAC ") || starts(d, b"MACF")) { fail ape_bad() }
+    let version = LITTLE.u16(d, 4)
+    if version < 3950 { fail Error { message: "This APE file was made before 2001, in a form that can't be read yet." } }
+    if version > 4100 { fail Error { message: "This APE file is from a newer version and can't be read yet." } }
+    let (level, flags, per, tail, frames, bits, ways, rate, table): (u64, u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 294912, 0, 0, 16, 0, 0, 0)
+    if version >= 3980 {
+        let h = LITTLE.u32(d, 8)
+        level = LITTLE.u16(d, h); flags = LITTLE.u16(d, h + 2); per = LITTLE.u32(d, h + 4); tail = LITTLE.u32(d, h + 8); frames = LITTLE.u32(d, h + 12)
+        bits = LITTLE.u16(d, h + 16); ways = LITTLE.u16(d, h + 18); rate = LITTLE.u32(d, h + 20)
+        table = h + LITTLE.u32(d, 12)
+    } else {
+        level = LITTLE.u16(d, 6); flags = LITTLE.u16(d, 8); ways = LITTLE.u16(d, 10); rate = LITTLE.u32(d, 12); frames = LITTLE.u32(d, 24); tail = LITTLE.u32(d, 28)
+        bits = if (flags & 1) != 0 { 8 } else if (flags & 8) != 0 { 24 } else { 16 }
+        table = 32 + (if (flags & 4) != 0 { 4 } else { 0 }) + (if (flags & 16) != 0 { 4 } else { 0 }) + (if (flags & 32) == 0 { LITTLE.u32(d, 16) } else { 0 })
+    }
+    if !fits_sound(ways, rate) || (bits != 8 && bits != 16 && bits != 24 && bits != 32) || frames == 0 || per == 0 || per > 10000000 || tail > per { fail ape_bad() }
+    if level != 1000 && level != 2000 && level != 3000 && level != 4000 && level != 5000 { fail ape_bad() }
+    if frames > d.len() / 4 || table + frames * 4 > d.len() { fail ape_bad() }
+    let size = bits / 8
+    if ((frames - 1) * per + tail) * ways * size > MAX_PCM { fail Error { message: "This APE file is too long to convert here." } }
+    let first = LITTLE.u32(d, table)
+    let kind = ApeKind { bits, new: version >= 3980, odd: false }
+    let pcm: Vec<u8> = []
+    for f in 0..frames {
+        let at = LITTLE.u32(d, table + f * 4)
+        if at < first || at + 8 > d.len() { if pcm.len() > 0 { break }; fail ape_bad() }
+        let count = if f + 1 == frames { tail } else { per }
+        let c = ApeCode { d, from: first, at: at - first, old: version < 3990 }
+        let made = ape_frame(mut c, ways, count, level, kind)?
+        if made is .None && bits == 24 && !kind.odd {
+            kind.odd = true
+            c = ApeCode { d, from: first, at: at - first, old: version < 3990 }
+            made = ape_frame(mut c, ways, count, level, kind)?
+        }
+        let .Some(part) = made else { if pcm.len() > 0 && f + 1 == frames { break }; fail ape_bad() }
+        pcm.push_bytes(part)
+    }
+    if (flags & 4096) != 0 && size == 4 {
+        // Fractions were folded so that near numbers have near codes.
+        for i in 0..pcm.len() / 4 {
+            pcm[i * 4 + 3] = pcm[i * 4 + 3] ^ 0x3cu8
+            if pcm[i * 4 + 3] >= 128u8 { for k in 0..4u64 { pcm[i * 4 + k] = pcm[i * 4 + k] ^ 255u8 }; pcm[i * 4 + 3] = pcm[i * 4 + 3] | 128u8 }
+        }
+        return plain_sound(pcm, Rough { ways, rate, size, bits, real: true })?
+    }
+    plain_sound(pcm, Rough { ways, rate, size, bits, unsigned: size == 1 && (flags & 2048) == 0 })?
+}

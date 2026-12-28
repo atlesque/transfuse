@@ -1,0 +1,276 @@
+/// MIDI: which keys go down when. The sounds are Transfuse's own, made by fm.blood from the settings in midi_sounds.blood; the drums are made here.
+namespace transfuse
+
+/// Something that happens: at which tick, in which order, and what.
+@derive(Copy)
+struct MidiEvent { at: u64, order: u64, what: u8, a: u8 = 0, b: u8 = 0, tempo: u64 = 0 }
+
+struct MidiWay {
+    sound: u64 = 0, volume: f32 = 100.0, press: f32 = 127.0, place: f32 = 64.0, bend: f64 = 0.0, range: f64 = 2.0, wheel: f64 = 0.0
+    pedal: bool = false, asks: u64 = 16383
+}
+
+/// A drum: a tone that falls from one pitch to another, and hiss.
+struct MidiDrum { from: f64, to: f64, fall: f64, tone: f32, long: f64, hiss: f32, hiss_long: f64, dark: f32, bright: f32 }
+
+struct MidiVoice {
+    fm: FmVoice, way: u64, key: u64, loud: f32, end: u8 = 8, drum: Option<MidiDrum> = .None
+    left: f32 = 0.0, right: f32 = 0.0, down: bool = true, waits: bool = false, gone: bool = false
+    phase: f64 = 0.0, time: f64 = 0.0, low: f32 = 0.0, high: f32 = 0.0, seed: u32 = 1
+}
+
+struct MidiPlayer { ways: Vec<MidiWay>, voices: Vec<MidiVoice> = [], fm: FmTables, out: Vec<f32> = [], seed: u32 = 1 }
+
+priv fn midi_bad() -> Error { Error { message: "This MIDI file is damaged and can't be read." } }
+
+/// The file inside a RIFF wrapper, or the file itself.
+priv fn midi_start(d: [u8]) -> u64 {
+    if d.len() > 24 && d[..4] == b"RIFF" && d[8..12] == b"RMID" { 20 } else { 0 }
+}
+
+fn is_midi(d: [u8]) -> bool { let at = midi_start(d); d.len() >= at + 14 && d[at..at + 4] == b"MThd" }
+
+/// The drums from key 35 to 81, as: from, to (hertz), how fast it falls, tone, its length, hiss, its length (thousandths of a second), dark and bright edge of the hiss.
+const MIDI_DRUMS: str = "
+95 45 30 100 143 8 6 60 5;120 48 22 100 110 14 5 60 5;900 700 10 50 13 100 15 70 40;210 170 25 90 60 95 75 75 20
+0 0 1 0 1 100 60 75 30;230 180 20 60 49 75 65 80 25;110 75 60 95 176 8 10 60 5;0 0 1 0 1 100 22 95 80
+130 88 60 95 165 8 10 60 5;0 0 1 0 1 100 45 95 65;155 105 60 95 154 8 10 60 5;0 0 1 0 1 60 190 95 76
+185 125 55 95 143 8 10 60 5;220 150 50 95 132 8 10 60 5;0 0 1 0 1 75 550 95 55;260 180 50 95 121 8 10 60 5
+1400 1400 10 7 385 22 400 95 80;0 0 1 0 1 75 500 90 50;1150 1150 10 10 495 8 250 95 80;0 0 1 0 1 100 80 97 82
+0 0 1 0 1 75 225 95 65;560 560 10 75 88 0 1 50 5;0 0 1 0 1 70 600 95 58;170 160 10 22 275 28 150 60 10
+1300 1300 10 7 357 20 375 95 82;400 330 15 90 60 12 7 70 20;300 240 15 90 77 12 7 70 20;360 340 10 80 33 25 10 75 20
+330 290 12 90 110 12 7 70 20;220 190 12 90 132 12 7 70 20;480 420 15 80 110 25 12 80 20;340 300 15 80 132 25 12 80 20
+880 880 10 45 121 0 1 50 5;660 660 10 45 143 0 1 50 5;0 0 1 0 1 100 35 95 60;0 0 1 0 1 100 25 95 55
+2300 2300 10 55 71 5 30 90 60;2100 2100 10 55 231 5 100 90 60;0 0 1 0 1 90 55 85 45;0 0 1 0 1 60 130 85 45
+2500 2500 10 70 22 10 5 80 40;1250 1250 10 80 33 10 5 80 40;900 900 10 80 41 10 5 80 40;420 620 40 70 60 0 1 50 5
+620 420 60 70 132 0 1 50 5;4200 4200 10 20 33 5 15 95 80;4200 4200 10 18 385 5 100 95 80"
+
+priv fn midi_drums() -> Vec<MidiDrum> {
+    let out: Vec<MidiDrum> = []
+    for line in MIDI_DRUMS.split("\n") { for one in line.split(";") {
+        let v: Vec<f64> = []
+        for w in one.split(" ") { let n: u64 = 0; for k in 0..w.len() { n = n * 10 + (w.byte(k) - '0').to_u64() }; v.push(n.to_f64()) }
+        if v.len() == 9 { out.push(MidiDrum { from: v[0], to: v[1], fall: v[2] / 1000.0, tone: v[3].to_f32() / 100.0, long: v[4] / 1000.0, hiss: v[5].to_f32() / 100.0, hiss_long: v[6] / 1000.0, dark: v[7].to_f32() / 100.0, bright: v[8].to_f32() / 100.0 }) }
+    } }
+    out
+}
+
+/// Reads the tracks into one list.
+priv fn midi_events(d: [u8]) -> (Vec<MidiEvent>, u64) fails { Error } {
+    let at = midi_start(d)
+    let kind = BIG.u16(d, at + 8)
+    let tracks = BIG.u16(d, at + 10)
+    let beat = BIG.u16(d, at + 12)
+    if beat == 0 { fail midi_bad() }
+    at += 8 + BIG.u32(d, at + 4)
+    let out: Vec<MidiEvent> = []
+    let begin: u64 = 0
+    let last: u64 = 0
+    let seen: u64 = 0
+    while at + 8 <= d.len() && seen < tracks {
+        let n = BIG.u32(d, at + 4)
+        let end = std.num.min<u64>(at + 8 + n, d.len())
+        if d[at..at + 4] != b"MTrk" { at = end; continue }
+        seen += 1
+        let p = at + 8
+        at = end
+        let now = begin
+        let running: u8 = 0
+        while p < end {
+            let v: u64 = 0
+            for _ in 0..4u64 { if p >= end { break }; let b = d[p]; p += 1; v = v << 7 | (b & 127).to_u64(); if b < 128 { break } }
+            now += v
+            if p >= end { break }
+            let b = d[p]
+            if b >= 128 { p += 1 } else { b = running }
+            if b == 0 { fail midi_bad() }
+            if b >= 0xf0 {
+                let meta: u8 = 0
+                if b == 0xff { if p >= end { break }; meta = d[p]; p += 1 }
+                let n: u64 = 0
+                for _ in 0..4u64 { if p >= end { break }; let c = d[p]; p += 1; n = n << 7 | (c & 127).to_u64(); if c < 128 { break } }
+                if b == 0xff && meta == 0x2f { break }
+                if b == 0xff && meta == 0x51 && n >= 3 && p + 3 <= end { out.push(MidiEvent { at: now, order: out.len(), what: 0xff, tempo: d[p].to_u64() << 16 | d[p + 1].to_u64() << 8 | d[p + 2].to_u64() }) }
+                p += n
+                continue
+            }
+            running = b
+            let two = b >> 4 != 12 && b >> 4 != 13
+            if p + (if two { 2 } else { 1 }) > end { break }
+            out.push(MidiEvent { at: now, order: out.len(), what: b, a: d[p] & 127, b: if two { d[p + 1] & 127 } else { 0 } })
+            p += if two { 2 } else { 1 }
+        }
+        last = std.num.max<u64>(last, now)
+        // Songs of the third kind stand one after another.
+        if kind == 2 { begin = last }
+    }
+    if seen == 0 { fail midi_bad() }
+    out.sort_by(|a, b| if a.at != b.at { a.at.cmp(b.at) } else { a.order.cmp(b.order) })
+    (move out, beat)
+}
+
+@overflow(wrap)
+priv fn midi_noise(mut v: MidiVoice) -> f32 { v.seed = v.seed * 1664525 + 1013904223; (v.seed >> 8).to_f32() / 8388608.0 - 1.0 }
+
+priv fn MidiPlayer.hertz(p: MidiPlayer, v: MidiVoice) -> f64 {
+    let w = p.ways[v.way]
+    440.0 * std.f64.exp((v.key.to_f64() - 69.0 + w.bend * w.range) / 12.0 * 0.6931471805599453)
+}
+
+priv fn MidiPlayer.key_down(mut p: MidiPlayer, way: u64, key: u64, force: u8, drums: [MidiDrum]) {
+    p.seed = p.seed % 1000000 * 7 + 13
+    let f = force.to_f32() / 127.0
+    // The same key again: the sound before makes room.
+    for i in 0..p.voices.len() { if p.voices[i].way == way && p.voices[i].key == key { p.voices[i].down = false; p.voices[i].waits = false; p.voices[i].fm.release() } }
+    if p.voices.len() >= 96 {
+        let least: u64 = 0
+        let loud: f32 = 1e9
+        for i in 0..p.voices.len() { let x = (p.voices[i].left + p.voices[i].right) * (if p.voices[i].down { 1.0 } else { 0.2 }) * p.fm.loud[p.voices[i].fm.b.quiet] ; if x < loud { loud = x; least = i } }
+        p.voices[least].gone = true
+    }
+    if way == 9 {
+        if key < 35 || key > 81 { return }
+        // A closed hat ends an open one.
+        if key == 42 || key == 44 { for i in 0..p.voices.len() { if p.voices[i].way == 9 && p.voices[i].key == 46 { p.voices[i].gone = true } } }
+        p.voices.push(MidiVoice { fm: midi_voice(0, 440.0).0, way, key, loud: f * f * 0.8, drum: .Some(drums[key - 35].clone()), seed: p.seed })
+        return
+    }
+    let hz = 440.0 * std.f64.exp((key.to_f64() - 69.0) / 12.0 * 0.6931471805599453)
+    let (fm, end) = midi_voice(p.ways[way].sound, hz)
+    // Keys struck softly sound duller.
+    fm.a.level += (1.0 - f) * 24.0
+    p.voices.push(MidiVoice { fm, way, key, loud: f * f * 0.35, end, seed: p.seed })
+}
+
+priv fn midi_voice(sound: u64, hertz: f64) -> (FmVoice, u8) {
+    let r = hex_bytes(std.bytes.of_str(MIDI_SOUNDS[std.num.min<u64>(sound, 127)]))
+    (FmVoice.of(r, hertz), r[11])
+}
+
+priv fn MidiPlayer.key_up(mut p: MidiPlayer, way: u64, key: u64) {
+    for i in 0..p.voices.len() {
+        if p.voices[i].way != way || p.voices[i].key != key || !p.voices[i].down { continue }
+        if p.ways[way].pedal { p.voices[i].waits = true } else { p.let_go(i) }
+    }
+}
+
+priv fn MidiPlayer.let_go(mut p: MidiPlayer, i: u64) {
+    p.voices[i].down = false; p.voices[i].waits = false
+    let pace = fm_pace(p.voices[i].end.to_u64(), 0)
+    p.voices[i].fm.a.release = std.num.max<f64>(p.voices[i].fm.a.release, pace)
+    p.voices[i].fm.b.release = std.num.max<f64>(p.voices[i].fm.b.release, pace)
+    p.voices[i].fm.release()
+}
+
+priv fn MidiPlayer.sound(mut p: MidiPlayer, n: u64) {
+    let from = p.out.len()
+    for _ in 0..2 * n { p.out.push(0.0f32) }
+    let rate = 44100.0
+    let i: u64 = 0
+    while i < p.voices.len() {
+        let v = p.voices[i].clone()
+        let w = p.ways[v.way].volume * p.ways[v.way].press / 16129.0
+        let gain = if v.gone { 0.0 } else { v.loud * w * w }
+        // Bass in the middle of the keyboard, a little to each side for the rest, and where the song wants it.
+        let place = std.num.clamp<f32>(p.ways[v.way].place / 127.0 + (if v.way == 9 { (v.key % 5).to_f32() * 0.06 - 0.12 } else { (v.key.to_f32() - 60.0) / 400.0 }), 0.0, 1.0)
+        let (l1, r1) = (gain * std.f32.sqrt(1.0 - place), gain * std.f32.sqrt(place))
+        let soft = std.num.min<u64>(n, 64)
+        let (dl, dr) = ((l1 - v.left) / soft.to_f32(), (r1 - v.right) / soft.to_f32())
+        if v.time == 0.0 { v.left = l1; v.right = r1; dl = 0.0; dr = 0.0 }
+        let (l, r) = (v.left, v.right)
+        if v.drum is .Some(k) {
+            for j in 0..n {
+                if j < soft { l += dl; r += dr }
+                let x = (k.to_x(mut v, rate)) * std.num.min<f32>(1.0, v.time.to_f32() * 2000.0)
+                p.out[from + 2 * j] += x * l; p.out[from + 2 * j + 1] += x * r
+            }
+            if v.time > std.num.max<f64>(k.long, k.hiss_long) * 5.0 { v.gone = true }
+        } else {
+            let hz = p.hertz(v)
+            let wheel = p.ways[v.way].wheel
+            for j in 0..n {
+                if j < soft { l += dl; r += dr }
+                let h = if wheel > 0.0 { hz * (1.0 + 0.0145 * wheel * std.f64.sin(v.time * 34.0)) } else { hz }
+                let x = v.fm.next(p.fm, h, rate, 0.0)
+                v.time += 1.0 / rate
+                p.out[from + 2 * j] += x * l; p.out[from + 2 * j + 1] += x * r
+            }
+        }
+        v.left = l1; v.right = r1
+        if v.gone && gain == 0.0 || v.gone && v.drum is .Some(_) || v.fm.over() && v.drum is .None { let _ = try p.voices.remove(i) } else { p.voices[i] = v; i += 1 }
+    }
+}
+
+priv fn MidiDrum.to_x(k: MidiDrum, mut v: MidiVoice, rate: f64) -> f32 {
+    let t = v.time
+    v.time += 1.0 / rate
+    let x: f32 = 0.0
+    if k.tone > 0.0 {
+        let hz = k.to + (k.from - k.to) * std.f64.exp(-t / k.fall)
+        v.phase += hz / rate
+        v.phase -= std.f64.floor(v.phase)
+        x = std.f64.sin(2.0 * PI * v.phase).to_f32() * k.tone * std.f64.exp(-t / k.long).to_f32()
+    }
+    if k.hiss > 0.0 {
+        // Hiss between a dark and a bright edge.
+        let h = midi_noise(mut v)
+        v.high += (h - v.high) * k.dark
+        v.low += (v.high - v.low) * k.bright
+        x += (v.high - v.low * (if k.bright > 0.5 { 1.0f32 } else { 0.8f32 })) * k.hiss * std.f64.exp(-t / k.hiss_long).to_f32()
+    }
+    x
+}
+
+fn read_midi(d: [u8]) -> flac.Audio fails { Error } {
+    if !is_midi(d) { fail midi_bad() }
+    let (events, beat) = midi_events(d)?
+    let p = MidiPlayer { ways: [], fm: FmTables.of() }
+    for _ in 0..16u64 { p.ways.push(MidiWay {}) }
+    let drums = midi_drums()
+    // Seconds to a tick: by the beat, or by film frames.
+    let film = beat >= 0x8000
+    let each = if film { 1.0 / ((256 - (beat >> 8)).to_f64() * std.num.max<u64>(beat & 255, 1).to_f64()) } else { 0.5 / beat.to_f64() }
+    let (now, owed): (u64, f64) = (0, 0.0)
+    let heard = false
+    for e in events {
+        if e.at > now {
+            let long = (e.at - now).to_f64() * each * 44100.0 + owed
+            if !heard && p.voices.len() == 0 { long = std.num.min<f64>(long, 44100.0) }
+            if p.out.len().to_f64() / 2.0 + long > 44100.0 * 1800.0 { break }
+            // Changes of loudness and pitch are heard in steps of at most 1/40 second.
+            let n = long.to_u64()
+            owed = long - n.to_f64()
+            if n > 0 { p.sound(n) }
+            now = e.at
+        }
+        let c = (e.what & 15).to_u64()
+        match e.what >> 4 {
+            8 => { p.key_up(c, e.a.to_u64()) }
+            9 => { if e.b == 0 { p.key_up(c, e.a.to_u64()) } else { heard = true; p.key_down(c, e.a.to_u64(), e.b, drums) } }
+            12 => { p.ways[c].sound = e.a.to_u64() }
+            14 => { p.ways[c].bend = ((e.b.to_u64() << 7 | e.a.to_u64()).to_f64() - 8192.0) / 8192.0 }
+            11 => { match e.a {
+                1 => { p.ways[c].wheel = e.b.to_f64() / 127.0 }
+                7 => { p.ways[c].volume = e.b.to_f32() }
+                10 => { p.ways[c].place = std.num.max<u8>(e.b, 1).to_f32() }
+                11 => { p.ways[c].press = e.b.to_f32() }
+                64 => { p.ways[c].pedal = e.b >= 64; if e.b < 64 { for i in 0..p.voices.len() { if p.voices[i].way == c && p.voices[i].waits { p.let_go(i) } } } }
+                100 => { p.ways[c].asks = p.ways[c].asks & 0x3f80 | e.b.to_u64() }
+                101 => { p.ways[c].asks = p.ways[c].asks & 127 | e.b.to_u64() << 7 }
+                98 | 99 => { p.ways[c].asks = 16383 }
+                6 => { if p.ways[c].asks == 0 { p.ways[c].range = e.b.to_f64() } }
+                120 => { for i in 0..p.voices.len() { if p.voices[i].way == c { p.voices[i].gone = true } } }
+                121 => { p.ways[c].wheel = 0.0; p.ways[c].press = 127.0; p.ways[c].pedal = false; p.ways[c].bend = 0.0; p.ways[c].asks = 16383 }
+                n if n >= 123 => { for i in 0..p.voices.len() { if p.voices[i].way == c && p.voices[i].down { p.let_go(i) } } }
+                _ => {}
+            } }
+            15 => { if !film && e.tempo > 0 { each = e.tempo.to_f64() / 1000000.0 / beat.to_f64() } }
+            _ => {}
+        }
+    }
+    if !heard { fail Error { message: "This MIDI file has no notes to play." } }
+    for i in 0..p.voices.len() { p.let_go(i) }
+    let left: u64 = 40
+    while p.voices.len() > 0 && left > 0 { p.sound(4410); left -= 1 }
+    full_sound(p.out)?
+}

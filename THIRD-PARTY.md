@@ -42,6 +42,31 @@ Copyright (c) 2023 Dominic Szablewski
 
 The same permission and disclaimer as above apply.
 
+## Sound: WavPack, Monkey's Audio, OpenMPT, Speex, GSM and AMR
+
+These were written anew in Blood, with the following libraries as the description of the format. Tables of numbers were taken over from some of them.
+
+- [`wavpack.blood`](core/wavpack.blood): [WavPack](https://github.com/dbry/WavPack). Copyright (c) 1998 - 2025 David Bryant.
+- [`ape.blood`](core/ape.blood): [Monkey's Audio](https://monkeysaudio.com). Copyright 2000-2027 Matthew T. Ashland.
+- [`tune.blood`](core/tune.blood), [`tune_files.blood`](core/tune_files.blood), [`tune_more.blood`](core/tune_more.blood) and [`tune_med.blood`](core/tune_med.blood): [OpenMPT](https://openmpt.org). Copyright (c) 2004-2026 OpenMPT Project Developers and Contributors, copyright (c) 1997-2003 Olivier Lapicque.
+- [`speex.blood`](core/speex.blood) and [`speex_books.blood`](core/speex_books.blood): [Speex](https://www.speex.org). Copyright 2002-2008 Xiph.org Foundation, 2002-2008 Jean-Marc Valin, 2005-2007 Analog Devices Inc., 2005-2008 Commonwealth Scientific and Industrial Research Organisation (CSIRO), 1993, 2002, 2006 David Rowe, 2003 EpicGames, 1992-1994 Jutta Degener, Carsten Bormann.
+
+For these four, the BSD licence:
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+[`gsm.blood`](core/gsm.blood) follows [libgsm](https://www.quut.com/gsm/). Copyright 1992, 1993, 1994 by Jutta Degener and Carsten Bormann, Technische Universitaet Berlin.
+
+Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby granted, provided that this notice is not removed and that neither the authors nor the Technische Universitaet Berlin are deemed to have made any representations as to the suitability of this software for any purpose nor are held responsible for any defects of this software. THERE IS ABSOLUTELY NO WARRANTY FOR THIS SOFTWARE.
+
+[`voices.blood`](core/voices.blood), [`amr.blood`](core/amr.blood) and [`amr_wide.blood`](core/amr_wide.blood) follow [opencore-amr](https://sourceforge.net/projects/opencore-amr/) and hold its tables, in another shape. Copyright (C) 1998-2009 PacketVideo. Licensed under the [Apache License, Version 2.0](licences/Apache-2.0.txt).
+
 ## TOON
 
 [`toon.blood`](core/toon.blood) is ported from the reference code of [toon-format/toon](https://github.com/toon-format/toon), from TypeScript to Blood.

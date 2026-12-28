@@ -1,0 +1,206 @@
+/// True Audio (TTA): lossless sound in frames of about a second. Every sample is guessed from eight past ones,
+/// and the difference is stored in as few bits as its neighbours needed.
+namespace transfuse
+
+/// What a channel remembers.
+@derive(Copy)
+struct TtaPast {
+    weight: [i32; 8] = [0i32; 8], sign: [i32; 8] = [0i32; 8], seen: [i32; 8] = [0i32; 8]
+    miss: i32 = 0i32, last: i32 = 0i32
+    small: u64 = 10, large: u64 = 10, small_sum: u64 = 16384, large_sum: u64 = 16384
+}
+
+/// How far the guess is scaled down, by bytes a sample.
+const TTA_DOWN: [u32; 4] = [10, 9, 10, 12]
+
+/// The eight past samples' guess, after learning from the last miss.
+@inline @overflow(wrap)
+priv fn TtaPast.guess(mut p: TtaPast, down: u32) -> i32 {
+    let sum: i32 = 1i32 << (down - 1).to_i32()
+    for i in 0..8u64 {
+        if p.miss < 0i32 { p.weight[i] -= p.sign[i] } else if p.miss > 0i32 { p.weight[i] += p.sign[i] }
+        sum += p.weight[i] * p.seen[i]
+    }
+    sum >> down.to_i32()
+}
+
+@inline @overflow(wrap)
+priv fn TtaPast.learn(mut p: TtaPast, v: i32, miss: i32) {
+    for i in 0..4u64 { p.sign[i] = p.sign[i + 1]; p.seen[i] = p.seen[i + 1] }
+    p.sign[4] = (p.seen[4] >> 30i32) | 1i32
+    p.sign[5] = ((p.seen[5] >> 30i32) | 2i32) & -2i32
+    p.sign[6] = ((p.seen[6] >> 30i32) | 2i32) & -2i32
+    p.sign[7] = ((p.seen[7] >> 30i32) | 4i32) & -4i32
+    p.miss = miss
+    p.seen[4] = -p.seen[5]; p.seen[5] = -p.seen[6]
+    p.seen[6] = v - p.seen[7]; p.seen[7] = v
+    p.seen[5] += p.seen[6]; p.seen[4] += p.seen[5]
+}
+
+/// The last sample, a little closer to silence.
+@inline
+priv fn tta_near(v: i32, size: u64) -> i32 { let k: i64 = if size == 1 { 4 } else { 5 }; if size == 4 { v } else { (((v.to_i64() << k) - v.to_i64()) >> k).to_i32() } }
+
+/// Keeps `sum` as sixteen times the usual size, and the number of bits that suits it.
+@inline @overflow(wrap)
+priv fn tta_follow(mut k: u64, mut sum: u64, v: u64) {
+    sum += v - (sum >> 4)
+    let low: u64 = if k > 0 { 1u64 << (k + 4).to_u32() } else { 0 }
+    if k > 0 && sum < low { k -= 1 } else if k < 30 && sum > (1u64 << (k + 5).to_u32()) { k += 1 }
+}
+
+struct LowBits { d: [u8], at: u64 = 0 }
+
+@inline
+fn LowBits.take(mut b: LowBits, n: u64) -> u64 {
+    let v: u64 = 0
+    let got: u64 = 0
+    while got < n {
+        let p = b.at / 8
+        if p >= b.d.len() { b.at += n - got; return v }
+        let (off, left) = (b.at & 7, std.num.min<u64>(8 - (b.at & 7), n - got))
+        v |= ((b.d[p].to_u64() >> off.to_u32()) & ((1u64 << left.to_u32()) - 1)) << got.to_u32()
+        got += left; b.at += left
+    }
+    v
+}
+
+/// How many ones come before the next zero.
+@inline
+fn LowBits.ones(mut b: LowBits) -> u64 {
+    let n: u64 = 0
+    while b.at / 8 < b.d.len() {
+        let rest = (b.d[b.at / 8] ^ 255u8).to_u64() >> (b.at & 7).to_u32()
+        if rest == 0 { n += 8 - (b.at & 7); b.at += 8 - (b.at & 7); continue }
+        let z = rest.trailing_zeros()
+        n += z; b.at += z + 1
+        return n
+    }
+    n
+}
+
+@overflow(wrap)
+fn read_tta(all: [u8]) -> flac.Audio fails { Error } {
+    let bad = Error { message: "This TTA is damaged and can't be read." }
+    let d = all[mp3_start(all)..all.len()]
+    if d.len() < 26 || !starts(d, b"TTA1") { fail bad }
+    let (kind, ways, bits, rate, count) = (LITTLE.u16(d, 4), LITTLE.u16(d, 6), LITTLE.u16(d, 8), LITTLE.u32(d, 10), LITTLE.u32(d, 14))
+    if kind == 2 { fail Error { message: "This TTA is locked with a password." } }
+    if kind != 1 || !fits_sound(ways, rate) || bits == 0 || bits > 32 || count == 0 { fail bad }
+    if LITTLE.u32(d, 18) != std.hash.crc32(d[0..18]).to_u64() { fail bad }
+    let size = (bits + 7) / 8
+    let long = rate * 256 / 245
+    let frames = (count + long - 1) / long
+    if count * ways * size > MAX_PCM { fail Error { message: "This TTA is too long to convert here." } }
+    let at = 22 + frames * 4 + 4
+    if at > d.len() { fail bad }
+    let down = TTA_DOWN[size - 1]
+    let kept = if size == 1 { 2 } else { size }
+    let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min<u64>(count * ways * kept, d.len() * 64))
+    for f in 0..frames {
+        let room = LITTLE.u32(d, 22 + f * 4)
+        if room < 4 || at + room > d.len() { fail bad }
+        let body = d[at..at + room - 4]
+        if LITTLE.u32(d, at + room - 4) != std.hash.crc32(body).to_u64() { fail bad }
+        at += room
+        let b = LowBits { d: body }
+        let past: [TtaPast; 8] = [TtaPast {}; 8]
+        for _ in 0..std.num.min<u64>(long, count - f * long) {
+            let row: [i32; 8] = [0i32; 8]
+            for c in 0..ways {
+                let v = b.ones()
+                let far = v > 0
+                if far { v -= 1 }
+                let k = if far { past[c].large } else { past[c].small }
+                if v > 4294967295 { fail bad }
+                v = (v << k.to_u32()) + b.take(k)
+                if far { tta_follow(mut past[c].large, mut past[c].large_sum, v); v += 1u64 << past[c].small.to_u32() }
+                tta_follow(mut past[c].small, mut past[c].small_sum, v)
+                let miss = (if (v & 1) == 1 { ((v + 1) >> 1).to_i64() } else { -((v >> 1).to_i64()) }).to_i32()
+                let x = miss + past[c].guess(down)
+                past[c].learn(x, miss)
+                x += tta_near(past[c].last, size)
+                past[c].last = x
+                row[c] = x
+            }
+            // Each channel is stored as its difference from the next.
+            if ways > 1 {
+                row[ways - 1] += row[ways - 2] / 2i32
+                for n in 1..ways { let c = ways - 1 - n; row[c] = row[c + 1] - row[c] }
+            }
+            for c in 0..ways { put_sample(mut out, if size == 1 { row[c].to_i64() * 256 } else { row[c].to_i64() }, kept) }
+        }
+        if b.at > body.len() * 8 { fail bad }
+    }
+    sound_of(ways, rate, kept * 8, move out)
+}
+
+/// Bits, the lowest first.
+struct LowMaker { out: Vec<u8> = [], hold: u64 = 0, held: u64 = 0 }
+
+@inline @overflow(wrap)
+fn LowMaker.put(mut b: LowMaker, v: u64, n: u64) {
+    b.hold |= v << b.held.to_u32()
+    b.held += n
+    while b.held >= 8 { b.out.push((b.hold & 255).to_u8()); b.hold = b.hold >> 8; b.held -= 8 }
+}
+
+@overflow(wrap)
+fn write_tta(a: flac.Audio) -> Vec<u8> fails { Error } {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let (ways, rate) = (a.format.channels.to_u64(), a.format.sample_rate.to_u64())
+    let count = a.pcm_le.len() / (size * ways)
+    if count > 4294967295 { fail Error { message: "This sound is too long for a TTA file." } }
+    let head: Vec<u8> = []
+    head.push_bytes(b"TTA1"); push_low(mut head, 1, 2); push_low(mut head, ways, 2); push_low(mut head, size * 8, 2); push_low(mut head, rate, 4); push_low(mut head, count, 4)
+    let sum = std.hash.crc32(head).to_u64()
+    push_low(mut head, sum, 4)
+    let long = rate * 256 / 245
+    let down = TTA_DOWN[size - 1]
+    let (table, sound): (Vec<u8>, Vec<u8>) = ([], [])
+    let from: u64 = 0
+    while from < count {
+        let b = LowMaker {}
+        let past: [TtaPast; 8] = [TtaPast {}; 8]
+        for i in from..std.num.min<u64>(from + long, count) {
+            let row: [i32; 9] = [0i32; 9]
+            for c in 0..ways {
+                let p = (i * ways + c) * size
+                let v: u32 = 0
+                for k in 0..size { v = (v >> 8) | (a.pcm_le[p + k].to_u32() << 24) }
+                row[c] = v.to_i32() >> (32 - size * 8).to_i32()
+            }
+            for c in 0..ways {
+                let x = if c + 1 < ways { row[c + 1] - row[c] } else if ways > 1 { row[c] - row[c - 1] / 2i32 } else { row[c] }
+                row[c] = x
+                x -= tta_near(past[c].last, size)
+                past[c].last = row[c]
+                let miss = x - past[c].guess(down)
+                past[c].learn(x, miss)
+                let m = miss.to_i64()
+                let v = if m > 0 { (m * 2 - 1).to_u64() } else { (-m * 2).to_u64() }
+                let (k, base) = (past[c].small, 1u64 << past[c].small.to_u32())
+                tta_follow(mut past[c].small, mut past[c].small_sum, v)
+                let ones: u64 = 0
+                if v >= base {
+                    v -= base
+                    k = past[c].large
+                    tta_follow(mut past[c].large, mut past[c].large_sum, v)
+                    ones = 1 + (v >> k.to_u32())
+                }
+                for _ in 0..ones / 32 { b.put(0xffffffff, 32) }
+                b.put((1u64 << (ones % 32).to_u32()) - 1, ones % 32 + 1)
+                b.put(v & ((1u64 << k.to_u32()) - 1), k)
+            }
+        }
+        if b.held > 0 { b.put(0, 8 - b.held) }
+        push_low(mut table, b.out.len() + 4, 4)
+        let own = std.hash.crc32(b.out).to_u64()
+        sound.push_bytes(b.out); push_low(mut sound, own, 4)
+        from += long
+    }
+    let own = std.hash.crc32(table).to_u64()
+    push_low(mut table, own, 4)
+    head.push_bytes(table); head.push_bytes(sound)
+    head
+}

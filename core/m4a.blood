@@ -129,7 +129,7 @@ priv fn mp4_frames(d: [u8], t: (u64, u64)) -> Vec<(u64, u64)> {
 }
 
 /// The setup of the AAC inside: a few nested notes, each with a kind and a length.
-priv fn mp4_notes(d: [u8], from: u64, to: u64) -> Option<(u64, u64)> {
+fn mp4_notes(d: [u8], from: u64, to: u64) -> Option<(u64, u64)> {
     let at = from + 4
     let deep: u64 = 0
     while at + 2 <= to && deep < 8 {
@@ -209,6 +209,15 @@ fn read_m4a(d: [u8]) -> flac.Audio fails { Error } {
             rate = a.rate; channels = a.channels; bits = if a.bits == 20 { 24 } else { a.bits }
             if frames.len() * a.frame * channels * bits / 8 > MAX_PCM + 1048576 { fail Error { message: "This M4A is too long to convert here." } }
             for f in frames { held += alac_frame(a, d[f.0..f.0 + f.1], mut pcm)? }
+        } else if starts(kind, b"samr") || starts(kind, b"sawb") {
+            // A telephone's recording: the frames of an AMR file, one or more to a piece.
+            let r: Vec<u8> = if starts(kind, b"samr") { b"#!AMR\n".to_vec() } else { b"#!AMR-WB\n".to_vec() }
+            for f in frames { for v in d[f.0..f.0 + f.1] { r.push(v) } }
+            return read_amr(r)?
+        } else if starts(kind, b"ac-3") || starts(kind, b"ec-3") {
+            let r: Vec<u8> = []
+            for f in frames { for v in d[f.0..f.0 + f.1] { r.push(v) } }
+            return read_dolby(r)?
         } else { fail Error { message: "This M4A holds a kind of sound that can't be read yet." } }
         // The encoder's silence at the start and the filler at the end aren't part of the song.
         let step = channels * bits / 8

@@ -126,7 +126,13 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
     if font_kind(data) is .Some(f) { return .Some(f) }
     if is_heic(data) { return .Some(.Heic) }
     if is_m4a(data) { return .Some(.M4a) }
-    if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else { .Ogg }) }
+    if starts(data, b"OggS") { return .Some(if is_opus(data) { .Opus } else if data.len() > 36 && starts(data[28..36], b"Speex   ") { .Spx } else { .Ogg }) }
+    if is_dolby(data) { return .Some(.Dolby) }
+    if mod_ways(data) > 0 || named == .Some(.Mod) && is_mod(data) { return .Some(.Mod) }
+    if starts(data, b"RF64") || starts(data, b"BW64") { return .Some(.Rf64) }
+    if is_midi(data) { return .Some(.Midi) }
+    if is_669(data) && (named == .Some(.Composer) || data[..2] == b"JN") { return .Some(.Composer) }
+    if is_stm(data) { return .Some(.Stm) }
     if is_ppm(data) { return .Some(.Ppm) }
     // Scans can begin with a TIFF, and are more than that.
     if is_dicom(data) { return .Some(.Dicom) }
@@ -156,6 +162,7 @@ pub fn detect(name: str, data: [u8]) -> Option<Format> {
         if k.sign.len() > 0 && k.at < data.len() { for sign in k.sign.split(" ") { if has_sign(data[k.at..data.len()], sign) { return .Some(k.format) } } }
     }
     if is_mp3(data) { return .Some(.Mp3) }
+    if is_layers(data) { return .Some(.Mp2) }
     let .Some(f) = named else { return .None }
     // An archive that is one shows it.
     if f.family() == .Archive { return .None }

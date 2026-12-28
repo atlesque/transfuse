@@ -1,0 +1,321 @@
+/// MED and OctaMED songs: MMD0 to MMD3.
+namespace transfuse
+
+priv fn med_bad() -> Error { Error { message: "This MED song is damaged and can't be read." } }
+
+/// What MED calls a tempo, in beats a minute.
+priv fn med_tempo(t: u64, eight: bool, soft: bool, beats: bool, rows: u64) -> f64 {
+    let first: [f64; 10] = [179.0, 164.0, 152.0, 141.0, 131.0, 123.0, 116.0, 110.0, 104.0, 99.0]
+    if beats && !eight { return if t < 7 { 111.5 } else { (t * rows).to_f64() / 4.0 } }
+    if eight && t > 0 { return first[std.num.min<u64>(t, 10) - 1] }
+    if !soft && t > 0 && t <= 10 { return 6.0 * 1773447.0 / 14500.0 / t.to_f64() }
+    if soft && t < 8 { return 157.86 }
+    t.to_f64() / 0.264
+}
+
+struct MedSong { eight: bool, soft: bool, beats: bool, rows: u64, hex: bool, fine: bool = false }
+
+priv fn med_command(mut e: TuneCell, m: MedSong, fx: u64, arg: u64, arg2: u64) {
+    let a = arg.to_u8()
+    let low = std.num.min<u8>(a, 15)
+    let (x, y) = (a >> 4, a & 15)
+    match fx {
+        0 => { if a != 0 { e.also('J', a) } }
+        1 => { if a != 0 { e.also('f', a) } }
+        2 => { if a != 0 { e.also('e', a) } }
+        3 => { e.also('G', a) }
+        4 => { e.also('H', a & 0xf0 | std.num.min<u8>(y * 2, 15)) }
+        5 => { if a != 0 { e.also('l', a) } else { e.also('G', 0) } }
+        6 => { if a != 0 { e.also('k', a) } else { e.also('H', 0) } }
+        7 => { e.also('R', a) }
+        9 => { if a > 0 && a <= 32 { e.also('A', a) } }
+        11 => { e.also('B', a) }
+        12 => {
+            if !m.hex { if a < 0x99 { e.also('v', std.num.min<u8>(x * 10 + y, 64)) } }
+            else if !m.fine { e.also('v', std.num.min<u8>(a & 127, 64)) } else { e.also('v', ((a & 127) + 1) / 2) }
+        }
+        10 | 13 => { if a != 0 { e.also('a', a) } }
+        15 => {
+            if a == 0 { e.also('C', 0) }
+            else if a <= 0xf0 { e.also('t', if a < 3 { 0x70 } else { std.num.clamp<f64>(std.f64.round(med_tempo(arg, m.eight, m.soft, m.beats, m.rows)), 1.0, 255.0).to_u8() }) }
+            else { match a {
+                0xf1 => { e.also('Q', 3) }
+                0xf2 => { e.also('S', 0xd3) }
+                0xf3 => { e.also('Q', 2) }
+                0xfe => { e.also('B', 255) }
+                0xff => { if e.note == 0 { e.note = 254 } }
+                _ => {}
+            } }
+        }
+        17 => { e.also('n', low) }
+        18 => { e.also('m', low) }
+        20 => { e.also('H', a) }
+        21 => { e.also('S', 0x20 | y) }
+        22 => { e.also('S', 0xb0 | low) }
+        24 => { e.also('S', 0xc0 | low) }
+        25 => { e.also('O', a) }
+        26 => { e.also('i', low) }
+        27 => { e.also('j', low) }
+        29 => { e.also('C', a) }
+        30 => { e.also('S', 0xe0 | low) }
+        31 => { if x != 0 { e.also('S', 0xd0 | x) } else if y != 0 { e.also('Q', y) } }
+        46 => { if a <= 16 || a >= 0xf0 { let v = if a <= 16 { arg + 16 } else { arg - 240 }; e.also('X', std.num.min<u64>(v * 8, 255).to_u8()) } }
+        // A place in the sample, as a part of it.
+        41 => { if arg2 > 0 { e.also('O', std.num.min<u64>(arg * 16 / arg2, 255).to_u8()) } }
+        _ => {}
+    }
+}
+
+fn read_med(d: [u8]) -> Tune fails { Error } {
+    if d.len() < 52 + 63 * 8 + 288 || d[..3] != b"MMD" || d[3] < '0' || d[3] > '3' { fail med_bad() }
+    let version = d[3] - '0'
+    let f = TuneFile { d, at: 8 }
+    let start = f.b32()
+    f.at = 16
+    let blocks = f.b32()
+    f.at = 24
+    let sounds = f.b32()
+    f.at = 32
+    let extra = f.b32()
+    f.at = start + 63 * 8
+    if start < 52 || blocks < 52 || !f.has(284) { fail med_bad() }
+    let (patterns, long) = (f.b16(), f.b16())
+    let list = f.at
+    f.at = list + 256
+    let (tempo, transpose, flags, flags2, speed) = (f.b16(), f.u8().to_i64(), f.u8(), f.u8(), f.u8())
+    if transpose > 127 { transpose -= 256 }
+    let volumes = f.at
+    f.at = volumes + 16
+    let (master, count) = (f.u8(), f.u8())
+    if count > 63 || patterns > 0x7fff || patterns == 0 { fail med_bad() }
+    let m = MedSong { eight: flags & 0x40 != 0, soft: flags2 & 0x80 != 0, beats: flags2 & 0x20 != 0, rows: 1 + (flags2 & 31), hex: flags & 16 != 0 }
+    let hard = version < 2 || !m.soft
+    let song = Tune { way: .Mod, ways: 4, tempo: std.num.clamp<f64>(med_tempo(tempo, m.eight, m.soft, m.beats, m.rows), 10.0, 1000.0), speed: std.num.clamp<u64>(speed, 1, 32) }
+    if master > 0 { song.volume = std.num.min<u64>(master, 64).to_f32() / 64.0 }
+    song.fast = flags & 32 == 0; song.eager = song.fast
+    // How many columns there are at most.
+    let where: Vec<u64> = []
+    f.at = blocks
+    for _ in 0..patterns { where.push(f.b32()) }
+    for at in where { f.at = at; let n = if version < 1 { f.u8() } else { f.b16() }; if at != 0 { song.ways = std.num.max<u64>(song.ways, n) } }
+    if song.ways > 64 { fail med_bad() }
+    // Instruments.
+    let (more, more_n, more_size): (u64, u64, u64) = (0, 0, 0)
+    if extra != 0 { f.at = extra + 4; more = f.b32(); more_n = f.b16(); more_size = f.b16() }
+    let starts: Vec<u64> = []
+    f.at = sounds
+    for _ in 0..count { starts.push(if sounds == 0 { 0 } else { f.b32() }) }
+    for i in 0..count {
+        let v = TuneInst { note: Vec.filled(120, 0u8), sample: Vec.filled(120, 0u16), fade: 1.0 }
+        f.at = start + i * 8
+        let (from, size, channel, _, loud, tone) = (f.b16() * 2, f.b16() * 2, f.u8(), f.u8(), f.u8(), f.u8().to_i64())
+        if tone > 127 { tone -= 256 }
+        let (loops, both, off): (bool, bool, bool) = (size > 2, false, false)
+        let (hold, decay, fine, pitch): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        if more != 0 && i < more_n {
+            f.at = more + i * more_size
+            hold = f.u8(); decay = f.u8(); let _ = f.u8(); fine = f.u8() & 15
+            if more_size > 4 { pitch = f.u8() }
+            if more_size > 5 { let how = f.u8(); loops = how & 1 != 0; both = how & 8 != 0; off = how & 4 != 0 }
+            if more_size > 14 { f.at = more + i * more_size + 10; from = f.b32(); size = f.b32() }
+            if more_size > 18 { v.gain = std.num.min<f32>((f.u8() + 1).to_f32() / 128.0, 1.0) }
+        }
+        let first = song.samples.len()
+        let rate = mod_rate(fine)
+        let volume = std.num.min<u64>(loud, 64).to_f32()
+        f.at = starts[i]
+        let n = f.b32()
+        let kind = f.b16()
+        if starts[i] == 0 { n = 0; kind = 0 }
+        let made = kind > 0x7fff
+        let shift: i64 = 0
+        if made && (kind == 0xffff || kind == 0xfffe) {
+            // Steps for loudness and shape, then the shapes.
+            f.at = starts[i] + 14
+            let (vn, wn, vp, wp, waves) = (f.b16(), f.b16(), f.u8(), f.u8(), f.b16())
+            let at = f.at
+            if vn > 128 || wn > 128 || waves > 64 && waves != 0xffff || at + 256 > d.len() { fail med_bad() }
+            if waves == 0xffff { waves = 0 }
+            v.scripts.push(TuneScript { code: d[at..at + vn].to_vec(), pace: vp })
+            v.scripts.push(TuneScript { code: d[at + 128..at + 128 + wn].to_vec(), pace: wp })
+            v.waves = first; v.count = waves
+            if kind == 0xffff && version <= 2 { shift = -24 }
+            let tables: Vec<u64> = []
+            f.at = at + 256
+            for _ in 0..waves { tables.push(f.b32()) }
+            for k in 0..waves {
+                let s = TuneSample { rate, volume }
+                f.at = starts[i] + tables[k]
+                if tables[k] > 0 && f.has(2) {
+                    if kind == 0xffff || k > 0 { let n = f.b16() * 2; s.left = f.wave(n, false, true, true); s.loops = 1; s.to = s.left.len() }
+                    else { let n = f.b32(); let _ = f.b16(); s.left = f.wave(n, false, true, true); if size > 2 { s.loops = 1; s.from = from; s.to = from + size } }
+                }
+                song.samples.push(s)
+            }
+            if waves == 0 { song.samples.push(TuneSample {}) }
+            for k in 0..120u64 { v.sample[k] = (first + 1).to_u16() }
+        } else if made { song.samples.push(TuneSample {}) }
+        else {
+            if kind & 0x80 != 0 { fail Error { message: "This MED song has packed samples, which aren't read." } }
+            let wide = kind & 16 != 0
+            let two = kind & 32 != 0
+            let parts: [u64; 8] = [1, 5, 3, 2, 4, 6, 7, 1]
+            let of = if kind & 15 < 8 { parts[kind & 15] } else { 1 }
+            let total = if wide { n / 2 } else { n }
+            let each = if of > 1 { total / ((1u64 << of.to_u32()) - 1) } else { total }
+            let (a, b) = (from, from + size)
+            for _ in 0..of {
+                let s = TuneSample { rate, volume, gain: if off { 0.0 } else { 1.0 } }
+                s.left = if kind & 64 != 0 { med_steps(mut f, each, wide) } else { f.wave(each, wide, true, true) }
+                if two { s.right = if kind & 64 != 0 { med_steps(mut f, each, wide) } else { f.wave(each, wide, true, true) }; if s.right.len() < s.left.len() { s.right = [] } }
+                if loops && b > a { s.loops = if both { 2 } else { 1 }; s.from = a; s.to = b }
+                a = a * 2; b = b * 2; each = each * 2
+                song.samples.push(s)
+            }
+            if kind & 15 == 7 { shift = -24 }
+            if of > 1 {
+                // One sample for each octave: the later ones are lower, and longer.
+                let which: [[u8; 8]; 6] = [[1, 1, 0, 0, 0, 0, 0, 0], [2, 2, 1, 1, 0, 0, 0, 0], [3, 3, 2, 2, 1, 0, 0, 0], [4, 3, 2, 1, 1, 0, 0, 0], [5, 4, 3, 2, 1, 0, 0, 0], [6, 5, 4, 3, 2, 1, 0, 0]]
+                let by: [[i64; 8]; 6] = [[0, 0, -12, -12, -24, -36, -48, -60], [0, 0, -12, -12, -24, -36, -48, -60], [0, 0, -12, -12, -24, -36, -48, -60], [12, 0, -12, -24, -24, -36, -48, -60], [12, 0, -12, -24, -36, -48, -48, -60], [12, 0, -12, -24, -36, -48, -60, -72]]
+                for k in 0..120u64 {
+                    let note = k.to_i64() + tone
+                    if note < 0 { note = -note % 12 }
+                    let octave = std.num.clamp<i64>(note / 12 - 4, 0, 7).to_u64()
+                    v.sample[k] = (first + 1 + which[of - 2][octave].to_u64()).to_u16()
+                    v.note[k] = std.num.clamp<i64>(note + by[of - 2][octave], 0, 119).to_u8()
+                }
+            } else { for k in 0..120u64 { v.sample[k] = (first + 1).to_u16() } }
+            if of > 1 { shift = 1000 }
+        }
+        if shift != 1000 {
+            let top: i64 = if hard { 84 } else { 96 }
+            for k in 0..120u64 {
+                let note = k.to_i64() + shift
+                let real = note + tone
+                if channel == 0 && real >= top { real -= (real - top + 12) / 12 * 12 }
+                v.note[k] = std.num.clamp<i64>(real, 0, 119).to_u8()
+            }
+        }
+        if pitch != 0 { v.note[24] = std.num.min<u64>(pitch + 23, 119).to_u8() }
+        if hold > 0 && !made {
+            v.volume.on = true
+            if hold > 1 { v.volume.at.push(0); v.volume.v.push(64.0) }
+            v.volume.at.push(hold - 1); v.volume.v.push(64.0)
+            v.volume.at.push(std.num.max<u64>(hold + (if decay > 0 { 64 / decay } else { 0 }), hold)); v.volume.v.push(0.0)
+        }
+        song.insts.push(v)
+    }
+    // In what order.
+    let jumps: Vec<(u64, u64)> = []
+    if version < 2 {
+        for i in 0..std.num.min<u64>(long, 256) { song.orders.push(d[list + i].to_u16()) }
+        for c in 0..song.ways { song.places.push(if c % 4 == 0 || c % 4 == 3 { 0.25 } else { 0.75 }); if c < 16 { song.loud.push(std.num.min<u8>(d[volumes + c], 64).to_f32() / 64.0) } }
+    } else {
+        f.at = list
+        let (plays, sections, louds, _, lists, places, flags3) = (f.b32(), f.b32(), f.b32(), f.b16(), f.b16(), f.b32(), f.b32())
+        for c in 0..song.ways { song.loud.push(if louds != 0 && louds + c < d.len() { std.num.min<u8>(d[louds + c], 64).to_f32() / 64.0 } else { 1.0 }) }
+        let free = m.soft && flags3 & 2 != 0
+        for c in 0..song.ways {
+            if (free || version > 2) && places != 0 && places + c < d.len() { let v = d[places + c].to_i64(); if v > 127 { v -= 256 }; song.places.push((std.num.clamp<i64>(v, -16, 16) + 16).to_f32() / 32.0) }
+            else { song.places.push(if c % 4 == 0 || c % 4 == 3 { 0.25 } else { 0.75 }) }
+        }
+        for i in 0..long {
+            f.at = sections + i * 2
+            if !f.has(2) { break }
+            let k = f.b16()
+            if k >= lists { continue }
+            f.at = plays + k * 4
+            f.at = f.b32() + 32
+            let commands = f.b32()
+            let _ = f.b32()
+            let n = f.b16()
+            let first = song.orders.len()
+            for _ in 0..n { if f.has(2) && song.orders.len() < 4096 { let o = f.b16(); if o < 0x8000 { song.orders.push(o.to_u16()) } } }
+            if commands != 0 {
+                f.at = commands
+                while f.has(4) {
+                    let (at, what, size) = (f.b16(), f.u8(), f.u8())
+                    if at == 0xffff || first + at >= song.orders.len() { break }
+                    let next = f.at + size
+                    if what == 1 { song.orders[first + at] = 65535 }
+                    if what == 2 && size >= 2 { jumps.push((first + at, f.b16())); song.orders[first + at] = 65534 }
+                    f.at = next
+                }
+            }
+        }
+    }
+    // The rows.
+    let base = 47 + transpose - (if version > 2 { 24 } else { 0 })
+    for at in where {
+        f.at = at
+        let (ways, rows): (u64, u64) = if version < 1 { let a = f.u8(); (a, f.u8() + 1) } else { let a = f.b16(); (a, f.b16() + 1) }
+        if at == 0 || ways > 64 || rows > 3200 { song.patterns.push(TunePattern { rows: 64, cells: Vec.filled(64 * song.ways, TuneCell {}) }); continue }
+        let (pages, pages_at, second): (u64, u64, u64) = (0, 0, 0)
+        let fine = false
+        if version > 0 {
+            let info = f.b32()
+            let here = f.at
+            if info != 0 {
+                f.at = info + 12
+                let (table, wider) = (f.b32(), f.b32())
+                if table != 0 { f.at = table; pages = f.b16(); pages_at = table + 4; if pages > 16 { pages = 0 } }
+                if wider != 0 { f.at = wider; second = f.b32(); fine = true }
+            }
+            f.at = here
+        }
+        let how = MedSong { eight: m.eight, soft: m.soft, beats: m.beats, rows: m.rows, hex: m.hex, fine }
+        let cells: Vec<TuneCell> = Vec.filled(rows * song.ways, TuneCell {})
+        let g = TuneFile { d, at: second }
+        for r in 0..rows { for c in 0..ways {
+            let e = TuneCell {}
+            let (note, fx, arg, arg2): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            if version < 1 {
+                let (a, b, x) = (f.u8(), f.u8(), f.u8())
+                note = a & 63
+                e.inst = (b >> 4 | (a & 0x80) >> 3 | (a & 0x40) >> 1).to_u8()
+                fx = b & 15; arg = x
+            } else {
+                let (a, b, x, y) = (f.u8(), f.u8(), f.u8(), f.u8())
+                if a == 0x80 { e.note = 254 }
+                note = a & 127; e.inst = (b & 63).to_u8(); fx = x; arg = y
+                if second != 0 { arg2 = g.u8() }
+            }
+            if note > 0 {
+                let v = note.to_i64() + base + 1
+                if v > 120 { v -= (v - 109) / 12 * 12 }
+                if v > 0 { e.note = v.to_u8() }
+            }
+            if fx != 0 || arg != 0 { med_command(mut e, how, fx, arg, arg2) }
+            cells[r * song.ways + c] = e
+        } }
+        for p in 0..pages {
+            f.at = pages_at + p * 4
+            f.at = f.b32()
+            if f.at == 0 { continue }
+            for r in 0..rows { for c in 0..ways { let (x, y) = (f.u8(), f.u8()); if x != 0 || y != 0 { med_command(mut cells[r * song.ways + c], how, x, y, 0) } } }
+        }
+        song.patterns.push(TunePattern { rows, cells })
+    }
+    // A jump in the list of patterns happens at the end of the one before it.
+    for (at, to) in jumps {
+        if at == 0 || to > 255 || song.orders[at - 1].to_u64() >= song.patterns.len() { continue }
+        let p = song.patterns[song.orders[at - 1].to_u64()].clone()
+        let last = p.cells.len() - 1
+        p.cells[last].fx2 = 'B'; p.cells[last].arg2 = to.to_u8()
+        song.orders[at - 1] = song.patterns.len().to_u16()
+        song.patterns.push(p)
+    }
+    song
+}
+
+/// Samples told by how much each differs from the one before.
+priv fn med_steps(mut f: TuneFile, n: u64, wide: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let v: u64 = 0
+    for _ in 0..n {
+        if !f.has(if wide { 2 } else { 1 }) { break }
+        if wide { v = (v + f.b16()) & 65535; out.push((if v > 32767 { v.to_i64() - 65536 } else { v.to_i64() }).to_f32() / 32768.0) }
+        else { v = (v + f.u8()) & 255; out.push((if v > 127 { v.to_i64() - 256 } else { v.to_i64() }).to_f32() / 128.0) }
+    }
+    out
+}
