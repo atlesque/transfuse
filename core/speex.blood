@@ -1,0 +1,465 @@
+/// Speex, the free voice coder of 2002, in OGG: 8000 samples a second, with a second layer for 16000 and a third for 32000.
+/// Our own reading after Jean-Marc Valin's libspeex and its manual (see THIRD-PARTY.md).
+namespace transfuse
+
+const SPX_LOUD: [f64; 8] = [0.061130, 0.163546, 0.310413, 0.428220, 0.555887, 0.719055, 0.938694, 1.326874]
+const SPX_LOUD_LESS: [f64; 2] = [0.70469, 1.05127]
+/// The bits of the second layer's frames, to step over them.
+const SPX_SKIP: [u64; 8] = [4, 36, 112, 192, 352, 4, 4, 4]
+const SPX_COMB: [f64; 9] = [0.0, 0.0, 0.6, 0.55, 0.45, 0.25, 0.15, 0.05, 0.5]
+const SPX_SHIFTS: [[f64; 7]; 3] = [
+    [-0.011915, 0.046995, -0.152373, 0.614108, 0.614108, -0.152373, 0.046995]
+    [-0.0324855, 0.0859768, -0.2042986, 0.9640297, 0.2086420, -0.0302054, -0.0063646]
+    [-0.0063646, -0.0302054, 0.2086420, 0.9640297, -0.2042986, 0.0859768, -0.0324855]
+]
+const SPX_NOW: u64 = 334
+
+struct SpxBits { d: Vec<u8>, at: u64 = 0 }
+priv fn SpxBits.take(mut b: SpxBits, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        v = v * 2
+        if b.at / 8 < b.d.len() { v += ((b.d[b.at / 8] >> (7 - (b.at & 7)).to_u8()) & 1).to_u64() }
+        b.at += 1
+    }
+    v
+}
+priv fn SpxBits.left(b: SpxBits) -> u64 { let n = b.d.len() * 8; if b.at > n { 0 } else { n - b.at } }
+
+/// What became of a frame: made, or no more in this packet.
+enum SpxFate { Made, Over }
+
+struct SpxLow {
+    past: Vec<f64> = Vec.filled(500, 0.0)
+    lines: [f64; 10] = [0.0; 10], first: bool = true
+    shape: [f64; 10] = [0.0; 10], mouth: [f64; 10] = [0.0; 10]
+    dice: u32 = 1000
+    pulse: u64 = 0, pulse_last: f64 = 0.0, noise_last: f64 = 0.0, middle: f64 = 0.0
+    rumble: [f64; 2] = [0.0; 2], wide: bool = false, quiet: bool = false
+    /// For the layer above: the new part of the excitation, and how loud and how bright each quarter was.
+    fresh: Vec<f64> = Vec.filled(160, 0.0), loud: [f64; 4] = [0.0; 4], bright: [f64; 4] = [1.0; 4]
+    balance: f64 = 1.0, ratio: f64 = 0.5
+}
+
+struct SpxHigh {
+    size: u64
+    /// Which of the three this is: 1 up to 8000 Hz, 2 up to 16000 Hz.
+    tier: u64
+    lines: [f64; 8] = [0.0; 8], first: bool = true
+    shape: [f64; 8] = [0.0; 8], mouth: [f64; 8] = [0.0; 8]
+    past: Vec<f64> = Vec.filled(80, 0.0)
+    dice: u32 = 1000, ener: f64 = 0.0
+    fresh: Vec<f64> = Vec.filled(320, 0.0), loud: [f64; 4] = [0.0; 4], bright: [f64; 4] = [1.0; 4]
+    low: Vec<f64> = Vec.filled(31, 0.0), high: Vec<f64> = Vec.filled(31, 0.0)
+}
+
+@overflow(wrap)
+priv fn spx_roll(mut dice: u32) -> f64 {
+    dice = dice * 1664525 + 1013904223
+    3.4642 * ((dice & 8388607).to_f64() / 8388608.0 - 0.5)
+}
+
+priv fn spx_filter(l: [f64]) -> Vec<f64> {
+    let c: Vec<f64> = []
+    for v in l { c.push(std.f64.cos(v)) }
+    let m = c.len() / 2
+    let p = half_pairs(c, 0, m)
+    let q = half_pairs(c, 1, m)
+    let a: Vec<f64> = Vec.filled(2 * m, 0.0)
+    for i in 1..m + 1 {
+        let s = p[i] + p[i - 1]
+        let d = q[i] - q[i - 1]
+        a[i - 1] = (s + d) / 2.0
+        a[2 * m - i] = (s - d) / 2.0
+    }
+    a
+}
+
+priv fn spx_between(old: [f64], new: [f64], quarter: u64, margin: f64) -> Vec<f64> {
+    let share = (quarter + 1).to_f64() / 4.0
+    let l: Vec<f64> = []
+    let n = old.len()
+    for i in 0..n { l.push(old[i] * (1.0 - share) + new[i] * share) }
+    if l[0] < margin { l[0] = margin }
+    if l[n - 1] > std.f64.PI - margin { l[n - 1] = std.f64.PI - margin }
+    for i in 1..n - 1 {
+        if l[i] < l[i - 1] + margin { l[i] = l[i - 1] + margin }
+        if l[i] > l[i + 1] - margin { l[i] = 0.5 * (l[i] + l[i + 1] - margin) }
+    }
+    l
+}
+
+/// Sends samples through the mouth. The filter keeps sums rather than samples, so that it can change on the way.
+priv fn spx_through(mut x: Vec<f64>, from: u64, n: u64, a: [f64], mut mouth: [f64]) {
+    let last = a.len() - 1
+    for t in from..from + n {
+        let y = x[t] + mouth[0]
+        // Damaged files can make a filter that runs away.
+        if !(y.abs() < 1.0e6) { y = 0.0 }
+        for i in 0..last { mouth[i] = mouth[i + 1] - a[i] * y }
+        mouth[last] = 0.0 - a[last] * y
+        x[t] = y
+    }
+}
+
+priv fn spx_loudness(x: [f64]) -> f64 { let s = 0.0; for v in x { s += v * v }; std.f64.sqrt(0.1 + s / x.len().to_f64()) }
+
+/// Adds one of a book's shapes for each stretch of the quarter.
+priv fn spx_shapes(mut b: SpxBits, book: [i8], width: u64, bits: u64, signed: bool, gain: f64, mut out: Vec<f64>) {
+    let i: u64 = 0
+    while i < out.len() {
+        let turned = signed && b.take(1) == 1
+        let k = b.take(bits) * width
+        for j in 0..width { let v = book[k + j].to_f64() * 0.03125 * gain; out[i + j] += if turned { -v } else { v } }
+        i += width
+    }
+}
+
+/// The best place to lay the past over the present, to a third of a sample: `apart` samples ago, or later when negative.
+priv fn SpxLow.lay(s: SpxLow, at: u64, apart: i64) -> Vec<f64> {
+    let here = at.to_i64()
+    let plain: [f64; 7] = [0.0; 7]
+    for i in 0..7u64 {
+        let from = here - apart - 3 + i.to_i64()
+        let v = 0.0
+        for t in 0..80u64 { v += s.past[at + t] * s.past[(from + t.to_i64()).to_u64()] }
+        plain[i] = v
+    }
+    let (best, row, place): (f64, u64, u64) = (plain[0], 0, 0)
+    for r in 0..4u64 {
+        for j in 0..7u64 {
+            let v = 0.0
+            if r == 0 { v = plain[j] } else {
+                for k in 0..7u64 { if j + k >= 3 && j + k < 10 { v += SPX_SHIFTS[r - 1][k] * plain[j + k - 3] } }
+            }
+            if v > best { best = v; row = r; place = j }
+        }
+    }
+    let out: Vec<f64> = []
+    let from = here - (apart - place.to_i64() + 3)
+    for t in 0..80i64 {
+        let v = 0.0
+        if row == 0 { v = s.past[(from + t).to_u64()] } else {
+            for k in 0..7u64 {
+                let p = from + t + k.to_i64() - 3
+                if p >= 0 && p < 500 { v += s.past[p.to_u64()] * SPX_SHIFTS[row - 1][k] }
+            }
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// Lifts the voice's own rhythm above the coder's noise.
+priv fn SpxLow.comb(s: SpxLow, at: u64, pitch: u64, strength: f64, mut out: Vec<f64>) {
+    let far = pitch > 40
+    let one = s.lay(at, pitch.to_i64())
+    let two = s.lay(at, if far { 2 * pitch.to_i64() } else { -pitch.to_i64() })
+    let (e1, e2, e, c1, c2): (f64, f64, f64, f64, f64) = (1000.0, 1000.0, 1.0, 0.0, 0.0)
+    for t in 0..80u64 {
+        let x = s.past[at + t]
+        e1 += one[t] * one[t]; e2 += two[t] * two[t]; e += x * x
+        c1 += one[t] * x; c2 += two[t] * x
+    }
+    let (m1, m2, m) = (std.f64.sqrt(e1), std.f64.sqrt(e2), std.f64.sqrt(e))
+    let p1 = std.num.min<f64>(std.num.max<f64>(c1, 0.0) / (m * m1), 1.0)
+    let p2 = std.num.min<f64>(std.num.max<f64>(c2, 0.0) / (m * m2), 1.0)
+    let low = 0.4 * strength + 0.07
+    let k = 0.5 + 1.72 * (low - 0.07)
+    let g1 = low / std.num.max<f64>(1.0 - k * p1 * p1, low) * m / m1 * (if far { 0.7 } else { 0.6 })
+    let g2 = low / std.num.max<f64>(1.0 - k * p2 * p2, low) * m / m2 * (if far { 0.3 } else { 0.6 })
+    let new: Vec<f64> = []
+    let sum = 0.0
+    for t in 0..80u64 { let v = s.past[at + t] + g1 * one[t] + g2 * two[t]; new.push(v); sum += v * v }
+    let now = std.num.max<f64>(std.f64.sqrt(0.1 + sum / 80.0), 1.0)
+    let was = std.num.max<f64>(std.f64.sqrt(0.1 + (e - 1.0) / 80.0), 1.0)
+    let g = std.num.min<f64>(was, now) / now
+    for v in new { out.push(v * g) }
+}
+
+priv fn SpxLow.lines_of(mut b: SpxBits, fine: bool) -> [f64; 10] {
+    let l: [f64; 10] = [0.0; 10]
+    let k = b.take(6) * 10
+    for i in 0..10u64 { l[i] = 0.25 * (i + 1).to_f64() + SPX_LINES[k + i].to_f64() / 256.0 }
+    k = b.take(6) * 5
+    for i in 0..5u64 { l[i] += SPX_LINES_LOW[k + i].to_f64() / 512.0 }
+    if fine { k = b.take(6) * 5; for i in 0..5u64 { l[i] += SPX_LINES_LOW2[k + i].to_f64() / 1024.0 } }
+    k = b.take(6) * 5
+    for i in 0..5u64 { l[5 + i] += SPX_LINES_HIGH[k + i].to_f64() / 512.0 }
+    if fine { k = b.take(6) * 5; for i in 0..5u64 { l[5 + i] += SPX_LINES_HIGH2[k + i].to_f64() / 1024.0 } }
+    l
+}
+
+/// Finds the next frame's kind, past the messages and the upper layers that nobody asked for.
+priv fn SpxLow.kind(mut s: SpxLow, mut b: SpxBits) -> Option<u64> fails { Error } {
+    let bad = Error { message: "This Speex file is damaged and can't be read." }
+    loop {
+        if b.left() < 5 { return .None }
+        for turn in 0..3u64 {
+            if b.take(1) == 0 { break }
+            if turn == 2 { fail bad }
+            b.at += SPX_SKIP[b.take(3)] - 4
+            if b.left() < 5 { return .None }
+        }
+        let m = b.take(4)
+        if m <= 8 { return .Some(m) }
+        if m == 15 { return .None }
+        if m == 14 {
+            let id = b.take(4)
+            if id == 9 {
+                let less = b.take(1) == 1
+                let by = b.take(5).to_f64() * 0.25
+                s.balance = std.f64.exp(if less { -by } else { by })
+                s.ratio = [0.25f64, 0.315, 0.397, 0.5][b.take(2)]
+            } else { b.at += if id < 2 { 1u64 } else if id < 8 { 4 } else if id < 10 { 8 } else if id < 12 { 16 } else if id < 14 { 32 } else { 64 } }
+        } else if m == 13 { let n = b.take(4); b.at += 5 + 8 * n }
+        else { fail bad }
+    }
+}
+
+priv fn SpxLow.smooth(mut s: SpxLow, mut out: Vec<f64>) {
+    let (n0, n1, d1, d2): (f64, f64, f64, f64) = if s.wide { (0.98645, -1.97277, -1.97226, 0.97332) } else { (0.96446, -1.92879, -1.92683, 0.93071) }
+    for i in 0..out.len() {
+        let x = out[i]
+        let y = n0 * x + s.rumble[0]
+        s.rumble[0] = s.rumble[1] + n1 * x - d1 * y
+        s.rumble[1] = n0 * x - d2 * y
+        out[i] = std.num.min<f64>(std.num.max<f64>(y, -32767.0), 32767.0)
+    }
+}
+
+/// 160 samples at 8000 a second, or nothing when the packet is over.
+priv fn SpxLow.frame(mut s: SpxLow, mut b: SpxBits, mut out: Vec<f64>) -> SpxFate fails { Error } {
+    let .Some(kind) = s.kind(mut b)? else { return .Over }
+    for i in 0..340u64 { s.past[i] = s.past[i + 160] }
+    for i in 0..160u64 { s.fresh[i] = 0.0 }
+    if kind == 0 {
+        let loud = spx_loudness(s.past[SPX_NOW..SPX_NOW + 160])
+        let a = s.shape
+        let w: f64 = 1.0
+        for i in 0..10u64 { w *= 0.93; a[i] = a[i] * w }
+        for i in 0..160u64 { let v = spx_roll(mut s.dice) * loud; s.past[SPX_NOW + i] = v; out.push(v) }
+        s.first = true
+        spx_through(mut out, 0, 160, a, mut s.mouth)
+        return .Made
+    }
+    let fine = kind > 4 && kind < 8
+    let lines = SpxLow.lines_of(mut b, fine)
+    if s.first { s.lines = lines }
+    let one_pitch = kind < 3 || kind == 8
+    let given = kind == 1 || kind == 8
+    let shared = if one_pitch { 17 + b.take(7) } else { 17 }
+    let coef = if given { 0.066667 * b.take(4).to_f64() } else { 0.0 }
+    let loud = std.f64.exp(b.take(5).to_f64() / 3.5)
+    if kind == 1 { s.quiet = b.take(4) == 15 } else { s.quiet = false }
+    let (best, best_gain): (u64, f64) = (40, 0.0)
+    for quarter in 0..4u64 {
+        let at = SPX_NOW + quarter * 40
+        let again: Vec<f64> = Vec.filled(40, 0.0)
+        let pitch = shared
+        let tap = 0.0
+        if given {
+            let g = std.num.min<f64>(coef, 0.99)
+            for i in 0..40u64 { let v = s.past[at + i - shared] * g; again[i] = v; s.past[at + i] = v }
+            tap = g
+        } else {
+            for i in 0..40u64 { s.past[at + i] = 0.0 }
+            if kind > 2 { pitch = 17 + b.take(7) }
+            let g: [f64; 3] = [0.0; 3]
+            let k = b.take(if fine { 7u64 } else { 5 }) * 4
+            for i in 0..3u64 { g[i] = (if fine { SPX_PITCH[k + i] } else { SPX_PITCH_LESS[k + i] }).to_f64() * 0.015625 + 0.5 }
+            tap = g[1].abs() + (if g[0] > 0.0 { g[0] } else { -0.5 * g[0] }) + (if g[2] > 0.0 { g[2] } else { -0.5 * g[2] })
+            for i in 0..3u64 {
+                let back = pitch + 1 - i
+                for j in 0..40u64 {
+                    if j < back { again[j] += g[2 - i] * s.past[at + j - back] }
+                    else if j < back + pitch { again[j] += g[2 - i] * s.past[at + j - back - pitch] }
+                }
+            }
+        }
+        let (p, q) = (pitch.to_i64(), best.to_i64())
+        let twice = (2 * q - p).abs() < 3 || (3 * q - p).abs() < 4 || (4 * q - p).abs() < 5
+        let half = (q - 2 * p).abs() < 3 || (q - 3 * p).abs() < 4 || (q - 4 * p).abs() < 5
+        if (tap > best_gain && !twice) || (tap > 0.6 * best_gain && half) || (0.67 * tap > best_gain && twice) {
+            best = pitch
+            best_gain = std.num.max<f64>(best_gain, tap)
+        }
+        let gain = if fine { loud * SPX_LOUD[b.take(3)] } else if kind == 3 || kind == 4 { loud * SPX_LOUD_LESS[b.take(1)] } else { loud }
+        let new: Vec<f64> = Vec.filled(40, 0.0)
+        match kind {
+            1 => { for i in 0..40u64 { new[i] = spx_roll(mut s.dice) * gain } }
+            2 => spx_shapes(mut b, SPX_BOOK_10_16, 10, 4, false, gain, mut new)
+            3 => spx_shapes(mut b, SPX_BOOK_10_32, 10, 5, false, gain, mut new)
+            4 => spx_shapes(mut b, SPX_BOOK_8_128, 8, 7, false, gain, mut new)
+            5 => spx_shapes(mut b, SPX_BOOK_5_64, 5, 6, false, gain, mut new)
+            6 => spx_shapes(mut b, SPX_BOOK_5_256, 5, 8, false, gain, mut new)
+            7 => { spx_shapes(mut b, SPX_BOOK_5_64, 5, 6, false, gain, mut new); spx_shapes(mut b, SPX_BOOK_5_64, 5, 6, false, gain * 0.454545, mut new) }
+            _ => spx_shapes(mut b, SPX_BOOK_20_32, 20, 5, false, gain, mut new)
+        }
+        for i in 0..40u64 {
+            s.past[at + i] = std.num.min<f64>(std.num.max<f64>(again[i] + new[i], -32767.0), 32767.0)
+            s.fresh[quarter * 40 + i] = new[i]
+        }
+        if kind == 1 {
+            // Hardly any bits: pulses at the pitch, mixed with noise.
+            let g = std.num.min<f64>(std.num.max<f64>(1.5 * (coef - 0.2), 0.0), 1.0)
+            let e: [f64; 40] = [0.0; 40]
+            while s.pulse < 40 { e[s.pulse] = std.f64.sqrt(2.0 * shared.to_f64()) * g * loud; s.pulse += shared }
+            s.pulse -= 40
+            for i in 0..40u64 {
+                let v = 0.7 * e[i] + 0.3 * s.pulse_last + (1.0 - 0.85 * g) * new[i] - 0.15 * g * s.noise_last
+                s.pulse_last = e[i]
+                s.noise_last = new[i]
+                s.middle = 0.8 * s.middle + 0.2 * v
+                s.past[at + i] = v - s.middle
+            }
+        }
+    }
+    if SPX_COMB[kind] > 0.0 {
+        s.comb(SPX_NOW - 40, best, SPX_COMB[kind], mut out)
+        s.comb(SPX_NOW + 40, best, SPX_COMB[kind], mut out)
+    } else { for i in 0..160u64 { out.push(s.past[SPX_NOW - 40 + i]) } }
+    for quarter in 0..4u64 {
+        let a = spx_filter(spx_between(s.lines, lines, quarter, 0.002))
+        spx_through(mut out, quarter * 40, 40, s.shape, mut s.mouth)
+        let g = 1.0
+        for i in 0..10u64 { s.shape[i] = a[i]; g += if i & 1 == 1 { a[i] } else { -a[i] } }
+        s.bright[quarter] = g
+        s.loud[quarter] = spx_loudness(s.past[SPX_NOW + quarter * 40..SPX_NOW + quarter * 40 + 40])
+    }
+    s.smooth(mut out)
+    s.lines = lines
+    s.first = false
+    .Made
+}
+
+/// The layer above: `low` holds the half below and gets twice as many samples.
+priv fn SpxHigh.frame(mut s: SpxHigh, mut b: SpxBits, mut low: Vec<f64>, under: [f64], loud: [f64; 4], bright: [f64; 4], quiet: bool) fails { Error } {
+    let kind: u64 = 0
+    if b.left() > 0 && b.at / 8 < b.d.len() && (b.d[b.at / 8] >> (7 - (b.at & 7)).to_u8()) & 1 == 1 { b.at += 1; kind = b.take(3) }
+    if kind > (if s.tier == 1 { 4u64 } else { 1 }) { fail Error { message: "This Speex file is damaged and can't be read." } }
+    let n = s.size
+    let step = n / 4
+    let high: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..2 * n { if i < s.fresh.len() { s.fresh[i] = 0.0 } }
+    if kind == 0 {
+        if quiet { for i in 0..n { high[i] = spx_roll(mut s.dice) * s.ener } }
+        s.first = true
+        spx_through(mut high, 0, n, s.shape, mut s.mouth)
+        s.join(mut low, high)
+        return
+    }
+    let lines: [f64; 8] = [0.0; 8]
+    let k = b.take(6) * 8
+    let m = b.take(6) * 8
+    for i in 0..8u64 { lines[i] = 0.3125 * i.to_f64() + 0.75 + SPX_UP_LINES[k + i].to_f64() / 256.0 + SPX_UP_LINES2[m + i].to_f64() / 512.0 }
+    if s.first { s.lines = lines }
+    let sum = 0.0
+    for quarter in 0..4u64 {
+        let a = spx_filter(spx_between(s.lines, lines, quarter, 0.05))
+        let (all, turn): (f64, f64) = (1.0, 1.0)
+        for i in 0..8u64 { all += a[i]; turn += if i & 1 == 1 { a[i] } else { -a[i] } }
+        s.bright[quarter] = all
+        let ratio = (bright[quarter] + 0.01) / (turn + 0.01)
+        let e: Vec<f64> = Vec.filled(step, 0.0)
+        if kind == 1 {
+            let g = std.f64.exp(0.125 * (b.take(5).to_f64() - 10.0)) / ratio * (if s.tier == 1 { 0.9 } else { 0.7 })
+            for i in 0..step { let v = under[quarter * step + i] * g; e[i] = if i & 1 == 0 { v } else { -v } }
+        } else {
+            let g = 0.8736 * SPX_UP_GAIN[b.take(4)] * loud[quarter] / ratio
+            if kind == 2 { spx_shapes(mut b, SPX_UP_10_32, 10, 5, false, g, mut e) } else {
+                spx_shapes(mut b, SPX_UP_8_128, 8, 7, true, g, mut e)
+                if kind == 4 { spx_shapes(mut b, SPX_UP_8_128, 8, 7, true, g * 0.4, mut e) }
+            }
+        }
+        for i in 0..step {
+            high[quarter * step + i] = s.past[i]
+            s.past[i] = e[i]
+            if s.tier == 1 { s.fresh[2 * (quarter * step + i)] = e[i] }
+        }
+        spx_through(mut high, quarter * step, step, s.shape, mut s.mouth)
+        for i in 0..8u64 { s.shape[i] = a[i] }
+        s.loud[quarter] = spx_loudness(e)
+        sum += s.loud[quarter] * s.loud[quarter] / 4.0
+    }
+    s.ener = std.f64.sqrt(sum)
+    s.lines = lines
+    s.first = false
+    s.join(mut low, high)
+}
+
+/// Joins the lower and the upper half of the sound.
+priv fn SpxHigh.join(mut s: SpxHigh, mut low: Vec<f64>, high: [f64]) {
+    for v in low { s.low.push(v) }
+    for v in high { s.high.push(v) }
+    let out: Vec<f64> = Vec.with_capacity<f64>(2 * s.size)
+    for i in 0..s.size {
+        let (even, odd): (f64, f64) = (0.0, 0.0)
+        for k in 0..32u64 {
+            let (a, b) = (s.low[31 + i - k], s.high[31 + i - k])
+            even += SPX_SPLIT[2 * k] * (a - b)
+            odd += SPX_SPLIT[2 * k + 1] * (a + b)
+        }
+        out.push(even * 2.0)
+        out.push(odd * 2.0)
+    }
+    s.low = s.low[s.size..].to_vec()
+    s.high = s.high[s.size..].to_vec()
+    low = move out
+}
+
+fn read_speex(s: OggSong) -> flac.Audio fails { Error } {
+    let bad = Error { message: "This Speex file is damaged and can't be read." }
+    if s.ends.len() < 3 || s.ends[0] < 72 { fail bad }
+    let (rate, tier, ways, many, more) = (LITTLE.u32(s.data, 36), LITTLE.u32(s.data, 40), LITTLE.u32(s.data, 48), LITTLE.u32(s.data, 64), LITTLE.u32(s.data, 68))
+    if tier > 2 || ways == 0 || ways > 2 || rate < 2000 || rate > 192000 || many > 100 || LITTLE.u32(s.data, 28) > 1 { fail bad }
+    if many == 0 { many = 1 }
+    let size = 160u64 << tier.to_u32()
+    if s.ends.len() * many * size * ways * 2 > MAX_PCM { fail Error { message: "This OGG is too long to convert here." } }
+    let low = SpxLow { wide: tier > 0 }
+    let one = SpxHigh { size: 160, tier: 1 }
+    let two = SpxHigh { size: 320, tier: 2 }
+    let out: Vec<i16> = []
+    let (left, right): (f64, f64) = (1.0, 1.0)
+    let clock: Option<i64> = .None
+    let count: i64 = 0
+    let begin = 2 + std.num.min<u64>(more, 1000)
+    for i in begin..s.ends.len() {
+        let b = SpxBits { d: s.data[s.ends[i - 1]..s.ends[i]].to_vec() }
+        for _ in 0..many {
+            let x: Vec<f64> = []
+            if low.frame(mut b, mut x)? is .Over { break }
+            if tier > 0 { one.frame(mut b, mut x, low.fresh, low.loud, low.bright, low.quiet)? }
+            if tier > 1 { two.frame(mut b, mut x, one.fresh, one.loud, one.bright, low.quiet)? }
+            count += size.to_i64()
+            if ways == 1 { for v in x { out.push(to_i16((v + 0.5).floor().to_i64())) } } else {
+                let r = 1.0 / std.f64.sqrt(low.ratio * (1.0 + low.balance))
+                let l = std.f64.sqrt(low.balance) * r
+                let both: Vec<i16> = []
+                // The sides glide to where they should be, from the last sample back, as the coder itself does it.
+                let t = x.len()
+                while t > 0 {
+                    t -= 1
+                    left = 0.98 * left + 0.02 * l
+                    right = 0.98 * right + 0.02 * r
+                    both.push(to_i16((right * x[t] + 0.5).floor().to_i64()))
+                    both.push(to_i16((left * x[t] + 0.5).floor().to_i64()))
+                }
+                t = both.len()
+                while t > 0 { t -= 1; out.push(both[t]) }
+            }
+        }
+        if i + 1 == s.first { clock = .Some(count - s.start.to_i64()) }
+    }
+    if out.len() == 0 { fail Error { message: "This OGG holds no sound." } }
+    // The first samples only fill the coder, and the last frame is cut to length.
+    let delay: i64 = if tier == 0 { 40 } else { if tier == 1 { 80 } else { 160 } }
+    // On a lone page the clock tells only the end, so we count on what the usual coder looks ahead.
+    if s.first == s.ends.len() { clock = .Some([40i64, 143, 349][tier]) }
+    let skip = delay + (clock ?? 0)
+    if skip < 0 || skip >= count { skip = 0 }
+    let from = skip.to_u64() * ways
+    let end = std.num.min<u64>(from + s.last * ways, out.len())
+    if end <= from { end = out.len() }
+    sound_of_16(ways, rate, out[from..end])
+}

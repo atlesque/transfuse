@@ -1,0 +1,583 @@
+/// Sound in plain containers: Wave64, RF64, Apple's CAF, Creative's VOC and the Amiga's 8SVX, and the simple codes that
+/// they and WAV files keep their samples in.
+namespace transfuse
+
+/// How samples lie in a file.
+@derive(Copy)
+struct Rough {
+    ways: u64, rate: u64
+    /// Bytes a sample takes, and how many bits of those count.
+    size: u64, bits: u64
+    big: bool = false, real: bool = false, unsigned: bool = false
+}
+
+fn fits_sound(ways: u64, rate: u64) -> bool { ways > 0 && ways <= 8 && rate > 0 && rate <= 6553500 }
+
+fn sound_of(ways: u64, rate: u64, bits: u64, move pcm: Vec<u8>) -> flac.Audio {
+    flac.Audio { format: flac.Format { sample_rate: rate.to_u32(), channels: ways.to_u8(), bits_per_sample: bits.to_u8() }, pcm_le: move pcm }
+}
+
+/// Samples of 16 bits, with the channels in turns.
+fn sound_of_16(ways: u64, rate: u64, s: [i16]) -> flac.Audio {
+    let pcm: Vec<u8> = Vec.with_capacity<u8>(s.len() * 2)
+    for v in s { pcm.push(v.to_u8()); pcm.push((v >> 8).to_u8()) }
+    sound_of(ways, rate, 16, move pcm)
+}
+
+@inline
+fn to_i16(v: i64) -> i16 { (if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v }).to_i16() }
+
+/// Any plain samples. 8 bits become 16, and broken numbers become 24 bits, the most that FLAC players accept.
+fn plain_sound(raw: [u8], g: Rough) -> flac.Audio fails { Error } {
+    let odd = Error { message: "This sound uses an unusual sample format." }
+    if !fits_sound(g.ways, g.rate) { fail odd }
+    if g.real { if g.size != 4 && g.size != 8 { fail odd } } else if g.size == 0 || g.size > 4 { fail odd }
+    let n = raw.len() / (g.size * g.ways) * g.ways
+    if n == 0 { fail Error { message: "This file holds no sound." } }
+    if n > MAX_PCM / 4 { fail Error { message: "This sound is too long to convert here." } }
+    if g.real {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n * 3)
+        for i in 0..n {
+            let bits: u64 = 0
+            for k in 0..g.size { bits = (bits << 8) | raw[i * g.size + (if g.big { k } else { g.size - 1 - k })].to_u64() }
+            let f: f64 = if g.size == 8 { std.f64.from_bits(bits) } else { std.f32.from_bits(bits.to_u32()).to_f64() }
+            let c: f64 = if f > 1.0 { 1.0 } else if f < -1.0 { -1.0 } else if f == f { f } else { 0.0 }
+            put_sample(mut out, (c * 8388607.0).to_i64(), 3)
+        }
+        return sound_of(g.ways, g.rate, 24, move out)
+    }
+    let flip: u8 = if g.unsigned { 128u8 } else { 0u8 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * std.num.max<u64>(g.size, 2))
+    for i in 0..n {
+        let p = i * g.size
+        if g.size == 1 { out.push(0u8) }
+        for k in 0..g.size { let b = raw[p + (if g.big { g.size - 1 - k } else { k })]; out.push(if k + 1 == g.size { b ^ flip } else { b }) }
+    }
+    sound_of(g.ways, g.rate, std.num.max<u64>(g.size, 2) * 8, move out)
+}
+
+/// One byte a sample, from telephones.
+fn phone_sound(raw: [u8], ways: u64, rate: u64, european: bool) -> flac.Audio fails { Error } {
+    if !fits_sound(ways, rate) || raw.len() < ways { fail Error { message: "This file holds no sound." } }
+    if raw.len() > MAX_PCM / 2 { fail Error { message: "This sound is too long to convert here." } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len() * 2)
+    for i in 0..raw.len() / ways * ways { put_sample(mut out, phone(raw[i], european), 2) }
+    sound_of(ways, rate, 16, move out)
+}
+
+// --- Differences in four bits ---
+
+const IMA_STEPS: [i64; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494
+    544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487
+    12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+]
+const IMA_MOVES: [i64; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+/// The last sample and how large the steps are now.
+@derive(Copy)
+struct Ima { last: i64 = 0, step: i64 = 0 }
+
+fn Ima.next(mut m: Ima, code: u8) -> i16 {
+    let size = IMA_STEPS[m.step.to_u64()]
+    let far = (code & 7).to_i64()
+    let d = (size >> 3) + (if (far & 4) != 0 { size } else { 0 }) + (if (far & 2) != 0 { size >> 1 } else { 0 }) + (if (far & 1) != 0 { size >> 2 } else { 0 })
+    m.last = to_i16(if (code & 8) != 0 { m.last - d } else { m.last + d }).to_i64()
+    m.step = std.num.max<i64>(0, std.num.min<i64>(88, m.step + IMA_MOVES[far.to_u64()]))
+    m.last.to_i16()
+}
+
+fn short_at(d: [u8], at: u64, big: bool) -> i64 { let v = Ends { big }.u16(d, at).to_i64(); if v > 32767 { v - 65536 } else { v } }
+
+/// Blocks as WAV has them: every channel starts with a whole sample, then turns of eight samples each.
+fn ima_blocks(raw: [u8], ways: u64, block: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    if ways == 0 || block < ways * 4 { return out }
+    let at: u64 = 0
+    while at + ways * 4 <= raw.len() {
+        let end = std.num.min<u64>(at + block, raw.len())
+        let now: [Ima; 8] = [Ima {}; 8]
+        for c in 0..ways {
+            now[c] = Ima { last: short_at(raw, at + c * 4, false), step: std.num.min<i64>(raw[at + c * 4 + 2].to_i64(), 88) }
+            out.push(now[c].last.to_i16())
+        }
+        let p = at + ways * 4
+        while p + ways * 4 <= end {
+            let base = out.len()
+            for _ in 0..ways * 8 { out.push(0i16) }
+            for c in 0..ways {
+                for k in 0..4u64 {
+                    let b = raw[p + c * 4 + k]
+                    out[base + k * 2 * ways + c] = now[c].next(b & 15)
+                    out[base + (k * 2 + 1) * ways + c] = now[c].next(b >> 4)
+                }
+            }
+            p += ways * 4
+        }
+        at += block
+    }
+    out
+}
+
+/// Apple's packets: 34 bytes a channel for 64 samples.
+fn ima_packets(raw: [u8], ways: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    if ways == 0 { return out }
+    let now: [Ima; 8] = [Ima {}; 8]
+    for n in 0..raw.len() / (34 * ways) {
+        let base = out.len()
+        for _ in 0..64 * ways { out.push(0i16) }
+        for c in 0..ways {
+            let p = (n * ways + c) * 34
+            let head = short_at(raw, p, true)
+            let (last, step) = ((head >> 7) << 7, std.num.min<i64>(head & 127, 88))
+            // The head is coarse. What was there before is better, as long as it agrees.
+            if step != now[c].step || std.num.max<i64>(last - now[c].last, now[c].last - last) > 127 { now[c] = Ima { last, step } }
+            for k in 0..32u64 {
+                let b = raw[p + 2 + k]
+                out[base + k * 2 * ways + c] = now[c].next(b & 15)
+                out[base + (k * 2 + 1) * ways + c] = now[c].next(b >> 4)
+            }
+        }
+    }
+    out
+}
+
+const MS_PACE: [i64; 16] = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230]
+const MS_NEAR: [i64; 7] = [256, 512, 0, 192, 240, 460, 392]
+const MS_FAR: [i64; 7] = [0, -256, 0, 64, 0, -208, -232]
+
+/// Microsoft's way: every sample is guessed from the two before it.
+fn ms_blocks(raw: [u8], ways: u64, block: u64) -> Vec<i16> {
+    let out: Vec<i16> = []
+    if ways == 0 || ways > 2 || block < ways * 7 { return out }
+    let at: u64 = 0
+    while at + ways * 7 <= raw.len() {
+        let end = std.num.min<u64>(at + block, raw.len())
+        let (how, step, one, two): ([u64; 2], [i64; 2], [i64; 2], [i64; 2]) = ([0, 0], [0, 0], [0, 0], [0, 0])
+        for c in 0..ways {
+            how[c] = std.num.min<u64>(raw[at + c].to_u64(), 6)
+            step[c] = short_at(raw, at + ways + c * 2, false)
+            one[c] = short_at(raw, at + ways * 3 + c * 2, false)
+            two[c] = short_at(raw, at + ways * 5 + c * 2, false)
+        }
+        for c in 0..ways { out.push(two[c].to_i16()) }
+        for c in 0..ways { out.push(one[c].to_i16()) }
+        let turn: u64 = 0
+        for p in at + ways * 7..end {
+            for half in 0..2u64 {
+                let code = (if half == 0 { raw[p] >> 4 } else { raw[p] & 15 }).to_i64()
+                let c = turn % ways
+                turn += 1
+                // Rounded towards zero, as the first decoders did.
+                let guess = (one[c] * MS_NEAR[how[c]] + two[c] * MS_FAR[how[c]]) / 256
+                let v = to_i16(guess + (if code > 7 { code - 16 } else { code }) * step[c])
+                two[c] = one[c]; one[c] = v.to_i64()
+                step[c] = std.num.min<i64>(std.num.max<i64>((MS_PACE[code.to_u64()] * step[c]) >> 8, 16), 1073741824)
+                out.push(v)
+            }
+        }
+        at += block
+    }
+    out
+}
+
+// --- WAV and its large relatives ---
+
+/// What a WAV's `fmt ` says.
+@derive(Copy)
+struct WavHead { tag: u64 = 0, ways: u64 = 0, rate: u64 = 0, block: u64 = 0, bits: u64 = 0 }
+
+fn wav_head(d: [u8]) -> WavHead {
+    if d.len() < 16 { return WavHead {} }
+    let h = WavHead { tag: LITTLE.u16(d, 0), ways: LITTLE.u16(d, 2), rate: LITTLE.u32(d, 4), block: LITTLE.u16(d, 12), bits: LITTLE.u16(d, 14) }
+    // The extensible kind keeps the real one in the first bytes of a longer name.
+    if h.tag == 65534 && d.len() >= 26 { h.tag = LITTLE.u16(d, 24) }
+    h
+}
+
+/// The sound behind such a head. `count` is how many samples a channel there are, or 0 when nobody says.
+fn wav_sound(raw: [u8], h: WavHead, count: u64) -> flac.Audio fails { Error } {
+    if !fits_sound(h.ways, h.rate) { fail Error { message: "This WAV has no usable format header." } }
+    let odd = Error { message: "This WAV uses a compressed or unusual sample format." }
+    if raw.len() < h.ways { fail Error { message: "This WAV holds no sound." } }
+    let coded: Vec<i16> = []
+    match h.tag {
+        1 | 3 => {
+            let size = if h.block > 0 && h.block % h.ways == 0 && h.block / h.ways * 8 >= h.bits { h.block / h.ways } else { (h.bits + 7) / 8 }
+            if h.bits == 0 || (h.tag == 3 && size != 4 && size != 8) || (h.tag == 1 && size > 4) { fail odd }
+            return plain_sound(raw, Rough { ways: h.ways, rate: h.rate, size, bits: h.bits, real: h.tag == 3, unsigned: size == 1 })?
+        }
+        6 | 7 => return phone_sound(raw, h.ways, h.rate, h.tag == 6)?
+        2 => { coded = ms_blocks(raw, h.ways, h.block) }
+        17 => { coded = ima_blocks(raw, h.ways, h.block) }
+        49 => { if h.ways != 1 { fail odd }; coded = gsm_pairs(raw) }
+        80 => return read_layers(raw)?
+        85 => return read_mp3(raw)?
+        _ => fail odd
+    }
+    if count > 0 && count * h.ways < coded.len() { coded.truncate(count * h.ways) }
+    if coded.len() == 0 { fail Error { message: "This WAV holds no sound." } }
+    sound_of_16(h.ways, h.rate, coded)
+}
+
+/// The names that Wave64 gives its parts: four letters and twelve fixed bytes.
+const W64_RIFF: [u8; 16] = [0x72, 0x69, 0x66, 0x66, 0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0, 0]
+const W64_TAIL: [u8; 12] = [0xf3, 0xac, 0xd3, 0x11, 0x8c, 0xd1, 0, 0xc0, 0x4f, 0x8e, 0xdb, 0x8a]
+
+fn long_at(d: [u8], at: u64) -> u64 { if at + 8 > d.len() { 0 } else { LITTLE.u32(d, at) | (LITTLE.u32(d, at + 4) << 32) } }
+
+fn read_w64(d: [u8]) -> flac.Audio fails { Error } {
+    let at: u64 = 40
+    let h = WavHead {}
+    let count: u64 = 0
+    while at + 24 <= d.len() {
+        let size = std.num.min<u64>(long_at(d, at + 16), d.len())
+        // The size counts the name and itself.
+        if size < 24 { break }
+        let part = d[at + 24..std.num.max<u64>(at + 24, std.num.min<u64>(at + size, d.len()))]
+        if starts(d[at..d.len()], b"fmt ") { h = wav_head(part) }
+        if starts(d[at..d.len()], b"fact") { count = long_at(part, 0) }
+        if starts(d[at..d.len()], b"data") { return wav_sound(part, h, count)? }
+        at += (size + 7) / 8 * 8
+    }
+    fail Error { message: "This W64 is damaged and can't be read." }
+}
+
+/// WAV keeps 8-bit samples as 0 to 255, with the middle as silence.
+priv fn put_wav_samples(mut out: Vec<u8>, a: flac.Audio) {
+    if a.format.bits_per_sample <= 8u8 { for b in a.pcm_le { out.push(b ^ 128u8) } } else { out.push_bytes(a.pcm_le) }
+}
+
+/// `fmt ` for plain samples.
+priv fn put_wav_head(mut out: Vec<u8>, a: flac.Audio) {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let (ways, rate) = (a.format.channels.to_u64(), a.format.sample_rate.to_u64())
+    push_low(mut out, 1, 2); push_low(mut out, ways, 2); push_low(mut out, rate, 4)
+    push_low(mut out, (rate * ways * size) & 0xffffffff, 4); push_low(mut out, ways * size, 2); push_low(mut out, size * 8, 2)
+}
+
+fn write_w64(a: flac.Audio) -> Vec<u8> {
+    let n = a.pcm_le.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + 120)
+    out.push_bytes(W64_RIFF); push_low(mut out, 104 + (n + 7) / 8 * 8, 8)
+    for (name, size) in [(b"wave", 0u64), (b"fmt ", 40u64), (b"data", n + 24)] {
+        out.push_bytes(name); out.push_bytes(W64_TAIL)
+        if size == 0 { continue }
+        push_low(mut out, size, 8)
+        if size == 40 && name[0] == 'f' { put_wav_head(mut out, a) }
+    }
+    put_wav_samples(mut out, a)
+    while out.len() % 8 != 0 { out.push(0u8) }
+    out
+}
+
+fn write_rf64(a: flac.Audio) -> Vec<u8> {
+    let n = a.pcm_le.len()
+    let step = (a.format.bits_per_sample.to_u64() + 7) / 8 * a.format.channels.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n + 82)
+    out.push_bytes(b"RF64\xff\xff\xff\xffWAVEds64")
+    push_low(mut out, 28, 4); push_low(mut out, 72 + n + (n & 1), 8); push_low(mut out, n, 8); push_low(mut out, n / step, 8); push_low(mut out, 0, 4)
+    out.push_bytes(b"fmt "); push_low(mut out, 16, 4); put_wav_head(mut out, a)
+    out.push_bytes(b"data\xff\xff\xff\xff")
+    put_wav_samples(mut out, a)
+    if (n & 1) == 1 { out.push(0u8) }
+    out
+}
+
+// --- CAF ---
+
+fn read_caf(d: [u8]) -> flac.Audio fails { Error } {
+    let bad = Error { message: "This CAF is damaged and can't be read." }
+    let at: u64 = 8
+    let (desc, sound, table, cookie): (Option<u64>, Option<(u64, u64)>, Option<(u64, u64)>, Option<(u64, u64)>) = (.None, .None, .None, .None)
+    while at + 12 <= d.len() {
+        let size = BIG.u32(d, at + 8)
+        // Longer than any file here, or "until the end".
+        if BIG.u32(d, at + 4) > 0 || at + 12 + size > d.len() { size = d.len() - at - 12 }
+        let body = at + 12
+        let name = d[at..at + 4]
+        if starts(name, b"desc") && size >= 32 { desc = .Some(body) }
+        else if starts(name, b"data") && size >= 4 { sound = .Some((body + 4, body + size)) }
+        else if starts(name, b"pakt") && size >= 24 { table = .Some((body, body + size)) }
+        else if starts(name, b"kuki") { cookie = .Some((body, body + size)) }
+        at = body + size
+    }
+    let (.Some(h), .Some(s)) = (desc, sound) else { fail bad }
+    let hz = std.f64.from_bits((BIG.u32(d, h) << 32) | BIG.u32(d, h + 4))
+    if !(hz >= 1.0 && hz < 6553500.0) { fail bad }
+    let (rate, kind, flags, bytes, frames) = (std.f64.round(hz).to_u64(), d[h + 8..h + 12], BIG.u32(d, h + 12), BIG.u32(d, h + 16), BIG.u32(d, h + 20))
+    let (ways, bits) = (BIG.u32(d, h + 24), BIG.u32(d, h + 28))
+    if !fits_sound(ways, rate) { fail bad }
+    let raw = d[s.0..s.1]
+    // How much of the packed sound counts, and what stands in front of it.
+    let (long, front): (u64, u64) = (0, 0)
+    let sizes: Vec<(u64, u64)> = []
+    if table is .Some(t) {
+        long = BIG.u32(d, t.0 + 12); front = BIG.u32(d, t.0 + 16)
+        let (p, from): (u64, u64) = (t.0 + 24, s.0)
+        for _ in 0..std.num.min<u64>(BIG.u32(d, t.0 + 4), d.len()) {
+            let size = bytes
+            if bytes == 0 {
+                loop { if p >= t.1 { break }; let b = d[p].to_u64(); p += 1; size = (size & 0xffffff) * 128 + (b & 127); if b < 128 { break } }
+            }
+            if size == 0 || from + size > s.1 { break }
+            sizes.push((from, size)); from += size
+            if frames == 0 { loop { if p >= t.1 { break }; p += 1; if d[p - 1] < 128u8 { break } } }
+        }
+    }
+    let made: flac.Audio = if starts(kind, b"lpcm") {
+        if bytes == 0 || bytes % ways != 0 { fail bad }
+        return plain_sound(raw, Rough { ways, rate, size: bytes / ways, bits, big: (flags & 2) == 0, real: (flags & 1) != 0 })?
+    } else if starts(kind, b"ulaw") || starts(kind, b"alaw") {
+        return phone_sound(raw, ways, rate, kind[0] == 'a')?
+    } else if starts(kind, b"ima4") {
+        sound_of_16(ways, rate, ima_packets(raw, ways))
+    } else if starts(kind, b"alac") {
+        let .Some(c) = cookie else { fail bad }
+        // Older files wrap the setup in boxes.
+        let from = if c.1 >= c.0 + 48 && starts(d[c.0 + 4..c.1], b"frma") { c.0 + 24 } else { c.0 }
+        let a = alac_setup(d[from..c.1])?
+        if a.channels != ways || sizes.len() * a.frame * ways * a.bits / 8 > MAX_PCM + 1048576 { fail bad }
+        let pcm: Vec<u8> = []
+        for f in sizes { let _ = alac_frame(a, d[f.0..f.0 + f.1], mut pcm)? }
+        sound_of(ways, rate, if a.bits == 20 { 24 } else { a.bits }, move pcm)
+    } else if starts(kind, b"aac ") {
+        let .Some(c) = cookie else { fail bad }
+        let .Some(n) = mp4_notes(d, c.0 - 4, c.1) else { fail bad }
+        let a = Aac.open(aac_setup(d[n.0..n.1])?)
+        if sizes.len() * 4096 * ways > MAX_PCM { fail Error { message: "This CAF is too long to convert here." } }
+        let pcm: Vec<u8> = []
+        for f in sizes { if !a.frame(d[f.0..f.0 + f.1], mut pcm)? { fail bad } }
+        let (out_ways, size) = a.shape_out()
+        sound_of(out_ways, if size == 2048 { a.setup.rate * 2 } else { a.setup.rate }, 16, move pcm)
+    } else if starts(kind, b".mp3") { return read_mp3(raw)? }
+    else if starts(kind, b".mp2") || starts(kind, b".mp1") { return read_layers(raw)? }
+    else { fail Error { message: "This CAF holds a kind of sound that can't be read yet." } }
+    cut_sound(move made, front, long)?
+}
+
+/// Leaves out what an encoder put in front, and keeps at most `long` samples a channel, unless that is 0.
+fn cut_sound(move a: flac.Audio, front: u64, long: u64) -> flac.Audio fails { Error } {
+    let step = (a.format.bits_per_sample.to_u64() + 7) / 8 * a.format.channels.to_u64()
+    let held = a.pcm_le.len() / step
+    if held <= front { fail Error { message: "This file holds no sound." } }
+    let left = if long > 0 { std.num.min<u64>(long, held - front) } else { held - front }
+    if front == 0 { a.pcm_le.truncate(left * step); return a }
+    flac.Audio { format: a.format, pcm_le: a.pcm_le[front * step..(front + left) * step].to_vec() }
+}
+
+fn write_caf(a: flac.Audio) -> Vec<u8> {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let ways = a.format.channels.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.pcm_le.len() + 68)
+    out.push_bytes(b"caff\x00\x01\x00\x00desc"); push_high(mut out, 32, 8)
+    push_high(mut out, std.f64.to_bits(a.format.sample_rate.to_f64()), 8)
+    out.push_bytes(b"lpcm")
+    for v in [2u64, size * ways, 1u64, ways, size * 8] { push_high(mut out, v, 4) }
+    out.push_bytes(b"data"); push_high(mut out, a.pcm_le.len() + 4, 8); push_high(mut out, 0, 4)
+    out.push_bytes(a.pcm_le)
+    out
+}
+
+fn push_high(mut out: Vec<u8>, v: u64, n: u64) { for k in 0..n { out.push(((v >> ((n - 1 - k) * 8)) & 255).to_u8()) } }
+
+// --- VOC ---
+
+/// Creative's own differences: the step grows and shrinks between four sizes. The sound card counted in 8 bits.
+priv fn creative(mut last: i64, mut step: i64, code: i64, bits: i64, more: i64) -> i16 {
+    let half: i64 = 1 << (bits - 1)
+    let far = code & (half - 1)
+    let d = far << (8 + step + more)
+    last = to_i16(if (code & half) != 0 { last - d } else { last + d }).to_i64()
+    if far >= 2 * bits - 3 && step < 3 { step += 1 } else if far == 0 && step > 0 { step -= 1 }
+    last.to_i16()
+}
+
+/// What one stretch of a VOC says: its samples join the others.
+priv fn voc_part(raw: [u8], kind: u64, mut last: i64, mut step: i64, fresh: bool, mut out: Vec<i16>) fails { Error } {
+    match kind {
+        0 => for b in raw { out.push(((b.to_i64() - 128) * 256).to_i16()) }
+        4 => for i in 0..raw.len() / 2 { out.push(short_at(raw, i * 2, false).to_i16()) }
+        6 | 7 => for b in raw { out.push(phone(b, kind == 6).to_i16()) }
+        1 | 2 | 3 => {
+            for i in 0..raw.len() {
+                let b = raw[i].to_i64()
+                // The first byte is a sample as it is.
+                if i == 0 && fresh { last = (b - 128) * 256; step = 0; out.push(((b - 128) * 256).to_i16()); continue }
+                if kind == 1 { out.push(creative(mut last, mut step, b >> 4, 4, 0)); out.push(creative(mut last, mut step, b & 15, 4, 0)) }
+                else if kind == 2 {
+                    out.push(creative(mut last, mut step, b >> 5, 3, 0)); out.push(creative(mut last, mut step, (b >> 2) & 7, 3, 0)); out.push(creative(mut last, mut step, b & 3, 2, 0))
+                } else { for k in 0..4i64 { out.push(creative(mut last, mut step, (b >> (6 - k * 2)) & 3, 2, 2)) } }
+            }
+        }
+        _ => fail Error { message: "This VOC uses a compressed or unusual sample format." }
+    }
+}
+
+fn read_voc(d: [u8]) -> flac.Audio fails { Error } {
+    let bad = Error { message: "This VOC is damaged and can't be read." }
+    let at = LITTLE.u16(d, 20)
+    if at < 26 { fail bad }
+    let out: Vec<i16> = []
+    let (rate, ways, kind): (u64, u64, u64) = (0, 1, 0)
+    let extra: Option<(u64, u64)> = .None
+    let (last, step): (i64, i64) = (0, 0)
+    while at + 4 <= d.len() && d[at] != 0 {
+        let size = d[at + 1].to_u64() | (d[at + 2].to_u64() << 8) | (d[at + 3].to_u64() << 16)
+        let body = at + 4
+        let end = std.num.min<u64>(body + size, d.len())
+        let (from, new_rate, new_ways): (u64, u64, u64) = (end, rate, ways)
+        match d[at] {
+            1u8 => if end >= body + 2 {
+                new_rate = 1000000 / (256 - d[body].to_u64()); new_ways = 1; kind = d[body + 1].to_u64(); from = body + 2
+                if extra is .Some(e) { new_rate = e.0; new_ways = e.1; extra = .None }
+                else { for r in [11025u64, 22050, 44100] { if 256 - (1000000 + r / 2) / r == d[body].to_u64() { new_rate = r } } }
+            }
+            2u8 => { from = body }
+            3u8 => if end >= body + 3 && rate > 0 {
+                let long = (LITTLE.u16(d, body) + 1) * rate * (256 - d[body + 2].to_u64()) / 1000000
+                if (out.len() + long * ways) * 2 > MAX_PCM { fail Error { message: "This sound is too long to convert here." } }
+                for _ in 0..long * ways { out.push(0i16) }
+            }
+            8u8 => if end >= body + 4 {
+                let both: u64 = if d[body + 3] == 1 { 2 } else { 1 }
+                extra = .Some((256000000 / (65536 - LITTLE.u16(d, body)) / both, both))
+            }
+            9u8 => if end >= body + 12 { new_rate = LITTLE.u32(d, body); new_ways = d[body + 5].to_u64(); kind = LITTLE.u16(d, body + 6); from = body + 12 }
+            _ => {}
+        }
+        if from < end {
+            if !fits_sound(new_ways, new_rate) || (rate > 0 && ways != new_ways) { fail bad }
+            // A file made of pieces may change speed. Its first piece decides.
+            if rate == 0 { rate = new_rate; ways = new_ways }
+            if new_rate == rate { voc_part(d[from..end], kind, mut last, mut step, d[at] != 2, mut out)? }
+            if out.len() * 2 > MAX_PCM { fail Error { message: "This sound is too long to convert here." } }
+        }
+        at = body + size
+    }
+    if rate == 0 || out.len() < ways { fail Error { message: "This VOC holds no sound." } }
+    out.truncate(out.len() / ways * ways)
+    sound_of_16(ways, rate, out)
+}
+
+/// Sample `i` of any sound as 16 bits, rounded.
+@inline
+fn short_of(a: flac.Audio, i: u64) -> i16 {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let p = i * size
+    if size == 2 { return short_at(a.pcm_le, p, false).to_i16() }
+    if size == 1 { let b = a.pcm_le[p].to_i64(); return ((if b > 127 { b - 256 } else { b }) * 256).to_i16() }
+    let v = short_at(a.pcm_le, p + size - 2, false)
+    to_i16(if a.pcm_le[p + size - 3] >= 128u8 { v + 1 } else { v })
+}
+
+fn sample_count(a: flac.Audio) -> u64 { a.pcm_le.len() / ((a.format.bits_per_sample.to_u64() + 7) / 8) }
+
+fn write_voc(a: flac.Audio) -> Vec<u8> {
+    let n = sample_count(a)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 2 + 60)
+    out.push_bytes(b"Creative Voice File\x1a"); push_low(mut out, 26, 2); push_low(mut out, 0x114, 2); push_low(mut out, 0x111f, 2)
+    // A stretch is at most 16 MB long.
+    let (at, first): (u64, bool) = (0, true)
+    while at < n || first {
+        let long = std.num.min<u64>(n - at, 8000000)
+        out.push(if first { 9u8 } else { 2u8 })
+        push_low(mut out, long * 2 + (if first { 12 } else { 0 }), 3)
+        if first {
+            push_low(mut out, a.format.sample_rate.to_u64(), 4); out.push(16u8); out.push(a.format.channels)
+            push_low(mut out, 4, 2); push_low(mut out, 0, 4)
+        }
+        for i in at..at + long { let v = short_of(a, i); out.push(v.to_u8()); out.push((v >> 8).to_u8()) }
+        at += long; first = false
+    }
+    out.push(0u8)
+    out
+}
+
+// --- 8SVX ---
+
+const SVX_EVEN: [i64; 16] = [-34, -21, -13, -8, -5, -3, -2, -1, 0, 1, 2, 3, 5, 8, 13, 21]
+const SVX_DOUBLE: [i64; 16] = [-128, -64, -32, -16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16, 32, 64]
+
+fn read_8svx(d: [u8]) -> flac.Audio fails { Error } {
+    let bad = Error { message: "This 8SVX is damaged and can't be read." }
+    let wide = d.len() > 12 && d[8] == '1'
+    let (rate, packed, both, long, at): (u64, u8, bool, u64, u64) = (0, 0, false, 0, 12)
+    let octaves: u8 = 1
+    while at + 8 <= d.len() {
+        let size = BIG.u32(d, at + 4)
+        let body = at + 8
+        let end = std.num.min<u64>(body + size, d.len())
+        if starts(d[at..end], b"VHDR") && end >= body + 16 { long = BIG.u32(d, body) + BIG.u32(d, body + 4); rate = BIG.u16(d, body + 12); octaves = d[body + 14]; packed = d[body + 15] }
+        if starts(d[at..end], b"CHAN") { both = BIG.u32(d, body) == 6 }
+        if starts(d[at..end], b"BODY") {
+            if rate == 0 { fail bad }
+            let ways: u64 = if both { 2 } else { 1 }
+            let part = (end - body) / ways
+            let sides: Vec<Vec<i16>> = []
+            for c in 0..ways {
+                let raw = d[body + c * part..body + (c + 1) * part]
+                let s: Vec<i16> = []
+                if packed == 0 { if wide { for i in 0..raw.len() / 2 { s.push(short_at(raw, i * 2, true).to_i16()) } } else { for b in raw { let v = b.to_i64(); s.push(((if v > 127 { v - 256 } else { v }) * 256).to_i16()) } } }
+                else if packed <= 2 && !wide && raw.len() > 2 {
+                    let v = raw[1].to_i64()
+                    for b in raw[2..raw.len()] { for k in [b >> 4, b & 15] { v = (v + (if packed == 1 { SVX_EVEN[k.to_u64()] } else { SVX_DOUBLE[k.to_u64()] })) & 255; s.push(((if v > 127 { v - 256 } else { v }) * 256).to_i16()) } }
+                } else { fail bad }
+                // Instruments hold the same note again an octave lower, behind the first.
+                if octaves > 1 && long > 0 && long < s.len() { s.truncate(long) }
+                sides.push(move s)
+            }
+            if sides[0].len() == 0 { fail Error { message: "This 8SVX holds no sound." } }
+            if !both { return sound_of_16(1, rate, sides[0]) }
+            let out: Vec<i16> = Vec.with_capacity<i16>(sides[0].len() * 2)
+            for i in 0..sides[0].len() { out.push(sides[0][i]); out.push(sides[1][i]) }
+            return sound_of_16(2, rate, out)
+        }
+        at = body + size + (size & 1)
+    }
+    fail bad
+}
+
+/// The Amiga plays 8 bits, one or two channels, and counts the rate in 16 bits.
+fn write_8svx(a: flac.Audio) -> Vec<u8> fails { Error } {
+    let was = a.format.sample_rate.to_u64()
+    let rate = if was <= 65535 { was } else { tone_rate(a.format.sample_rate) }
+    let s = thinner(a, rate, 2)
+    let n = s[0].len()
+    if n > 2000000000 { fail Error { message: "This sound is too long for an 8SVX file." } }
+    let ways = s.len()
+    let body = n * ways
+    let out: Vec<u8> = Vec.with_capacity<u8>(body + 70)
+    out.push_bytes(b"FORM"); push_high(mut out, 4 + 28 + 12 + 8 + body + (body & 1), 4); out.push_bytes(b"8SVXVHDR")
+    for v in [20u64, n, 0u64, 0u64] { push_high(mut out, v, 4) }
+    push_high(mut out, rate, 2); out.push(1u8); out.push(0u8); push_high(mut out, 65536, 4)
+    out.push_bytes(b"CHAN"); push_high(mut out, 4, 4); push_high(mut out, if ways == 2 { 6 } else { 2 }, 4)
+    out.push_bytes(b"BODY"); push_high(mut out, body, 4)
+    for side in s { for v in side { out.push((std.num.min<i64>((v.to_i64() + 128) >> 8, 127) & 255).to_u8()) } }
+    if (body & 1) == 1 { out.push(0u8) }
+    out
+}
+
+/// The same sound at another rate and with at most `most` channels, as 16-bit samples a channel.
+fn thinner(a: flac.Audio, rate: u64, most: u64) -> Vec<Vec<i16>> {
+    let out: Vec<Vec<i16>> = []
+    let ways = a.format.channels.to_u64()
+    if a.format.sample_rate.to_u64() == rate && ways <= most {
+        for c in 0..ways { let s: Vec<i16> = []; for i in 0..sample_count(a) / ways { s.push(short_of(a, i * ways + c)) }; out.push(move s) }
+        return out
+    }
+    let feed = feed_of(a, rate)
+    let sides: Vec<Vec<f32>> = []
+    for c in 0..feed.ways { let x: Vec<f32> = Vec.filled(feed.count, 0.0f32); feed.give(a.pcm_le, c, 0, feed.count, mut x, 0); sides.push(move x) }
+    let kept = std.num.min<u64>(most, feed.ways)
+    for c in 0..kept {
+        let s: Vec<i16> = Vec.with_capacity<i16>(feed.count)
+        for i in 0..feed.count {
+            let v = if kept < feed.ways { (sides[0][i] + sides[1][i]) * 0.5 } else { sides[c][i] }
+            s.push(to_i16(std.f64.round(v.to_f64() * 32768.0).to_i64()))
+        }
+        out.push(move s)
+    }
+    out
+}

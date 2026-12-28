@@ -18,7 +18,10 @@ The scene in the middle is your file. It starts as one body of liquid, 2,304 dro
 | SVG, SVGZ (zipped SVG), PSD (Photoshop, also PSB) | any of the pictures above, or PDF. An SVG and an SVGZ become each other |
 | XLSX, ODS, FODS, CSV, TSV, JSON, JSONL, YAML, TOML, INI, XML, TOON, BSON, NBT and SNBT (Minecraft), VCF (contacts), ICS (calendars) | any of the others, a PDF, or a Markdown table |
 | XLS (Excel before 2007), SQLite, JSON with comments, GeoJSON, PBF (OpenStreetMap), HAR (web traffic), DBF, DIF, WK1 (Lotus 1-2-3) | any of the tables above, a PDF, or a Markdown table |
-| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis), OPUS, FLAC, WAV, AIFF, AU, QOA | any of the others |
+| MP3, M4A (AAC, HE-AAC or Apple Lossless), OGG (Vorbis or FLAC), OPUS, FLAC, WAV, AIFF, AU, QOA, CAF (Apple), W64 and RF64 (large WAV), TTA (True Audio), VOC, 8SVX, GSM | any of the others, or a ringtone |
+| RTTTL and Nokia ringtones | any of the sounds above |
+| AC3 and EAC3 (Dolby), WMA, AMR (phone recordings), APE (Monkey's Audio), WV (WavPack), MP2, SPX (Speex), DSF and DFF (DSD) | any of the sounds above |
+| MOD, S3M, XM, IT, MPTM, MTM, MED, 669, STM, ULT, OKT, FAR (tracker music), MID (MIDI) | any of the sounds above |
 | DOCX, ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown | DOCX (Word), ODT, RTF, EPUB, PPTX, ODP, HTML, Markdown, PDF or plain text |
 | PDF | plain text |
 | SRT, VTT, ASS, SSA, SUB (MicroDVD, SubViewer and MPsub), MPL2, LRC (song words), SBV, SAMI, TTML, SCC (American TV captions) | any of the others, or plain text |
@@ -152,6 +155,12 @@ While you work on the code, `scripts/dev.mjs photo.png` rebuilds after every cha
 - GLTF files that need a second file, or that are packed with Draco or meshopt, are refused, and so are VRML 1 and FBX from before 2011. A USD that only points to other files can't be opened by itself; a USDZ can.
 - EMF files with only the newer EMF+ drawing inside are refused. Text in an EMF or WMF has been tested in Latin letters only.
 - Krita and OpenRaster give the finished picture their program stored inside. They were tested with files made by hand after the description, not with ones saved by those programs.
+- Titles and covers go along between MP3, M4A, OGG, OPUS, FLAC, WAV and AIFF. In the other sound formats they are neither read nor written.
+- Of Windows Media, the ordinary kind (WMA 7, 8 and 9) opens. WMA Professional, Lossless and Voice, and files with copy protection, are refused. So are Dolby files with "enhanced coupling", AMR with several channels, Monkey's Audio from before version 3.95, DSD inside WavPack, and images of Super Audio CDs. A WavPack correction file (WVC) is not used.
+- Where Dolby and WMA leave gaps to be filled with noise, the noise is ours, so it differs a little from what another player makes. DSD becomes 24-bit sound at 88,200 samples a second.
+- Tracker music plays the way libopenmpt does it, and only the first song in a file. Effect plug-ins and special tunings in MPTM, packed samples in OGG inside IT, and packed samples in MED are not supported.
+- MIDI holds notes, not sound. Transfuse plays them with 128 simple instruments and 47 drums of its own, which it calculates, so it will not sound like a real piano. Other sound banks a file asks for are ignored. Songs and MIDI stop after 30 minutes.
+- A ringtone holds one melody. When saving one, Transfuse listens for the clearest note at every moment, so a voice or one instrument works and a whole band does not. The sound may last 15 minutes at most.
 - FLAC files hold 16 or 24 bits per sample. 8-bit sound becomes 16-bit, and 32-bit whole-number sound is refused.
 
 ## Design

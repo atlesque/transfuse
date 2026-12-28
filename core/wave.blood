@@ -95,11 +95,11 @@ fn Waves.tones(mut w: Waves, y: [f32], mut out: Vec<f32>, at: u64) {
     for i in 0..n { out[at + i] = w.fold[i] }
 }
 
-/// The rising half of a window over `n` samples: a sine, Vorbis' softer one, or Kaiser and Bessel's.
+/// The rising half of a window over `n` samples: a sine, Vorbis' softer one (2), or Kaiser and Bessel's (1, and 3 for Dolby).
 fn rise(n: u64, kind: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity<f32>(n)
-    if kind == 1 {
-        let alpha = PI * (if n > 200 { 4.0 } else { 6.0 })
+    if kind == 1 || kind == 3 {
+        let alpha = PI * (if kind == 3 { 5.0 } else if n > 200 { 4.0 } else { 6.0 })
         let sums: Vec<f64> = []
         let sum: f64 = 0.0
         for i in 0..n + 1 {

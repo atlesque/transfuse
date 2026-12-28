@@ -29,7 +29,7 @@ pub fn read_au(d: [u8]) -> flac.Audio fails { Error } {
 }
 
 /// One byte from a telephone line, in the American way or the European one (A-law).
-priv fn phone(b: u8, european: bool) -> i64 {
+fn phone(b: u8, european: bool) -> i64 {
     let c = (if european { b ^ 0x55u8 } else { b ^ 255u8 }).to_i64()
     let (step, part) = ((c >> 4) & 7, c & 15)
     if european {
@@ -40,7 +40,7 @@ priv fn phone(b: u8, european: bool) -> i64 {
     if (c & 128) != 0 { -v } else { v }
 }
 
-priv fn put_sample(mut out: Vec<u8>, v: i64, size: u64) { for k in 0..size { out.push(((v >> (k * 8).to_i64()) & 255).to_u8()) } }
+fn put_sample(mut out: Vec<u8>, v: i64, size: u64) { for k in 0..size { out.push(((v >> (k * 8).to_i64()) & 255).to_u8()) } }
 
 pub fn write_au(a: flac.Audio) -> Vec<u8> fails { Error } {
     let size = (a.format.bits_per_sample.to_u64() + 7) / 8

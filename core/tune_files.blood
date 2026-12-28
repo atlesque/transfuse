@@ -1,0 +1,606 @@
+/// The four big kinds of tracker files: MOD, S3M, XM and IT. What they hold becomes a Tune, which tune.blood plays.
+namespace transfuse
+
+/// Reads a song's file from front to back. Past its end there are zeros: many songs in the world have lost their last bytes.
+struct TuneFile { d: [u8], at: u64 = 0 }
+
+fn TuneFile.u8(mut f: TuneFile) -> u64 { let v: u64 = if f.at < f.d.len() { f.d[f.at].to_u64() } else { 0 }; f.at += 1; v }
+fn TuneFile.u16(mut f: TuneFile) -> u64 { let a = f.u8(); a | f.u8() << 8 }
+fn TuneFile.u32(mut f: TuneFile) -> u64 { let a = f.u16(); a | f.u16() << 16 }
+fn TuneFile.b16(mut f: TuneFile) -> u64 { let a = f.u8(); a << 8 | f.u8() }
+fn TuneFile.b32(mut f: TuneFile) -> u64 { let a = f.b16(); a << 16 | f.b16() }
+fn TuneFile.has(f: TuneFile, n: u64) -> bool { n <= f.d.len() && f.at <= f.d.len() - n }
+
+priv fn tune_bad(name: str) -> Error { Error { message: "This ${name} song is damaged and can't be read." } }
+
+/// A byte or a word that may be less than zero.
+fn below8(v: u64) -> i64 { if v > 127 { v.to_i64() - 256 } else { v.to_i64() } }
+fn below16(v: u64) -> i64 { if v > 32767 { v.to_i64() - 65536 } else { v.to_i64() } }
+
+/// Plain samples of 8 or 16 bits: as many as there are.
+fn TuneFile.wave(mut f: TuneFile, n: u64, wide: bool, signed: bool, big: bool) -> Vec<f32> {
+    let left = if f.at < f.d.len() { f.d.len() - f.at } else { 0 }
+    let n = std.num.min<u64>(n, if wide { left / 2 } else { left })
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        if wide { let v = if big { f.b16() } else { f.u16() }; out.push((if signed { below16(v) } else { v.to_i64() - 32768 }).to_f32() / 32768.0) }
+        else { let v = f.u8(); out.push((if signed { below8(v) } else { v.to_i64() - 128 }).to_f32() / 128.0) }
+    }
+    out
+}
+
+/// Samples that tell only how much the next one differs.
+fn TuneFile.steps(mut f: TuneFile, n: u64, wide: bool) -> Vec<f32> {
+    let left = if f.at < f.d.len() { f.d.len() - f.at } else { 0 }
+    let n = std.num.min<u64>(n, if wide { left / 2 } else { left })
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let v: u64 = 0
+    for _ in 0..n {
+        if wide { v = (v + f.u16()) & 65535; out.push(below16(v).to_f32() / 32768.0) } else { v = (v + f.u8()) & 255; out.push(below8(v).to_f32() / 128.0) }
+    }
+    out
+}
+
+/// A command of ProTracker's as Scream Tracker 3 names it.
+fn mod_command(mut e: TuneCell, fx: u64, arg: u64) {
+    let arg8 = arg.to_u8()
+    let (x, y) = (arg8 >> 4, arg8 & 15)
+    e.arg = arg8
+    e.fx = match fx {
+        0 => if arg8 != 0 { 'J' } else { 0 }
+        1 => 'f', 2 => 'e', 3 => 'G', 4 => 'H', 5 => 'l', 6 => 'k', 7 => 'R', 8 => 'X', 9 => 'O', 10 => 'a', 11 => 'B', 12 => 'v', 13 => 'C'
+        14 => { e.arg = y; match x { 1 => 'n', 2 => 'm', 9 => 'Q', 10 => 'i', 11 => 'j', _ => 'S' } }
+        15 => if arg8 < 32 { 'A' } else { 't' }
+        _ => 0
+    }
+    if e.fx == 'S' { e.arg = match x { 3 => 0x10 | y, 4 => 0x30 | y, 5 => 0x20 | y, 6 => 0xb0 | y, 7 => 0x40 | y, 8 => 0x80 | y, 12 => 0xc0 | y, 13 => 0xd0 | y, 14 => 0xe0 | y, _ => 0 }; if e.arg == 0 { e.fx = 0 } }
+    if e.fx == 'C' { e.arg = x * 10 + y }
+    if e.fx == 'v' && e.arg > 64 { e.arg = 64 }
+}
+
+priv fn is_ten(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// How many columns a MOD has, by the four letters at 1080.
+fn mod_ways(d: [u8]) -> u64 {
+    if d.len() < 1084 { return 0 }
+    let m = d[1080..1084]
+    for i in 0..9u64 { if m == b"M.K.M!K!M&K!N.T.FLT4NSMS4CHNPATTLARD"[4 * i..4 * i + 4] { return 4 } }
+    for i in 0..4u64 { if m == b"OKTAOCTACD81FLT8"[4 * i..4 * i + 4] { return 8 } }
+    if m[1] == 'C' && m[2] == 'H' && m[3] == 'N' && is_ten(m[0]) { return (m[0] - '0').to_u64() }
+    if m[2] == 'C' && (m[3] == 'H' || m[3] == 'N') && is_ten(m[0]) && is_ten(m[1]) { let n = (m[0] - '0').to_u64() * 10 + (m[1] - '0').to_u64(); return if n <= 64 { n } else { 0 } }
+    if m[0] == 'T' && m[1] == 'D' && m[2] == 'Z' && is_ten(m[3]) { return (m[3] - '0').to_u64() }
+    0
+}
+
+/// The oldest MODs have 15 instruments and no letters: everything about them must make sense.
+priv fn mod_old(d: [u8]) -> bool {
+    if d.len() < 600 + 1024 { return false }
+    let total: u64 = 0
+    for i in 0..15u64 {
+        let f = TuneFile { d, at: 20 + i * 30 + 22 }
+        let n = f.b16(); let (fine, loud) = (f.u8(), f.u8()); let _ = f.b16(); let _ = f.b16()
+        if n > 0x8000 || fine > 15 || loud > 64 { return false }
+        total += n * 2
+        for k in 0..22u64 { let b = d[20 + i * 30 + k]; if b != 0 && (b < 32 || b > 126) { return false } }
+    }
+    if d[470] == 0 || d[470] > 128 || total == 0 { return false }
+    let most: u64 = 0
+    for k in 472..600u64 { if d[k] > 63 { return false }; most = std.num.max<u64>(most, d[k].to_u64()) }
+    let end = 600 + (most + 1) * 1024
+    if end > d.len() || end + total + 2048 < d.len() { return false }
+    // Every note must be one that ProTracker knows.
+    let at: u64 = 600
+    while at < end {
+        let p = (d[at] & 15).to_u64() << 8 | d[at + 1].to_u64()
+        if d[at] > 31 || p != 0 && (p < 108 || p > 907) { return false }
+        at += 4
+    }
+    true
+}
+
+fn is_mod(d: [u8]) -> bool { mod_ways(d) > 0 || mod_old(d) }
+
+fn read_mod(d: [u8]) -> Tune fails { Error } {
+    let ways = mod_ways(d)
+    let old = ways == 0
+    if old { ways = 4 }
+    if old && !mod_old(d) { fail Error { message: "This isn't a MOD song." } }
+    let kinds: u64 = if old { 15 } else { 31 }
+    let song = Tune { way: .Mod, ways, even: false }
+    song.narrow = ways == 4
+    let f = TuneFile { d, at: 20 }
+    let sizes: Vec<u64> = []
+    for _ in 0..kinds {
+        f.at += 22
+        let n = f.b16() * 2
+        let fine = f.u8() & 15
+        let loud = f.u8()
+        let from = f.b16() * (if old { 1 } else { 2 })
+        let long = f.b16() * 2
+        let s = TuneSample { rate: mod_rate(fine), volume: std.num.min<u64>(loud, 64).to_f32() }
+        if long > 2 { s.loops = 1; s.from = from; s.to = from + long; if s.to > n && from / 2 + long <= n { s.from = from / 2; s.to = s.from + long } }
+        sizes.push(n)
+        song.samples.push(s)
+    }
+    let n = f.u8()
+    let _ = f.u8()
+    let list = f.at
+    let most: u64 = 0
+    for i in 0..128u64 { let o = d[list + i].to_u64(); if o < 128 { most = std.num.max<u64>(most, o) } }
+    for i in 0..std.num.min<u64>(n, 128) { song.orders.push(d[list + i].to_u16()) }
+    f.at = list + 128 + (if old { 0 } else { 4 })
+    let pairs = !old && d[1080..1084] == b"FLT8"
+    if pairs { most = most | 1; ways = 4 }
+    for _ in 0..most + 1 {
+        if !f.has(4) { break }
+        let cells: Vec<TuneCell> = Vec.with_capacity<TuneCell>(64 * ways)
+        for _ in 0..64 * ways {
+            let (a, b, c, arg) = (f.u8(), f.u8(), f.u8(), f.u8())
+            let e = TuneCell { inst: ((a & 0xf0) | c >> 4).to_u8() }
+            let p = (a & 15) << 8 | b
+            if p > 0 { e.note = std.num.clamp<i64>(std.f64.round(12.0 * std.f64.log2(428.0 / p.to_f64())).to_i64() + 61, 1, 120).to_u8() }
+            mod_command(mut e, c & 15, arg)
+            cells.push(e)
+        }
+        song.patterns.push(TunePattern { rows: 64, cells })
+    }
+    if pairs {
+        // Eight columns made of two patterns of four, side by side.
+        let both: Vec<TunePattern> = []
+        let k: u64 = 0
+        while k + 1 < song.patterns.len() {
+            let cells: Vec<TuneCell> = []
+            for r in 0..64u64 { for h in 0..2u64 { for c in 0..4u64 { cells.push(song.patterns[k + h].cells[r * 4 + c]) } } }
+            both.push(TunePattern { rows: 64, cells })
+            k += 2
+        }
+        song.patterns = both; song.ways = 8; ways = 8
+        for i in 0..song.orders.len() { song.orders[i] = song.orders[i] / 2 }
+    }
+    for i in 0..kinds { song.samples[i].left = f.wave(sizes[i], false, true, true) }
+    for c in 0..ways { song.places.push(if c % 4 == 0 || c % 4 == 3 { 0.25 } else { 0.75 }) }
+    song
+}
+
+/// The rate of a sample whose tuning is off by eighths of a note.
+fn mod_rate(fine: u64) -> f64 { 8287.137 * std.f64.exp((if fine > 7 { fine.to_i64() - 16 } else { fine.to_i64() }).to_f64() / 96.0 * 0.6931471805599453) }
+
+fn read_s3m(d: [u8]) -> Tune fails { Error } {
+    if d.len() < 96 || d[44..48] != b"SCRM" { fail tune_bad("S3M") }
+    let f = TuneFile { d, at: 32 }
+    let (orders, insts, patterns, flags, made) = (f.u16(), f.u16(), f.u16(), f.u16(), f.u16())
+    let signed = f.u16() == 1
+    f.at = 48
+    let (loud, speed, tempo, master) = (f.u8(), f.u8(), f.u8(), f.u8())
+    let _ = f.u8()
+    let panned = f.u8() == 252
+    if orders > 256 || insts > 255 || patterns > 256 { fail tune_bad("S3M") }
+    let song = Tune { way: .S3m, ways: 32, volume: std.num.min<u64>(loud, 64).to_f32() / 64.0, fast: made == 0x1300 || flags & 64 != 0 }
+    if speed > 0 && speed < 255 { song.speed = speed }
+    if tempo > 32 { song.tempo = tempo.to_f64() }
+    let stereo = master & 128 != 0
+    for c in 0..32u64 {
+        let v = d[64 + c].to_u64()
+        song.places.push(if !stereo || v & 127 > 15 { 0.5 } else if v & 127 < 8 { 3.0 / 15.0 } else { 12.0 / 15.0 })
+        song.mute.push(v >= 128 || v & 127 > 31)
+    }
+    f.at = 96
+    for _ in 0..orders { let o = f.u8(); song.orders.push(if o == 255 { 65535 } else if o == 254 { 65534 } else { o.to_u16() }) }
+    let where: Vec<u64> = []
+    for _ in 0..insts + patterns { where.push(f.u16() * 16) }
+    if panned { for c in 0..32u64 { let v = f.u8(); if v & 32 != 0 && stereo { song.places[c] = (v & 15).to_f32() / 15.0 } } }
+    for i in 0..insts {
+        f.at = where[i]
+        let s = TuneSample {}
+        let kind = f.u8()
+        f.at = where[i] + 13
+        let high = f.u8()
+        let at = (high << 16 | f.u16()) * 16
+        let (n, from, to) = (f.u32(), f.u32(), f.u32())
+        let v = f.u8(); let _ = f.u8(); let packed = f.u8(); let how = f.u8()
+        let rate = f.u32()
+        if kind == 1 && packed == 0 && n < 1u64 << 28 {
+            s.volume = std.num.min<u64>(v, 64).to_f32(); s.rate = std.num.clamp<u64>(rate, 1, 200000).to_f64()
+            f.at = at
+            s.left = f.wave(n, how & 4 != 0, signed, false)
+            if how & 2 != 0 { s.right = f.wave(n, how & 4 != 0, signed, false); if s.right.len() < s.left.len() { s.right = [] } }
+            if how & 1 != 0 && to > from { s.loops = 1; s.from = from; s.to = to }
+        }
+        if kind == 2 && d.len() >= where[i] + 32 {
+            s.volume = std.num.min<u64>(v, 64).to_f32(); s.rate = std.num.clamp<u64>(rate, 1, 200000).to_f64()
+            s.fm = d[where[i] + 16..where[i] + 28].to_vec()
+        }
+        song.samples.push(s)
+    }
+    for i in 0..patterns {
+        let cells: Vec<TuneCell> = Vec.filled(64 * 32, TuneCell {})
+        f.at = where[insts + i] + 2
+        if where[insts + i] != 0 {
+            let row: u64 = 0
+            while row < 64 && f.has(1) {
+                let b = f.u8()
+                if b == 0 { row += 1; continue }
+                let e = TuneCell {}
+                if b & 32 != 0 { let n = f.u8(); e.inst = f.u8().to_u8(); if n == 254 { e.note = 254 } else if n < 0x90 && n & 15 < 12 { e.note = ((n >> 4) * 12 + (n & 15) + 13).to_u8() } }
+                if b & 64 != 0 { let v = f.u8(); if v <= 64 { e.side = 'v'; e.much = v.to_u8() } else if v >= 128 && v <= 192 { e.side = 'p'; e.much = (v - 128).to_u8() } }
+                if b & 128 != 0 { let (x, a) = (f.u8(), f.u8()); if x > 0 && x < 27 { e.fx = 64 + x.to_u8(); e.arg = a.to_u8() }; if e.fx == 'C' { e.arg = (e.arg >> 4) * 10 + (e.arg & 15) } }
+                cells[row * 32 + (b & 31)] = e
+            }
+        }
+        song.patterns.push(TunePattern { rows: 64, cells })
+    }
+    song
+}
+
+fn read_xm(d: [u8]) -> Tune fails { Error } {
+    if d.len() < 80 || d[..17] != b"Extended Module: " { fail tune_bad("XM") }
+    let f = TuneFile { d, at: 60 }
+    let head = 60 + f.u32()
+    let (n, _, ways, patterns, insts, flags) = (f.u16(), f.u16(), f.u16(), f.u16(), f.u16(), f.u16())
+    if ways == 0 || ways > 128 || patterns > 256 || insts > 256 || n > 256 { fail tune_bad("XM") }
+    let song = Tune { way: .Xm, ways, even: flags & 1 != 0 }
+    song.speed = std.num.clamp<u64>(f.u16(), 1, 31); song.tempo = std.num.clamp<u64>(f.u16(), 32, 1000).to_f64()
+    for _ in 0..n { song.orders.push(f.u8().to_u16()) }
+    f.at = head
+    for _ in 0..patterns {
+        let from = f.at
+        let long = f.u32()
+        let _ = f.u8()
+        let (rows, size) = (f.u16(), f.u16())
+        if rows > 1024 || rows == 0 { fail tune_bad("XM") }
+        f.at = from + long
+        let end = f.at + size
+        let cells: Vec<TuneCell> = Vec.filled(rows * ways, TuneCell {})
+        if size > 0 { for i in 0..rows * ways {
+            if f.at >= end || !f.has(1) { break }
+            let b = f.u8()
+            let has: u64 = 31
+            if b & 128 != 0 { has = b } else { f.at -= 1 }
+            let e = TuneCell {}
+            if has & 1 != 0 { let v = f.u8(); if v == 97 { e.note = 255 } else if v > 0 && v < 97 { e.note = (v + 12).to_u8() } }
+            if has & 2 != 0 { e.inst = f.u8().to_u8() }
+            if has & 4 != 0 {
+                let v = f.u8().to_u8()
+                let y = v & 15
+                e.much = y
+                match v >> 4 {
+                    n if n >= 1 && n <= 5 => { e.side = 'v'; e.much = std.num.min<u8>(v - 16, 64) }
+                    6 => { e.side = 'd' }
+                    7 => { e.side = 'u' }
+                    8 => { e.side = 'D' }
+                    9 => { e.side = 'U' }
+                    10 => { e.side = 's' }
+                    11 => { e.side = 'h' }
+                    12 => { e.side = 'p'; e.much = (y * 4) + (y + 2) / 4 }
+                    13 => { e.side = 'l' }
+                    14 => { e.side = 'r' }
+                    15 => { e.side = 'g'; e.much = y * 16 }
+                    _ => {}
+                }
+            }
+            let fx: u64 = if has & 8 != 0 { f.u8() } else { 0 }
+            let arg: u64 = if has & 16 != 0 { f.u8() } else { 0 }
+            if fx < 16 { mod_command(mut e, fx, arg) } else {
+                e.arg = arg.to_u8()
+                e.fx = match fx { 16 => 'V', 17 => 'w', 20 => 'o', 21 => 'c', 25 => 'q', 27 => 'Q', 29 => 'I', 33 => if arg >> 4 == 1 { 'y' } else if arg >> 4 == 2 { 'x' } else { 0 }, _ => 0 }
+                if fx == 33 { e.arg = e.arg & 15 }
+            }
+            cells[i] = e
+        } }
+        f.at = end
+        song.patterns.push(TunePattern { rows, cells })
+    }
+    // An order beyond the last pattern plays 64 empty rows.
+    let empty = song.patterns.len()
+    let needs = false
+    for i in 0..song.orders.len() { if song.orders[i].to_u64() >= empty { song.orders[i] = empty.to_u16(); needs = true } }
+    if needs { song.patterns.push(TunePattern { rows: 64, cells: Vec.filled(64 * ways, TuneCell {}) }) }
+    for _ in 0..insts {
+        if !f.has(29) { break }
+        let from = f.at
+        let long = f.u32()
+        f.at = from + 27
+        let count = f.u16()
+        let i = TuneInst { note: Vec.filled(120, 0u8), sample: Vec.filled(120, 0u16) }
+        for k in 0..120u64 { i.note[k] = k.to_u8() }
+        let first = song.samples.len()
+        let shake: (u64, u64, u64, u64) = (0, 0, 0, 0)
+        if count > 32 { fail tune_bad("XM") }
+        if count > 0 {
+            let each = f.u32()
+            for k in 0..96u64 { i.sample[k + 12] = (first + 1 + std.num.min<u64>(f.u8(), count - 1)).to_u16() }
+            let marks: Vec<u64> = []
+            for _ in 0..48u64 { marks.push(f.u16()) }
+            let (vn, pn, vs, va, vb, ps, pa, pb, vf, pf) = (f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8())
+            i.volume = xm_curve(marks[0..24], vn, vs, va, vb, vf, 0.0)
+            i.place = xm_curve(marks[24..48], pn, ps, pa, pb, pf, 32.0)
+            for k in 0..i.place.v.len() { i.place.v[k] = i.place.v[k] * 2.0 }
+            shake = (f.u8(), f.u8(), f.u8(), f.u8())
+            i.fade = f.u16().to_f64() / 32768.0
+            let _ = each
+        }
+        f.at = from + std.num.max<u64>(long, 29)
+        let sizes: Vec<(u64, u64)> = []
+        for _ in 0..count {
+            let (n, a, b) = (f.u32(), f.u32(), f.u32())
+            let (v, fine, kind, place, tone, packed) = (f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8())
+            f.at += 22
+            let s = TuneSample { volume: std.num.min<u64>(v, 64).to_f32(), place: .Some(place.to_f32() / 255.0) }
+            s.rate = 8363.0 * std.f64.exp((below8(tone).to_f64() * 128.0 + below8(fine).to_f64()) / 1536.0 * 0.6931471805599453)
+            s.loops = (kind & 3).to_u8()
+            if s.loops == 3 { s.loops = 2 }
+            let wide = kind & 16 != 0
+            let (a, b) = if wide { (a / 2, b / 2) } else { (a, b) }
+            s.from = a; s.to = a + b
+            if b == 0 { s.loops = 0 }
+            s.shake = match shake.0 { 1 => 1, 2 => 3, 3 => 2, _ => 0 }
+            s.shake_deep = shake.2.to_f64() * 2.0; s.shake_fast = shake.3.to_f64()
+            s.shake_in = if shake.1 == 0 { s.shake_deep } else { s.shake_deep / shake.1.to_f64() }
+            sizes.push((n, if packed == 0xad && !wide { 2 } else if wide { 1 } else { 0 }))
+            song.samples.push(s)
+        }
+        for k in 0..count {
+            let (n, how) = sizes[k]
+            let to = f.at + n
+            if how == 2 {
+                // Four bits a sample, by a table in front.
+                let steps: Vec<u64> = []
+                for _ in 0..16u64 { steps.push(f.u8()) }
+                let v: u64 = 0
+                let out: Vec<f32> = []
+                for _ in 0..std.num.min<u64>((n + 1) / 2, d.len()) {
+                    let b = f.u8()
+                    v = (v + steps[b & 15]) & 255; out.push(below8(v).to_f32() / 128.0)
+                    v = (v + steps[b >> 4]) & 255; out.push(below8(v).to_f32() / 128.0)
+                }
+                song.samples[first + k].left = out
+                to = f.at
+            } else { song.samples[first + k].left = f.steps(if how == 1 { n / 2 } else { n }, how == 1) }
+            f.at = to
+        }
+        song.insts.push(i)
+    }
+    song
+}
+
+priv fn xm_curve(m: [u64], n: u64, hold: u64, from: u64, to: u64, flags: u64, zero: f32) -> TuneCurve {
+    let c = TuneCurve { on: flags & 1 != 0 && n > 0, holds: flags & 2 != 0, loops: flags & 4 != 0 && from <= to, hold_from: hold, hold_to: hold, from, to }
+    let before: u64 = 0
+    for i in 0..std.num.min<u64>(n, 12) { let at = std.num.max<u64>(m[2 * i], if i == 0 { 0 } else { before + 1 }); c.at.push(at); c.v.push(std.num.min<u64>(m[2 * i + 1], 64).to_f32() - zero); before = at }
+    if c.at.len() == 0 { c.on = false }
+    c
+}
+
+/// Impulse Tracker's packed samples: differences in as few bits as will do, in blocks of 32 KB. `newer` takes the differences twice.
+priv fn it_unpack(mut f: TuneFile, n: u64, wide: bool, newer: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let (most, turn, small): (u64, u64, u64) = if wide { (17, 16, 4) } else { (9, 8, 3) }
+    let whole = 1u64 << turn.to_u32()
+    while out.len() < n && f.has(2) {
+        let size = f.u16()
+        let end = f.at + size
+        let block = std.num.min<u64>(n - out.len(), if wide { 0x4000 } else { 0x8000 })
+        let (have, held, wid): (u64, u64, u64) = (0, 0, most)
+        let (a, b): (u64, u64) = (0, 0)
+        let done: u64 = 0
+        while done < block {
+            while have < wid { held = held | f.u8() << have.to_u32(); have += 8 }
+            let v = held & ((1u64 << wid.to_u32()) - 1)
+            held = held >> wid.to_u32(); have -= wid
+            if f.at > end + 8 { break }
+            let top = 1u64 << (wid - 1).to_u32()
+            if wid < 7 {
+                if v == top {
+                    while have < small { held = held | f.u8() << have.to_u32(); have += 8 }
+                    let w = (held & ((1u64 << small.to_u32()) - 1)) + 1
+                    held = held >> small.to_u32(); have -= small
+                    wid = if w < wid { w } else { w + 1 }
+                    continue
+                }
+            } else if wid < most {
+                let edge = top - 1 - turn / 2
+                if v > edge && v <= edge + turn {
+                    let w = v - edge
+                    wid = if w < wid { w } else { w + 1 }
+                    continue
+                }
+            } else if v & whole != 0 { wid = (v & 255) + 1; if wid > most { wid = most }; continue }
+            // The number, made as wide as a sample.
+            let x = if wid < most && v >= top { whole - (2 * top - v) } else { v & (whole - 1) }
+            a = (a + x) & (whole - 1)
+            b = (b + a) & (whole - 1)
+            let y = if newer { b } else { a }
+            out.push(if wide { below16(y).to_f32() / 32768.0 } else { below8(y).to_f32() / 128.0 })
+            done += 1
+        }
+        while done < block { out.push(0.0); done += 1 }
+        f.at = end
+    }
+    out
+}
+
+priv fn it_curve(mut f: TuneFile, scale: f32) -> TuneCurve {
+    let start = f.at
+    let (flags, n, a, b, x, y) = (f.u8(), f.u8(), f.u8(), f.u8(), f.u8(), f.u8())
+    let c = TuneCurve { on: flags & 1 != 0, loops: flags & 2 != 0 && a <= b, holds: flags & 4 != 0 && x <= y, keeps: flags & 8 != 0, filters: flags & 128 != 0, from: a, to: b, hold_from: x, hold_to: y }
+    let before: u64 = 0
+    for i in 0..std.num.min<u64>(n, 25) { let v = below8(f.u8()); let at = f.u16(); if i > 0 && at <= before { at = before + 1 }; c.at.push(at); c.v.push(v.to_f32() * scale); before = at }
+    if c.at.len() == 0 { c.on = false }
+    f.at = start + 82
+    c
+}
+
+fn read_it(d: [u8]) -> Tune fails { Error } {
+    if d.len() < 192 || d[..4] != b"IMPM" && d[..4] != b"tpm." { fail tune_bad("IT") }
+    let f = TuneFile { d, at: 32 }
+    let (orders, insts, samples, patterns, _, compat, flags) = (f.u16(), f.u16(), f.u16(), f.u16(), f.u16(), f.u16(), f.u16())
+    let _ = f.u16()
+    let (loud, _, speed, tempo) = (f.u8(), f.u8(), f.u8(), f.u8())
+    if orders > 4096 || insts > 1024 || samples > 4000 || patterns > 4000 { fail tune_bad("IT") }
+    let song = Tune { way: .It, ways: 64, volume: std.num.min<u64>(loud, 128).to_f32() / 128.0, even: flags & 8 != 0, old: flags & 16 != 0, shares: flags & 32 != 0 }
+    if speed > 0 { song.speed = speed }
+    if tempo > 31 { song.tempo = tempo.to_f64() }
+    for c in 0..64u64 { let v = d[64 + c].to_u64(); song.places.push(if v & 127 == 100 || flags & 1 == 0 { 0.5 } else { std.num.min<u64>(v & 127, 64).to_f32() / 64.0 }); song.mute.push(v & 128 != 0) }
+    for c in 0..64u64 { song.loud.push(std.num.min<u8>(d[128 + c], 64).to_f32() / 64.0) }
+    if d[..4] == b"tpm." || compat == 0x888 { mpt_song(d, mut song) }
+    f.at = 192
+    for _ in 0..orders { let o = f.u8(); song.orders.push(if o == 255 { 65535 } else if o == 254 { 65534 } else { o.to_u16() }) }
+    let where: Vec<u64> = []
+    for _ in 0..insts + samples + patterns { where.push(f.u32()) }
+    let named = flags & 4 != 0
+    if named { for i in 0..insts {
+        let at = where[i]
+        let v = TuneInst { note: Vec.filled(120, 0u8), sample: Vec.filled(120, 0u16) }
+        if compat < 0x200 {
+            f.at = at + 17
+            let (how, a, b, x, y) = (f.u8(), f.u8(), f.u8(), f.u8(), f.u8())
+            f.at = at + 24
+            v.fade = f.u16().to_f64() / 512.0
+            v.next = (f.u8() & 3).to_u8()
+            if f.u8() != 0 { v.equal = 1 }
+            f.at = at + 304
+            let c = TuneCurve { on: how & 1 != 0, loops: how & 2 != 0, holds: how & 4 != 0, from: a, to: b, hold_from: x, hold_to: y }
+            for _ in 0..25u64 { let (t, w) = (f.u8(), f.u8()); if t == 255 { break }; c.at.push(if c.at.len() > 0 { std.num.max<u64>(t, c.at[c.at.len() - 1] + 1) } else { t }); c.v.push(std.num.min<u64>(w, 64).to_f32()) }
+            if c.at.len() == 0 { c.on = false }
+            v.volume = c
+        } else {
+            f.at = at + 17
+            v.next = (f.u8() & 3).to_u8(); v.equal = (f.u8() & 3).to_u8(); v.then = (f.u8() & 3).to_u8()
+            v.fade = f.u16().to_f64() / 1024.0
+            v.spread = below8(f.u8()) * 8; v.centre = f.u8().to_i64()
+            v.gain = std.num.min<u64>(f.u8(), 128).to_f32() / 128.0
+            let p = f.u8()
+            if p < 128 { v.at = .Some(std.num.min<u64>(p, 64).to_f32() / 64.0) }
+            f.at = at + 58
+            let (cut, ring) = (f.u8(), f.u8())
+            if cut >= 128 { v.cutoff = .Some((cut & 127).to_u8()) }
+            if ring >= 128 { v.ring = .Some((ring & 127).to_u8()) }
+            f.at = at + 304
+            v.volume = it_curve(mut f, 1.0); v.place = it_curve(mut f, 2.0); v.pitch = it_curve(mut f, 1.0)
+        }
+        f.at = at + 64
+        for k in 0..120u64 { v.note[k] = std.num.min<u64>(f.u8(), 119).to_u8(); v.sample[k] = f.u8().to_u16() }
+        song.insts.push(v)
+    } }
+    for i in 0..samples {
+        f.at = where[insts + i] + 17
+        let s = TuneSample {}
+        let (gain, how, loud) = (f.u8(), f.u8(), f.u8())
+        f.at += 26
+        let (packing, place) = (f.u8(), f.u8())
+        let (n, a, b, rate, x, y, at) = (f.u32(), f.u32(), f.u32(), f.u32(), f.u32(), f.u32(), f.u32())
+        let (fast, deep, soon, kind) = (f.u8(), f.u8(), f.u8(), f.u8())
+        s.gain = std.num.min<u64>(gain, 64).to_f32() / 64.0; s.volume = std.num.min<u64>(loud, 64).to_f32(); s.rate = std.num.clamp<u64>(rate, 1, 1000000).to_f64()
+        if place & 128 != 0 { s.place = .Some(std.num.min<u64>(place & 127, 64).to_f32() / 64.0) }
+        if packing == 64 && at + 12 <= d.len() { s.fm = d[at..at + 12].to_vec() }
+        else if how & 1 != 0 && n < 1u64 << 28 {
+            let wide = how & 2 != 0
+            f.at = at
+            let two = how & 4 != 0
+            if how & 8 != 0 {
+                if packing == 255 { fail Error { message: "This IT song has samples packed as Ogg or in a way of its own, which isn't read." } }
+                s.left = it_unpack(mut f, n, wide, packing & 4 != 0)
+                if two { s.right = it_unpack(mut f, n, wide, packing & 4 != 0) }
+            } else if packing & 4 != 0 { s.left = f.steps(n, wide); if two { s.right = f.steps(n, wide) } }
+            else { s.left = f.wave(n, wide, packing & 1 != 0, packing & 2 != 0); if two { s.right = f.wave(n, wide, packing & 1 != 0, packing & 2 != 0) } }
+            if s.right.len() < s.left.len() { s.right = [] }
+            if how & 16 != 0 && b > a { s.loops = if how & 64 != 0 { 2 } else { 1 }; s.from = a; s.to = b }
+            if how & 32 != 0 && y > x { s.holds = if how & 128 != 0 { 2 } else { 1 }; s.hold_from = x; s.hold_to = y }
+        }
+        s.shake = match kind { 1 => 2, 2 => 1, _ => 0 }
+        s.shake_deep = std.num.min<u64>(deep, 64).to_f64(); s.shake_fast = fast.to_f64(); s.shake_in = soon.to_f64() / 256.0
+        song.samples.push(s)
+    }
+    for i in 0..patterns {
+        f.at = where[insts + samples + i]
+        let size = f.u16()
+        let rows = f.u16()
+        if where[insts + samples + i] == 0 { rows = 64; size = 0 }
+        if rows == 0 || rows > 1024 { fail tune_bad("IT") }
+        f.at = where[insts + samples + i] + 8
+        let end = f.at + size
+        let cells: Vec<TuneCell> = Vec.filled(rows * song.ways, TuneCell {})
+        let kept: Vec<TuneCell> = Vec.filled(128, TuneCell {})
+        let masks: Vec<u64> = Vec.filled(128, 0u64)
+        let row: u64 = 0
+        while row < rows && f.at < end && f.has(1) {
+            let b = f.u8()
+            if b == 0 { row += 1; continue }
+            let c = (b - 1) & 127
+            if song.ways == 64 { c = c & 63 }
+            if b & 128 != 0 { masks[c] = f.u8() }
+            let m = masks[c]
+            let e = TuneCell {}
+            if m & 1 != 0 { let n = f.u8(); kept[c].note = if n < 120 { n.to_u8() + 1 } else if n >= 254 { n.to_u8() } else { 253 } }
+            if m & 2 != 0 { kept[c].inst = f.u8().to_u8() }
+            if m & 4 != 0 { let (s, v) = it_side(f.u8()); kept[c].side = s; kept[c].much = v }
+            if m & 8 != 0 { let x = f.u8(); kept[c].arg = f.u8().to_u8(); kept[c].fx = if x > 0 && x < 27 { 64 + x.to_u8() } else { 0 } }
+            if m & 0x11 != 0 { e.note = kept[c].note }
+            if m & 0x22 != 0 { e.inst = kept[c].inst }
+            if m & 0x44 != 0 { e.side = kept[c].side; e.much = kept[c].much }
+            if m & 0x88 != 0 { e.fx = kept[c].fx; e.arg = kept[c].arg }
+            if c < song.ways { cells[row * song.ways + c] = e }
+        }
+        song.patterns.push(TunePattern { rows, cells })
+    }
+    song
+}
+
+/// What OpenMPT adds at the end of its files: tempos beyond 255, beats, more columns.
+priv fn mpt_song(d: [u8], mut song: Tune) {
+    if d.len() < 200 { return }
+    let at = d.len() - 10
+    while at > 192 && d[at..at + 4] != b"STPM" { at -= 1 }
+    if at <= 192 { return }
+    let f = TuneFile { d, at: at + 4 }
+    let (whole, part): (f64, f64) = (song.tempo, 0.0)
+    let (mode, rows): (u64, u64) = (0, d[30].to_u64())
+    if rows == 0 { rows = 4 }
+    while f.has(7) {
+        let name = d[f.at..f.at + 4]
+        if name[3] < 32 || name[3] > 126 || name[0] > 126 { break }
+        f.at += 4
+        let n = f.u16()
+        let end = f.at + n
+        if end > d.len() { break }
+        if name == b"..TD" { whole = f.u32().to_f64() }
+        else if name == b"RFTD" { part = f.u32().to_f64() / 10000.0 }
+        else if name == b"..MT" { mode = f.u8() }
+        else if name == b"PMSR" { song.rough = f.u32() == 0 }
+        else if name == b".BPR" { rows = f.u32() }
+        else if name == b"GNWS" {
+            let k = f.u16()
+            if n >= 2 + k * 4 && k <= 64 {
+                let total: f64 = 0.0
+                for _ in 0..k { let v = f.u32().to_f64(); total += v; song.swing.push(v) }
+                for i in 0..k { song.swing[i] = if total > 0.0 { song.swing[i] * k.to_f64() / total } else { 1.0 } }
+            }
+        } else if name == b"SnhC" && n <= 512 {
+            song.ways = std.num.min<u64>(64 + n / 2, 127)
+            for _ in 0..n / 2 {
+                let (place, loud) = (f.u8(), f.u8())
+                song.places.push(if place & 127 > 64 { 0.5 } else { (place & 127).to_f32() / 64.0 })
+                song.mute.push(place != 255 && place & 128 != 0)
+                song.loud.push(std.num.min<u64>(loud, 64).to_f32() / 64.0)
+            }
+        }
+        f.at = end
+    }
+    if whole + part >= 32.0 && whole < 1000.0 { song.tempo = whole + part }
+    if mode == 2 && rows > 0 && rows <= 64 { song.beat = rows } else { song.swing = [] }
+}
+
+priv fn it_side(v: u64) -> (u8, u8) {
+    let b = v.to_u8()
+    if b <= 64 { return ('v', b) }
+    if b <= 74 { return ('U', b - 65) }
+    if b <= 84 { return ('D', b - 75) }
+    if b <= 94 { return ('a', b - 85) }
+    if b <= 104 { return ('b', b - 95) }
+    if b <= 114 { return ('e', b - 105) }
+    if b <= 124 { return ('f', b - 115) }
+    if b >= 128 && b <= 192 { return ('p', b - 128) }
+    if b >= 193 && b <= 202 { let t: [u8; 10] = [0, 1, 4, 8, 16, 32, 64, 96, 128, 255]; return ('g', t[(b - 193).to_u64()]) }
+    if b >= 203 && b <= 212 { return ('h', b - 203) }
+    (0, 0)
+}

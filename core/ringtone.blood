@@ -1,0 +1,233 @@
+/// Ringtones as text: RTTTL ("name:d=4,o=5,b=120:c,e,g"), and the keys to type into an old Nokia ("8c2 8#f1 4-").
+/// Reading plays the melody; writing listens for the melody in a sound, one note at a time.
+namespace transfuse
+
+/// A note: steps above C0, or a rest, and how long in parts of a whole note.
+@derive(Copy)
+struct RingNote { key: Option<u64>, long: f64 }
+
+struct Ring { beat: f64, notes: Vec<RingNote> }
+
+priv fn ring_bad() -> Error { Error { message: "This isn't a ringtone, or it is damaged." } }
+
+priv fn ring_number(s: [u8], mut at: u64) -> Option<u64> {
+    let from = at
+    let v: u64 = 0
+    while at < s.len() && s[at] >= '0' && s[at] <= '9' && at < from + 5 { v = v * 10 + (s[at] - '0').to_u64(); at += 1 }
+    if at > from { .Some(v) } else { .None }
+}
+
+/// "8f#5." in any of the orders that are found: length, dot, sharp, letter, sharp, dot, octave, dot.
+priv fn ring_note(s: [u8], long: u64, octave: u64, nokia: bool) -> Option<RingNote> {
+    let at: u64 = 0
+    let part = ring_number(s, mut at) ?? long
+    if part == 0 || part > 64 { return .None }
+    let (sharp, dots): (u64, u64) = (0, 0)
+    while at < s.len() && (s[at] == '#' || s[at] == '.') { if s[at] == '#' { sharp = 1 } else { dots += 1 }; at += 1 }
+    if at >= s.len() { return .None }
+    let c = s[at] | 32
+    at += 1
+    let steps: Option<u64> = match c { 'c' => .Some(0), 'd' => .Some(2), 'e' => .Some(4), 'f' => .Some(5), 'g' => .Some(7), 'a' => .Some(9), 'b' => .Some(11), 'h' => .Some(11), _ => .None }
+    let rest = c == 'p' || c == 'r' || s[at - 1] == '-'
+    if steps is .None && !rest { return .None }
+    while at < s.len() && (s[at] == '#' || s[at] == '_' || s[at] == '.') { if s[at] == '.' { dots += 1 } else { sharp = 1 }; at += 1 }
+    let o = octave
+    if ring_number(s, mut at) is .Some(v) { o = if nokia { v + 4 } else { v } }
+    while at < s.len() && (s[at] == '.' || s[at] == '#') { if s[at] == '.' { dots += 1 } else { sharp = 1 }; at += 1 }
+    if o > 9 || at < s.len() { return .None }
+    let long = 1.0 / part.to_f64()
+    if dots > 0 { long = long * 1.5 }
+    .Some(RingNote { key: if steps is .Some(k) { .Some(o * 12 + k + sharp) } else { .None }, long })
+}
+
+fn read_ring(d: [u8]) -> Ring fails { Error } {
+    if d.len() > 1000000 { fail ring_bad() }
+    let text = std.text.from_utf8_lossy(d)
+    let parts = text.split(":")
+    let (long, octave, beat): (u64, u64, u64) = (4, 6, 63)
+    let (nokia, notes) = (true, text)
+    if parts.len() >= 3 {
+        nokia = false
+        notes = parts[parts.len() - 1].clone()
+        for one in parts[1].split(",") {
+            let t = lower(one.trim())
+            let at: u64 = 2
+            let b = std.bytes.of_str(t)
+            if b.len() < 3 || b[1] != '=' { continue }
+            let .Some(v) = ring_number(b, mut at) else { continue }
+            if b[0] == 'd' && v > 0 { long = v }
+            if b[0] == 'o' { octave = v }
+            if b[0] == 'b' && v > 0 { beat = v }
+        }
+    } else { beat = 120; octave = 5 }
+    let out: Vec<RingNote> = []
+    let total: f64 = 0.0
+    for one in notes.replace("\r", " ").replace("\n", " ").replace("\t", " ").replace(",", " ").split(" ") {
+        if one.len() == 0 { continue }
+        if one.len() > 12 { fail ring_bad() }
+        let .Some(n) = ring_note(std.bytes.of_str(one), long, octave, nokia) else { fail ring_bad() }
+        total += n.long * 240.0 / beat.to_f64()
+        if total > 3600.0 { fail Error { message: "This ringtone is too long to convert here." } }
+        out.push(n)
+    }
+    if out.len() == 0 { fail ring_bad() }
+    Ring { beat: beat.to_f64(), notes: out }
+}
+
+/// Plays it with the hollow beep of a phone.
+fn play_ring(r: Ring) -> flac.Audio fails { Error } {
+    let out: Vec<i16> = []
+    let owed: f64 = 0.0
+    for n in r.notes {
+        let exact = n.long * 240.0 / r.beat * 44100.0 + owed
+        let long = exact.to_u64()
+        owed = exact - long.to_f64()
+        let hz = if n.key is .Some(k) { 440.0 * std.f64.exp((k.to_f64() - 57.0) / 12.0 * 0.6931471805599453) } else { 0.0 }
+        // A little air between notes, so that two of the same are two.
+        let sounds = long - std.num.min<u64>(long / 8, 900)
+        for i in 0..long {
+            if hz == 0.0 || i >= sounds { out.push(0i16); continue }
+            let t = 2.0 * PI * hz * i.to_f64() / 44100.0
+            let v = std.f64.sin(t) + (if hz < 6000.0 { std.f64.sin(t * 3.0) / 4.0 } else { 0.0 }) + (if hz < 4000.0 { std.f64.sin(t * 5.0) / 10.0 } else { 0.0 })
+            let edge = std.num.min<f64>(1.0, std.num.min<f64>(i.to_f64(), (sounds - i).to_f64()) / 150.0)
+            out.push((v * edge * 20000.0).to_i16())
+        }
+    }
+    if out.len() == 0 { fail ring_bad() }
+    sound_of_16(1, 44100, out)
+}
+
+/// What is heard in a hundredth and a half of a second: the note, if there is one, and how loud.
+priv fn ring_pitch(x: [f32], at: u64) -> Option<f64> {
+    let w: u64 = 700
+    let most: u64 = 230
+    if at + w + most > x.len() { return .None }
+    let total: f64 = 0.0
+    let best: Vec<f64> = [1.0]
+    for lag in 1..most {
+        let sum: f32 = 0.0
+        for i in 0..w { let d = x[at + i] - x[at + i + lag]; sum += d * d }
+        total += sum.to_f64()
+        best.push(if total > 0.0 { sum.to_f64() * lag.to_f64() / total } else { 1.0 })
+    }
+    let k: u64 = 0
+    let lag: u64 = 9
+    while lag + 1 < most { if best[lag] < 0.15 { while lag + 1 < most && best[lag + 1] < best[lag] { lag += 1 }; k = lag; break }; lag += 1 }
+    if k == 0 { let least: f64 = 0.45; for i in 9..most - 1 { if best[i] < least { least = best[i]; k = i } } }
+    if k == 0 || k + 1 >= most { return .None }
+    // Between two samples, where the curve is lowest.
+    let (a, b, c) = (best[k - 1], best[k], best[k + 1])
+    let bend = a - 2.0 * b + c
+    let off = if bend > 0.0 { std.num.clamp<f64>((a - c) / (2.0 * bend), -0.5, 0.5) } else { 0.0 }
+    .Some(22050.0 / (k.to_f64() + off))
+}
+
+fn write_ring(a: flac.Audio) -> Vec<u8> fails { Error } {
+    // One channel, 22,050 samples a second.
+    let ways = a.format.channels.to_u64()
+    let size = a.format.bits_per_sample.to_u64() / 8
+    let rate = a.format.sample_rate.to_f64()
+    let frames = a.pcm_le.len() / (size * ways)
+    if frames.to_f64() / rate > 900.0 { fail Error { message: "A ringtone holds a single melody. This sound is longer than a quarter of an hour." } }
+    let x: Vec<f32> = []
+    let step = rate / 22050.0
+    let place: f64 = 0.0
+    let wide = std.num.max<u64>(std.f64.round(step).to_u64(), 1)
+    while place.to_u64() + wide < frames {
+        let sum: f32 = 0.0
+        for i in 0..wide { for c in 0..ways {
+            let at = ((place.to_u64() + i) * ways + c) * size
+            let top = a.pcm_le[at + size - 1]
+            let low: u8 = if size > 1 { a.pcm_le[at + size - 2] } else { 0 }
+            let v = top.to_i64() * 256 + low.to_i64()
+            if top > 127 { v -= 65536 }
+            sum += v.to_f32() / 32768.0
+        } }
+        x.push(sum / (wide * ways).to_f32())
+        place += step
+    }
+    // Loudness in small steps, and the note at each.
+    let hop: u64 = 220
+    let count = x.len() / hop
+    let loud: Vec<f32> = []
+    let most: f32 = 0.0
+    for i in 0..count { let s: f32 = 0.0; for k in 0..hop { s += x[i * hop + k] * x[i * hop + k] }; let v = std.f32.sqrt(s / hop.to_f32()); loud.push(v); most = std.num.max<f32>(most, v) }
+    let keys: Vec<i64> = []
+    for i in 0..count {
+        if most == 0.0 || loud[i] < most * 0.06 { keys.push(-1); continue }
+        keys.push(if ring_pitch(x, i * hop) is .Some(hz) { std.num.max<i64>(std.f64.round(57.0 + 12.0 * std.f64.log2(hz / 440.0)).to_i64(), 0) } else { -1 })
+    }
+    // A dip in loudness parts two notes.
+    let dips: Vec<bool> = []
+    for i in 0..count { dips.push(i >= 3 && i + 3 < count && loud[i] < 0.6 * std.num.min<f32>(loud[i - 3], loud[i + 3]) && loud[i] <= loud[i - 1] && loud[i] <= loud[i + 1]); if dips[i] { keys[i] = -1 } }
+    // Notes: runs of the same key.
+    let runs: Vec<(i64, u64)> = []
+    for i in 0..count {
+        let key = keys[i]
+        // One stray step between two equal ones isn't a note.
+        if i > 0 && i + 1 < count && keys[i - 1] == keys[i + 1] && !dips[i] { key = keys[i - 1] }
+        let n = runs.len()
+        if n > 0 && runs[n - 1].0 == key { runs[n - 1].1 += 1 } else { runs.push((key, 1)) }
+    }
+    let found: Vec<(i64, u64)> = []
+    for (key, n) in runs {
+        let k = found.len()
+        // Too short to be a note or a rest: part of what came before.
+        if k > 0 && n < 5 { found[k - 1].1 += n; continue }
+        found.push((key, n))
+    }
+    while found.len() > 0 && found[0].0 < 0 { let _ = try found.remove(0) }
+    while found.len() > 0 && found[found.len() - 1].0 < 0 { let _ = try found.pop() }
+    if found.len() == 0 { fail Error { message: "No melody was found in this sound." } }
+    // Phones play from C4 to B7.
+    let (lowest, highest): (i64, i64) = (1000, 0)
+    for (key, _) in found { if key >= 0 { lowest = std.num.min<i64>(lowest, key); highest = std.num.max<i64>(highest, key) } }
+    let shift: i64 = 0
+    while lowest + shift < 48 && highest + shift + 12 < 96 { shift += 12 }
+    // The beat that makes the lengths come out best.
+    let lengths: [f64; 11] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0]
+    let (beat, least): (u64, f64) = (120, 1e18)
+    for b in 50..251u64 {
+        let part = 240.0 / b.to_f64() / 32.0
+        let cost: f64 = 0.0
+        for (_, n) in found {
+            let t = n.to_f64() * hop.to_f64() / 22050.0 / part
+            let near: f64 = 1e9
+            for l in lengths { near = std.num.min<f64>(near, std.f64.abs(t - l) / t + (if l == 1.0 || l == 1.5 { 0.10 } else if l == 3.0 || l == 6.0 || l == 12.0 || l == 24.0 { 0.04 } else { 0.0 })) }
+            cost += near * near
+        }
+        // Of two that fit alike, the one nearer to a common beat.
+        cost = (cost / found.len().to_f64() + 0.002) * (1.0 + 0.4 * std.f64.abs(std.f64.log2(b.to_f64() / 125.0)))
+        if cost < least { least = cost; beat = b }
+    }
+    let part = 240.0 / beat.to_f64() / 32.0
+    let out = std.bytes.Bytes.new()
+    out.push_str("Transfuse:d=8,o=5,b=${beat}:")
+    let names: [str; 12] = ["c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b"]
+    let first = true
+    for (key, n) in found {
+        let t = n.to_f64() * hop.to_f64() / 22050.0 / part
+        // Longer than a whole note: more of them.
+        while t > 0.5 {
+            let (best, near): (u64, f64) = (0, 1e9)
+            for i in 0..11u64 { let e = std.f64.abs(t - lengths[i]); if e < near { near = e; best = i } }
+            let dotted = best % 2 == 1
+            let whole = if dotted { lengths[best] / 1.5 } else { lengths[best] }
+            let of = (32.0 / whole).to_u64()
+            if !first { out.push_str(",") }
+            first = false
+            if of != 8 { out.push_str("${of}") }
+            if key < 0 { out.push_str("p") } else {
+                let k = std.num.clamp<i64>(key + shift, 0, 107).to_u64()
+                out.push_str(names[k % 12])
+                if dotted { out.push_str(".") }
+                if k / 12 != 5 { out.push_str("${k / 12}") }
+            }
+            if key < 0 && dotted { out.push_str(".") }
+            t -= lengths[best]
+            if best != 10 { break }
+        }
+    }
+    out.push_str("\n")
+    out.view_of().to_vec()
+}

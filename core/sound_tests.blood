@@ -1,0 +1,232 @@
+/// Sound that other programs wrote, small, and what damage does to it. The files are packed with zlib and written in base64.
+namespace transfuse
+
+// One tone of 500 Hz through WavPack, Monkey's Audio, opencore-amr, vo-amrwbenc, Speex and ffmpeg.
+const WAVPACK_SAMPLE: str = "eNoBSgO1/Hd2cGtCAwAAEAQAACADAAAAAAAAIAMAAAUYvBD/5OTjaAJ3YXYAIRZSSUZGZAYAAFdBVkVmbXQgEAAAAAEAAQBAHwAAgD4AAAIAEABkYXRhQAYAAEIDV1dHVkgAQwNwcDRs9AAEAkD0qvMFA4kKxAm1CGUCAAAAACoAimMBAP///jXE/7+/w/7/+y/D/f/3X1P4//db/v+/v+L///c7yUfeCJBZCDikVmXPOKUg7ZBVqcysEgwpTuuKpY7YC2+Dk7MQkvwEF5cLBaSckY7fRhEg+w7X30UC9Df0GtGoIoS/5N7ookN0ARRZkSkAk7vjnOiaA/Q3FNnRKALEOwVd6SJDZZDyGsWhAoO/4hzZI4PKgvOYuVCQwR92jvLICP0NXzucAqLepXO2RwrRBfjYyVCQyd05V3lzFFkwnQ1MApjeEXsbRwaVhd2sYRQQ8Y6Zqzg6qgxUZ+aSgAh/ZZ29oUF0oZu9SwJA/BW7v6FQdMSbB1gQwPFO2O3NlJoL6jyBcpAVoWj3NRKJZP+eCZOhLIih3dZCJJL4eyZIhjJQfnIH0sQlkfx7NkCIM0D/aidnYlHYwOcNCHEG4l/u4gxEGivovAEZzAD5iR2UhUhiA50nJENZAH2x/mxMGtU3ZyMynAHyUzsZE5VE9a0ZgQxzQAvah2NhUtjA5qWIUAr+fuvL2FgUK/+sLUg0B1LBPoSNSiHyrRpBiDGgFexDmagkKv+W0YMYA9uE3ZeFSqL5pqwgBFkUFetLmbhEKn7K7DHQQfZXvYTBVWINLu8cAx0QBew+LFwSEX/K7CGcCVGgPsbEpdHql2wcQxogfa0jLFwakX/Kw0OgC9JCfYSJSyL1Ldk8BjooDdT919g0Wn7J7iGQQeRXOb9gI7EFk3cPgS5IgnT/JTKJlLfk4TGgCeSvdH2JRmEDJm8cAxoofkrnl1gVO3/EkwOiC6KA+ggLjULFj9gcAVkQBdD9MJEpVP4RT46ADJBf9HqLj0TnjXo4BHShKtB7YaJVzPxRm0dAFkSBdD9MtIqNb9TmEZAFUSDdh4lNsfGNengIZFASSB9hYtNIfUs2D4EMigLpPkxsGqlvycNDIIOSQPoIE5tG5VuyeQhkUBT4LwIDlEq8Du1pYw=="
+const APE_SAMPLE: str = "eNoBpAJb/U1BQyCWD6I1NAAAABgAAAAEAAAALAAAACgCAAAAAAAAAAAAAHEJNqXn9cH00+kXB5ex9RHQBwAAACABACADAAABAAAAEAABAEAfAAB8AAAAUklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAD2fzYkMiYAACfxf943XaWssWv9gTGt/yAeZAqNDeTUI9qIUSzgizpLSLZrcElD9KXc0HQxzYIlFstgY0U58S5Ke0I0gdXPSVC2wmwHDZ9yHBANwV7UTu8jJ0SsnnZiq/xWpfmJoZDq/vjQI2XsxDj0QYaoL5sVurXcVh4GZMIi4bNAXzeRrMDvQnOhZHmiG+kDyUm+1l9bHXtk9arC3yIF6+5SwjHolXzznRtaCCysEjdLFZVKGiEa3nHUOnVQDagzfRJc96+YH5QJ1pBLrZjqGMWfCvn0ocIdhBurRAWhODE9vPYE9Zdr0+GsP0W+5FzJcLWZRr+ZrUnZB+lTOCD570wFG+vvH3sWMp0RDUqDxJO0lX1+dp4HAKZA1OGRXWuR4Xxbg6ab5TDJL10ceiTUrjK3xjv8xb8PXPsv0cuhHiwqp6pMLbzVgtgF3XwhYBiu9ZD/vKW1mEk7OU0hzkx8Zz0WDW70ikJQz6niLZBi2FEgDrFJn0MDPOLk0FsD0CGgvruzLp/tJBJdqUhFff3CizF6G40Vtix9RlYoLxHL15KMJXnUITAi2BGaQZQTCLXYfb9pxA+t/M3G5IzeKoc45tIqGqlg67UtS33ehYARx/bBPEuKDtJHX4zCTh0OB7cjjPRZLwSNslPeS0KYbLtdSHiJuJaNio5WROspPJ1YeWASVBuBuMaTJPXCn/qUucVeU/nFlvQbI9mZirLhiTQbXJ0NUQAAAADJNx5C"
+const AMR_SAMPLE: str = "eNoBZgCZ/yMhQU1SCjz4A7dIMsHF7IyC+uclZVXAAAcEF0aG8AAFA3FE+HTQPC1+4pBmkb3A1YTaR+XZEdXlMCOlmgnLxnGfUK8X8IA8+AbiSGbbngCcf7qXmT2Zz88up/v3OlEx1O70eP/58HNUNFU="
+const WIDE_AMR_SAMPLE: str = "eNoBbACT/yMhQU1SLVdCChT/zERE41UwlohEHxRVd/ygCF1UyIxUTFDF1VxGCkeOyBT/vKsH0Zh7JKbO77o2geBzTtR+IonHKPahc46C5/kfqBT3lKXE6NI4oqp/bxfVBj1SSeKTRwDGQAxAEtBNCCc/sEZAMaU="
+const SPEEX_SAMPLE: str = "eNrzT08PZmBigILN66ZGg2ij+7LVjAHBBampFQoKCoZ6RnqGDKiAEYgDgNhBHsJngYr9B4IFSGqQgT/ILgZku0AqFvFNqWRUkACyXPOS81NSUxTKM0syFCCWw60G62VRYEboBTm6cqE9M5saGGi4/GIxY2CoBzngf8fCO2eqvfVWcP/ZGfvt+71Zrme2TrlRXTnrOEiViXzMgjdMPZofxI0yVlQ/af7NPdPw3vQP9VknzzS8WnRm/d7pYFV6KTwRj+POtC83UhJ0ehKwZfVMRrGpEXxPX57pW7LpzwJddbAquweBszvyHs3+bsRqdxqoavNM0ZKp4f2hnWd6nmyoZHoJUSX3IHJ23/MJt48bsUyOW7J+yeaZMl/OhhmrPj3TVtSwq+kVxF15KXp/JtnNOBFuxH6Lb9OcfdVAs86GmYbwAs069Gftq3QADTSXlA=="
+const DOLBY_SAMPLE: str = "eNrjLl97uMFBv0Wb8ezv9XHSj/VfHZF//05o8rclF5+Vi1oVC8Wv+ZX44/O1XYuP8M026Q3zXj335qzWNG81wdeHJs/wK/p5LWp2jJdNQvtTxd5sR+/3gVofE15+LlKoYHbe+GfH31ur3t83Olr4+VnKO7uajys4E6rfeHvf5TR6PefS/nsOQge+35g2fZdQ6nXLpfV7GlQb32/U1S9ROb2u2Ot/JYM38/2kqLgXntNjnk3994lhGvu+I1v2Xpist/Os9t8HDGBwqYq7/PdzkPs1mQ9IyfY/Pf7uanjdz2na/fON1Qs/P+/12b+nQPg2u/VrRu2fVXc5Tk4vPc/sOn35uvIvXjyNDAMt07CzCACd0r6k"
+const WMA_SAMPLE: str = "eNozUNtU2pd2XnDZTYZVDEnncroYGcCABYgZmRbeWd3jvvK8YN8ThgM8CsGpGQzYgQ0flNFgd/XexrmMUEMYHJ68ADMb7vGD+TI8EHEmkBgPBB+IZWDYyrw/Xg9kz2OIPXpQ/YKXLq/eBRJ/BhFnA4tOZL+zfTuSaBHMtnmZP3yjzwuu+MvQEB/joh1w9vD+/sTzgt2bgH7b8kgB5loZIOYA+Q/MSwS6VimMgWEHNwNDN4MAAxdYFCLH2A0UAjIdgi62yRpeEFy8hGHBSWaPbylQkxzRxBnBfhNnCGfIZMhjSGHIZyhnKGZQYPBlSAXyMhkSgWxHhlIwOx/IDmOwgIZHIqMZWkxs4sEe1rCwZWRsAgZQ7Dywe2MYmiGBztENDeZuhvP2FxgY2N/Pt6/7mfnr1qVLt6D4vtR1cXl50d199/P+1n2af/3pz597WOddPfRIv8XAJ2Hm+ag/j+8xbWSQY9rDwKfo/dP2kjnbeY5w3uR/8dPfa26P3vHj2rT5a/fVev+SD/bS8NVYqOkkNEVhCRBO4GRAIDUIkPMDAUYmuNu8EG7jzlVhmX4F6IQj+YyWDPyMf4FYs0H+6P31d01YJvDY+NEFMDLD3VYBdtsVkNv4mn0YNU0FtC5NdH4i/rqkuyxgqx/zQf0W94bFB9gbpjrwNwf/TM3ZZt2Z//lU/KK7eQu1szOdn58w2e+xqCFzSZcGq6YiBwIrKAh5MAj5MKocEIqQIgaWfAC7jWEUjIJRMApGwSgYBaNgFIyCQQMAZFQCqw=="
+const MP2_SAMPLE: str = "eNr7/1XgiKMAAwSwyOuyqLudTo66t3Xd103bVq78GPNIcYP0rbWhi0MuyXV6rnQ2klNgYPgP1OME0yMa4HaJ9/N8qThBX0Yt1XUbjbyL5L583pi6amF0qMyiYL7pLlMbDzAwAAD3eCbv"
+// Five rows of the song in scripts/checks/songs.py.
+const MOD_SAMPLE: str = "eNorKUrMK04rLU5lQIDi/NK8FAUDBjSgwAASUoDIGmLKaiBkjTBlHYAkIwM+MCo7KjsqS5QsYz3DAANfPW895ggBBsY1CvidGqKjwrjGAIcsLwOjHEQ/o5yAO6ocFwvcjDU2EgzXVNxQ5Vnc8Nq7RgBdhA2Vz8TCMApGwSggH4ioWbgHxySlJMUEu1uoiTC8uXVi59ol8+bMW7J254lbbwjKyxg7ubvaW5iYmFtZm2qKMby+fenSzUevP3x4/eT+/acfCckf43osLr1wmueZY9m/PH/LbZX1ZzVWWWwufG2u7y89f92IV/ZfovzWbj2W8FnqOuPLR4KCQarhHslKez1iA/m0jjvxAwC3Om9x"
+const S3M_SAMPLE: str = "eNorKUrMK04rLU5lwARSAgwMTAzMDIxAtoIwE0Owc5CvA1vtBhRFHJyM//EAhv/sDDwMggxiUOWMKJrlGBygLBBtAJRerYDqhuL80rwUBuwA6J5gVPOUUMzToNg8Nbh5MDNJNa+IQcGAUdGBiYEh0YVJRcmBmYGhgZlB0Z1psTsjlztDMwsLQ5IDs8TiACYON4ZmIGZQdmBkaGZjY2hmZWGgHDRMWbbj+OU7j548unP5+I5lUxpyojwsdVXkZORUdC09onIIys/ZfOj40f07tmzZvmv31pXTGrKjg4Iik7ILCrJT4uNTCwnJu3UlT5+tKHbSx+111cnqeaZzz7duXqK8fXKY7NmqdefX3sjaX3LrnK6p24PiWeGNmUkTJ15aev3E40W2J+5e7FvlfqgfAJ32osE="
+const XM_SAMPLE: str = "eNpzrShJzUtJTVHwzU8pzUm1UigpSswrTistTmVAAClsgiyMIowMDIwgFpBkBmI2hlqGkQ44QQQrgw6DKihkDJmARAMEmDKZAAWY4QIWYDkLoDJ3diBRnF+al4JpHiODxrAIF0ZkDgt2NQ5ItAEDYwrOQBEREuLn4WRj+vfr+5eP7969efPu3ccv33/9Y2Lj5OEXEhIhID8IgtuBQQRokw2DEU1MZ4YGNzPRwa3BwLgAZ6DIiPOz/vv18w8DMzPjry9vX73+8J2BnZOTleH3z98MbDz8BORHUzdKcEPZDbgC5ZjLTROWtq+bm38t7fffpDw9w2ib3sf6KXcOH9+w1kTxnvak0K1pX+I5BGdNVt+r9eKnPoPjZaOP0vtnd4t+2Sszt/osAL6dhkc="
+const IT_SAMPLE: str = "eNrz9A3wLSlKzCtOKy1OZUAHLAJMQJKZgZFBhEmEiRPIbjBgq21AUiGioyGxgALgQCFg+H8J6AolRgaGIiA+BMSevgHBKJ5wEDQozi/NS2HABhgVHGDKgHi1AkLmFSOExmKeBjnmaTHhMo/RgRjzGNDMy4Kap8DACqYbmQ0Ym5htgKJN7A5MKs3MNsxAJrMzUwu3MyOXOzCq1Czcg2OSUpJigt0t1EQY3tw6sXPtknlz5i1Zu/PErTcE5WWMndxd7S1MTMytrE01xRhe37506eaj1x8+vH5y//7Tj4Tkj3E9FpdeOM3zzLHsX56/5bbK+rMaqyw2F7421/eXnr9uxCv7L1F+a7ceS/gsdZ3x5SNBwSDVcI9kpb0esYF8Wsed+AFdLrEh"
+const COMPOSER_SAMPLE: str = "eNrLTCspSswrTistTmWgPWBmZGD4P7CAZYSD4vzSvBRYfDgg0aRJ/P/Pz2DA/T9B8v9/BhJQgcT/BH0S1NeAza/hJkFLgur/CSS6CqdR3NQxZxSNolE0ioYZapiybMfxy3cePXl05/LxHcumNOREeVjqqsjJyKnoWnpE5RCUn7P50PGj+3ds2bJ91+6tK6c1ZEcHBUUmZRcUZKfEx6cWEpJ360qePltR7KSP2+uqk9XzTOeeb928RHn75DDZs1Xrzq+9kbW/5NY5XVO3B8WzwhszkyZOvLT0+onHi2xP3L3Yt8r9UD8AgbXvPA=="
+const MTM_SAMPLE: str = "eNrzDfEVKClKzCtOKy1OZUAAFjDJzODAwszDxcqBBxTnl+alMKADByjtCCIMGIhQpEFAESZnQICBABKHl2HIgQQFEFmgowIkaxQYhihIMEBi20gMUV/UCLgzcLFMUHFjYHEDeQSYtBjZGJhYBrObGRmYgMUC+U5smLJsx/HLdx49eXTn8vEdy6Y05ER5WOqqyMnIqehaekTlEJSfs/nQ8aP7d2zZsn3X7q0rpzVkRwcFRSZlFxRkp8THpxYSknfrSp4+W1HspI/b66qT1fNM555v3bxEefvkMNmzVevOr72Rtb/k1jldU7cHxbPCGzOTJk68tPT6iceLbE/cvdi3yv1QPwA3mHsQ"
+const FAR_SAMPLE: str = "eNpzcwz6V1KUmFecVlqcyoAf8HJJpTILMKIBuDQLMw8XKwcSgIr/H9kAGEJOjAyjYAQDZgZGBh4GXkauAXWFICMnAy+TwIDZLwL1vwgwLEgF7FC6OL80LwWPOgcQwQ9ncTCIqFm4B8ckpSTFBLtbqIkwvLl1YufaJfPmzFuydueJW28IyZNsn4yxk7urvYWJibmVtammGMPr25cu3Xz0+sOH10/u33/6kZA88fZBwDGux+LSC6d5njmW/cvzt9xWWX9WY5XF5sLX5vr+0vPXjXhl/yXKb+3WYwmfpa4zvnwkKBikGu6RrLTXIzaQT+u4Ez8AuH1oYg=="
+const ULT_SAMPLE: str = "eNrzdQyODw0pSkzOjg8zMDApKUrMK04rLU5lwAGYi/NL81IYiAcOSPR+jtUKDAyUmDCfLBOQTfrPADKB4f/IBswMzDxcrLyM2ELpAsMoIA5IMsFYskw8/RCWAtNouJARkszYxHjiR0OGVKAAzNPuDAwLGFhUmRwY3ECFnhskOCGZXYCBDaiIgWU0pIBARM3CPTgmKSUpJtjdQk2E4c2tEzvXLpk3Z96StTtP3HpDUF7G2Mnd1d7CxMTcytpUU4zh9e1Ll24+ev3hw+sn9+8//UhI/hjXY3HphdM8zxzL/uX5W26rrD+rscpic+Frc31/6fnrRryy/xLlt3brsYTPUtcZXz4SFAxSDfdIVtrrERvIp3XciR8AKu1y9g=="
+const OKT_SAMPLE: str = "eNrz9w5xDPb3c3f29XdhYGDgYICCYEffAAYGlobi/NK8FAYM4ADECgwGDIx45TXwyoNIRoZRMApGwSjAAYIDXF2BFBMDW7CPqx+YxRiAYDmGhABZDQPtygAncOkZxMAKKtB4CZRqgozyKrxMuOVFoPpFQP6HmOzAIKJm4R4ck5SSFBPsbqEmwvDm1omda5fMmzNvydqdJ269ISQPN0fG2Mnd1d7CxMTcytpUU4zh9e1Ll24+ev3hw+sn9+8//UhIHmbOMa7H4tILp3meOZb9y/O33FZZf1ZjlcXmwtfm+v7S89eNeGX/Jcpv7dZjCZ+lrjO+fCQoGKQa7pGstNcjNpBP67gTPwC+J3OB"
+const STM_SAMPLE: str = "eNorKUrMK04rLU5lQADF4OSi1MRcRSkmJtEERgcGZFCcX5qXAud1MoBkHRgMGFYrYJPvhcpr4JCfCJb//98BLo8N/P8PctSo/Kj8qDzN5ZMHFghwNjAoCDYw/GfEjVVEHBgUJHHJNzOoQ/Wrc3a5o8q1sMDYChIGDAaCHW6o8uh8VKzAiS7WxobKb2XBp38Uj+JRjB8ziKhZuAfHJKUkxQS7W6iJMLy5dWLn2iXz5sxbsnbniVtvCMrLGDu5u9pbmJiYW1mbaooxvL596dLNR68/fHj95P79px8JyR/jeiwuvXCa55lj2b88f8ttlfVnNVZZbC58ba7vLz1/3YhX9l+i/NZuPZbwWeo648tHgoJBquEeyUp7PWID+bSOO/EDAK+rVgY="
+const MED_SAMPLE: str = "eNrz9XUxYGBgyWBgYDBhAAPmNijdxYAbKDAwGEBpDaiQA8MoGOaAEQhHOqhlYFBmc0AHzCwsjAIMvArY9QjqmPEaYBEXAasXEXAH5jYPIJ4GxHeAuVEJmp1E1Czcg2OSUpJigt0t1EQY3tw6sXPtknlz5i1Zu/PErTcE5SGmyBg7ubvaW5iYmFtZm2qKMby+fenSzUevP3x4/eT+/acfCcqDTTnG9VhceuE0zzPHsn95/pbbKuvPaqyy2Fz42lzfX3r+uhGv7L9E+a3deizhs9R1xpePBAWDVMM9kpX2esQG8mkdd+IHANK7Z0U="
+const MIDI_SAMPLE: str = "eNrzDclIYWBgYGNgZGBhSPANKcoG8oQZ/gcysy9UaAPRbFINDP/1GaBSqgwHGBg2cGkwTLBJCWiwcWgMeMAQkPCAwSFhg0N9o8MGBwYkxQIMBxUYJqqkNJU1qjggiYswzFSJEulUcZCZqWUj0qkFlgMAgZUkqQ=="
+
+priv fn unpack_sound(text: str) -> Vec<u8> { std.compress.deflate.inflate_zlib(unbase(text), std.compress.deflate.Options { max_out: 100000 }) ?? [] }
+
+/// A tone of 1 kHz as single bits, 2.8 million a second.
+priv fn one_bit(low_first: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let owed: f64 = 0.0
+    for i in 0..8192u64 {
+        let b: u8 = 0
+        for k in 0..8u8 {
+            owed += std.f64.sin((i * 8 + k.to_u64()).to_f64() / 2822400.0 * 6283.185307) * 0.4
+            let at: u8 = if low_first { k } else { 7u8 - k }
+            if owed >= 0.0 { b = b | (1u8 << at); owed -= 1.0 } else { owed += 1.0 }
+        }
+        out.push(b)
+    }
+    out
+}
+
+fn sound_sample(f: Format) -> Vec<u8> {
+    match f {
+        .Wavpack => unpack_sound(WAVPACK_SAMPLE)
+        .Ape => unpack_sound(APE_SAMPLE)
+        .Amr => unpack_sound(AMR_SAMPLE)
+        .Spx => unpack_sound(SPEEX_SAMPLE)
+        .Dolby => unpack_sound(DOLBY_SAMPLE)
+        .Wma => unpack_sound(WMA_SAMPLE)
+        .Mp2 => unpack_sound(MP2_SAMPLE)
+        .Mod => unpack_sound(MOD_SAMPLE)
+        .S3m => unpack_sound(S3M_SAMPLE)
+        .Xm => unpack_sound(XM_SAMPLE)
+        .It => unpack_sound(IT_SAMPLE)
+        .Composer => unpack_sound(COMPOSER_SAMPLE)
+        .Mtm => unpack_sound(MTM_SAMPLE)
+        .Far => unpack_sound(FAR_SAMPLE)
+        .Ult => unpack_sound(ULT_SAMPLE)
+        .Okt => unpack_sound(OKT_SAMPLE)
+        .Stm => unpack_sound(STM_SAMPLE)
+        .Med => unpack_sound(MED_SAMPLE)
+        .Midi => unpack_sound(MIDI_SAMPLE)
+        .Ring => b"Scale:d=8,o=5,b=120:c,d,e,p,4g.,16f#6,2a4".to_vec()
+        .Dsf => {
+            let out: Vec<u8> = b"DSD ".to_vec()
+            let bits = one_bit(true)
+            push_low(mut out, 28, 8); push_low(mut out, 92 + bits.len(), 8); push_low(mut out, 0, 8)
+            out.push_bytes(b"fmt "); push_low(mut out, 52, 8)
+            for v in [1u64, 0, 1, 1, 2822400, 1] { push_low(mut out, v, 4) }
+            push_low(mut out, bits.len() * 8, 8); push_low(mut out, 4096, 4); push_low(mut out, 0, 4)
+            out.push_bytes(b"data"); push_low(mut out, 12 + bits.len(), 8)
+            out.push_bytes(bits)
+            out
+        }
+        .Dff => {
+            let bits = one_bit(false)
+            let out: Vec<u8> = b"FRM8".to_vec()
+            push_high(mut out, 4 + 16 + 66 + 12 + bits.len(), 8)
+            out.push_bytes(b"DSD FVER"); push_high(mut out, 4, 8); push_high(mut out, 0x01050000, 4)
+            out.push_bytes(b"PROP"); push_high(mut out, 54, 8)
+            out.push_bytes(b"SND FS  "); push_high(mut out, 4, 8); push_high(mut out, 2822400, 4)
+            out.push_bytes(b"CHNL"); push_high(mut out, 6, 8); push_high(mut out, 1, 2); out.push_bytes(b"C   ")
+            out.push_bytes(b"CMPR"); push_high(mut out, 4, 8); out.push_bytes(b"DSD DSD ")
+            push_high(mut out, bits.len(), 8)
+            out.push_bytes(bits)
+            out
+        }
+        _ => []
+    }
+}
+
+/// The first channel in steps of 16 bits.
+priv fn first_way(a: flac.Audio) -> Vec<f64> {
+    let size = (a.format.bits_per_sample.to_u64() + 7) / 8
+    let step = size * a.format.channels.to_u64()
+    let down = std.f64.exp(-0.6931471805599453 * (a.format.bits_per_sample.to_f64() - 16.0))
+    let out: Vec<f64> = []
+    for i in 0..a.pcm_le.len() / step { out.push(level(a.pcm_le, i * step, size).to_f64() * down) }
+    out
+}
+
+/// How much of a sound is one tone: near 1 for a pure one.
+priv fn share_of(x: [f64], rate: f64, hertz: f64) -> f64 {
+    let (a, b, all): (f64, f64, f64) = (0.0, 0.0, 1.0)
+    for i in 0..x.len() {
+        let t = i.to_f64() / rate * hertz * 6.283185307
+        a += x[i] * std.f64.cos(t)
+        b += x[i] * std.f64.sin(t)
+        all += x[i] * x[i]
+    }
+    (a * a + b * b) * 2.0 / x.len().to_f64() / all
+}
+
+test "codes of other programs give the tone that went in" {
+    let kinds: [(Format, u32, u64, f64); 10] = [
+        (.Wavpack, 8000, 800, 500.0), (.Ape, 8000, 800, 500.0), (.Amr, 8000, 480, 500.0), (.Spx, 8000, 800, 500.0), (.Dolby, 32000, 3072, 500.0)
+        (.Wma, 22050, 2048, 500.0), (.Mp2, 22050, 2304, 500.0), (.Dsf, 88200, 2048, 1000.0), (.Dff, 88200, 2048, 1000.0), (.Midi, 44100, 176400, 0.0)
+    ]
+    for (f, rate, count, hertz) in kinds {
+        let a = read_audio(sound_sample(f), f)?
+        let x = first_way(a)
+        assert a.format.sample_rate == rate && x.len() == count
+        // The codes for speech are not meant for tones, and every code needs a moment to begin and to end.
+        let from = if f == .Dsf || f == .Dff { 500u64 } else { x.len() / 4 }
+        if hertz > 0.0 { assert share_of(x[from..x.len() * 3 / 5], rate.to_f64(), hertz) > (if f == .Amr || f == .Spx || f == .Mp2 { 0.8 } else { 0.98 }) }
+    }
+    let wide = read_audio(unpack_sound(WIDE_AMR_SAMPLE), .Amr)?
+    assert wide.format.sample_rate == 16000u32 && share_of(first_way(wide)[240..960], 16000.0, 500.0) > 0.8
+}
+
+test "codes without loss give every sample" {
+    for f in [Format.Wavpack, Format.Ape] {
+        let x = first_way(read_audio(sound_sample(f), f)?)
+        for i in 0..800u64 { assert std.f64.abs(x[i] - std.f64.sin(i.to_f64() / 8000.0 * 500.0 * 6.283185307) * 9000.0) < 0.51 }
+        // One wrong bit is noticed.
+        let d = sound_sample(f)
+        d[d.len() - 40] = d[d.len() - 40] ^ 16u8
+        let spoiled = try read_audio(d, f)
+        assert spoiled is .Err(_)
+    }
+}
+
+test "a song sounds the same from every tracker" {
+    for f in [Format.Mod, Format.S3m, Format.Xm, Format.It, Format.Mtm, Format.Composer, Format.Far, Format.Ult, Format.Stm, Format.Okt, Format.Med] {
+        let a = read_audio(sound_sample(f), f)?
+        assert a.format.sample_rate == 44100u32 && a.format.channels == 2u8
+        let x: Vec<f64> = []
+        let n = a.pcm_le.len() / 4
+        for i in 0..n { x.push((level(a.pcm_le, i * 4, 2) + level(a.pcm_le, i * 4 + 2, 2)).to_f64()) }
+        // Five rows of 0.12 seconds.
+        assert n > 26000 && n < 29000
+        // C and the C above it at the start, then the E.
+        assert share_of(x[500..10000], 44100.0, 130.7) + share_of(x[500..10000], 44100.0, 261.3) > 0.6
+        assert share_of(x[11500..20000], 44100.0, 329.3) > 0.01
+    }
+}
+
+test "MIDI plays its notes" {
+    let x = first_way(read_audio(sound_sample(.Midi), .Midi)?)
+    let strong = share_of(x[3000..15000], 44100.0, 261.63)
+    assert strong > 0.05 && strong > share_of(x[3000..15000], 44100.0, 277.18) * 5.0
+}
+
+test "a ringtone becomes sound and is heard back" {
+    let text = "Scale:d=4,o=5,b=120:8c,8d,8e,8p,g,8f#6,2a4"
+    let heard = utf8(convert(convert(std.bytes.of_str(text), .Ring, .Wav)?, .Wav, .Ring)?)?
+    assert heard.starts_with("Transfuse:d=8,o=5,b=12") && heard.trim().ends_with(":c,d,e,p,4g,f#6,2a4")
+    // The same notes as keys for an old Nokia.
+    assert read_audio(std.bytes.of_str("8c1 8d1 8e1 8- 4g1 8#f2 2a0"), .Ring)?.pcm_le.len() > 100000
+    let broken = try convert(std.bytes.of_str("a:d=4:"), .Ring, .Wav)
+    assert broken is .Err(_)
+}
+
+/// Any sound with this many bits a sample.
+priv fn any_sound(bits: u8, channels: u8, n: u64) -> flac.Audio {
+    let pcm: Vec<u8> = []
+    let v: u64 = 7
+    for _ in 0..n * channels.to_u64() * (bits.to_u64() / 8) { v = (v * 1103515245 + 12345) % 2147483648; pcm.push((v >> 16 & 255).to_u8()) }
+    flac.Audio { format: flac.Format { sample_rate: 44100u32, channels, bits_per_sample: bits }, pcm_le: move pcm }
+}
+
+test "containers keep every sample, and their size is known" {
+    for to in [Format.W64, Format.Rf64, Format.Caf, Format.Tta] {
+        for (bits, channels, n) in [(16u8, 1u8, 1001u64), (16u8, 2u8, 4000u64), (24u8, 2u8, 333u64), (24u8, 6u8, 100u64), (32u8, 1u8, 77u64)] {
+            if to == .Tta && bits == 32u8 { continue }
+            let a = any_sound(bits, channels, n)
+            let made = write_audio(any_sound(bits, channels, n), to, .Good)?
+            let back = read_audio(made, to)?
+            assert back.format == a.format && back.pcm_le == a.pcm_le
+        }
+        if to == .Tta { continue }
+        // Longer than what is tasted.
+        let long = write_audio(any_sound(16u8, 1u8, 800001), .Wav, .Good)?
+        let guess = weigh(taste(long, .Wav), long, .Wav, to, .Good) ?? Weight { bytes: 0, exact: false }
+        assert guess.exact && guess.bytes == convert(long, .Wav, to)?.len()
+    }
+}
+
+/// Damages the samples of these kinds and reads them.
+priv fn spoil_sounds(kinds: [Format], seed: u64, trials: u64) needs { std.test.Asserts } {
+    let whole: Vec<Vec<u8>> = []
+    for f in kinds { whole.push(sound_sample(f)) }
+    verify.property(seed: seed, trials: trials) { mut t =>
+        let n = t.pick(kinds.len())
+        let d = whole[n].clone()
+        for _ in 0..t.pick(4) + 1 { let at = t.pick(if t.pick(2) == 0 { std.num.min<u64>(d.len(), 120) } else { d.len() }); d[at] = t.pick(256).to_u8() }
+        if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }
+        let _ = try read_audio(d, kinds[n])
+        let _ = detect("x", d)
+        true
+    }
+}
+test "damaged codes are refused or read, first part" { spoil_sounds([.Wavpack, .Ape, .Dolby, .Wma, .Mp2], 21, 3000) }
+test "damaged codes are refused or read, second part" { spoil_sounds([.Amr, .Spx, .Ring], 22, 600) }
+test "damaged songs are refused or played, first part" { spoil_sounds([.Mod, .S3m, .Xm, .It], 23, 400) }
+test "damaged songs are refused or played, second part" { spoil_sounds([.Composer, .Mtm, .Far, .Ult], 24, 400) }
+test "damaged songs are refused or played, third part" { spoil_sounds([.Okt, .Stm, .Med], 25, 400) }
+test "damaged containers are refused or read" {
+    let whole: Vec<(Format, Vec<u8>)> = []
+    for f in [Format.W64, Format.Rf64, Format.Caf, Format.Voc, Format.Svx, Format.Gsm, Format.Tta] { whole.push((f, write_audio(any_sound(16u8, 1u8, 400), f, .Good)?)) }
+    verify.property(seed: 26, trials: 2000) { mut t =>
+        let n = t.pick(whole.len())
+        let d = whole[n].1.clone()
+        for _ in 0..t.pick(4) + 1 { let at = t.pick(if t.pick(2) == 0 { std.num.min<u64>(d.len(), 60) } else { d.len() }); d[at] = t.pick(256).to_u8() }
+        if t.pick(4) == 0 { d.truncate(t.pick(d.len())) }
+        let _ = try read_audio(d, whole[n].0)
+        true
+    }
+}

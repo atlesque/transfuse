@@ -89,7 +89,7 @@ priv fn mp3_next(d: [u8], from: u64) -> Option<u64> {
 }
 
 /// Skips the title, artist and cover at the front.
-priv fn mp3_start(d: [u8]) -> u64 {
+fn mp3_start(d: [u8]) -> u64 {
     let at: u64 = 0
     while at + 10 <= d.len() && starts(d[at..d.len()], b"ID3") {
         let size: u64 = 0
@@ -252,7 +252,7 @@ priv fn mp3_last(d: [u8], at: u64) -> u32 {
     ((v.to_u64() << (at % 8)) >> 8).to_u32() & 16777215
 }
 
-priv fn mp3_take(d: [u8], mut at: u64, n: u64) -> u64 {
+fn mp3_take(d: [u8], mut at: u64, n: u64) -> u64 {
     if n == 0 { return 0 }
     let v = mp3_peek(d, at) >> (24 - n).to_u32()
     at += n
@@ -556,11 +556,11 @@ priv fn mp3_cosines(mut a: [f32; 32], halves: [f32]) {
     }
 }
 
-/// From 18 steps of 32 bands to 576 samples.
+/// From steps of 32 bands to samples; there are 18 steps in half a frame.
 @overflow(wrap)
-priv fn Mp3.sound(mut m: Mp3, c: u64, mut out: Vec<i16>, at: u64, stride: u64) {
+fn Mp3.sound(mut m: Mp3, c: u64, mut out: Vec<i16>, at: u64, stride: u64, steps: u64) {
     let base = c * 1024
-    for t in 0..18u64 {
+    for t in 0..steps {
         let a: [f32; 32] = [0.0f32; 32]
         for i in 0..32u64 { a[i] = m.spare[t * 32 + i] }
         mp3_cosines(mut a, m.halves.view_of())
@@ -707,7 +707,7 @@ priv fn Mp3.frame(mut m: Mp3, h: Mp3Head, frame: [u8], side_at: u64, side_size: 
             for c in 0..ways {
                 m.bands(parts[g * 2 + c], h)
                 m.steps(parts[g * 2 + c], h, c)
-                m.sound(c, mut out, g * 576 * ways + c, ways)
+                m.sound(c, mut out, g * 576 * ways + c, ways, 18)
             }
         }
     }

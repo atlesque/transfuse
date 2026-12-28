@@ -1,0 +1,294 @@
+/// DSD: one bit at a time, millions a second, as on a Super Audio CD. DSF and DFF files hold it, the second also packed as DST.
+namespace transfuse
+
+priv fn dsd_bad() -> Error { Error { message: "This DSD file is damaged and can't be read." } }
+
+/// Sound that comes out of one-bit samples: first eight at a time from tables, then at the rate that is kept.
+struct Dsd {
+    ways: u64, step: u64
+    /// For each eighth of the first filter, what every byte adds.
+    bytes: Vec<f32>, second: Vec<f32>
+    seen: Vec<[u8; 12]> = [], held: Vec<Vec<f32>> = []
+}
+
+/// A low pass of `n` numbers, half as strong at `edge` (as a part of the rate).
+priv fn dsd_filter(n: u64, edge: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() - (n - 1).to_f64() / 2.0
+        let r = 2.0 * t / n.to_f64()
+        let x = 10.0 * std.f64.sqrt(1.0 - r * r) / 2.0
+        let (term, all): (f64, f64) = (1.0, 1.0)
+        for k in 1..60u64 { term = term * (x / k.to_f64()) * (x / k.to_f64()); all += term }
+        let a = 2.0 * PI * edge * t
+        let v = (if t == 0.0 { 1.0 } else { std.f64.sin(a) / a }) * all
+        out.push(v)
+        sum += v
+    }
+    for i in 0..n { out[i] = out[i] / sum }
+    out
+}
+
+fn Dsd.of(ways: u64, step: u64) -> Dsd {
+    let first = dsd_filter(96, 0.0625)
+    let bytes: Vec<f32> = []
+    for j in 0..12u64 { for v in 0..256u64 {
+        let sum: f64 = 0.0
+        for k in 0..8u64 { sum += if ((v >> (7 - k).to_u32()) & 1) == 1 { first[j * 8 + k] } else { -first[j * 8 + k] } }
+        bytes.push(sum.to_f32())
+    } }
+    let second: Vec<f32> = []
+    for v in dsd_filter(40 * step, 0.5 / step.to_f64()) { second.push((v * 8388608.0).to_f32()) }
+    let d = Dsd { ways, step, bytes, second }
+    // Alternating bits are silence.
+    for _ in 0..ways { d.seen.push([0x69; 12]); d.held.push(Vec.filled(40 * step - 20 * step - 1, 0.0f32)) }
+    d
+}
+
+/// Eight bits of one channel, the first in the highest place.
+@inline @overflow(wrap)
+priv fn Dsd.take(mut s: Dsd, c: u64, v: u8) {
+    let sum = s.bytes[v.to_u64() + 11 * 256]
+    for j in 0..11u64 { let w = s.seen[c][j + 1]; s.seen[c][j] = w; sum += s.bytes[j * 256 + w.to_u64()] }
+    s.seen[c][11] = v
+    s.held[c].push(sum)
+}
+
+/// What is ready, as 24 bits.
+@overflow(wrap)
+priv fn Dsd.give(mut s: Dsd, mut pcm: Vec<u8>) {
+    let long = s.second.len()
+    let have = s.held[0].len()
+    if have < long { return }
+    let n = (have - long) / s.step + 1
+    for i in 0..n { for c in 0..s.ways {
+        let sum: f32 = 0.0
+        let (a, b) = (i * s.step, i * s.step + long - 1)
+        for k in 0..long / 2 { sum += s.second[k] * (s.held[c][a + k] + s.held[c][b - k]) }
+        let v = std.num.clamp<f32>(std.f32.round(sum), -8388608.0, 8388607.0).to_i32()
+        pcm.push((v & 255).to_u8()); pcm.push(((v >> 8) & 255).to_u8()); pcm.push(((v >> 16) & 255).to_u8())
+    } }
+    for c in 0..s.ways { s.held[c] = s.held[c][n * s.step..have].to_vec() }
+}
+
+priv fn dsd_turned() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in 0..256u64 { let r: u64 = 0; for k in 0..8u64 { r = r * 2 + ((v >> k.to_u32()) & 1) }; out.push(r.to_u8()) }
+    out
+}
+
+/// The rate that is kept: near 88200, a whole part of what there is.
+priv fn dsd_step(ways: u64, rate: u64, bytes: u64) -> u64 fails { Error } {
+    if ways == 0 || ways > 6 || rate < 1000000 || rate > 50000000 || rate % 8 != 0 { fail dsd_bad() }
+    let step = std.num.max<u64>(rate / 8 / 88200, 1)
+    if rate / 8 % step != 0 { fail dsd_bad() }
+    if bytes / step * 3 > MAX_PCM { fail Error { message: "This DSD file is too long to convert here." } }
+    step
+}
+
+priv fn Dsd.done(mut s: Dsd, rate: u64, frames: u64, mut pcm: Vec<u8>) -> flac.Audio fails { Error } {
+    for _ in 0..20 * s.step { for c in 0..s.ways { s.take(c, 0x69) } }
+    s.give(mut pcm)
+    pcm.truncate(frames * s.ways * 3)
+    if pcm.len() == 0 { fail Error { message: "This DSD file holds no sound." } }
+    flac.Audio { format: flac.Format { sample_rate: (rate / 8 / s.step).to_u32(), channels: s.ways.to_u8(), bits_per_sample: 24 }, pcm_le: pcm.clone() }
+}
+
+fn read_dsf(all: [u8]) -> flac.Audio fails { Error } {
+    let d = all[mp3_start(all)..all.len()]
+    if d.len() < 92 || !starts(d, b"DSD ") || !starts(d[28..32], b"fmt ") { fail dsd_bad() }
+    let at = 28 + LITTLE.u64(d, 32)
+    let (ways, rate, order, count, block) = (LITTLE.u32(d, 52), LITTLE.u32(d, 56), LITTLE.u32(d, 60), LITTLE.u64(d, 64), LITTLE.u32(d, 72))
+    if at < 80 || at > d.len() || d.len() - at < 12 || !starts(d[at..d.len()], b"data") || LITTLE.u32(d, 44) != 0 || block == 0 || block > 1048576 { fail dsd_bad() }
+    let step = dsd_step(ways, rate, d.len())?
+    let s = Dsd.of(ways, step)
+    let turned = dsd_turned()
+    let pcm: Vec<u8> = []
+    let from = at + 12
+    // Whole blocks of each channel in turn; the last ones are filled up.
+    let long = std.num.min<u64>((d.len() - from) / ways, (count + 7) / 8)
+    let p: u64 = 0
+    while p < long {
+        let n = std.num.min<u64>(block, long - p)
+        for c in 0..ways {
+            let b = from + p * ways + c * block
+            for i in 0..n { let v: u8 = if b + i < d.len() { d[b + i] } else { 0x96 }; s.take(c, if order == 1 { turned[v.to_u64()] } else { v }) }
+        }
+        s.give(mut pcm)
+        p += n
+    }
+    s.done(rate, (long + step - 1) / step, mut pcm)?
+}
+
+fn read_dff(all: [u8]) -> flac.Audio fails { Error } {
+    let d = all[mp3_start(all)..all.len()]
+    if d.len() < 16 || !starts(d, b"FRM8") || !starts(d[12..16], b"DSD ") { fail dsd_bad() }
+    let (at, ways, rate, packed): (u64, u64, u64, bool) = (16, 0, 0, false)
+    let sound: Option<(u64, u64)> = .None
+    while at + 12 <= d.len() && sound is .None {
+        let n = std.num.min<u64>(BIG.u64(d, at + 4), d.len() - at - 12)
+        let b = d[at + 12..at + 12 + n]
+        if starts(d[at..at + 4], b"PROP") && starts(b, b"SND ") {
+            let i: u64 = 4
+            while i + 12 <= n {
+                let m = std.num.min<u64>(BIG.u64(b, i + 4), n - i - 12)
+                let v = b[i + 12..i + 12 + m]
+                if starts(b[i..i + 4], b"FS  ") && m >= 4 { rate = BIG.u32(v, 0) }
+                if starts(b[i..i + 4], b"CHNL") && m >= 2 { ways = BIG.u16(v, 0) }
+                if starts(b[i..i + 4], b"CMPR") && m >= 4 { packed = starts(v, b"DST ") }
+                i += 12 + (m + 1) / 2 * 2
+            }
+        }
+        if starts(d[at..at + 4], b"DSD ") || starts(d[at..at + 4], b"DST ") { sound = .Some((at + 12, at + 12 + n)) }
+        at += 12 + (n + 1) / 2 * 2
+    }
+    let .Some((from, to)) = sound else { fail dsd_bad() }
+    let pcm: Vec<u8> = []
+    if !packed {
+        let step = dsd_step(ways, rate, to - from)?
+        let s = Dsd.of(ways, step)
+        let long = (to - from) / ways
+        for p in 0..long {
+            for c in 0..ways { s.take(c, d[from + p * ways + c]) }
+            if p % 4096 == 4095 { s.give(mut pcm) }
+        }
+        return s.done(rate, (long + step - 1) / step, mut pcm)?
+    }
+    // Packed: one frame for every 75th of a second.
+    let each = rate / 75 / 8
+    let frames: Vec<(u64, u64)> = []
+    let i = from
+    while i + 12 <= to {
+        let n = BIG.u64(d, i + 4)
+        if n > to - i - 12 { break }
+        if starts(d[i..i + 4], b"DSTF") { frames.push((i + 12, i + 12 + n)) }
+        i += 12 + (n + 1) / 2 * 2
+    }
+    if rate % 600 != 0 || ways == 0 || frames.len() == 0 { fail dsd_bad() }
+    let step = dsd_step(ways, rate, frames.len() * each * ways)?
+    let s = Dsd.of(ways, step)
+    let bad: u64 = 0
+    for f in frames {
+        let out: Vec<u8> = Vec.filled(each * ways, 0u8)
+        if !dst_frame(d[f.0..f.1], ways, mut out) { bad += 1; for k in 0..out.len() { out[k] = 0x69 } }
+        for p in 0..each { for c in 0..ways { s.take(c, out[p * ways + c]) } }
+        s.give(mut pcm)
+    }
+    if bad * 2 > frames.len() { fail dsd_bad() }
+    s.done(rate, (frames.len() * each + step - 1) / step, mut pcm)?
+}
+
+/// The filters or the chances of a packed frame: up to 128 numbers for each.
+struct DstTable { n: u64 = 1, of: Vec<u64>, long: Vec<u64> = [], v: Vec<Vec<i32>> = [] }
+
+/// Which table each channel uses.
+priv fn dst_map(mut b: AacBits, ways: u64) -> Option<DstTable> {
+    let t = DstTable { of: Vec.filled(ways, 0u64) }
+    if b.take(1) == 1 { return .Some(t) }
+    for c in 1..ways {
+        let k = b.take(log2_up(t.n))
+        if k > t.n { return .None }
+        t.of[c] = k
+        if k == t.n { t.n += 1 }
+    }
+    .Some(t)
+}
+
+const DST_FILTER_GUESS: [[i32; 3]; 3] = [[-8, 0, 0], [-16, 8, 0], [-9, -5, 6]]
+const DST_CHANCE_GUESS: [[i32; 3]; 3] = [[-8, 0, 0], [-16, 8, 0], [-24, 24, -8]]
+
+priv fn DstTable.read(mut t: DstTable, mut b: AacBits, chances: bool) -> bool {
+    let bits: u64 = if chances { 7 } else { 9 }
+    for _ in 0..t.n {
+        let n = b.take(if chances { 6 } else { 7 }) + 1
+        let v: Vec<i32> = []
+        let plain = n
+        let how: u64 = 0
+        let guessed = b.take(1) == 1
+        if guessed { how = b.take(2); if how == 3 { return false }; plain = std.num.min<u64>(how + 1, n) }
+        for _ in 0..plain {
+            let x = b.take(bits).to_i32()
+            v.push(if chances { x + 1 } else if x > 255 { x - 512 } else { x })
+        }
+        if guessed {
+            let low = b.take(3)
+            while v.len() < n {
+                let sum: i32 = 0
+                for k in 0..how + 1 { sum += (if chances { DST_CHANCE_GUESS[how][k] } else { DST_FILTER_GUESS[how][k] }) * v[v.len() - 1 - k] }
+                let q: u64 = 0
+                while b.take(1) == 0 { q += 1; if q > 1024 || b.at > b.d.len() * 8 { return false } }
+                let x = ((q << low.to_u32()) + b.take(low)).to_i32()
+                if x != 0 && b.take(1) == 1 { x = -x }
+                x = if sum >= 0 { x - (sum + 4) / 8 } else { x + (3 - sum) / 8 }
+                if (chances && (x < 1 || x > 128)) || x > 255 || x < -256 { return false }
+                v.push(x)
+            }
+        }
+        t.long.push(n); t.v.push(v)
+    }
+    true
+}
+
+/// Unpacks a frame: every bit is guessed from the 128 before it, and only the surprises are stored.
+@overflow(wrap)
+priv fn dst_frame(d: [u8], ways: u64, mut out: Vec<u8>) -> bool {
+    let b = AacBits { d: d.to_vec() }
+    if b.take(1) == 0 {
+        if b.take(7) % 64 != 0 || d.len() - 1 < out.len() { return false }
+        for i in 0..out.len() { out[i] = d[i + 1] }
+        return true
+    }
+    // One division for all channels is the only one that is ever used.
+    if b.take(3) != 7 { return false }
+    let same = b.take(1) == 1
+    let .Some(filters) = dst_map(mut b, ways) else { return false }
+    let chances = filters.clone()
+    if !same { let .Some(t) = dst_map(mut b, ways) else { return false }; chances = t }
+    let half: Vec<bool> = []
+    for _ in 0..ways { half.push(b.take(1) == 1) }
+    if !filters.read(mut b, false) || !chances.read(mut b, true) { return false }
+    if b.take(1) == 1 { return false }
+    // What each byte of the past adds to the guess.
+    let sums: Vec<i32> = []
+    for f in 0..filters.n { for j in 0..16u64 { for v in 0..256u64 {
+        let sum: i32 = 0
+        for k in 0..8u64 { let i = j * 8 + k; if i < filters.long[f] { sum += if ((v >> k.to_u32()) & 1) == 1 { filters.v[f][i] } else { -filters.v[f][i] } } }
+        sums.push(sum)
+    } } }
+    let (a, c): (u32, u32) = (4095, b.take(12).to_u32())
+    let first = (filters.v[0][0] & 127).to_u32()
+    let chance: u32 = 0
+    for k in 0..7u32 { chance = chance * 2 + ((first >> k) & 1) }
+    chance += 1
+    let past: Vec<[u8; 16]> = []
+    for _ in 0..ways { past.push([0xaa; 16]) }
+    let n = out.len() / ways * 8
+    // The first bit is only for show.
+    for i in 0..n * ways + 1 {
+        let (ch, t): (u64, u64) = if i == 0 { (0, 0) } else { ((i - 1) % ways, (i - 1) / ways) }
+        let guess: i32 = 0
+        let f = filters.of[ch]
+        let bytes = (filters.long[f] + 7) / 8
+        if i > 0 {
+            for j in 0..bytes { guess += sums[(f * 16 + j) * 256 + past[ch][j].to_u64()] }
+            if half[ch] && t < filters.long[f] { chance = 128 }
+            else {
+                let g = chances.of[ch]
+                let at = ((if guess < 0 { -guess } else { guess }) >> 3).to_u64()
+                chance = chances.v[g][std.num.min<u64>(at, chances.long[g] - 1)].to_u32()
+            }
+        }
+        let q = ((a >> 8) | ((a >> 7) & 1)) * chance
+        let rest = a - q
+        let wrong = c >= rest
+        if wrong { a = q; c -= rest } else { a = rest }
+        while a < 2048 { a = a * 2; c = c * 2 + b.take(1).to_u32() }
+        if i == 0 { continue }
+        let bit = (guess < 0) == wrong
+        if bit { out[t / 8 * ways + ch] = out[t / 8 * ways + ch] | (128u8 >> (t % 8).to_u8()) }
+        let carry: u8 = if bit { 1 } else { 0 }
+        for j in 0..bytes { let v = past[ch][j]; past[ch][j] = (v << 1) | carry; carry = v >> 7 }
+    }
+    b.at <= d.len() * 8 + 32
+}

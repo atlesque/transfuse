@@ -12,12 +12,12 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Names |
 |---|---|
-| Transfuse knows them | 245 |
-| New in stage 1 or 2 below | 167 |
+| Transfuse knows them | 287 |
+| New in stage 1 or 2 below | 125 |
 | Rare, to look at later | 619 |
 | Left out, with a reason | 225 |
 
-"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
+"Knows" is not always both ways: SVG, PSD, XLS, SQLite, GeoJSON, OSM, HAR, JSON5, DBF, DIF, WK1, 7-Zip, RAR, LHA, font collections, OpenEXR, DICOM, EPS, EMF, WMF, the files of GIMP, Krita, OpenRaster, Aseprite and Piskel, and the 3D files STEP, IFC, FBX, USD, 3DS, KMZ, VOX, MD2, XYZ and PCD can only be opened, and so can the sound files AC3, WMA, AMR, APE, WavPack, MP2, Speex, DSD, MIDI and tracker music, and PDF gives only its text. The missing half is in stage 1 where it makes sense.
 
 ## How to work through it
 
@@ -28,11 +28,10 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 ## Next up
 
-1. More sound
-2. Markup and references
-3. Word and PowerPoint from before 2007, e-books, e-mail
-4. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
-5. Video
+1. Markup and references
+2. Word and PowerPoint from before 2007, e-books, e-mail
+3. AVIF, JPEG XL, JPEG XR, JPEG 2000 and camera raw
+4. Video
 
 ## Stage 1: what people use every day
 
@@ -176,21 +175,23 @@ ConvertX names 1,079 formats and convert 370, together 1,256. Counted on 27 Dece
 
 | | Format | Extensions | Goal | Size | In |
 |---|---|---|---|---|---|
-| ☐ | Dolby | ac3 eac3 ec3 | open | L | ConvertX |
-| ☐ | Windows Media | wma | open | L | ConvertX |
-| ☐ | Phone recordings | amr amrnb amrwb awb | open | L | ConvertX |
-| ☐ | Monkey's Audio | ape | open | M | ConvertX |
-| ☐ | WavPack | wv | open | M | ConvertX |
-| ☐ | True Audio | tta | open, save | S | ConvertX |
-| ☐ | Apple containers | caf qta | open, save | S | both |
-| ☐ | Large WAV | w64 rf64 | open, save | S | ConvertX |
-| ☐ | MPEG layers 1 and 2 | mp1 mp2 mpa m2a | open | S | ConvertX |
-| ☐ | Speex | spx | open | M | ConvertX |
-| ☐ | Tracker music | mod xm s3m it mptm mtm med 669 stm ult okt far | open | L | both |
-| ☐ | MIDI, with sounds of its own | mid midi | open | L | both |
-| ☐ | Old recordings | gsm voc 8svx iff | open, save | S | ConvertX |
-| ☐ | DSD | dsf dff | open | M | ConvertX |
-| ☐ | Ringtones | rtttl nokring | open, save | S | convert |
+| ☑ | Dolby | ac3 eac3 ec3 | open | L | ConvertX |
+| ☑ | Windows Media 7 to 9, Standard | wma | open | L | ConvertX |
+| ☐ | Windows Media Professional, Lossless and Voice | (also wma) | open | L | ConvertX |
+| ☑ | Phone recordings | amr amrnb amrwb awb | open | L | ConvertX |
+| ☑ | Monkey's Audio | ape | open | M | ConvertX |
+| ☑ | WavPack | wv | open | M | ConvertX |
+| ☑ | True Audio | tta | open, save | S | ConvertX |
+| ☑ | Apple's Core Audio | caf | open, save | S | both |
+| ☑ | QuickTime audio | qta | open | S | both |
+| ☑ | Large WAV | w64 rf64 | open, save | S | ConvertX |
+| ☑ | MPEG layers 1 and 2 | mp1 mp2 mpa m2a | open | S | ConvertX |
+| ☑ | Speex | spx | open | M | ConvertX |
+| ☑ | Tracker music | mod xm s3m it mptm mtm med 669 stm ult okt far | open | L | both |
+| ☑ | MIDI, with sounds of its own | mid midi | open | L | both |
+| ☑ | Old recordings | gsm voc 8svx iff | open, save | S | ConvertX |
+| ☑ | DSD | dsf dff | open | M | ConvertX |
+| ☑ | Ringtones | rtttl nokring | open, save | S | convert |
 
 ### Archives
 

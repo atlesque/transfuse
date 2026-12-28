@@ -1,0 +1,369 @@
+/// WavPack: lossless sound, and its lossy "hybrid" files. The way it works follows David Bryant's library (see THIRD-PARTY.md).
+///
+/// A block holds one or two channels. Up to sixteen simple guesses, each learning as it goes, were taken off the samples
+/// one after the other; what was left is stored in codes that follow how large the numbers are.
+namespace transfuse
+
+/// One guess: which past sample it looks at, how fast it learns, and what it knows.
+struct WvGuess { term: i64, pace: i64, weight: [i64; 2] = [0, 0], past: [[i64; 8]; 2] = [[0; 8]; 2] }
+
+/// How large the numbers of a channel are: three medians, and for lossy sound the level and how much may be left out.
+@derive(Copy)
+struct WvLevel { median: [u64; 3] = [0, 0, 0], slow: i64 = 0, limit: i64 = 0 }
+
+struct WvBlock {
+    d: [u8], flags: u64, ways: u64
+    guesses: Vec<WvGuess> = []
+    level: [WvLevel; 2] = [WvLevel {}; 2]
+    rate: [i64; 2] = [0, 0], drift: [i64; 2] = [0, 0]
+    zeros: u64 = 0, one_left: bool = false, zero_left: bool = false
+    /// Places of the codes, and of the lowest bits of 32-bit samples.
+    bits: LowBits, low: LowBits
+    has_low: bool = false, widest: u64 = 0
+    whole: [u64; 4] = [0, 0, 0, 0]
+    real: [u64; 4] = [0, 0, 0, 0]
+}
+
+const WV_RATES: [u64; 15] = [6000, 8000, 9600, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 192000]
+
+priv fn wv_bad() -> Error { Error { message: "This WavPack file is damaged and can't be read." } }
+
+@inline
+priv fn bits_in(v: u64) -> u64 { 64 - v.leading_zeros() }
+
+struct WvScale { up: Vec<i64>, down: Vec<i64> }
+priv fn WvScale.open() -> WvScale {
+    let s = WvScale { up: [], down: [] }
+    for i in 0..256u64 {
+        s.up.push(std.f64.round(256.0 * std.f64.pow(2.0, i.to_f64() / 256.0)).to_i64())
+        s.down.push(std.f64.round(256.0 * std.f64.log2(1.0 + i.to_f64() / 256.0)).to_i64())
+    }
+    s
+}
+
+/// From a logarithm in 256ths to the number.
+priv fn WvScale.number(s: WvScale, log: i64) -> i64 {
+    if log < 0 { return -s.number(-log) }
+    let v = s.up[(log & 255).to_u64()]
+    let n = log >> 8
+    if n <= 9 { v >> (9 - n) } else { (v << ((n - 9) & 31)) & 0xffffffff }
+}
+
+priv fn WvScale.log(s: WvScale, was: i64) -> i64 {
+    let v = was + (was >> 9)
+    let n = bits_in(v.to_u64()).to_i64()
+    (n << 8) + s.down[((if n < 9 { v << (9 - n) } else { v >> (n - 9) }) & 255).to_u64()]
+}
+
+priv fn wv_word(d: [u8], at: u64) -> i64 { short_at(d, at, false) }
+
+/// Learnt weights are stored in 8 bits.
+priv fn wv_weight(b: u8) -> i64 { let v = b.to_i64(); let w = (if v > 127 { v - 256 } else { v }) * 8; if w > 0 { w + ((w + 64) >> 7) } else { w } }
+
+/// A number that can be up to `most`, in as few bits as that allows.
+@overflow(wrap)
+priv fn wv_code(mut b: LowBits, most: u64) -> u64 {
+    if most == 0 { return 0 }
+    let n = bits_in(most)
+    let short = (1u64 << n.to_u32()) - most - 1
+    let v = b.take(n - 1)
+    if v < short { v } else { (v << 1) - short + b.take(1) }
+}
+
+/// A count written as its number of bits, then the bits.
+@overflow(wrap)
+priv fn wv_run(mut b: LowBits) -> u64 fails { Error } {
+    let n = b.ones()
+    if n > 32 { fail wv_bad() }
+    if n < 2 { return n }
+    b.take(n - 1) | (1u64 << (n - 1).to_u32())
+}
+
+/// How much a lossy file may leave out, from the bits it wants to spend.
+@overflow(wrap)
+priv fn WvBlock.limits(mut w: WvBlock, s: WvScale) {
+    let bits: [i64; 2] = [0, 0]
+    let slow: [i64; 2] = [0, 0]
+    for c in 0..w.ways { w.rate[c] = (w.rate[c] + w.drift[c]) & 0xffffffff; bits[c] = w.rate[c] >> 16; slow[c] = (w.level[c].slow + 128) >> 8 }
+    let by_level = (w.flags & 0x200) != 0
+    if by_level && w.ways == 2 && (w.flags & 0x400) != 0 {
+        let lean = (slow[1] - slow[0] + bits[1] + 1) >> 1
+        if lean > bits[0] { bits = [0, bits[0] * 2] } else if -lean > bits[0] { bits = [bits[0] * 2, 0] } else { bits = [bits[0] - lean, bits[0] + lean] }
+    }
+    for c in 0..w.ways {
+        w.level[c].limit = if !by_level { s.number(bits[c]) } else if slow[c] - bits[c] > -256 { s.number(slow[c] - bits[c] + 256) } else { 0 }
+    }
+}
+
+@overflow(wrap)
+priv fn WvBlock.next(mut w: WvBlock, s: WvScale, c: u64) -> i64 fails { Error } {
+    let hybrid = (w.flags & 8) != 0
+    if w.level[0].median[0] < 2 && w.level[1].median[0] < 2 && !w.zero_left && !w.one_left {
+        // Silence: a run of zeros.
+        if w.zeros > 0 {
+            w.zeros -= 1
+            if w.zeros > 0 { w.level[c].slow -= (w.level[c].slow + 128) >> 8; return 0 }
+        } else {
+            w.zeros = wv_run(mut w.bits)?
+            if w.zeros > 0 {
+                w.level[c].slow -= (w.level[c].slow + 128) >> 8
+                for k in 0..2u64 { w.level[k].median = [0, 0, 0] }
+                return 0
+            }
+        }
+    }
+    let n: u64 = 0
+    if w.zero_left { w.zero_left = false } else {
+        n = w.bits.ones()
+        if n > 16 { fail wv_bad() }
+        if n == 16 { n = 16 + wv_run(mut w.bits)? }
+        let odd = (n & 1) == 1
+        n = if w.one_left { n / 2 + 1 } else { n / 2 }
+        w.one_left = odd
+        w.zero_left = !odd
+    }
+    if hybrid && c == 0 { w.limits(s) }
+    // Below the first median, below the second, or some steps above.
+    let (low, step): (u64, u64) = (0, 0)
+    let m = w.level[c].median
+    for k in 0..3u64 {
+        let div = 128u64 >> k.to_u32()
+        step = (m[k] >> 4) + 1
+        if n == k { m[k] -= (m[k] + div - 2) / div * 2; break }
+        m[k] += (m[k] + div) / div * 5
+        if k < 2 { low += step } else { low += (n - 2) * step }
+    }
+    w.level[c].median = [m[0] & 0xffffffff, m[1] & 0xffffffff, m[2] & 0xffffffff]
+    low = low & 0x7fffffff
+    let high = (low + step - 1) & 0x7fffffff
+    if low > high { high = low }
+    let limit = w.level[c].limit.to_u64()
+    let mid = (high + low + 1) >> 1
+    if limit == 0 { mid = wv_code(mut w.bits, high - low) + low } else {
+        while high - low > limit { if w.bits.take(1) == 1 { low = mid } else { high = mid - 1 }; mid = (high + low + 1) >> 1 }
+    }
+    let minus = w.bits.take(1) == 1
+    let v = mid.to_i64()
+    if (w.flags & 0x200) != 0 { w.level[c].slow -= (w.level[c].slow + 128) >> 8; w.level[c].slow += s.log(v) }
+    if minus { -v - 1 } else { v }
+}
+
+@inline @overflow(wrap)
+priv fn wv_share(weight: i64, v: i64) -> i64 { (weight * v + 512) >> 10 }
+
+@inline @overflow(wrap)
+priv fn wv_learn(mut weight: i64, pace: i64, a: i64, b: i64) { if a != 0 && b != 0 { weight += if (a ^ b) < 0 { -pace } else { pace } } }
+@inline @overflow(wrap)
+priv fn wv_learn_most(mut weight: i64, pace: i64, a: i64, b: i64) { wv_learn(mut weight, pace, a, b); weight = std.num.max<i64>(-1024, std.num.min<i64>(1024, weight)) }
+
+@inline @overflow(wrap)
+fn fold32(v: i64) -> i64 { v.to_i32().to_i64() }
+
+/// Adds one guess back to all samples of the block.
+@overflow(wrap)
+priv fn WvGuess.undo(mut g: WvGuess, mut x: Vec<i64>, ways: u64) {
+    if g.term > 0 {
+        for c in 0..ways {
+            let (w, i, m): (i64, u64, u64) = (g.weight[c], c, 0)
+            let p = g.past[c]
+            while i < x.len() {
+                let (a, r): (i64, i64) = (0, x[i])
+                if g.term > 8 {
+                    a = if g.term == 17 { 2 * p[0] - p[1] } else { (3 * p[0] - p[1]) >> 1 }
+                    p[1] = p[0]
+                } else { a = p[m] }
+                let v = fold32(wv_share(w, fold32(a)) + r)
+                wv_learn(mut w, g.pace, fold32(a), r)
+                if g.term > 8 { p[0] = v } else { p[(m + g.term.to_u64()) & 7] = v; m = (m + 1) & 7 }
+                x[i] = v
+                i += ways
+            }
+        }
+        return
+    }
+    // Between the channels.
+    let i: u64 = 0
+    while i + 1 < x.len() {
+        let (l, r) = (x[i], x[i + 1])
+        if g.term == -1 {
+            x[i] = fold32(l + wv_share(g.weight[0], g.past[0][0])); wv_learn_most(mut g.weight[0], g.pace, g.past[0][0], l)
+            x[i + 1] = fold32(r + wv_share(g.weight[1], x[i])); wv_learn_most(mut g.weight[1], g.pace, x[i], r)
+            g.past[0][0] = x[i + 1]
+        } else if g.term == -2 {
+            x[i + 1] = fold32(r + wv_share(g.weight[1], g.past[1][0])); wv_learn_most(mut g.weight[1], g.pace, g.past[1][0], r)
+            x[i] = fold32(l + wv_share(g.weight[0], x[i + 1])); wv_learn_most(mut g.weight[0], g.pace, x[i + 1], l)
+            g.past[1][0] = x[i]
+        } else {
+            x[i] = fold32(l + wv_share(g.weight[0], g.past[0][0])); wv_learn_most(mut g.weight[0], g.pace, g.past[0][0], l)
+            x[i + 1] = fold32(r + wv_share(g.weight[1], g.past[1][0])); wv_learn_most(mut g.weight[1], g.pace, g.past[1][0], r)
+            g.past[1][0] = x[i]; g.past[0][0] = x[i + 1]
+        }
+        i += 2
+    }
+}
+
+/// One of the parts that a block starts with.
+priv fn WvBlock.part(mut w: WvBlock, s: WvScale, id: u64, d: [u8]) fails { Error } {
+    match id {
+        2 => {
+            if d.len() > 16 { fail wv_bad() }
+            // Stored from the last to the first.
+            for i in 0..d.len() {
+                let b = d[d.len() - 1 - i].to_i64()
+                let term = (b & 31) - 5
+                if term == 0 || term < -3 || (term > 8 && term != 17 && term != 18) || (term < 0 && w.ways == 1) { fail wv_bad() }
+                w.guesses.push(WvGuess { term, pace: b >> 5 })
+            }
+        }
+        3 => {
+            let n = w.guesses.len()
+            if d.len() / w.ways > n { fail wv_bad() }
+            for i in 0..d.len() / w.ways { for c in 0..w.ways { w.guesses[n - 1 - i].weight[c] = wv_weight(d[i * w.ways + c]) } }
+        }
+        4 => {
+            let at: u64 = 0
+            if (w.flags & 8) != 0 && LITTLE.u16(w.d, 8) == 0x402 { at = w.ways * 2 }
+            for i in 0..w.guesses.len() {
+                let g = w.guesses.len() - 1 - i
+                let term = w.guesses[g].term
+                let (n, sides): (u64, u64) = if term > 8 { (2, w.ways) } else if term < 0 { (1, 2) } else { (term.to_u64(), w.ways) }
+                if at >= d.len() { break }
+                if at + n * sides * 2 > d.len() { fail wv_bad() }
+                // The two ends of a long guess stay together, the others take turns.
+                for k in 0..n { for c in 0..sides { let p = at + (if term > 8 { c * 2 + k } else { k * sides + c }) * 2; w.guesses[g].past[c][k] = fold32(s.number(wv_word(d, p))) } }
+                at += n * sides * 2
+            }
+        }
+        5 => { if d.len() != w.ways * 6 { fail wv_bad() }; for c in 0..w.ways { for k in 0..3u64 { w.level[c].median[k] = s.number(LITTLE.u16(d, c * 6 + k * 2).to_i64()).to_u64() } } }
+        6 => {
+            let at: u64 = 0
+            if (w.flags & 0x200) != 0 { for c in 0..w.ways { w.level[c].slow = s.number(LITTLE.u16(d, c * 2).to_i64()) }; at = w.ways * 2 }
+            for c in 0..w.ways { w.rate[c] = LITTLE.u16(d, at + c * 2).to_i64() << 16 }
+            at += w.ways * 2
+            if at + w.ways * 2 <= d.len() { for c in 0..w.ways { w.drift[c] = s.number(wv_word(d, at + c * 2)) } }
+        }
+        8 => if d.len() == 4 { for k in 0..4u64 { w.real[k] = d[k].to_u64() } }
+        9 => if d.len() == 4 { for k in 0..4u64 { w.whole[k] = (d[k] & 31).to_u64() } }
+        10 => { w.bits = LowBits { d } }
+        12 | 0x2c => if d.len() > 4 {
+            w.low = LowBits { d: d[4..d.len()] }
+            w.has_low = true
+            if id == 0x2c && (w.flags & 0x80) == 0 { w.widest = w.low.take(5) }
+        }
+        _ => {}
+    }
+}
+
+/// Samples of 32 bits: what all numbers had in common at their low end was left out.
+@overflow(wrap)
+priv fn WvBlock.widen(mut w: WvBlock, mut x: Vec<i64>) -> u64 {
+    let (sent, zeros, ones, same) = (w.whole[0], w.whole[1], w.whole[2], w.whole[3])
+    if !w.has_low && sent > 0 { return sent + zeros + ones + same }
+    for i in 0..x.len() {
+        let v = x[i]
+        if w.has_low && sent > 0 {
+            let n = sent
+            if w.widest > 0 { let wide = bits_in((if v < 0 { -v - 1 } else { v }).to_u64()) + sent; if wide > w.widest { n = if wide - w.widest < sent { sent - (wide - w.widest) } else { 0 } } }
+            v = ((v << n.to_i64()) | w.low.take(n).to_i64()) << (sent - n).to_i64()
+        }
+        if zeros > 0 { v = v << zeros.to_i64() } else if ones > 0 { v = ((v + 1) << ones.to_i64()) - 1 } else if same > 0 { v = ((v + (v & 1)) << same.to_i64()) - (v & 1) }
+        x[i] = fold32(v)
+    }
+    0
+}
+
+/// Fractions, as 24-bit whole numbers. The very last bits, kept apart in the file, are too small to matter for that.
+@overflow(wrap)
+priv fn WvBlock.fractions(w: WvBlock, mut x: Vec<i64>) {
+    for i in 0..x.len() {
+        let v = x[i] << (w.real[1] & 31).to_i64()
+        // The largest exponent belongs to numbers of 24 bits.
+        let f = v.to_f64() * std.f64.pow(2.0, w.real[2].to_f64() - 23.0 - w.real[3].to_f64()) * 8388608.0
+        let r = std.f64.trunc(f)
+        x[i] = (if r > 8388607.0 { 8388607.0 } else if r < -8388607.0 { -8388607.0 } else { r }).to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn wv_block(d: [u8], s: WvScale, mut rate: u64) -> Vec<i64> fails { Error } {
+    let flags = LITTLE.u32(d, 24)
+    let count = LITTLE.u32(d, 20)
+    if flags >= 0x80000000 { fail Error { message: "This WavPack file holds DSD sound, which can't be read yet." } }
+    let ways: u64 = if (flags & 0x40000004) != 0 { 1 } else { 2 }
+    let index = (flags >> 23) & 15
+    if index < 15 { rate = WV_RATES[index] }
+    let w = WvBlock { d, flags, ways, bits: LowBits { d: [] }, low: LowBits { d: [] } }
+    let at: u64 = 32
+    while at + 2 <= d.len() {
+        let id = d[at].to_u64()
+        let size = d[at + 1].to_u64() * 2
+        at += 2
+        if (id & 128) != 0 { size += LITTLE.u16(d, at) * 512; at += 2 }
+        if at + size > d.len() { fail wv_bad() }
+        let body = d[at..at + size - (if (id & 64) != 0 && size > 0 { 1 } else { 0 })]
+        if (id & 63) == 0x27 && body.len() >= 3 { rate = LITTLE.u16(body, 0) | (body[2].to_u64() << 16) }
+        w.part(s, id & 63, body)?
+        at += size
+    }
+    let x: Vec<i64> = Vec.filled(count * ways, 0i64)
+    if w.bits.d.len() > 0 { for i in 0..x.len() { x[i] = w.next(s, i % ways)? } }
+    if w.bits.at > w.bits.d.len() * 8 { fail wv_bad() }
+    for i in 0..w.guesses.len() { w.guesses[i].undo(mut x, ways) }
+    let sum: u64 = 0xffffffff
+    if (flags & 0x10) != 0 && ways == 2 { for i in 0..count { x[i * 2 + 1] = fold32(x[i * 2 + 1] - (x[i * 2] >> 1)); x[i * 2] = fold32(x[i * 2] + x[i * 2 + 1]) } }
+    for v in x { sum = (sum * 3 + v.to_u64()) & 0xffffffff }
+    if sum != LITTLE.u32(d, 28) { fail wv_bad() }
+    let shift = (flags >> 13) & 31
+    if (flags & 0x80) != 0 { w.fractions(mut x) } else {
+        if (flags & 0x100) != 0 { shift += w.widen(mut x) }
+        let top: i64 = 1i64 << ((flags & 3) * 8 + 7).to_i64()
+        for i in 0..x.len() {
+            let v = x[i] << (shift & 31).to_i64()
+            if (flags & 8) != 0 { v = if v >= top { ((top - 1) >> (shift & 31).to_i64()) << (shift & 31).to_i64() } else if v < -top { -top } else { v } }
+            x[i] = v
+        }
+    }
+    // Two channels that are the same are stored once.
+    if (flags & 0x40000000) != 0 && (flags & 4) == 0 { let both: Vec<i64> = Vec.with_capacity<i64>(count * 2); for v in x { both.push(v); both.push(v) }; return both }
+    x
+}
+
+fn read_wavpack(d: [u8]) -> flac.Audio fails { Error } {
+    let s = WvScale.open()
+    let at = mp3_start(d)
+    let out: Vec<u8> = []
+    let (rate, ways, size): (u64, u64, u64) = (0, 0, 0)
+    let parts: Vec<Vec<i64>> = []
+    let total: u64 = 0
+    while at + 32 <= d.len() {
+        if !starts(d[at..d.len()], b"wvpk") { at += 1; continue }
+        let room = LITTLE.u32(d, at + 4) + 8
+        if room < 32 || at + room > d.len() { if out.len() == 0 { fail wv_bad() }; break }
+        let b = d[at..at + room]
+        at += room
+        let (version, flags, count) = (LITTLE.u16(b, 8), LITTLE.u32(b, 24), LITTLE.u32(b, 20))
+        if version < 0x402 || version > 0x410 { fail Error { message: "This WavPack file is from another version and can't be read." } }
+        if count == 0 { continue }
+        if count > 4194304 { fail wv_bad() }
+        if (flags & 0x800) != 0 { parts.clear() }
+        let own_rate = rate
+        let x = wv_block(b, s, mut own_rate)?
+        if rate == 0 { rate = own_rate; if LITTLE.u32(b, 12) != 0xffffffff { total = LITTLE.u32(b, 12) } }
+        if parts.len() > 0 && x.len() / (if (flags & 4) != 0 { 1 } else { 2 }) != count { fail wv_bad() }
+        parts.push(move x)
+        if (flags & 0x1000) == 0 { continue }
+        let wide: u64 = 0
+        for p in parts { if p.len() % count != 0 { fail wv_bad() }; wide += p.len() / count }
+        let bytes = if (flags & 0x80) != 0 { 3 } else { (flags & 3) + 1 }
+        if size == 0 { ways = wide; size = bytes; if !fits_sound(ways, rate) { fail wv_bad() } }
+        if wide != ways || bytes != size { fail wv_bad() }
+        let kept = std.num.max<u64>(size, 2)
+        if out.len() + count * ways * kept > MAX_PCM { fail Error { message: "This WavPack file is too long to convert here." } }
+        for i in 0..count { for p in parts { let n = p.len() / count; for c in 0..n { let v = p[i * n + c]; put_sample(mut out, if size == 1 { v * 256 } else { v }, kept) } } }
+        parts.clear()
+    }
+    if out.len() == 0 { fail Error { message: "This WavPack file holds no sound." } }
+    let kept = std.num.max<u64>(size, 2)
+    if total > 0 && total * ways * kept < out.len() { out.truncate(total * ways * kept) }
+    sound_of(ways, rate, kept * 8, move out)
+}

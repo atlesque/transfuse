@@ -1,0 +1,565 @@
+/// AMR, the mobile telephones' voice coder of 1999: eight rates, 8000 samples a second, 160 at a time.
+/// Our own reading, in broken numbers, after 3GPP TS 26.090 to 26.093. A frame holds the shape of the mouth,
+/// and for each quarter a pitch (sound from a moment ago, played again) and a few pulses that are new.
+namespace transfuse
+
+const AMR_BYTES: [u64; 16] = [12, 13, 15, 17, 19, 20, 26, 31, 5, 6, 5, 5, 0, 0, 0, 0]
+/// Where each rate starts in the tables.
+const AMR_FIRST: [u64; 9] = [0, 95, 198, 316, 450, 598, 757, 961, 1205]
+const AMR_STEP: [u64; 9] = [0, 17, 36, 55, 74, 93, 116, 155, 212]
+/// The level that each rate expects of its pulses, in dB.
+const AMR_LEVEL: [f64; 8] = [33.0, 33.0, 33.0, 28.75, 30.0, 36.0, 33.0, 36.0]
+const AMR_GRAY: [u64; 8] = [0, 1, 3, 2, 5, 6, 4, 7]
+const AMR_QUIETER: [f64; 8] = [-0.4995, -0.4287, -0.3574, -0.2861, -0.2148, -0.1436, -0.0723, 0.0]
+const AMR_PAST: u64 = 160
+
+/// Reads the numbers of a frame, whose bits come in order of importance.
+struct VoiceBits {
+    bits: Vec<u8>, at: u64 = 0
+}
+
+fn VoiceBits.next(mut b: VoiceBits, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { if b.at < b.bits.len() { v = v * 2 + b.bits[b.at].to_u64(); b.at += 1 } }
+    v
+}
+
+struct Amr {
+    /// The excitation: 160 samples of the past, then this frame.
+    past: Vec<f64> = Vec.filled(320, 0.0)
+    /// Line spectral frequencies, where 16384 is half the sample rate.
+    lines: [f64; 10], rest: [f64; 10] = [0.0; 10], mean: [f64; 10]
+    cosines: [f64; 10]
+    mouth: [f64; 10] = [0.0; 10]
+    levels: [f64; 4] = [-14.0; 4]
+    lag: u64 = 40, sharp: f64 = 0.0, pitch: f64 = 0.0
+    codes: [f64; 7] = [0.0; 7], odd: u64 = 0, calm: u64 = 0
+    pitches: [f64; 5] = [0.0; 5], spread: u64 = 0, last_code: f64 = 0.0, onset: u64 = 0
+    /// Silence: how the last eight frames sounded, and what the noise is sliding from and to.
+    heard: Vec<[f64; 10]>, loud: [f64; 8] = [1.709; 8], heard_at: u64 = 0
+    from: [f64; 10], to: [f64; 10], from_loud: f64 = 1.709, to_loud: f64 = 1.709
+    since: u64 = 0, apart: f64 = 8.0, quiet: bool = false, fresh: bool = true, soften: f64 = 0.0
+    dice: u32 = 1886466392
+    /// The last filters: one that follows the voice, one against rumble.
+    before: [f64; 10] = [0.0; 10], after: [f64; 10] = [0.0; 10], tilt: f64 = 0.0, gain: f64 = 1.0
+    x1: f64 = 0.0, x2: f64 = 0.0, y1: f64 = 0.0, y2: f64 = 0.0
+    out: Vec<i16> = []
+}
+
+priv fn mean_lines() -> [f64; 10] { let m: [f64; 10] = [0.0; 10]; for i in 0..10u64 { m[i] = AMR_MEAN_5[i].to_f64() }; m }
+
+priv fn new_amr() -> Amr {
+    let m = mean_lines()
+    let c: [f64; 10] = [30000.0, 26000.0, 21000.0, 15000.0, 8000.0, 0.0, -8000.0, -15000.0, -21000.0, -26000.0]
+    for i in 0..10u64 { c[i] = c[i] / 32768.0 }
+    let heard: Vec<[f64; 10]> = []
+    for _ in 0..8u64 { heard.push(m) }
+    Amr { lines: m, mean: m, cosines: c, heard: move heard, from: m, to: m }
+}
+
+priv fn cosines_of(lines: [f64; 10]) -> [f64; 10] {
+    let c: [f64; 10] = [0.0; 10]
+    for i in 0..10u64 { c[i] = std.f64.cos(std.num.min<f64>(lines[i], 16384.0) * std.f64.PI / 16384.0) }
+    c
+}
+
+/// Keeps the lines in order and a little apart, so that the filter stays steady.
+priv fn apart10(l: [f64; 10]) -> [f64; 10] {
+    let out = l
+    let least = 205.0
+    for i in 0..10u64 { if out[i] < least { out[i] = least }; least = out[i] + 205.0 }
+    out
+}
+
+priv fn half10(c: [f64; 10], first: u64) -> [f64; 6] {
+    let f: [f64; 6] = [0.0; 6]
+    f[0] = 1.0
+    f[1] = -2.0 * c[first]
+    for i in 2..6u64 {
+        let b = -2.0 * c[first + 2 * (i - 1)]
+        f[i] = b * f[i - 1] + 2.0 * f[i - 2]
+        let k = i - 1
+        while k > 1 { f[k] = f[k] + b * f[k - 1] + f[k - 2]; k -= 1 }
+        f[1] += b
+    }
+    f
+}
+
+/// From line spectral pairs to the filter of the mouth.
+priv fn filter10(c: [f64; 10]) -> [f64; 11] {
+    let p = half10(c, 0)
+    let q = half10(c, 1)
+    let a: [f64; 11] = [1.0; 11]
+    for i in 1..6u64 {
+        let s = p[i] + p[i - 1]
+        let d = q[i] - q[i - 1]
+        a[i] = (s + d) / 2.0
+        a[11 - i] = (s - d) / 2.0
+    }
+    a
+}
+
+priv fn mix10(a: [f64; 10], b: [f64; 10], share: f64) -> [f64; 10] {
+    let out: [f64; 10] = [0.0; 10]
+    for i in 0..10u64 { out[i] = a[i] * (1.0 - share) + b[i] * share }
+    out
+}
+
+/// The numbers of a speech frame, in the order in which the voice needs them.
+priv fn amr_numbers(d: [u8], mode: u64) -> Vec<u64> {
+    let n = AMR_FIRST[mode + 1] - AMR_FIRST[mode]
+    let b = VoiceBits { bits: Vec.filled(n, 0u8) }
+    for i in 0..n { b.bits[AMR_ORDER[AMR_FIRST[mode] + i].to_u64()] = (d[i / 8] >> (7 - (i & 7)).to_u8()) & 1 }
+    let out: Vec<u64> = []
+    for i in AMR_STEP[mode]..AMR_STEP[mode + 1] { out.push(b.next(AMR_SIZES[i].to_u64())) }
+    out
+}
+
+/// Three books of three, three and four lines, on top of what the last frame leads to expect.
+priv fn Amr.three(mut s: Amr, p: [u64], mode: u64, silence: bool) -> [f64; 10] {
+    let r: [f64; 10] = [0.0; 10]
+    let least = mode < 2 && !silence
+    let (a, b, c) = (p[0] * 3, (if least { p[1] * 2 } else { p[1] }) * 3, p[2] * 4)
+    for i in 0..3u64 {
+        r[i] = (if mode == 5 && !silence { AMR_ONE_795[a + i] } else { AMR_ONE[a + i] }).to_f64()
+        r[3 + i] = AMR_TWO[b + i].to_f64()
+    }
+    for i in 0..4u64 { r[6 + i] = (if least { AMR_THREE_515[c + i] } else { AMR_THREE[c + i] }).to_f64() }
+    let out: [f64; 10] = [0.0; 10]
+    for i in 0..10u64 {
+        let share = if silence { 1.0 } else { AMR_FACTORS[i].to_f64() / 32768.0 }
+        out[i] = r[i] + AMR_MEAN_3[i].to_f64() + s.rest[i] * share
+    }
+    s.rest = r
+    apart10(out)
+}
+
+/// The highest rate describes two mouths in a frame, in five books.
+priv fn Amr.five(mut s: Amr, p: [u64]) -> ([f64; 10], [f64; 10]) {
+    let (one, two): ([f64; 10], [f64; 10]) = ([0.0; 10], [0.0; 10])
+    let rest = s.rest
+    for i in 0..5u64 {
+        let turned = i == 2 && p[2] & 1 == 1
+        let at = (if i == 2 { p[2] / 2 } else { p[i] }) * 4
+        for k in 0..4u64 {
+            let v = (match i { 0 => AMR_FIVE_1[at + k], 1 => AMR_FIVE_2[at + k], 2 => AMR_FIVE_3[at + k], 3 => AMR_FIVE_4[at + k], _ => AMR_FIVE_5[at + k] }).to_f64()
+            let r = if turned { -v } else { v }
+            let line = i * 2 + k % 2
+            let whole = r + AMR_MEAN_5[line].to_f64() + rest[line] * 0.65
+            if k < 2 { one[line] = whole } else { two[line] = whole; s.rest[line] = r }
+        }
+    }
+    (apart10(one), apart10(two))
+}
+
+/// How long ago the sound was the same, in whole samples and sixths of one.
+priv fn Amr.lag_of(s: Amr, index: u64, mode: u64, whole: bool) -> (u64, i64) {
+    let v = index.to_i64()
+    if mode == 7 {
+        if whole { return if v < 463 { let t = (v + 5) / 6 + 17; (t.to_u64(), v - t * 6 + 105) } else { ((v - 368).to_u64(), 0i64) } }
+        let low = std.num.min<i64>(std.num.max<i64>(s.lag.to_i64() - 5, 18), 134)
+        let i = (v + 5) / 6 - 1
+        return ((i + low).to_u64(), v - 3 - i * 6)
+    }
+    if whole { return if v < 197 { let t = (v + 2) / 3 + 19; (t.to_u64(), (v - t * 3 + 58) * 2) } else { ((v - 112).to_u64(), 0i64) } }
+    let wide = mode == 5
+    let low = std.num.min<i64>(std.num.max<i64>(s.lag.to_i64() - (if wide { 10i64 } else { 5 }), 20), if wide { 124i64 } else { 134 })
+    if mode > 3 { let i = (v + 2) / 3 - 1; return ((i + low).to_u64(), (v - 2 - i * 3) * 2) }
+    let near = std.num.max<i64>(std.num.min<i64>(s.lag.to_i64(), low + 5), low + 5)
+    if v < 4 { ((near - 5 + v).to_u64(), 0i64) }
+    else if v < 12 { let i = (v - 5 + 3) / 3 - 2; ((i + near).to_u64(), (v - 9 - i * 3) * 2) }
+    else { ((v - 11 + near).to_u64(), 0i64) }
+}
+
+/// Plays the past again from `lag` samples ago; the sixths come from a smooth curve.
+priv fn Amr.replay(mut s: Amr, at: u64, lag: u64, sixths: i64) {
+    let f = -sixths
+    let from = at - lag
+    if f < 0 { f += 6; from -= 1 }
+    let share = f.to_u64()
+    for n in 0..40u64 {
+        let v = 0.0
+        for i in 0..10u64 {
+            v += s.past[from + n - i] * AMR_BETWEEN[share + 6 * i].to_f64() + s.past[from + n + 1 + i] * AMR_BETWEEN[6 - share + 6 * i].to_f64()
+        }
+        s.past[at + n] = v / 32768.0
+    }
+}
+
+/// Where the new pulses fall in these 40 samples.
+priv fn amr_pulses(p: [u64], mode: u64, quarter: u64) -> [f64; 40] {
+    let c: [f64; 40] = [0.0; 40]
+    let v = p[0]
+    if mode < 5 || mode == 5 {
+        let signs = p[1]
+        let at: [u64; 4] = [0; 4]
+        let n: u64 = 2
+        if mode < 2 {
+            let k = quarter * 2 + (v & 64) / 8
+            at[0] = (v & 7) * 5 + AMR_STARTS[k].to_u64()
+            at[1] = ((v >> 3) & 7) * 5 + AMR_STARTS[k + 1].to_u64()
+        } else if mode == 2 {
+            at[0] = ((v >> 1) & 7) * 5 + (v & 1) * 2 + 1
+            let j = (v >> 4) & 3
+            at[1] = ((v >> 6) & 7) * 5 + (if j == 3 { 4u64 } else { j })
+        } else if mode == 3 {
+            n = 3
+            at[0] = (v & 7) * 5
+            at[1] = ((v >> 4) & 7) * 5 + ((v >> 3) & 1) * 2 + 1
+            at[2] = ((v >> 8) & 7) * 5 + ((v >> 7) & 1) * 2 + 2
+        } else {
+            n = 4
+            for i in 0..3u64 { at[i] = AMR_GRAY[(v >> (3 * i)) & 7] * 5 + i }
+            at[3] = AMR_GRAY[(v >> 10) & 7] * 5 + 3 + ((v >> 9) & 1)
+        }
+        for i in 0..n { c[at[i]] = if (signs >> i) & 1 == 1 { 1.0 } else { -1.0 } }
+    } else if mode == 6 {
+        let at: [u64; 8] = [0; 8]
+        let i: u64 = 0
+        while i < 2 {
+            let (high, low) = (std.num.min<u64>(p[4 + i] >> 3, 124), p[4 + i] & 7)
+            let rest = high % 25
+            let (x, y, z): (u64, u64, u64) = if i == 0 { (0, 4, 1) } else { (2, 6, 5) }
+            at[x] = rest % 5 * 2 + (low & 1)
+            at[y] = rest / 5 * 2 + ((low >> 1) & 1)
+            at[z] = high / 25 * 2 + (low >> 2)
+            i += 1
+        }
+        let m = ((p[6] >> 2) * 25 + 12) >> 5
+        let turn = if (m / 5) & 1 == 1 { 4 - m % 5 } else { m % 5 }
+        at[3] = turn * 2 + (p[6] & 1)
+        at[7] = m / 5 * 2 + ((p[6] >> 1) & 1)
+        for j in 0..4u64 {
+            let (a, b) = (at[j] * 4 + j, at[j + 4] * 4 + j)
+            let sign = if p[j] == 0 { 1.0 } else { -1.0 }
+            if a < 40 { c[a] = sign }
+            if b < 40 { c[b] += if b < a { -sign } else { sign } }
+        }
+    } else {
+        for j in 0..5u64 {
+            let (a, b) = (AMR_GRAY[p[j] & 7] * 5 + j, AMR_GRAY[p[j + 5] & 7] * 5 + j)
+            let sign = if (p[j] >> 3) & 1 == 0 { 1.0 } else { -1.0 }
+            c[a] = sign
+            c[b] += if b < a { -sign } else { sign }
+        }
+    }
+    c
+}
+
+/// How strong the pulses are expected to be, from how strong they were, and what the file says on top.
+priv fn Amr.strength(mut s: Amr, c: [f64; 40], mode: u64, factor: f64) -> f64 {
+    let energy = 0.0
+    for v in c { energy += v * v }
+    if energy < 0.001 { energy = 0.001 }
+    let l = s.levels
+    let seen = if mode == 7 { l[0] * 0.6875 + l[1] * 0.578125 + l[2] * 0.34375 + l[3] * 0.1875 } else { l[0] * 0.68005 + l[1] * 0.57996 + l[2] * 0.33997 + l[3] * 0.18994 }
+    let expected = std.f64.pow(10.0, (AMR_LEVEL[mode] + seen - 10.0 * std.f64.log10(energy / 40.0)) / 20.0)
+    s.levels = [20.0 * std.f64.log10(factor), l[0], l[1], l[2]]
+    expected * factor
+}
+
+/// Background noise would flicker with every pulse, so its strength is evened out.
+priv fn Amr.even_out(mut s: Amr, code: f64, lines: [f64; 10], mode: u64) -> f64 {
+    for i in 0..6u64 { s.codes[i] = s.codes[i + 1] }
+    s.codes[6] = code
+    let moved = 0.0
+    for i in 0..10u64 { moved += (s.mean[i] - lines[i]).abs() / s.mean[i] }
+    s.odd = if moved > 0.65 { s.odd + 1 } else { 0 }
+    if s.odd > 10 { s.calm = 0 }
+    let share = if s.calm < 40 || moved > 0.65 { 1.0 } else { std.num.min<f64>(std.num.max<f64>((moved - 0.4) * 4.0, 0.0), 1.0) }
+    s.calm = std.num.min<u64>(s.calm + 1, 1000)
+    if mode > 3 && mode != 6 { return code }
+    let mean = (s.codes[2] + s.codes[3] + s.codes[4] + s.codes[5] + s.codes[6]) / 5.0
+    code * share + mean * (1.0 - share)
+}
+
+/// At low rates a few lone pulses would crackle, so they are smeared out.
+priv fn Amr.smear(mut s: Amr, c: [f64; 40], pitch: f64, code: f64, mode: u64) -> [f64; 40] {
+    s.pitches = [pitch, s.pitches[0], s.pitches[1], s.pitches[2], s.pitches[3]]
+    let how: u64 = if pitch >= 0.9 { 2 } else if pitch > 0.6 { 1 } else { 0 }
+    if code > s.last_code * 2.0 { s.onset = 2 } else if s.onset > 0 { s.onset -= 1 }
+    if s.onset == 0 {
+        let weak: u64 = 0
+        for v in s.pitches { if v < 0.6 { weak += 1 } }
+        if weak > 2 { how = 0 }
+        if how > s.spread + 1 { how -= 1 }
+    } else if how < 2 { how += 1 }
+    if code < 5.0 { how = 2 }
+    s.spread = how
+    s.last_code = code
+    if mode == 7 || mode == 6 || mode == 4 || how == 2 { return c }
+    let out: [f64; 40] = [0.0; 40]
+    for i in 0..40u64 {
+        if c[i] == 0.0 { continue }
+        for k in 0..40u64 {
+            let v = if mode == 5 { if how == 0 { AMR_SPREAD_795_LOW[k] } else { AMR_SPREAD_795_MID[k] } } else if how == 0 { AMR_SPREAD_LOW[k] } else { AMR_SPREAD_MID[k] }
+            out[(i + k) % 40] += c[i] * v.to_f64() / 32768.0
+        }
+    }
+    out
+}
+
+/// Sends the excitation through the mouth.
+priv fn through10(e: [f64], a: [f64; 11], mut mouth: [f64; 10], mut out: Vec<f64>) {
+    for x in e {
+        let v = x
+        for i in 0..10u64 { v -= a[i + 1] * mouth[i] }
+        // Damaged files can make a filter that runs away.
+        if !(v.abs() < 1.0e6) { v = 0.0 }
+        let i: u64 = 9
+        while i > 0 { mouth[i] = mouth[i - 1]; i -= 1 }
+        mouth[0] = v
+        out.push(v)
+    }
+}
+
+priv fn Amr.speech(mut s: Amr, p: [u64], mode: u64) {
+    if s.quiet { s.wake() }
+    let old = s.lines
+    let shapes: Vec<[f64; 11]> = []
+    let at: u64 = 3
+    if mode == 7 {
+        let (mid, new) = s.five(p)
+        let (m, n) = (cosines_of(mid), cosines_of(new))
+        shapes.push(filter10(mix10(s.cosines, m, 0.5)))
+        shapes.push(filter10(m))
+        shapes.push(filter10(mix10(m, n, 0.5)))
+        shapes.push(filter10(n))
+        s.lines = new
+        s.cosines = n
+        at = 5
+    } else {
+        s.lines = s.three(p, mode, false)
+        let n = cosines_of(s.lines)
+        for i in 1..5u64 { shapes.push(filter10(mix10(s.cosines, n, i.to_f64() / 4.0))) }
+        s.cosines = n
+    }
+    let voice: Vec<f64> = []
+    let shared: u64 = 0
+    for quarter in 0..4u64 {
+        let from = AMR_PAST + quarter * 40
+        let (lag, sixths) = s.lag_of(p[at], mode, quarter == 0 || (quarter == 2 && mode > 1))
+        lag = std.num.min<u64>(std.num.max<u64>(lag, 18), 143)
+        at += 1
+        s.replay(from, lag, sixths)
+        let pitch = 0.0
+        if mode == 7 { pitch = (AMR_PITCH[p[at]] & -4).to_f64() / 16384.0; at += 1 }
+        let c = amr_pulses(p[at..], mode, quarter)
+        at += if mode < 6 { 2u64 } else if mode == 6 { 7 } else { 10 }
+        let sharp = if mode == 7 { std.num.min<f64>(pitch, 1.0) } else { s.sharp }
+        for i in lag..40u64 { c[i] += c[i - lag] * sharp }
+        let code = 0.0
+        if mode == 7 {
+            code = s.strength(c, mode, AMR_CODE[p[at] * 3].to_f64() / 2048.0)
+            at += 1
+        } else if mode == 5 {
+            pitch = AMR_PITCH[p[at]].to_f64() / 16384.0
+            code = s.strength(c, mode, AMR_CODE[p[at + 1] * 3].to_f64() / 2048.0)
+            at += 2
+        } else {
+            let k: u64 = 0
+            if mode == 0 {
+                if quarter & 1 == 0 { shared = p[at]; at += 1 }
+                k = shared * 4 + (quarter & 1) * 2
+            } else { k = p[at] * 4; at += 1 }
+            let (g, f) = if mode == 0 { (AMR_LEAST[k], AMR_LEAST[k + 1]) } else if mode < 3 { (AMR_LOW[k], AMR_LOW[k + 1]) } else { (AMR_HIGH[k], AMR_HIGH[k + 1]) }
+            pitch = g.to_f64() / 16384.0
+            code = s.strength(c, mode, f.to_f64() / 4096.0)
+        }
+        let bound = std.num.min<f64>(pitch, 0.79449)
+        if mode != 0 || quarter & 1 == 1 { s.sharp = bound }
+        let lift = if mode == 7 { std.num.min<f64>(pitch, 1.0) } else if mode == 6 && s.lag > 45 { bound / 4.0 } else { bound }
+        let steady = s.even_out(code, mix10(old, s.lines, (quarter + 1).to_f64() / 4.0), mode)
+        let smeared = s.smear(c, pitch, steady, mode)
+        let e: Vec<f64> = []
+        let raised: Vec<f64> = []
+        let (want, have): (f64, f64) = (0.0, 0.0)
+        for i in 0..40u64 {
+            let again = s.past[from + i]
+            let v = again * pitch + smeared[i] * steady
+            s.past[from + i] = std.num.min<f64>(std.num.max<f64>(again * pitch + c[i] * code, -32768.0), 32767.0)
+            e.push(v)
+            let r = v + again * pitch * lift * (if mode == 7 { 0.25 } else { 0.5 })
+            raised.push(r)
+            want += v * v
+            have += r * r
+        }
+        if lift > 0.5 && have > 0.0 {
+            let k = std.f64.sqrt(want / have)
+            for i in 0..40u64 { e[i] = raised[i] * k }
+        }
+        through10(e, shapes[quarter], mut s.mouth, mut voice)
+        s.lag = lag
+        s.pitch = pitch
+    }
+    for i in 0..AMR_PAST { s.past[i] = s.past[i + 160] }
+    let power = 0.0
+    for v in voice { power += v * v }
+    s.heard_at = (s.heard_at + 1) & 7
+    s.heard[s.heard_at] = s.lines
+    s.loud[s.heard_at] = 0.5 * std.f64.log2(std.num.max<f64>(power / 160.0, 0.00001))
+    for i in 0..10u64 { s.mean[i] += (s.lines[i] - s.mean[i]) * 0.16 }
+    s.soften = s.soften * 0.9 + AMR_QUIETER[mode] * 0.1
+    s.finish(voice, shapes, mode)
+}
+
+/// After a silence the voice starts afresh.
+priv fn Amr.wake(mut s: Amr) {
+    s.quiet = false
+    s.past = Vec.filled(320, 0.0)
+    s.lag = 40
+    s.sharp = 0.0
+    s.codes = [0.0; 7]
+    s.pitches = [0.0; 5]
+    s.spread = 0
+    s.last_code = 0.0
+    s.onset = 0
+    s.odd = 20
+    s.calm = 0
+}
+
+@overflow(wrap)
+priv fn Amr.roll(mut s: Amr) -> u64 { s.dice = s.dice * 1664525 + 1013904223; (s.dice >> 16).to_u64() }
+
+/// A pause. `p` says how the background sounds now, if this frame does; `first` marks the start of a pause, described by what came before it.
+priv fn Amr.silence(mut s: Amr, p: [u64], told: bool, first: bool, mode: u64) {
+    s.quiet = true
+    s.since += 1
+    if told || first {
+        s.from = s.lines
+        s.from_loud = s.to_loud
+        if told {
+            s.apart = std.num.min<f64>(std.num.max<f64>(s.since.to_f64(), 1.0), 32.0)
+            for i in 0..10u64 { s.rest[i] = AMR_RESTS[p[0] * 10 + i].to_f64() }
+            s.to = s.three(p[1..], mode, true)
+            s.to_loud = p[4].to_f64() / 4.0 - 2.5
+            s.soften = s.soften * 0.9 + AMR_QUIETER[std.num.min<u64>(mode, 7)] * 0.1
+        } else {
+            let sum: [f64; 10] = [0.0; 10]
+            let loud = 0.0
+            for h in 0..8u64 { loud += s.loud[h] / 8.0; for i in 0..10u64 { sum[i] += s.heard[h][i] / 8.0 } }
+            s.to = sum
+            s.to_loud = loud
+        }
+        if s.fresh || first { s.from = s.to; s.from_loud = s.to_loud }
+        s.fresh = false
+        s.since = 0
+    } else if s.since > 50 {
+        // Nothing heard for a second: fade away.
+        s.to_loud -= 0.125
+        s.from_loud = s.to_loud
+    }
+    let share = std.num.min<f64>((s.since + 1).to_f64() / s.apart, 1.0)
+    let l = mix10(s.from, s.to, share)
+    let c = cosines_of(l)
+    let a = filter10(c)
+    // What the mouth will add to the noise, to take off beforehand.
+    let left = 1.0
+    let k = a
+    let m: u64 = 10
+    while m > 0 {
+        let r = k[m]
+        let rest = 1.0 - r * r
+        if rest <= 0.0001 { rest = 0.0001 }
+        left *= rest
+        let n = k
+        for i in 1..m { n[i] = (k[i] - r * k[m - i]) / rest }
+        k = n
+        m -= 1
+    }
+    let strong = std.f64.exp2(s.from_loud * (1.0 - share) + s.to_loud * share + s.soften) * std.f64.sqrt(left) * 2.0
+    let e: Vec<f64> = Vec.filled(160, 0.0)
+    for i in 0..40u64 { let at = i / 10 * 40 + s.roll() % 40; e[at] = if s.roll() & 1 == 0 { strong } else { -strong } }
+    let voice: Vec<f64> = []
+    through10(e, a, mut s.mouth, mut voice)
+    s.lines = l
+    s.cosines = c
+    for i in 0..10u64 { s.mean[i] += (l[i] - s.mean[i]) * 0.16 }
+    let level = std.num.min<f64>(std.num.max<f64>(s.to_loud - 8.79, -14.1), 0.0)
+    s.levels = [level; 4]
+    s.finish(voice, [a, a, a, a], 7)
+}
+
+/// Lifts the voice above the coder's noise, and takes the rumble out.
+priv fn Amr.finish(mut s: Amr, voice: [f64], shapes: [[f64; 11]], mode: u64) {
+    let (low, high): (f64, f64) = if mode > 5 { (0.7, 0.75) } else { (0.55, 0.7) }
+    for quarter in 0..4u64 {
+        let a = shapes[quarter]
+        let up: [f64; 11] = a
+        let down: [f64; 11] = a
+        let (u, w): (f64, f64) = (1.0, 1.0)
+        for i in 1..11u64 { u *= low; w *= high; up[i] = a[i] * u; down[i] = a[i] * w }
+        // How much the filter tilts towards the low sounds.
+        let h: [f64; 22] = [0.0; 22]
+        for i in 0..22u64 {
+            let v = if i < 11 { up[i] } else { 0.0 }
+            for k in 1..11u64 { if k <= i { v -= down[k] * h[i - k] } }
+            h[i] = v
+        }
+        let (r0, r1): (f64, f64) = (0.0, 0.0)
+        for i in 0..22u64 { r0 += h[i] * h[i]; if i > 0 { r1 += h[i] * h[i - 1] } }
+        let lean = if r1 > 0.0 { 0.8 * r1 / r0 } else { 0.0 }
+        let flat: Vec<f64> = []
+        for n in 0..40u64 {
+            let x = voice[quarter * 40 + n]
+            let v = x
+            for i in 0..10u64 { v += up[i + 1] * s.before[i] }
+            let i: u64 = 9
+            while i > 0 { s.before[i] = s.before[i - 1]; i -= 1 }
+            s.before[0] = x
+            flat.push(v - lean * s.tilt)
+            s.tilt = v
+        }
+        let made: Vec<f64> = []
+        through10(flat, down, mut s.after, mut made)
+        let (want, have): (f64, f64) = (0.0, 0.0)
+        for n in 0..40u64 { let x = voice[quarter * 40 + n]; want += x * x; have += made[n] * made[n] }
+        let aim = if have > 0.0 { std.f64.sqrt(want / have) } else { 0.0 }
+        for n in 0..40u64 {
+            s.gain = s.gain * 0.9 + aim * 0.1
+            let x = made[n] * s.gain
+            let y = 1.93311 * s.y1 - 0.935913 * s.y2 + 0.939819 * (x - 2.0 * s.x1 + s.x2)
+            if y.abs() < 1.0e-12 { y = 0.0 }
+            s.x2 = s.x1
+            s.x1 = x
+            s.y2 = s.y1
+            s.y1 = y
+            s.out.push(to_i16((y * 2.0).round().to_i64()))
+        }
+    }
+}
+
+fn is_amr(d: [u8]) -> bool { d.starts_with("#!AMR") }
+
+/// Both coders' files: a line of text, then frames behind a byte that says their rate.
+fn read_amr(d: [u8]) -> flac.Audio fails { Error } {
+    if d.starts_with("#!AMR-WB\n") { return read_amr_wide(d[9..])? }
+    if !d.starts_with("#!AMR\n") { fail Error { message: if d.starts_with("#!AMR") { "AMR recordings with more than one channel are not supported." } else { "This is not an AMR recording." } } }
+    let s = new_amr()
+    let at: u64 = 6
+    let mode: u64 = 7
+    let spoken = false
+    while at < d.len() {
+        let kind = ((d[at] >> 3) & 15).to_u64()
+        let fine = d[at] & 4 != 0
+        let size = AMR_BYTES[kind]
+        at += 1
+        if at + size > d.len() { break }
+        let f = d[at..at + size]
+        at += size
+        if s.out.len() * 2 > MAX_PCM { fail Error { message: "This sound is too long to convert here." } }
+        if kind < 8 && fine {
+            mode = kind
+            spoken = true
+            s.speech(amr_numbers(f, kind), kind)
+        } else if kind == 8 {
+            let b = VoiceBits { bits: [] }
+            for i in 0..40u64 { b.bits.push((f[i / 8] >> (7 - (i & 7)).to_u8()) & 1) }
+            let p: [u64; 5] = [b.next(3), b.next(8), b.next(9), b.next(9), b.next(6)]
+            let update = b.next(1) == 1
+            s.silence(p, update && fine, !update && fine, mode)
+        } else { s.silence([], false, !s.quiet, mode) }
+    }
+    if !spoken && s.out.len() == 0 { fail Error { message: "This file holds no sound." } }
+    sound_of_16(1, 8000, s.out)
+}

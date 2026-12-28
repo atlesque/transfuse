@@ -209,6 +209,9 @@ pub fn weigh(t: Taste, data: [u8], from: Format, to: Format, quality: Quality) -
             if to == .Wav { return .Some(Weight { bytes: total + (total & 1) + extra + 44, exact: true }) }
             if to == .Aiff { return .Some(Weight { bytes: total + (total & 1) + extra + 54, exact: true }) }
             if to == .Au { return .Some(Weight { bytes: total + 24, exact: true }) }
+            if to == .W64 { return .Some(Weight { bytes: (total + 7) / 8 * 8 + 104, exact: true }) }
+            if to == .Rf64 { return .Some(Weight { bytes: total + (total & 1) + 80, exact: true }) }
+            if to == .Caf { return .Some(Weight { bytes: total + 68, exact: true }) }
             let .Ok(made) = try write_audio(flac.Audio { format: part.format, pcm_le: part.pcm_le.clone() }, to, quality) else { return .None }
             .Some(Weight { bytes: (made.len().to_f64() / share).to_u64() + extra, exact: false })
         }

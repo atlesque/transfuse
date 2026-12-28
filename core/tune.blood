@@ -1,0 +1,895 @@
+/// Tracker music: short recordings of instruments, and patterns of rows that play them. This part plays a song; tune_*.blood read the kinds of files.
+namespace transfuse
+
+/// One place in a pattern. A note counts from 1, 61 being middle C; 253 fades, 254 cuts and 255 lets go. Zero is nothing.
+/// `side` is a second, small command: v volume, p place, and letters of its own for slides. `fx` is the command, named as Scream Tracker 3 names it,
+/// with lower case for what only others have. Some kinds have two of them.
+@derive(Copy)
+struct TuneCell { note: u8 = 0, inst: u8 = 0, side: u8 = 0, much: u8 = 0, fx: u8 = 0, arg: u8 = 0, fx2: u8 = 0, arg2: u8 = 0 }
+
+struct TuneSample {
+    left: Vec<f32> = [], right: Vec<f32> = []
+    /// Loops: 0 none, 1 round and round, 2 there and back. The second one holds only until the note is let go.
+    from: u64 = 0, to: u64 = 0, loops: u8 = 0
+    hold_from: u64 = 0, hold_to: u64 = 0, holds: u8 = 0
+    /// Its rate at middle C, how loud, and where.
+    rate: f64 = 8363.0, volume: f32 = 64.0, gain: f32 = 1.0, place: Option<f32> = .None
+    /// A tremble of its own: kind, how soon, how deep, how fast.
+    shake: u8 = 0, shake_in: f64 = 0.0, shake_deep: f64 = 0.0, shake_fast: f64 = 0.0
+    /// Settings of an AdLib chip in place of a sample.
+    fm: Vec<u8> = []
+    /// Made by `ready`: what plays while held, and after.
+    held: Vec<f32> = [], held_right: Vec<f32> = []
+}
+
+struct TuneCurve {
+    on: bool = false, loops: bool = false, holds: bool = false, keeps: bool = false, filters: bool = false
+    at: Vec<u64> = [], v: Vec<f32> = []
+    from: u64 = 0, to: u64 = 0, hold_from: u64 = 0, hold_to: u64 = 0
+}
+
+/// OctaMED's made-up instruments: a list of steps for the loudness and one for the shape of the wave.
+struct TuneScript { code: Vec<u8> = [], pace: u64 = 1 }
+@derive(Copy)
+struct TuneStep { at: u64 = 0, left: u64 = 0, pace: u64 = 0, slide: i64 = 0, wait: u64 = 0, done: bool = false }
+
+struct TuneInst {
+    scripts: Vec<TuneScript> = [], waves: u64 = 0, count: u64 = 0
+    /// For every note, the note and the sample that sound.
+    note: Vec<u8> = [], sample: Vec<u16> = []
+    volume: TuneCurve = TuneCurve {}, place: TuneCurve = TuneCurve {}, pitch: TuneCurve = TuneCurve {}
+    fade: f64 = 0.0, gain: f32 = 1.0, at: Option<f32> = .None
+    /// What happens to the note before: 0 cut, 1 go on, 2 let go, 3 fade. And to an equal one: how to compare, what to do.
+    next: u8 = 0, equal: u8 = 0, then: u8 = 0
+    spread: i64 = 0, centre: i64 = 60
+    cutoff: Option<u8> = .None, ring: Option<u8> = .None
+    /// OctaMED: the note is let go after so many ticks.
+    decay: u64 = 0
+}
+
+struct TunePattern { rows: u64, cells: Vec<TuneCell> }
+
+/// Which program's habits a song follows.
+@derive(Copy, Eq)
+enum TuneWay { Mod, Xm, S3m, It }
+
+struct Tune {
+    way: TuneWay, ways: u64
+    orders: Vec<u16> = [], patterns: Vec<TunePattern> = [], samples: Vec<TuneSample> = [], insts: Vec<TuneInst> = []
+    places: Vec<f32> = [], loud: Vec<f32> = [], mute: Vec<bool> = []
+    speed: u64 = 6, tempo: f64 = 125.0, volume: f32 = 1.0
+    /// Slides go by steps of the scale rather than by the Amiga's periods.
+    even: bool = false
+    /// Scream Tracker's fast volume slides; Impulse Tracker's old effects, and slides that share their memory.
+    fast: bool = false, old: bool = false, shares: bool = false
+    /// Quirks: slides go on by themselves (669, Farandole), a tremble half as deep (MultiTracker), notes limited to the Amiga's range.
+    /// OpenMPT: a tempo in beats of so many rows, and how long each row of a beat lasts.
+    beat: u64 = 0, swing: Vec<f64> = []
+    /// Samples played as steps, not smoothed: some songs are made for that.
+    rough: bool = false
+    /// Slides in hertz: so many for each step.
+    hertz: f64 = 0.0
+    /// Slides that move at the first tick too.
+    eager: bool = false
+    glides: bool = false, half: bool = false, narrow: bool = false
+}
+
+/// One sounding note.
+struct TuneVoice {
+    on: bool = false, sample: u64 = 0, inst: u64 = 0, note: i64 = 0, way: u64 = 0
+    at: f64 = 0.0, back: bool = false
+    /// Steps of the scale above middle C, or an Amiga period, as the song has it.
+    pitch: f64 = 0.0, rate: f64 = 8363.0
+    volume: f32 = 0.0, gain: f32 = 1.0, place: f32 = 0.5
+    off: bool = false, fading: bool = false, fade: f64 = 1.0, dying: bool = false, age: u64 = 0
+    ticks: [u64; 3] = [0; 3], curves: [bool; 3] = [true; 3]
+    shaken: f64 = 0.0, shaking: f64 = 0.0
+    cutoff: u8 = 127, ring: u8 = 0, past: [f32; 4] = [0.0f32; 4]
+    next: u8 = 0
+    left: f32 = 0.0, right: f32 = 0.0
+    fm: Option<FmVoice> = .None
+    steps: [TuneStep; 2] = [TuneStep {}; 2], loudness: f32 = 64.0, bent: f64 = 0.0, shake_at: u64 = 0, shake_fast: u64 = 0, shake_deep: f64 = 0.0
+    chord: u64 = 0, chord_long: u64 = 0, chord_at: u64 = 0
+    curve_of: u64 = 0, curve_at: u64 = 0, curve_on: bool = false, curve_loops: bool = false
+}
+
+/// What a column remembers.
+struct TuneWayMemory {
+    v: TuneVoice = TuneVoice {}
+    cell: TuneCell = TuneCell {}
+    inst: u64 = 0, note: i64 = 0, volume: f32 = 0.0, place: f32 = 0.5, loud: f32 = 1.0
+    goal: f64 = 0.0, has_goal: bool = false
+    /// The last argument of each command, by its letter.
+    last: Vec<u8> = Vec.filled(128, 0u8)
+    any: u8 = 0
+    wave: [u8; 3] = [0; 3], swing: [u64; 3] = [0; 3], fast: [u64; 3] = [0; 3], deep: [f64; 3] = [0.0; 3]
+    count: u64 = 0, high: u64 = 0, glide: f64 = 0.0, gliss: bool = false
+    loop_row: u64 = 0, loop_left: u64 = 0
+    shaking: bool = false, cut_at: Option<u64> = .None, arp: i64 = 0, auto: u8 = 0, auto_arg: u8 = 0, trem: bool = false, trem_count: u64 = 0, trem_on: bool = true
+    vibe: f64 = 0.0, shake: f32 = 0.0, pan_shake: f32 = 0.0
+}
+
+struct TunePlayer {
+    song: Tune, rate: f64, fm: FmTables
+    ways: Vec<TuneWayMemory> = [], rest: Vec<TuneVoice> = []
+    speed: u64 = 6, tempo: f64 = 125.0, volume: f32 = 1.0, slide_to: f64 = 0.0
+    out: Vec<f32> = [], owed: f64 = 0.0, seed: u32 = 1
+    jump: Option<u64> = .None, row_jump: Option<u64> = .None, again: Option<u64> = .None, wait: u64 = 0, more: u64 = 0
+    tick: u64 = 0, resting: bool = false
+}
+
+const TUNE_CLOCK: f64 = 3579364.0
+
+/// A sample's loops are written out, so that playing never has to turn round, and reads a little past the end.
+priv fn tune_loop(x: [f32], from: u64, to: u64, how: u8) -> (Vec<f32>, u64, u64) {
+    let out: Vec<f32> = []
+    if how == 0 || to > x.len() || from >= to {
+        for v in x { out.push(v) }
+        for _ in 0..8u64 { out.push(0.0f32) }
+        return (move out, 0, 0)
+    }
+    for v in x[0..to] { out.push(v) }
+    let end = to
+    if how == 2 { let i = to; while i > from { i -= 1; out.push(x[i]) }; end = to + (to - from) }
+    for k in 0..8u64 { let v = out[from + k % (end - from)]; out.push(v) }
+    (move out, from, end)
+}
+
+fn TuneSample.ready(mut s: TuneSample) {
+    if s.holds != 0 && s.hold_from < s.hold_to && s.hold_to <= s.left.len() {
+        let (l, a, b) = tune_loop(s.left, s.hold_from, s.hold_to, s.holds)
+        if s.right.len() > 0 { let (r, _, _) = tune_loop(s.right, s.hold_from, s.hold_to, s.holds); s.held_right = r }
+        s.held = l; s.hold_from = a; s.hold_to = b
+    } else { s.holds = 0 }
+    if s.to > s.left.len() { s.to = s.left.len() }
+    if s.from >= s.to { s.loops = 0 }
+    let (from, to) = (s.from, s.to)
+    let (l, a, b) = tune_loop(s.left, from, to, s.loops)
+    if s.right.len() > 0 { let (r, _, _) = tune_loop(s.right, from, to, s.loops); s.right = r }
+    s.left = l; s.from = a; s.to = b
+}
+
+fn TuneCurve.value(c: TuneCurve, tick: u64) -> f32 {
+    let n = c.at.len()
+    if n == 0 { return 0.0 }
+    let i: u64 = 0
+    while i + 1 < n && c.at[i + 1] <= tick { i += 1 }
+    if i + 1 >= n || tick <= c.at[i] { return c.v[i] }
+    c.v[i] + (c.v[i + 1] - c.v[i]) * ((tick - c.at[i]).to_f32() / (c.at[i + 1] - c.at[i]).to_f32())
+}
+
+/// The next tick of a curve, and whether it has ended.
+priv fn TuneCurve.step(c: TuneCurve, tick: u64, off: bool, xm: bool) -> (u64, bool) {
+    let n = c.at.len()
+    if n == 0 { return (0, false) }
+    if c.holds && !off {
+        let (a, b) = (c.at[std.num.min<u64>(c.hold_from, n - 1)], c.at[std.num.min<u64>(c.hold_to, n - 1)])
+        if xm { if tick == b { return (tick, false) } } else if tick >= b { return (a, false) }
+    }
+    if c.loops {
+        let (a, b) = (c.at[std.num.min<u64>(c.from, n - 1)], c.at[std.num.min<u64>(c.to, n - 1)])
+        if xm { if tick + 1 == b || a == b && tick == b { return (a, false) } } else if tick >= b { return (a, false) }
+    }
+    if tick >= c.at[n - 1] { return (tick, true) }
+    (tick + 1, false)
+}
+
+fn TunePlayer.of(move song: Tune) -> TunePlayer {
+    let p = TunePlayer { speed: song.speed, tempo: song.tempo, volume: song.volume, song, rate: 44100.0, fm: FmTables.of() }
+    for i in 0..p.song.samples.len() { p.song.samples[i].ready() }
+    for c in 0..p.song.ways {
+        let w = TuneWayMemory {}
+        w.place = if c < p.song.places.len() { p.song.places[c] } else { 0.5 }
+        w.loud = if c < p.song.loud.len() { p.song.loud[c] } else { 1.0 }
+        p.ways.push(w)
+    }
+    p
+}
+
+/// The pitch of a note at a sample's rate, in the song's own measure.
+priv fn TunePlayer.pitch_of(p: TunePlayer, note: i64, rate: f64) -> f64 {
+    if p.song.even { return (note - 60).to_f64() }
+    if p.song.hertz > 0.0 { return rate * std.f64.exp((note - 60).to_f64() / 12.0 * 0.6931471805599453) }
+    let v = TUNE_CLOCK / (rate * std.f64.exp((note - 60).to_f64() / 12.0 * 0.6931471805599453))
+    if p.song.way == .Mod { std.f64.round(v) } else { v }
+}
+
+@inline
+priv fn TunePlayer.hertz(p: TunePlayer, pitch: f64, rate: f64) -> f64 {
+    if p.song.hertz > 0.0 { std.num.max<f64>(pitch, 1.0) } else if p.song.even { rate * std.f64.exp(pitch / 12.0 * 0.6931471805599453) } else { TUNE_CLOCK / std.num.max<f64>(pitch, 1.0) }
+}
+
+/// Up by so many small steps: a sixteenth of a note, or a period.
+priv fn TunePlayer.slid(p: TunePlayer, pitch: f64, by: f64) -> f64 {
+    if p.song.even { return std.num.clamp<f64>(pitch + by / 16.0, -120.0, 120.0) }
+    if p.song.hertz > 0.0 { return std.num.clamp<f64>(pitch + by * p.song.hertz, 100.0, 200000.0) }
+    let v = pitch - by
+    if p.song.narrow { return std.num.clamp<f64>(v, 113.0, 856.0) }
+    std.num.clamp<f64>(v, 7.0, 27392.0)
+}
+
+@overflow(wrap)
+priv fn TunePlayer.chance(mut p: TunePlayer) -> f64 {
+    p.seed = p.seed * 1664525 + 1013904223
+    (p.seed >> 8).to_f64() / 8388608.0 - 1.0
+}
+
+/// A swing from -1 to 1: a sine, a falling ramp, a square, or by chance. `at` counts 64 to a round.
+priv fn TunePlayer.swing(mut p: TunePlayer, wave: u8, at: u64) -> f64 {
+    let t = at % 64
+    if wave % 4 == 0 { return std.f64.sin(2.0 * PI * t.to_f64() / 64.0) }
+    if wave % 4 == 1 { return if p.song.way == .It { 1.0 - t.to_f64() / 32.0 } else if t < 32 { -(t.to_f64()) / 32.0 } else { 2.0 - t.to_f64() / 32.0 } }
+    if wave % 4 == 2 { return if t < 32 { 1.0 } else if p.song.way == .It { 0.0 } else { -1.0 } }
+    p.chance()
+}
+
+/// The sample that an instrument plays for a note, and the note it plays there.
+priv fn TunePlayer.find(p: TunePlayer, inst: u64, note: i64) -> Option<(u64, i64)> {
+    if inst == 0 { return .None }
+    if p.song.insts.len() == 0 { return if inst <= p.song.samples.len() { .Some((inst - 1, note)) } else { .None } }
+    if inst > p.song.insts.len() || note < 0 || note > 119 { return .None }
+    let s = p.song.insts[inst - 1].sample[note.to_u64()].to_u64()
+    if s == 0 || s > p.song.samples.len() { return .None }
+    .Some((s - 1, p.song.insts[inst - 1].note[note.to_u64()].to_i64()))
+}
+
+/// The note of a column goes on without it, if its instrument says so.
+priv fn TunePlayer.let_be(mut p: TunePlayer, c: u64, inst: u64, note: i64, sample: u64) {
+    if p.song.way == .It && p.song.insts.len() > 0 {
+        // An equal note that still sounds.
+        if inst > 0 && inst <= p.song.insts.len() {
+            for i in 0..p.rest.len() + 1 {
+                let old = i == p.rest.len()
+                let v = if old { p.ways[c].v.clone() } else { p.rest[i].clone() }
+                if !v.on || v.way != c || v.inst == 0 || v.inst > p.song.insts.len() { continue }
+                let how = p.song.insts[v.inst - 1].equal
+                let same = v.inst == inst && ((how == 1 && v.note == note) || (how == 2 && v.sample == sample) || how == 3)
+                if !same { continue }
+                let then = p.song.insts[v.inst - 1].then
+                if then == 0 { v.dying = true; v.fading = true } else if then == 1 { v.off = true; p.after_off(mut v) } else { v.fading = true }
+                if old { p.ways[c].v = v } else { p.rest[i] = v }
+            }
+        }
+    }
+    if !p.ways[c].v.on { return }
+    let v = p.ways[c].v.clone()
+    let next: u8 = if p.song.way == .It && p.song.insts.len() > 0 && !v.dying && v.fm is .None { v.next } else { 0 }
+    if next == 0 { v.dying = true } else if next == 2 { v.off = true; p.after_off(mut v) } else if next == 3 { v.fading = true }
+    if v.dying && v.left == 0.0 && v.right == 0.0 && v.fm is .None { return }
+    v.gain = v.gain * p.ways[c].loud
+    if p.rest.len() >= 200 { let _ = try p.rest.remove(0) }
+    p.rest.push(v)
+}
+
+/// A note that is let go fades if nothing else ends it.
+priv fn TunePlayer.after_off(p: TunePlayer, mut v: TuneVoice) {
+    if v.inst == 0 || v.inst > p.song.insts.len() { return }
+    let i = p.song.insts[v.inst - 1]
+    if p.song.way == .Xm { if !i.volume.on { v.volume = 0.0 }; v.fading = true }
+    else if !i.volume.on || i.volume.loops { v.fading = true }
+}
+
+/// Starts what a cell holds: an instrument, a note, a volume.
+priv fn TunePlayer.start(mut p: TunePlayer, c: u64) {
+    let e = p.ways[c].cell
+    let way = p.song.way
+    let glides = e.fx == 'G' || e.fx == 'L' || e.side == 'g' || e.fx == 'g'
+    let note: i64 = if e.note > 0 && e.note <= 120 { e.note.to_i64() - 1 } else { -1 }
+    let inst = e.inst.to_u64()
+    let changed = inst > 0 && inst != p.ways[c].inst
+    if inst > 0 { p.ways[c].inst = inst }
+    let mine = p.ways[c].inst
+    let plays = if note >= 0 { note } else { p.ways[c].note }
+    let found = p.find(mine, plays)
+    let sounding = p.ways[c].v.on && !p.ways[c].v.dying
+    if inst > 0 {
+        if found is .Some((s, _)) {
+            if (way == .Xm && glides && sounding) { p.ways[c].volume = p.song.samples[p.ways[c].v.sample].volume }
+            else { p.ways[c].volume = p.song.samples[s].volume; if way == .Xm { if p.song.samples[s].place is .Some(x) { p.ways[c].place = x } } }
+        } else if way == .Mod || way == .Xm { p.ways[c].volume = 0.0 }
+        if sounding && note < 0 && way == .Xm { p.ways[c].v.ticks = [0; 3]; p.ways[c].v.off = false; p.ways[c].v.fading = false; p.ways[c].v.fade = 1.0; p.ways[c].v.shaking = 0.0; p.ways[c].v.shaken = 0.0 }
+    }
+    let begins = note >= 0 && !(glides && sounding)
+    // A new instrument without a note: another sample takes over.
+    if inst > 0 && note < 0 && sounding && changed {
+        if found is .Some((s, _)) {
+            if s != p.ways[c].v.sample && way != .Xm {
+                p.ways[c].v.sample = s
+                p.ways[c].v.rate = p.song.samples[s].rate
+                if way == .It { p.ways[c].v.at = 0.0; p.ways[c].v.inst = mine; p.ways[c].v.off = false; p.ways[c].v.fading = false; p.ways[c].v.fade = 1.0; p.ways[c].v.ticks = [0; 3] }
+            }
+        }
+    }
+    if note >= 0 {
+        p.ways[c].note = note
+        if found is .Some((s, n)) {
+            let rate = p.song.samples[s].rate
+            if !begins {
+                let r = if way == .Xm || way == .Mod { p.ways[c].v.rate } else { rate }
+                p.ways[c].goal = p.pitch_of(n, r); p.ways[c].has_goal = true
+                if way == .Mod && p.ways[c].goal == p.ways[c].v.pitch { p.ways[c].has_goal = false }
+                if inst > 0 {
+                    if way == .Xm || way == .It { p.ways[c].v.ticks = [0; 3]; if way == .Xm { p.ways[c].v.off = false }; p.ways[c].v.fading = false; p.ways[c].v.fade = 1.0 }
+                    if way != .Xm && s != p.ways[c].v.sample { p.ways[c].v.sample = s; p.ways[c].v.rate = rate; if way == .It { p.ways[c].v.at = 0.0 } }
+                }
+            } else {
+                p.let_be(c, mine, note, s)
+                let old = p.ways[c].v.clone()
+                let v = TuneVoice { on: true, sample: s, inst: mine, note, way: c, rate, pitch: p.pitch_of(n, rate) }
+                if p.song.insts.len() > 0 && mine <= p.song.insts.len() {
+                    let i = p.song.insts[mine - 1]
+                    v.gain = i.gain; v.next = i.next
+                    if i.cutoff is .Some(x) { v.cutoff = x } else { v.cutoff = old.cutoff }
+                    if i.ring is .Some(x) { v.ring = x } else { v.ring = old.ring }
+                    if way == .It && inst > 0 {
+                        if i.at is .Some(x) { p.ways[c].place = x }
+                        if p.song.samples[s].place is .Some(x) { p.ways[c].place = x }
+                        if i.spread != 0 { p.ways[c].place = std.num.clamp<f32>(p.ways[c].place + ((note - i.centre) * i.spread).to_f32() / 2048.0, 0.0, 1.0) }
+                    }
+                    if way == .It && old.on {
+                        if i.volume.keeps { v.ticks[0] = old.ticks[0] }
+                        if i.place.keeps { v.ticks[1] = old.ticks[1] }
+                        if i.pitch.keeps { v.ticks[2] = old.ticks[2] }
+                    }
+                    if way == .Xm && inst == 0 { v.ticks = old.ticks; v.off = old.off; v.fading = old.fading; v.fade = old.fade }
+                } else {
+                    v.cutoff = old.cutoff; v.ring = old.ring
+                    if inst > 0 && way != .Xm { if p.song.samples[s].place is .Some(x) { p.ways[c].place = x } }
+                }
+                v.gain = v.gain * p.song.samples[s].gain
+                p.ways[c].v = v
+                p.ways[c].goal = 0.0; p.ways[c].has_goal = false
+                for k in 0..2u64 { if p.ways[c].wave[k] < 4 { p.ways[c].swing[k] = 0 } }
+                p.ways[c].count = 0; p.ways[c].trem_count = 0; p.ways[c].trem_on = true
+            }
+        } else if begins { p.let_be(c, 0, note, 0); p.ways[c].v.on = false }
+    } else if e.note == 255 {
+        if p.ways[c].v.on { p.ways[c].v.off = true; let v = p.ways[c].v.clone(); p.after_off(mut v); if way == .Xm && v.volume == 0.0 && !p.curved(v) { p.ways[c].volume = 0.0 }; p.ways[c].v = v }
+        if p.song.insts.len() == 0 && way != .It { p.ways[c].volume = 0.0 }
+    } else if e.note == 254 { p.ways[c].v.dying = true }
+    else if e.note == 253 { p.ways[c].v.fading = true }
+    // The small command, as far as it acts at once.
+    let m = e.much.to_f32()
+    if e.side == 'v' { p.ways[c].volume = std.num.min<f32>(m, 64.0) }
+    if e.side == 'p' { p.ways[c].place = m / 64.0 }
+}
+
+priv fn TunePlayer.curved(p: TunePlayer, v: TuneVoice) -> bool { v.inst > 0 && v.inst <= p.song.insts.len() && p.song.insts[v.inst - 1].volume.on }
+
+/// Remembers an argument for its command, or gives back the one from before.
+priv fn TunePlayer.recall(mut p: TunePlayer, c: u64, key: u8, arg: u8) -> u8 {
+    let k = key.to_u64()
+    if p.song.way == .S3m && key != 'G' && key != 'H' && key != 'O' {
+        if arg != 0 { p.ways[c].any = arg; return arg }
+        return p.ways[c].any
+    }
+    if arg != 0 { p.ways[c].last[k] = arg }
+    p.ways[c].last[k]
+}
+
+/// A volume that slides, as Scream Tracker writes it: up, down, and once when one half is 15.
+priv fn TunePlayer.slope(p: TunePlayer, arg: u8, first: bool, always: bool) -> f32 {
+    let (x, y) = ((arg >> 4).to_f32(), (arg & 15).to_f32())
+    if arg & 15 == 15 && arg >> 4 != 0 { return if first { x } else { 0.0 } }
+    if arg >> 4 == 15 && arg & 15 != 0 { return if first { -y } else { 0.0 } }
+    if first && !always { return 0.0 }
+    if y == 0.0 { x } else if x == 0.0 || p.song.way == .S3m { -y } else { 0.0 }
+}
+
+priv fn TunePlayer.louder(mut p: TunePlayer, c: u64, by: f32) { p.ways[c].volume = std.num.clamp<f32>(p.ways[c].volume + by, 0.0, 64.0) }
+
+/// Towards the goal, by so much.
+priv fn TunePlayer.near(mut p: TunePlayer, c: u64, by: f64) {
+    if !p.ways[c].has_goal || !p.ways[c].v.on { return }
+    let (now, goal) = (p.ways[c].v.pitch, p.ways[c].goal)
+    let step = if p.song.even { by / 16.0 } else if p.song.hertz == 80.0 { by * 40.0 } else if p.song.hertz > 0.0 { by * p.song.hertz } else { by }
+    let next = if now < goal { std.num.min<f64>(now + step, goal) } else { std.num.max<f64>(now - step, goal) }
+    p.ways[c].v.pitch = next
+    if next == goal && p.song.way != .Xm { p.ways[c].has_goal = false }
+}
+
+priv fn TunePlayer.bend(mut p: TunePlayer, c: u64, by: f64) { if p.ways[c].v.on { p.ways[c].v.pitch = p.slid(p.ways[c].v.pitch, by) } }
+
+/// A tremble starts or goes on. Which: 0 pitch, 1 loudness, 2 place.
+priv fn TunePlayer.tremble(mut p: TunePlayer, c: u64, which: u64, arg: u8, deep: f64) {
+    if arg >> 4 != 0 { p.ways[c].fast[which] = (arg >> 4).to_u64() }
+    if arg & 15 != 0 { p.ways[c].deep[which] = (arg & 15).to_f64() * deep }
+}
+
+priv fn TunePlayer.shake(mut p: TunePlayer, c: u64, which: u64, first: bool) -> f64 {
+    let it = p.song.way == .It
+    if first && !(it && !p.song.old) { return if which == 0 && !it && p.song.way != .S3m { 0.0 } else { let w = p.ways[c].wave[which]; let at = p.ways[c].swing[which]; p.swing(w, at) * p.ways[c].deep[which] } }
+    if it { p.ways[c].swing[which] += p.ways[c].fast[which] }
+    let (w, at) = (p.ways[c].wave[which], p.ways[c].swing[which])
+    let v = p.swing(w, at) * p.ways[c].deep[which]
+    if !it { p.ways[c].swing[which] += p.ways[c].fast[which] }
+    v
+}
+
+/// The note starts once more, at another loudness.
+priv fn TunePlayer.again_note(mut p: TunePlayer, c: u64, how: u8) {
+    if !p.ways[c].v.on { return }
+    let v = p.ways[c].volume
+    p.ways[c].volume = std.num.clamp<f32>(match how { 1 => v - 1.0, 2 => v - 2.0, 3 => v - 4.0, 4 => v - 8.0, 5 => v - 16.0, 6 => v * 2.0 / 3.0, 7 => v / 2.0,
+        9 => v + 1.0, 10 => v + 2.0, 11 => v + 4.0, 12 => v + 8.0, 13 => v + 16.0, 14 => v * 1.5, 15 => v * 2.0, _ => v }, 0.0, 64.0)
+    let old = p.ways[c].v.clone()
+    old.dying = true; old.gain = old.gain * p.ways[c].loud
+    p.rest.push(old)
+    p.ways[c].v.at = 0.0; p.ways[c].v.left = 0.0; p.ways[c].v.right = 0.0
+}
+
+/// Everything a column does at a tick. `first` is the row's first, or the one a late note waited for.
+priv fn TunePlayer.act(mut p: TunePlayer, c: u64, t: u64, row: u64) {
+    let e = p.ways[c].cell
+    let way = p.song.way
+    let first = t == 0
+    let started = first && !p.resting
+    // Notes that come late.
+    let late: u64 = if e.fx == 'S' && e.arg >> 4 == 13 { (e.arg & 15).to_u64() } else { 0 }
+    if late > 0 { if t == late && !p.resting { p.start(c); p.offset(c) } }
+    else if started { p.start(c); p.offset(c) }
+    p.ways[c].vibe = 0.0; p.ways[c].shake = 0.0; p.ways[c].arp = 0
+    if first { p.ways[c].pan_shake = 0.0 }
+    let m = e.much
+    match e.side {
+        'u' => { if !first { p.louder(c, m.to_f32()) } }
+        'd' => { if !first { p.louder(c, -(m.to_f32())) } }
+        'U' => { let v = p.recall(c, 'c', m); if started { p.louder(c, v.to_f32()) } }
+        'D' => { let v = p.recall(c, 'c', m); if started { p.louder(c, -(v.to_f32())) } }
+        'a' => { let v = p.recall(c, 'c', m); if !first { p.louder(c, v.to_f32()) } }
+        'b' => { let v = p.recall(c, 'c', m); if !first { p.louder(c, -(v.to_f32())) } }
+        'l' => { if !first { p.ways[c].place = std.num.max<f32>(p.ways[c].place - m.to_f32() / 256.0, 0.0) } }
+        'r' => { if !first { p.ways[c].place = std.num.min<f32>(p.ways[c].place + m.to_f32() / 256.0, 1.0) } }
+        's' => { if m != 0 { p.ways[c].fast[0] = m.to_u64() } }
+        'h' => { if first { p.tremble(c, 0, m & 15, p.depth()) }; let v = p.shake(c, 0, first); p.ways[c].vibe += v }
+        'g' => { if first && m != 0 { p.ways[c].glide = m.to_f64(); if way == .It && p.song.shares { p.ways[c].last[69] = m } }; if !first { let g = p.ways[c].glide; p.near(c, g) } }
+        'e' => { let v = p.recall(c, 'E', m * 4); if !first { p.bend(c, -(v.to_f64())) } }
+        'f' => { let v = p.recall(c, 'E', m * 4); if !first { p.bend(c, v.to_f64()) } }
+        _ => {}
+    }
+    p.command(c, e.fx, e.arg, t, row, first, started)
+    if e.fx2 != 0 { p.command(c, e.fx2, e.arg2, t, row, first, started) }
+}
+
+/// How deep a tremble of one goes, in steps of a sixteenth of a note or in periods.
+priv fn TunePlayer.depth(p: TunePlayer) -> f64 { if p.song.way == .It { if p.song.old { 2.0 } else { 1.0 } } else if p.song.half { 1.0 } else { 2.0 } }
+
+/// Where in a sample a note starts.
+priv fn TunePlayer.offset(mut p: TunePlayer, c: u64) {
+    let e = p.ways[c].cell
+    if e.fx != 'O' { return }
+    let v = p.recall(c, 'O', e.arg)
+    if e.note == 0 || e.note > 120 || !p.ways[c].v.on { return }
+    if e.side == 'g' { return }
+    let at = v.to_u64() * 256 + p.ways[c].high * 65536
+    let long = p.song.samples[p.ways[c].v.sample].left.len() - 8
+    let s = p.song.samples[p.ways[c].v.sample]
+    if at < long { p.ways[c].v.at = at.to_f64(); return }
+    if p.song.way == .It { if p.song.old { p.ways[c].v.at = (long - 1).to_f64() }; return }
+    if s.loops != 0 && p.song.way != .Xm { p.ways[c].v.at = (s.from + (at - s.from) % (s.to - s.from)).to_f64() } else { p.ways[c].v.on = false }
+}
+
+priv fn TunePlayer.command(mut p: TunePlayer, c: u64, fx: u8, arg: u8, t: u64, row: u64, first: bool, started: bool) {
+    let way = p.song.way
+    let (x, y) = (arg >> 4, arg & 15)
+    // Whether slides move now.
+    let moves = !first || p.song.eager
+    match fx {
+        'A' => { if started && arg > 0 { p.speed = arg.to_u64() } }
+        'B' => { if started { p.jump = .Some(arg.to_u64()); if p.row_jump is .None { p.row_jump = .Some(0) } } }
+        'C' => { if started { p.row_jump = .Some(arg.to_u64()) } }
+        'D' | 'K' | 'L' => {
+            let v = p.recall(c, 'D', arg)
+            p.louder(c, p.slope(v, first, p.song.fast))
+            if fx == 'K' { let s = p.shake(c, 0, first); p.ways[c].vibe += s }
+            if fx == 'L' && !first { let g = p.ways[c].glide; p.near(c, g) }
+        }
+        // The same without fine steps: MOD and XM.
+        'a' | 'k' | 'l' => {
+            let v = if way == .Xm { p.recall(c, 'a', arg) } else { arg }
+            if !first || p.song.fast { p.louder(c, if v >> 4 != 0 { (v >> 4).to_f32() } else { -((v & 15).to_f32()) }) }
+            if fx == 'k' { let s = p.shake(c, 0, first); p.ways[c].vibe += s }
+            if fx == 'l' && moves { let g = p.ways[c].glide; p.near(c, g) }
+        }
+        'E' | 'F' => {
+            let v = p.recall(c, 'E', arg)
+            let sign: f64 = if fx == 'E' { -1.0 } else { 1.0 }
+            if way == .It && p.song.shares && arg != 0 { p.ways[c].glide = arg.to_f64() }
+            if v >= 0xf0 { if started { p.bend(c, sign * (v & 15).to_f64()) } }
+            else if v >= 0xe0 { if started { p.bend(c, sign * (v & 15).to_f64() / 4.0) } }
+            else if moves { p.bend(c, sign * v.to_f64()) }
+        }
+        'e' | 'f' => { let v = if way == .Xm { p.recall(c, fx, arg) } else { arg }; if moves { p.bend(c, if fx == 'e' { -(v.to_f64()) } else { v.to_f64() }) } }
+        // Once, by so many periods, or by quarters of them.
+        'm' | 'n' => { let v = if way == .Xm { p.recall(c, fx, arg) } else { arg }; if started { p.bend(c, if fx == 'm' { -(v.to_f64()) } else { v.to_f64() }) } }
+        'x' | 'y' => { let v = p.recall(c, fx, arg); if started { p.bend(c, (if fx == 'x' { -(v.to_f64()) } else { v.to_f64() }) / 4.0) } }
+        'i' | 'j' => { let v = if way == .Xm { p.recall(c, fx, arg) } else { arg }; if started { p.louder(c, if fx == 'i' { v.to_f32() } else { -(v.to_f32()) }) } }
+        'G' => {
+            if first && arg != 0 { p.ways[c].glide = arg.to_f64(); if way == .It && p.song.shares { p.ways[c].last[69] = arg } }
+            if moves { let g = p.ways[c].glide; p.near(c, g) }
+        }
+        'H' | 'U' => {
+            if first { p.tremble(c, 0, arg, p.depth() / (if fx == 'U' { 4.0 } else { 1.0 })) }
+            let v = p.shake(c, 0, first); p.ways[c].vibe += v
+        }
+        'I' => {
+            let v = p.recall(c, 'I', arg)
+            let (on, off) = ((v >> 4).to_u64() + (if way == .It && !p.song.old { 0u64 } else { 1u64 }), (v & 15).to_u64() + (if way == .It && !p.song.old { 0u64 } else { 1u64 }))
+            let n = p.ways[c].trem_count % std.num.max<u64>(on + off, 1)
+            p.ways[c].trem_count += 1
+            if n >= on { p.ways[c].shake -= 64.0 }
+        }
+        'J' => {
+            let v = if way == .Mod || way == .Xm { arg } else { p.recall(c, 'J', arg) }
+            let k = if way == .Xm { if first { 0u64 } else { (p.speed - t % p.speed) % 3 } } else { t % 3 }
+            p.ways[c].arp = (if k == 1 { v >> 4 } else if k == 2 { v & 15 } else { 0 }).to_i64()
+        }
+        'M' => { if started && arg <= 64 { p.ways[c].loud = arg.to_f32() / 64.0 } }
+        'N' => { let v = p.recall(c, 'N', arg); p.ways[c].loud = std.num.clamp<f32>(p.ways[c].loud + p.slope(v, first, false) / 64.0, 0.0, 1.0) }
+        'P' => {
+            let v = p.recall(c, 'P', arg)
+            let s = p.slope(v, first, false) / 64.0
+            p.ways[c].place = std.num.clamp<f32>(p.ways[c].place - s, 0.0, 1.0)
+        }
+        // XM slides the place the other way round, by smaller steps.
+        'q' => { let v = p.recall(c, 'q', arg); if !first { p.ways[c].place = std.num.clamp<f32>(p.ways[c].place + (if v >> 4 != 0 { (v >> 4).to_f32() } else { -((v & 15).to_f32()) }) / 256.0, 0.0, 1.0) } }
+        'Q' => {
+            let v = p.recall(c, 'Q', arg)
+            let every = std.num.max<u64>((v & 15).to_u64(), 1)
+            if way == .Mod { if t > 0 && t % every == 0 && v != 0 { p.again_note(c, 0) } }
+            else {
+                p.ways[c].count += 1
+                if p.ways[c].count > every || (p.ways[c].count == every && !(first && p.ways[c].cell.note != 0) && way != .S3m) { if !(first && p.ways[c].cell.note != 0) { p.again_note(c, v >> 4); p.ways[c].count = if way == .S3m { 1 } else { 0 } } }
+            }
+        }
+        'R' => {
+            if first { p.tremble(c, 1, arg, if way == .It { 2.0 } else { 4.0 }) }
+            let v = p.shake(c, 1, first); p.ways[c].shake += v.to_f32()
+        }
+        'S' => { p.special(c, if way == .It || way == .S3m { p.recall(c, 'S', arg) } else { arg }, t, row, first, started) }
+        'T' => {
+            let v = if way == .It { p.recall(c, 'T', arg) } else { arg }
+            if v >= 0x20 { if started { p.tempo = v.to_f64() } }
+            else if !first && way == .It { p.tempo = std.num.clamp<f64>(p.tempo + (if v >> 4 == 1 { (v & 15).to_f64() } else { -((v & 15).to_f64()) }), 32.0, 255.0) }
+        }
+        // A tempo in ticks a second, for those that count so.
+        't' => { if started && arg > 0 { p.tempo = arg.to_f64() } }
+        'V' => { if started { let most: u8 = if way == .It { 128 } else { 64 }; if arg <= most { p.volume = arg.to_f32() / most.to_f32() } else if way == .Xm || way == .Mod { p.volume = 1.0 } } }
+        'W' => { let v = p.recall(c, 'W', arg); p.volume = std.num.clamp<f32>(p.volume + p.slope(v, first, false) / (if way == .It { 128.0f32 } else { 64.0f32 }), 0.0, 1.0) }
+        'w' => { let v = p.recall(c, 'w', arg); if !first { p.volume = std.num.clamp<f32>(p.volume + (if v >> 4 != 0 { (v >> 4).to_f32() } else { -((v & 15).to_f32()) }) / 64.0, 0.0, 1.0) } }
+        'X' => { if started { p.ways[c].place = if way == .S3m { std.num.min<f32>(arg.to_f32() / 128.0, 1.0) } else { arg.to_f32() / 255.0 } } }
+        'Y' => {
+            if first { p.tremble(c, 2, arg, 1.0) }
+            p.ways[c].swing[2] += p.ways[c].fast[2]
+            let (w, at) = (p.ways[c].wave[2], p.ways[c].swing[2] / 4)
+            p.ways[c].pan_shake = (p.swing(w, at) * p.ways[c].deep[2] / 32.0).to_f32()
+        }
+        'Z' => { if started { if arg < 128 { p.ways[c].v.cutoff = arg } else if arg < 144 { p.ways[c].v.ring = (arg - 128) * 8 } } }
+        'v' => { if started { p.ways[c].volume = std.num.min<f32>(arg.to_f32(), 64.0) } }
+        'o' => { if t == arg.to_u64() && p.ways[c].v.on { p.ways[c].v.off = true; let v = p.ways[c].v.clone(); p.after_off(mut v); if way == .Xm && !p.curved(v) { p.ways[c].volume = 0.0 }; p.ways[c].v = v } }
+        'c' => { if started { for k in 0..2u64 { p.ways[c].v.ticks[k] = arg.to_u64() } } }
+        // Oktalyzer: down, itself, up; itself, up, itself, down; up, up more, itself.
+        's' => { p.ways[c].arp = if t % 3 == 0 { -(x.to_i64()) } else if t % 3 == 2 { y.to_i64() } else { 0 } }
+        'p' => { p.ways[c].arp = if t % 4 == 1 { y.to_i64() } else if t % 4 == 3 { -(x.to_i64()) } else { 0 } }
+        'z' => { p.ways[c].arp = if t % 3 == 0 { x.to_i64() } else if t % 3 == 1 { y.to_i64() } else { 0 } }
+        // Whole notes up and down, at every tick or once.
+        'b' => { p.climb(c, arg.to_i64()) }
+        'd' => { p.climb(c, -(arg.to_i64())) }
+        'g' => { if started { p.climb(c, arg.to_i64()) } }
+        'h' => { if started { p.climb(c, -(arg.to_i64())) } }
+        _ => {}
+    }
+}
+
+priv fn TunePlayer.climb(mut p: TunePlayer, c: u64, by: i64) {
+    if !p.ways[c].v.on { return }
+    p.ways[c].v.pitch = p.slid(p.ways[c].v.pitch / std.f64.exp(by.to_f64() / 12.0 * 0.6931471805599453), 0.0)
+}
+
+priv fn TunePlayer.special(mut p: TunePlayer, c: u64, arg: u8, t: u64, row: u64, first: bool, started: bool) {
+    let y = arg & 15
+    let way = p.song.way
+    match arg >> 4 {
+        1 => { if started { p.ways[c].gliss = y != 0 } }
+        2 => { if started && p.ways[c].v.on && way != .It {
+            let fine = if way == .Mod { (if y > 7 { y.to_i64() - 16 } else { y.to_i64() }).to_f64() / 96.0 } else { (y.to_f64() - 8.0) / 96.0 }
+            if p.ways[c].cell.note != 0 { p.ways[c].v.rate = (if way == .Mod { 8287.137 } else { 8363.0 }) * std.f64.exp(fine * 0.6931471805599453); p.ways[c].v.pitch = p.pitch_of(p.ways[c].v.note, p.ways[c].v.rate) }
+        } }
+        3 => { if started { p.ways[c].wave[0] = y & 7 } }
+        4 => { if started { p.ways[c].wave[1] = y & 7 } }
+        5 => { if started { p.ways[c].wave[2] = y & 3 } }
+        6 => { if started { p.more += y.to_u64() } }
+        7 => { if started {
+            if y < 3 { for i in 0..p.rest.len() { if p.rest[i].way == c { if y == 0 { p.rest[i].dying = true } else if y == 1 { p.rest[i].off = true; let v = p.rest[i].clone(); p.after_off(mut v); p.rest[i] = v } else { p.rest[i].fading = true } } } }
+            else if y < 7 { p.ways[c].v.next = y - 3 }
+            else if y < 13 { p.ways[c].v.curves[((y - 7) / 2).to_u64()] = (y - 7) % 2 == 1 }
+        } }
+        8 => { if started { p.ways[c].place = y.to_f32() / 15.0 } }
+        10 => { if started { p.ways[c].high = y.to_u64() } }
+        11 => { if started {
+            if y == 0 { p.ways[c].loop_row = row }
+            else if p.ways[c].loop_left == 0 { p.ways[c].loop_left = y.to_u64(); p.again = .Some(p.ways[c].loop_row) }
+            else { p.ways[c].loop_left -= 1; if p.ways[c].loop_left > 0 { p.again = .Some(p.ways[c].loop_row) } else if way != .Mod { p.ways[c].loop_row = row + 1 } }
+        } }
+        12 => { let at: u64 = if y == 0 && way == .It { 1 } else { y.to_u64() }; if t == at && !(at == 0 && way == .S3m) { if way == .It { p.ways[c].v.dying = true } else { p.ways[c].volume = 0.0 } } }
+        14 => { if started && p.wait == 0 { p.wait = y.to_u64() } }
+        _ => {}
+    }
+}
+
+/// One tick of sound.
+priv fn TunePlayer.sound(mut p: TunePlayer, row: u64) {
+    let long = std.f64.floor(p.rate * 2.5 / p.tempo)
+    if p.song.beat > 0 {
+        long = p.rate * 60.0 / (p.tempo * (p.speed * p.song.beat).to_f64())
+        if p.song.swing.len() > 0 { long = long * p.song.swing[row % p.song.swing.len()] }
+    }
+    let exact = long + p.owed
+    let n = exact.to_u64()
+    p.owed = exact - n.to_f64()
+    let from = p.out.len()
+    for _ in 0..2 * n { p.out.push(0.0f32) }
+    for c in 0..p.ways.len() {
+        if !p.ways[c].v.on { continue }
+        let v = p.ways[c].v.clone()
+        let loud = std.num.clamp<f32>(p.ways[c].volume + p.ways[c].shake, 0.0, 64.0)
+        v.volume = p.ways[c].volume
+        let place = std.num.clamp<f32>(p.ways[c].place + p.ways[c].pan_shake, 0.0, 1.0)
+        v.place = place
+        // Steps of the scale and trembles.
+        let pitch = v.pitch
+        if p.ways[c].gliss && p.ways[c].has_goal && p.song.even { pitch = std.f64.round(pitch) }
+        if p.ways[c].vibe != 0.0 { pitch = if p.song.even { pitch + p.ways[c].vibe / 16.0 } else if p.song.hertz > 0.0 { pitch + p.ways[c].vibe * p.song.hertz } else { pitch - p.ways[c].vibe } }
+        let hz = p.hertz(pitch, v.rate) * std.f64.exp(p.ways[c].arp.to_f64() / 12.0 * 0.6931471805599453)
+        let quiet = c < p.song.mute.len() && p.song.mute[c]
+        p.voice(mut v, hz, if quiet { 0.0 } else { loud / 64.0 * p.ways[c].loud }, from, n)
+        p.ways[c].v = v
+    }
+    let i: u64 = 0
+    while i < p.rest.len() {
+        let v = p.rest[i].clone()
+        let hz = p.hertz(v.pitch, v.rate)
+        p.voice(mut v, hz, v.volume / 64.0, from, n)
+        if v.on { p.rest[i] = v; i += 1 } else { let _ = try p.rest.remove(i) }
+    }
+}
+
+/// A tick of an instrument made of steps: how loud it is now, and how far its period is bent.
+priv fn TunePlayer.scripted(p: TunePlayer, mut v: TuneVoice) {
+    for k in 0..2u64 {
+        let code = p.song.insts[v.inst - 1].scripts[k].code
+        let s = v.steps[k]
+        if s.pace == 0 { s.pace = std.num.max<u64>(p.song.insts[v.inst - 1].scripts[k].pace, 1) }
+        if s.left > 0 { s.left -= 1 }
+        if s.left == 0 {
+            s.left = s.pace
+            if s.wait > 0 { s.wait -= 1 } else {
+                let budget: u64 = 64
+                while !s.done && budget > 0 {
+                    budget -= 1
+                    if s.at >= code.len() { s.done = true; break }
+                    let b = code[s.at]
+                    let arg: u64 = if s.at + 1 < code.len() { code[s.at + 1].to_u64() } else { 0 }
+                    s.at += 1
+                    if b < 0x80 {
+                        if k == 0 { v.loudness = std.num.min<u8>(b, 64).to_f32() }
+                        else if b.to_u64() < p.song.insts[v.inst - 1].count { v.sample = p.song.insts[v.inst - 1].waves + b.to_u64() }
+                        break
+                    }
+                    if b == 0xff || b == 0xfb { s.done = true; break }
+                    if b == 0xfe { s.at = arg; continue }
+                    if b == 0xfd { continue }
+                    if b == 0xfc { v.chord = s.at; v.chord_long = 0; v.chord_at = 0; while s.at < code.len() && code[s.at] < 0x80 { s.at += 1; v.chord_long += 1 }; continue }
+                    if b == 0xf6 { v.bent = 0.0; continue }
+                    s.at += 1
+                    match b {
+                        0xfa => { v.steps[1 - k].at = arg; v.steps[1 - k].done = false; v.steps[1 - k].wait = 0; if k == 1 { v.steps[0].left = 1 } }
+                        0xf5 => { if k == 0 { v.curve_of = arg; v.curve_on = true; v.curve_loops = true; v.curve_at = 0 } else { v.shake_fast = arg } }
+                        0xf4 => { if k == 0 { v.curve_of = arg; v.curve_on = true; v.curve_loops = false; v.curve_at = 0 } else { v.shake_deep = arg.to_f64() } }
+                        0xf3 => { s.slide = arg.to_i64() }
+                        0xf2 => { s.slide = -(arg.to_i64()) }
+                        0xf1 => { s.wait = std.num.max<u64>(arg, 1) - 1; break }
+                        0xf0 => { s.pace = std.num.max<u64>(arg, 1); s.left = s.pace }
+                        _ => {}
+                    }
+                }
+            }
+            if k == 0 { v.loudness = std.num.clamp<f32>(v.loudness + s.slide.to_f32(), 0.0, 64.0) } else { v.bent -= s.slide.to_f64() }
+        }
+        v.steps[k] = s
+    }
+    // One of its waves can shape the loudness.
+    if v.curve_on && v.curve_of < p.song.insts[v.inst - 1].count {
+        let w = p.song.samples[p.song.insts[v.inst - 1].waves + v.curve_of].left
+        if w.len() >= 128 { v.loudness = std.num.clamp<f32>(w[v.curve_at] * 32.0 + 32.0, 0.0, 64.0); v.curve_at += 1; if v.curve_at >= 128 { v.curve_at = 0; if !v.curve_loops { v.curve_on = false } } }
+    }
+}
+
+/// One note, for one tick.
+@overflow(wrap)
+priv fn TunePlayer.voice(mut p: TunePlayer, mut v: TuneVoice, hertz: f64, loud: f32, from: u64, n: u64) {
+    let (gain, place, hz) = (loud * v.gain * p.volume, v.place, hertz)
+    let xm = p.song.way == .Xm
+    let (cut, bright): (f64, f64) = (v.cutoff.to_f64(), 256.0)
+    if v.inst > 0 && v.inst <= p.song.insts.len() {
+        let i = p.song.insts[v.inst - 1]
+        if i.scripts.len() == 2 {
+            p.scripted(mut v)
+            gain = gain * v.loudness / 64.0
+            let bend = v.bent
+            if v.shake_deep > 0.0 { v.shake_at += v.shake_fast; bend += p.swing(0, v.shake_at / 8) * v.shake_deep * 0.5 }
+            if bend != 0.0 { hz = TUNE_CLOCK / std.num.max<f64>(TUNE_CLOCK / hz + bend, 50.0) }
+            if v.chord_long > 0 { hz = hz * std.f64.exp(i.scripts[1].code[v.chord + v.chord_at].to_f64() / 12.0 * 0.6931471805599453); v.chord_at = (v.chord_at + 1) % v.chord_long }
+        }
+        if i.decay > 0 { v.age += 1; if v.age > i.decay { v.off = true; v.fading = true } }
+        if i.volume.on && v.curves[0] {
+            let e = i.volume.value(v.ticks[0]) / 64.0
+            gain = gain * e
+            let (next, ended) = i.volume.step(v.ticks[0], v.off, xm)
+            v.ticks[0] = next
+            if ended && !xm { v.fading = true; if e == 0.0 { v.dying = true } }
+        }
+        if i.place.on && v.curves[1] {
+            let e = i.place.value(v.ticks[1]) / 64.0
+            place = std.num.clamp<f32>(place + e * (if place < 0.5 { place } else { 1.0 - place }) * 2.0 * (if xm { 0.5f32 } else { 0.5f32 }) * 2.0, 0.0, 1.0)
+            let (next, _) = i.place.step(v.ticks[1], v.off, xm)
+            v.ticks[1] = next
+        }
+        if i.pitch.on && v.curves[2] {
+            let e = i.pitch.value(v.ticks[2]).to_f64()
+            if i.pitch.filters { bright = 256.0 * (e + 32.0) / 64.0 } else { hz = hz * std.f64.exp(e / 24.0 * 0.6931471805599453) }
+            let (next, _) = i.pitch.step(v.ticks[2], v.off, xm)
+            v.ticks[2] = next
+        }
+        if v.fading {
+            gain = gain * v.fade.to_f32()
+            v.fade -= i.fade
+            if v.fade <= 0.0 { v.fade = 0.0; if !xm { v.dying = true } }
+        }
+    }
+    let s = p.song.samples[v.sample]
+    if s.shake_deep > 0.0 && s.shake_fast > 0.0 {
+        v.shaking = std.num.min<f64>(v.shaking + s.shake_in, s.shake_deep)
+        v.shaken += s.shake_fast
+        let t = std.f64.floor(v.shaken) / 256.0
+        t = t - std.f64.floor(t)
+        let w = match s.shake { 1 => (if t < 0.5 { 1.0 } else { -1.0 }), 2 => 1.0 - 2.0 * t, 3 => 2.0 * t - 1.0, _ => std.f64.sin(2.0 * PI * t) }
+        hz = hz * std.f64.exp(w * v.shaking / 768.0 * 0.6931471805599453)
+    }
+    if s.fm.len() == 12 {
+        // Its loudness is the chip's: in steps, and only for what is heard.
+        let tone = hz * 261.6255653 / 8363.0
+        let first = v.fm is .None
+        let w = if v.fm is .Some(w) { w } else { FmVoice.of(s.fm, tone) }
+        if v.off || v.fading { w.release() }
+        if v.dying && first { v.on = false; return }
+        let quieter = if gain <= 0.0 { 511.0 } else { std.num.clamp<f32>(-32.0 * std.f32.log2(gain), 0.0, 511.0) }
+        for i in 0..n {
+            let x = w.next(p.fm, tone, p.rate, quieter) * 0.28
+            if v.dying { x = x * (1.0 - std.num.min<u64>(i, 200).to_f32() / 200.0) }
+            p.out[from + 2 * i] += x * (1.0 - place)
+            p.out[from + 2 * i + 1] += x * place
+        }
+        if w.over() || v.dying { v.on = false }
+        v.fm = .Some(w)
+        return
+    }
+    if v.dying { gain = 0.0 }
+    let (l1, r1) = (gain * (1.0 - place), gain * place)
+    let held = s.holds != 0 && !v.off
+    let long = (if held { s.held.len() } else { s.left.len() }) - 8
+    let (loops, a, b) = if held { (true, s.hold_from, s.hold_to) } else { (s.loops != 0, s.from, s.to) }
+    let step = hz / p.rate
+    let rough = p.song.rough
+    let wide = s.right.len() > 0
+    // A low pass that rings.
+    let filters = cut < 127.0 || v.ring > 0 || bright < 256.0
+    let (g0, g1, g2): (f32, f32, f32) = (1.0, 0.0, 0.0)
+    if filters && p.song.way == .It {
+        let f = 110.0 * std.f64.exp((0.25 + cut * (bright + 256.0) / (24.0 * 512.0)) * 0.6931471805599453)
+        let w = std.num.min<f64>(f, p.rate / 2.0) * 2.0 * PI / p.rate
+        let damp = std.f64.exp(-(v.ring.to_f64()) * 24.0 / 128.0 / 20.0 * 2.302585092994046)
+        let d = std.num.min<f64>((1.0 - 2.0 * damp) * w, 2.0)
+        d = (2.0 * damp - d) / w
+        let q = 1.0 / (w * w)
+        g0 = (1.0 / (1.0 + d + q)).to_f32(); g1 = ((d + q + q) / (1.0 + d + q)).to_f32(); g2 = (-q / (1.0 + d + q)).to_f32()
+    } else { filters = false }
+    let soft = std.num.min<u64>(n, 64)
+    let (dl, dr) = ((l1 - v.left) / soft.to_f32(), (r1 - v.right) / soft.to_f32())
+    let (gl, gr) = (v.left, v.right)
+    let x = v.at
+    if l1 == 0.0 && r1 == 0.0 && gl == 0.0 && gr == 0.0 {
+        // Nothing to hear, but the sample moves on.
+        x += step * n.to_f64()
+        if loops { if x >= (b + 2).to_f64() { let span = (b - a).to_f64(); x -= std.f64.floor((x - (a + 2).to_f64()) / span) * span } }
+        else if x >= long.to_f64() { v.on = false }
+    } else {
+        for i in 0..n {
+            if i < soft { gl += dl; gr += dr } else if i == soft { gl = l1; gr = r1 }
+            if x >= (b + 2).to_f64() && loops { let span = (b - a).to_f64(); while x >= (b + 2).to_f64() { x -= span } }
+            let k = x.to_u64()
+            if !loops && k >= long { v.on = false; break }
+            let t = if rough { 0.0f32 } else { (x - k.to_f64()).to_f32() }
+            let (w0, w1, w2, w3) = (((2.0f32 - t) * t - 1.0) * t * 0.5, ((3.0f32 * t - 5.0) * t * t + 2.0) * 0.5, (((4.0f32 - 3.0 * t) * t + 1.0) * t) * 0.5, (t - 1.0) * t * t * 0.5)
+            let k0 = if k > 0 { k - 1 } else { 0 }
+            let l: f32 = if held { s.held[k0] * w0 + s.held[k] * w1 + s.held[k + 1] * w2 + s.held[k + 2] * w3 } else { s.left[k0] * w0 + s.left[k] * w1 + s.left[k + 1] * w2 + s.left[k + 2] * w3 }
+            let r = l
+            if wide { r = if held { s.held_right[k0] * w0 + s.held_right[k] * w1 + s.held_right[k + 1] * w2 + s.held_right[k + 2] * w3 } else { s.right[k0] * w0 + s.right[k] * w1 + s.right[k + 1] * w2 + s.right[k + 2] * w3 } }
+            if filters {
+                let y = l * g0 + v.past[0] * g1 + v.past[1] * g2
+                v.past[1] = v.past[0]; v.past[0] = y; l = y
+                if wide { let z = r * g0 + v.past[2] * g1 + v.past[3] * g2; v.past[3] = v.past[2]; v.past[2] = z; r = z } else { r = l }
+            }
+            p.out[from + 2 * i] += l * gl
+            p.out[from + 2 * i + 1] += r * gr
+            x += step
+        }
+    }
+    v.at = x; v.left = l1; v.right = r1
+    if v.dying { v.on = false }
+}
+
+/// Plays the song once, until it ends or comes back to a row it has played.
+fn play_tune(move song: Tune) -> flac.Audio fails { Error } {
+    let p = TunePlayer.of(move song)
+    let seen: Vec<Vec<bool>> = []
+    for o in p.song.orders { let n = if o.to_u64() < p.song.patterns.len() { p.song.patterns[o].rows } else { 0 }; seen.push(Vec.filled(n, false)) }
+    let (order, row): (u64, u64) = (0, 0)
+    let stay = false
+    while true {
+        while order < p.song.orders.len() && p.song.orders[order].to_u64() >= p.song.patterns.len() { if p.song.orders[order] == 65535 { order = p.song.orders.len() } else { order += 1; row = 0 } }
+        if order >= p.song.orders.len() { break }
+        let pattern = p.song.orders[order].to_u64()
+        let rows = p.song.patterns[pattern].rows
+        if row >= rows { row = 0 }
+        if rows == 0 { order += 1; row = 0; continue }
+        if seen[order][row] && !stay { break }
+        seen[order][row] = true
+        if p.out.len() > 44100 * 2 * 60 * 30 { break }
+        p.jump = .None; p.row_jump = .None; p.again = .None; p.wait = 0; p.more = 0
+        for c in 0..p.ways.len() {
+            p.ways[c].cell = p.song.patterns[pattern].cells[row * p.song.ways + c]
+            let e = p.ways[c].cell
+            if p.song.glides && (e.note != 0 || e.fx != 0) { p.ways[c].auto = 0 }
+            if p.song.glides && (e.fx == 'e' || e.fx == 'f' || e.fx == 'G') { p.ways[c].auto = e.fx; p.ways[c].auto_arg = e.arg }
+            else if p.song.glides && p.ways[c].auto != 0 { p.ways[c].cell.fx = p.ways[c].auto; p.ways[c].cell.arg = p.ways[c].auto_arg }
+        }
+        let turn: u64 = 0
+        while true {
+            p.resting = turn > 0
+            let t: u64 = 0
+            while t < p.speed + p.more {
+                p.tick = t
+                for c in 0..p.ways.len() { p.act(c, t, row) }
+                p.sound(row)
+                t += 1
+            }
+            if turn >= p.wait { break }
+            turn += 1
+        }
+        stay = false
+        if p.again is .Some(r) { if p.jump is .None && p.row_jump is .None { row = r; stay = true; continue } }
+        if p.jump is .Some(o) { order = o; row = p.row_jump ?? 0; for c in 0..p.ways.len() { p.ways[c].loop_row = 0; p.ways[c].loop_left = 0 } }
+        else if p.row_jump is .Some(r) { order += 1; row = r; for c in 0..p.ways.len() { p.ways[c].loop_row = 0; p.ways[c].loop_left = 0 } }
+        else {
+            // A loop may run over the same rows again.
+            row += 1
+            let looping = false
+            for w in p.ways { if w.loop_left > 0 { looping = true } }
+            stay = looping
+            if row >= rows { row = 0; order += 1; stay = false; for c in 0..p.ways.len() { p.ways[c].loop_row = 0; p.ways[c].loop_left = 0 } }
+        }
+    }
+    full_sound(p.out)?
+}
+
+/// As loud as it can be without breaking up. Left and right take turns.
+fn full_sound(x: [f32]) -> flac.Audio fails { Error } {
+    let most: f32 = 0.0
+    for v in x { let a = std.f32.abs(v); if a > most { most = a } }
+    if x.len() == 0 || most == 0.0 { fail Error { message: "This song is silent." } }
+    let scale = 0.89 * 32767.0 / most
+    let out: Vec<i16> = Vec.with_capacity<i16>(x.len())
+    for v in x { out.push(std.f32.round(v * scale).to_i16()) }
+    sound_of_16(2, 44100, out)
+}

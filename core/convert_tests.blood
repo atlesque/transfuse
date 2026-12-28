@@ -131,7 +131,7 @@ test "8-bit sound is widened, not lost" {
     assert a.pcm_le == [0u8, 0x80u8, 0u8, 0u8, 0u8, 0x7fu8, 0u8, 0xc0u8]
 }
 
-test "damaged input fails instead of trapping" {
+priv fn spoil_first_kinds(seed: u64) needs { std.test.Asserts } fails { Error, image.Error } {
     let png = image.png_encode(picture(16u32, 16u32))?
     let jpg = convert(png, .Png, .Jpeg)?
     let webp = convert(png, .Png, .WebP)?
@@ -140,7 +140,7 @@ test "damaged input fails instead of trapping" {
     let ico = convert(png, .Png, .Ico)?
     let xlsx = convert(std.bytes.of_str("a,b\nx,2\n"), .Csv, .Xlsx)?
     let kinds = [Format.Png, Format.Jpeg, Format.WebP, Format.Json, Format.Yaml, Format.Csv, Format.Toml, Format.Wav, Format.Svg, Format.Pdf, Format.Tiff, Format.Tiff, Format.Tga, Format.Ico, Format.Xlsx, Format.Html, Format.Aiff]
-    verify.property(seed: 7, trials: 1200) { mut t =>
+    verify.property(seed: seed, trials: 600) { mut t =>
         let from = kinds[t.pick(kinds.len())]
         let bytes: Vec<u8> = match from {
             .Png => png.clone()
@@ -163,6 +163,8 @@ test "damaged input fails instead of trapping" {
         got.is_ok() || got.is_err()
     }
 }
+test "damaged input fails instead of trapping, first half" { spoil_first_kinds(7)? }
+test "damaged input fails instead of trapping, second half" { spoil_first_kinds(8)? }
 
 test "every portrait has the same number of cells" {
     let png = image.png_encode(picture(300u32, 7u32))?
@@ -387,8 +389,9 @@ test "titles and covers go along to every kind of sound" {
         assert back.all("ARTIST") == (if to == .Flac || to == .Ogg || to == .Opus { ["An", "Li"] } else { ["An/Li"] })
         // Through every other format and the shortcut for MP3, which hides behind WAV.
         for next in targets(to) {
-            // These two have no place for words.
-            if next == .Au || next == .Qoa { continue }
+            // The others have no place for words.
+            let place = match next { .Mp3 | .Flac | .Wav | .Aiff | .M4a | .Ogg | .Opus => true, _ => false }
+            if !place { continue }
             assert read_notes(convert(made, to, next)?, next).all("TITLE") == n.all("TITLE")
         }
         if quicken(made, to) is .Some(quick) { assert read_notes(quick.0, quick.1).cover == n.cover }

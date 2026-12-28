@@ -1,0 +1,242 @@
+/// GSM 06.10, the first mobile telephones' sound: 8000 samples a second, 160 of them in 33 bytes.
+/// The arithmetic is that of the standard, bit for bit, as Jutta Degener and Carsten Bormann wrote it down (see THIRD-PARTY.md).
+namespace transfuse
+
+const GSM_BITS: [u64; 8] = [6, 6, 5, 5, 4, 4, 3, 3]
+const GSM_LOW: [i64; 8] = [-32, -32, -16, -16, -8, -8, -4, -4]
+const GSM_SHIFT: [i64; 8] = [0, 0, 4096, -5120, 188, -3584, -682, -2288]
+const GSM_BACK: [i64; 8] = [13107, 13107, 13107, 13107, 19223, 17476, 31454, 29708]
+const GSM_SLOPE: [f64; 8] = [20.0, 20.0, 20.0, 20.0, 13.637, 15.0, 8.334, 8.824]
+const GSM_OFFSET: [f64; 8] = [0.0, 0.0, 4.0, -5.0, 0.184, -3.5, -0.666, -2.235]
+const GSM_GAINS: [i64; 4] = [3277, 11469, 21299, 32767]
+const GSM_FACTORS: [i64; 8] = [18431, 20479, 22527, 24575, 26623, 28671, 30719, 32767]
+const GSM_INVERSE: [i64; 8] = [29128, 26215, 23832, 21846, 20165, 18725, 17476, 16384]
+const GSM_WEIGHTS: [i64; 11] = [-134, -374, 0, 2054, 5741, 8192, 5741, 2054, 0, -374, -134]
+
+/// The 76 numbers of a frame: eight for the shape of the voice, then 17 for each quarter.
+struct GsmFrame { v: [u64; 76] = [0; 76] }
+
+struct Gsm {
+    /// The last 120 samples of the excitation, then room for this frame.
+    past: Vec<i64> = Vec.filled(280, 0i64)
+    shape: [i64; 8] = [0; 8]
+    tube: [i64; 9] = [0; 9]
+    /// The analysis side keeps its own.
+    under: [i64; 8] = [0; 8]
+    lag: u64 = 40
+    lift: i64 = 0
+    level: f64 = 0.0, before: f64 = 0.0, rise: f64 = 0.0
+}
+
+@inline
+fn clip16(v: i64) -> i64 { if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v } }
+@inline
+priv fn part_of(a: i64, b: i64) -> i64 { clip16((a * b + 16384) >> 15) }
+
+priv fn gsm_size(i: u64) -> u64 {
+    if i < 8 { return GSM_BITS[i] }
+    match (i - 8) % 17 { 0 => 7, 1 | 2 => 2, 3 => 6, _ => 3 }
+}
+
+/// The usual files: highest bit first, behind a mark of four bits.
+priv fn gsm_open(d: [u8]) -> GsmFrame {
+    let f = GsmFrame {}
+    let at: u64 = 4
+    for i in 0..76u64 { f.v[i] = mp3_take(d, mut at, gsm_size(i)) }
+    f
+}
+
+/// How WAV files keep them: lowest bit first, without a mark, two frames in 65 bytes.
+priv fn gsm_open_low(d: [u8], from: u64) -> GsmFrame {
+    let f = GsmFrame {}
+    let at = from
+    for i in 0..76u64 { for k in 0..gsm_size(i) { f.v[i] |= (((d[at / 8] >> (at & 7).to_u8()) & 1).to_u64()) << k; at += 1 } }
+    f
+}
+
+/// The rough reflection coefficients for each stretch of the frame, sliding from the last shape to this one.
+priv fn Gsm.shapes(mut g: Gsm, f: GsmFrame) -> [[i64; 8]; 4] {
+    let out: [[i64; 8]; 4] = [[0; 8]; 4]
+    for i in 0..8u64 {
+        let v = part_of(GSM_BACK[i], ((f.v[i].to_i64() + GSM_LOW[i]) << 10) - GSM_SHIFT[i])
+        let (now, was) = (clip16(v * 2), g.shape[i])
+        g.shape[i] = now
+        for k in 0..4u64 {
+            let r = match k { 0 => clip16(clip16((was >> 2) + (now >> 2)) + (was >> 1)), 1 => clip16((was >> 1) + (now >> 1)), 2 => clip16(clip16((was >> 2) + (now >> 2)) + (now >> 1)), _ => now }
+            let a = std.num.min<i64>(if r < 0 { -r } else { r }, 32767)
+            let b = if a < 11059 { a * 2 } else if a < 20070 { a + 11059 } else { clip16((a >> 2) + 26112) }
+            out[k][i] = if r < 0 { -b } else { b }
+        }
+    }
+    out
+}
+
+priv fn gsm_stretch(k: u64) -> u64 { if k < 13 { 0 } else if k < 27 { 1 } else if k < 40 { 2 } else { 3 } }
+
+/// A step's size and place, from its six bits.
+priv fn gsm_step(code: u64) -> (i64, u64) {
+    let c = code.to_i64()
+    let power = if c > 15 { (c >> 3) - 1 } else { 0 }
+    let m = c - (power << 3)
+    if m == 0 { return (-4, 7) }
+    while m <= 7 { m = m * 2 + 1; power -= 1 }
+    (power, (m - 8).to_u64())
+}
+
+/// One quarter's excitation joins the past.
+priv fn Gsm.quarter(mut g: Gsm, v: [u64; 76], q: u64) {
+    let p = 8 + q * 17
+    let base = 120 + q * 40
+    if v[p] >= 40 && v[p] <= 120 { g.lag = v[p] }
+    let gain = GSM_GAINS[v[p + 1]]
+    for k in 0..40u64 { g.past[base + k] = part_of(gain, g.past[base + k - g.lag]) }
+    let (power, m) = gsm_step(v[p + 3])
+    let down = 6 - power
+    let half: i64 = if down > 0 { 1 << (down - 1) } else { 0 }
+    for i in 0..13u64 {
+        let t = part_of(GSM_FACTORS[m], (v[p + 4 + i].to_i64() * 2 - 7) << 12)
+        let at = base + v[p + 2] + i * 3
+        g.past[at] = clip16(g.past[at] + (clip16(t + half) >> down))
+    }
+}
+
+priv fn Gsm.shift(mut g: Gsm) { for i in 0..120u64 { g.past[i] = g.past[i + 160] } }
+
+priv fn Gsm.play(mut g: Gsm, f: GsmFrame, mut out: Vec<i16>) {
+    for q in 0..4u64 { g.quarter(f.v, q) }
+    let shapes = g.shapes(f)
+    for k in 0..160u64 {
+        let r = shapes[gsm_stretch(k)]
+        let s = g.past[120 + k]
+        for n in 0..8u64 {
+            let i = 7 - n
+            s = clip16(s - part_of(r[i], g.tube[i]))
+            g.tube[i + 1] = clip16(g.tube[i] + part_of(r[i], s))
+        }
+        g.tube[0] = s
+        g.lift = clip16(s + part_of(g.lift, 28180))
+        out.push(((clip16(g.lift * 2) >> 3) << 3).to_i16())
+    }
+    g.shift()
+}
+
+fn gsm_pairs(d: [u8]) -> Vec<i16> {
+    let g = Gsm {}
+    let out: Vec<i16> = []
+    for n in 0..d.len() / 65 { for half in 0..2u64 { g.play(gsm_open_low(d[n * 65..n * 65 + 65], half * 260), mut out) } }
+    out
+}
+
+/// Every frame starts with the same four bits.
+fn is_gsm(d: [u8]) -> bool {
+    if d.len() < 33 { return false }
+    for n in 0..std.num.min<u64>(d.len() / 33, 200) { if (d[n * 33] >> 4) != 13 { return false } }
+    true
+}
+
+fn read_gsm(d: [u8]) -> flac.Audio fails { Error } {
+    if !is_gsm(d) { fail Error { message: "This GSM is damaged and can't be read." } }
+    let g = Gsm {}
+    let out: Vec<i16> = Vec.with_capacity<i16>(d.len() / 33 * 160)
+    for n in 0..d.len() / 33 { if (d[n * 33] >> 4) == 13 { g.play(gsm_open(d[n * 33..n * 33 + 33]), mut out) } }
+    sound_of_16(1, 8000, out)
+}
+
+/// The shape of the voice in this frame: eight numbers, each in a few bits.
+priv fn gsm_shape(s: [i64], mut f: GsmFrame) {
+    let sums: [f64; 9] = [0.0; 9]
+    for k in 0..9u64 { for i in k..160u64 { sums[k] += (s[i] * s[i - k]).to_f64() } }
+    let left = sums[0]
+    let a: [f64; 9] = [0.0; 9]
+    for n in 0..8u64 {
+        let r: f64 = 0.0
+        if left > 0.0 {
+            let sum = sums[n + 1]
+            for i in 0..n { sum += a[i] * sums[n - i] }
+            r = -sum / left
+            let b = a
+            for i in 0..n { b[i] = a[i] + r * a[n - 1 - i] }
+            b[n] = r
+            a = b
+            left = left * (1.0 - r * r)
+        }
+        // Finer near the ends, where it matters most.
+        let m = std.f64.abs(r)
+        let bent = if m < 0.675 { m } else if m < 0.95 { 2.0 * m - 0.675 } else { std.num.min<f64>(8.0 * m - 6.375, 1.625) }
+        let v = std.f64.floor((if r < 0.0 { -bent } else { bent }) * GSM_SLOPE[n] + GSM_OFFSET[n] + 0.5).to_i64()
+        let top = -GSM_LOW[n] - 1
+        f.v[n] = (std.num.max<i64>(std.num.min<i64>(v, top), GSM_LOW[n]) - GSM_LOW[n]).to_u64()
+    }
+}
+
+priv fn Gsm.pack(mut g: Gsm, sound: [i16], mut out: Mp3Bits) {
+    let f = GsmFrame {}
+    let s: Vec<i64> = Vec.with_capacity<i64>(160)
+    for v in sound {
+        // Half as loud, without a hum below, and with the highs raised.
+        let x = ((v.to_i64() >> 3) << 2).to_f64()
+        g.level = x - g.before + g.level * 0.99899292
+        g.before = x
+        s.push(clip16(std.f64.round(g.level - g.rise * 0.8599854).to_i64()))
+        g.rise = g.level
+    }
+    gsm_shape(s, mut f)
+    let shapes = g.shapes(f)
+    for k in 0..160u64 {
+        let r = shapes[gsm_stretch(k)]
+        let (d, sav) = (s[k], s[k])
+        for i in 0..8u64 {
+            let u = g.under[i]
+            g.under[i] = sav
+            sav = clip16(u + part_of(r[i], d))
+            d = clip16(d + part_of(r[i], u))
+        }
+        s[k] = d
+    }
+    for q in 0..4u64 {
+        let (p, base) = (8 + q * 17, 120 + q * 40)
+        // Where in the past this quarter was heard before.
+        let (best, lag): (i64, u64) = (0, 40)
+        for n in 40..121u64 {
+            let sum: i64 = 0
+            for k in 0..40u64 { sum += s[q * 40 + k] * g.past[base + k - n] }
+            if sum > best { best = sum; lag = n }
+        }
+        let power: i64 = 0
+        for k in 0..40u64 { let v = g.past[base + k - lag]; power += v * v }
+        let share = if power > 0 { best.to_f64() / power.to_f64() } else { 0.0 }
+        f.v[p] = lag
+        f.v[p + 1] = if share <= 0.2 { 0 } else if share <= 0.5 { 1 } else if share <= 0.8 { 2 } else { 3 }
+        let e: [i64; 50] = [0; 50]
+        for k in 0..40u64 { e[5 + k] = clip16(s[q * 40 + k] - part_of(GSM_GAINS[f.v[p + 1]], g.past[base + k - lag])) }
+        let x: [i64; 40] = [0; 40]
+        for k in 0..40u64 { let sum: i64 = 4096; for i in 0..11u64 { sum += e[k + i] * GSM_WEIGHTS[i] }; x[k] = clip16(sum >> 13) }
+        // Every third sample goes along: the loudest of the four ways to choose them.
+        let (most, grid): (i64, u64) = (-1, 0)
+        for m in 0..4u64 { let sum: i64 = 0; for i in 0..13u64 { sum += (x[m + i * 3] >> 2) * (x[m + i * 3] >> 2) }; if sum > most { most = sum; grid = m } }
+        f.v[p + 2] = grid
+        let top: i64 = 0
+        for i in 0..13u64 { let v = x[grid + i * 3]; top = std.num.max<i64>(top, std.num.min<i64>(if v < 0 { -v } else { v }, 32767)) }
+        let scale: i64 = 0
+        while scale < 6 && (top >> (9 + scale)) > 0 { scale += 1 }
+        f.v[p + 3] = std.num.min<i64>((top >> (scale + 5)) + (scale << 3), 63).to_u64()
+        let (up, m) = gsm_step(f.v[p + 3])
+        for i in 0..13u64 { f.v[p + 4 + i] = std.num.max<i64>(std.num.min<i64>(((((x[grid + i * 3] << (6 - up)) * GSM_INVERSE[m]) >> 15) >> 12) + 4, 7), 0).to_u64() }
+        // The past must be what the listener will have.
+        g.quarter(f.v, q)
+    }
+    g.shift()
+    out.put(13, 4)
+    for i in 0..76u64 { out.put(f.v[i], gsm_size(i)) }
+}
+
+/// Always 8000 samples a second and one channel.
+fn write_gsm(a: flac.Audio) -> Vec<u8> {
+    let s = thinner(a, 8000, 1)
+    let g = Gsm {}
+    let out = Mp3Bits {}
+    let rest = s[0].len() % 160
+    if rest > 0 || s[0].len() == 0 { for _ in rest..160u64 { s[0].push(0i16) } }
+    for n in 0..s[0].len() / 160 { g.pack(s[0][n * 160..n * 160 + 160], mut out) }
+    out.out.clone()
+}

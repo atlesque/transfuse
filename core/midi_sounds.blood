@@ -1,0 +1,134 @@
+/// The sounds of General MIDI, made for Transfuse: settings for the two sines of fm.blood.
+namespace transfuse
+
+/// Each row: tones, levels, rise and fall, floor and release, waves, how the two are joined; and last how fast the sound ends when its key goes up.
+const MIDI_SOUNDS: [str; 128] = [
+    "11115a11f1f1413100000608", // Acoustic Grand Piano
+    "11115510f1f1413100000808", // Bright Acoustic Piano
+    "11115711f2f1513100000a08", // Electric Grand Piano
+    "51515510f1f1413100000808", // Honky-tonk Piano
+    "1d916213f3f1823100000408", // Electric Piano 1
+    "11115912f2f1613101000a08", // Electric Piano 2
+    "13115011f1f2523200020c08", // Harpsichord
+    "15115211f2f2634200000c09", // Clavinet
+    "14115e11f3f2835200000406", // Celesta
+    "15115c0ef5f3936200000006", // Glockenspiel
+    "15115c11f3f2735200000206", // Music Box
+    "14916213f3f1724100000006", // Vibraphone
+    "14115b06f6f5966500000208", // Marimba
+    "13115806f7f5977600000208", // Xylophone
+    "07021812f3f3533300000405", // Tubular Bells
+    "13115611f2f2623200000807", // Dulcimer
+    "2221181df0f0080800000708", // Drawbar Organ
+    "23211418f5f0480800000708", // Percussive Organ
+    "61611419f0f0080800000a08", // Rock Organ
+    "2421161fa090060600000706", // Church Organ
+    "222118158080070700000c07", // Reed Organ
+    "22a116118080070700010c07", // Accordion
+    "626118158080070700000a07", // Harmonica
+    "626115128080070700010c07", // Tango Accordion
+    "13115c11f3f2623200000807", // Acoustic Guitar (nylon)
+    "13115711f2f2523200000a07", // Acoustic Guitar (steel)
+    "11115910f3f2523200000607", // Electric Guitar (jazz)
+    "13115a13f3f1623200000807", // Electric Guitar (clean)
+    "11115104f6f5866500000a09", // Electric Guitar (muted)
+    "21210d14f2f2272700000c07", // Overdriven Guitar
+    "21210815f1f1171702000e07", // Distortion Guitar
+    "12115e13f3f2724200000406", // Guitar harmonics
+    "1111560ff3f2634200000608", // Acoustic Bass
+    "11115311f3f1534200000808", // Electric Bass (finger)
+    "12115115f3f1634200000a08", // Electric Bass (pick)
+    "61611712c4d2453400000608", // Fretless Bass
+    "11114d10f5f2734200000c09", // Slap Bass 1
+    "13114f11f5f2734200000c09", // Slap Bass 2
+    "31314d10f3f1553500000c09", // Synth Bass 1
+    "3131500ff2f1453502000e09", // Synth Bass 2
+    "61611a128080161600000c07", // Violin
+    "616119138080161600000c07", // Viola
+    "616117168080161600000c07", // Cello
+    "616118177080161600000a07", // Contrabass
+    "61e11a127070161600000c07", // Tremolo Strings
+    "12115908f6f5866500000807", // Pizzicato Strings
+    "12115e13f3f2724200000406", // Orchestral Harp
+    "0101120bf7f5655500000806", // Timpani
+    "61611b126060151500000c06", // String Ensemble 1
+    "61611d125050151500000c05", // String Ensemble 2
+    "6161180c6060151500000e06", // Synth Strings 1
+    "61611c105050151500000e05", // Synth Strings 2
+    "616123156060151500000406", // Choir Aahs
+    "616128167070161600000207", // Voice Oohs
+    "6261241a7070161600000406", // Synth Voice
+    "01010c0bf5f5555500000e07", // Orchestra Hit
+    "6161161282a1271700000c08", // Trumpet
+    "616119108291271700000c08", // Trombone
+    "21211b118291271700000808", // Tuba
+    "65611a1592a1271700000c08", // Muted Trumpet
+    "21211e127281261600000807", // French Horn
+    "616115148291271700000c08", // Brass Section
+    "2121111183a1371700000e08", // Synth Brass 1
+    "212115117391371700000e07", // Synth Brass 2
+    "62611a169191171700000a08", // Soprano Sax
+    "616116149191171701000c08", // Alto Sax
+    "616115159191171701000c08", // Tenor Sax
+    "616113159191171701000c08", // Baritone Sax
+    "64611b159191171700000a08", // Oboe
+    "63611b159191171700000a08", // English Horn
+    "232118159191171700000808", // Bassoon
+    "22211d179191171700000608", // Clarinet
+    "61612a1491a1171700000208", // Piccolo
+    "616126148191171700000408", // Flute
+    "212128149191171700000208", // Recorder
+    "626126179481471600000407", // Pan Flute
+    "212126159571571600000607", // Blown Bottle
+    "62612216a581571600000807", // Shakuhachi
+    "61612e158191171700000008", // Whistle
+    "21212a149191171700000208", // Ocarina
+    "22211617f0f0080800000009", // Lead 1 (square)
+    "21211218f0f0080800000e09", // Lead 2 (sawtooth)
+    "61612216a290270700000808", // Lead 3 (calliope)
+    "22211617f6d1571700000a08", // Lead 4 (chiff)
+    "21210d16f2f1271700000c08", // Lead 5 (charang)
+    "61611e138080161600000807", // Lead 6 (voice)
+    "23221418f0f0171700000a08", // Lead 7 (fifths)
+    "21210f16f3f1271700000c08", // Lead 8 (bass + lead)
+    "24212215f361541400000404", // Pad 1 (new age)
+    "21211f135050141400000805", // Pad 2 (warm)
+    "212118128170251500000c05", // Pad 3 (polysynth)
+    "616124155050141400000405", // Pad 4 (choir)
+    "252124184050141400000404", // Pad 5 (bowed)
+    "27211c186250341400000604", // Pad 6 (metallic)
+    "6261201a4050141400000604", // Pad 7 (halo)
+    "212112193250341400000c04", // Pad 8 (sweep)
+    "07011c12f4f3644400000605", // FX 1 (rain)
+    "23211c184150241400000804", // FX 2 (soundtrack)
+    "15115a11f3f2625200000205", // FX 3 (crystal)
+    "04011c12f5f3643300000605", // FX 4 (atmosphere)
+    "25211815f381441400000605", // FX 5 (brightness)
+    "616114173151141400000c04", // FX 6 (goblins)
+    "02811c14f4f3443300000604", // FX 7 (echoes)
+    "69611a155261341400000805", // FX 8 (sci-fi)
+    "13115013f1f1423202000e06", // Sitar
+    "1511550ef3f3735300000c08", // Banjo
+    "1311520ef3f3735300000c08", // Shamisen
+    "13115611f2f2624200000a07", // Koto
+    "15115e0ef6f3856300000207", // Kalimba
+    "23211118a0a0070700000c08", // Bagpipe
+    "616117169090161600000c07", // Fiddle
+    "64611418a0a0171700000c08", // Shanai
+    "07021a0cf5f5656500000206", // Tinkle Bell
+    "05011608f7f6877600000407", // Agogo
+    "12115610f3f3525300000606", // Steel Drums
+    "04011200faf8ca9800000609", // Woodblock
+    "01000c0df7f5755500000a06", // Taiko Drum
+    "01001009f7f6766500000806", // Melodic Tom
+    "01000d08f6f6665500000a06", // Synth Drum
+    "2f2904173030090900000e0a", // Reverse Cymbal
+    "0b050805c8c7888800000e09", // Guitar Fret Noise
+    "0d03060ca6a5676700000e08", // Breath Noise
+    "2f2100164232232300000e03", // Seashore
+    "64681808c7b6575700000808", // Bird Tweet
+    "25a41217f0f0090900000609", // Telephone Ring
+    "21a00412f4f3463600000e06", // Helicopter
+    "2fa300156151141400000e04", // Applause
+    "0100000cf6f5655500000e06", // Gunshot
+]

@@ -1,0 +1,126 @@
+/// The sound of the AdLib card: two sines of which one bends the other. For songs whose instruments are settings of that chip, and for MIDI.
+namespace transfuse
+
+/// What the voices share: a sine, and how loud each step of quiet is. A step is 3/16 dB.
+struct FmTables { sine: Vec<f32>, loud: Vec<f32> }
+
+fn FmTables.of() -> FmTables {
+    let t = FmTables { sine: Vec.with_capacity<f32>(1024), loud: Vec.with_capacity<f32>(1024) }
+    for i in 0..1024u64 { t.sine.push(std.f64.sin(2.0 * PI * (i.to_f64() + 0.5) / 1024.0).to_f32()) }
+    for i in 0..1024u64 { t.loud.push(if i >= 512 { 0.0 } else { std.f64.exp(-(i.to_f64()) / 32.0 * 0.6931471805599453).to_f32() }) }
+    t
+}
+
+/// One of the two: how it is set, and where it stands. Quiet goes from 0 to 511.
+@derive(Copy)
+struct FmPart {
+    times: f64 = 1.0, trembles: bool = false, wavers: bool = false, stays: bool = false
+    wave: u8 = 0, level: f32 = 0.0, floor: u64 = 0, falls: u8 = 0
+    /// How many steps a second it rises, falls and dies away.
+    rise: f64 = 0.0, fall: f64 = 0.0, release: f64 = 0.0, at_once: bool = false
+    phase: f64 = 0.0, quiet: u64 = 511, stage: u8 = 0, owed: f64 = 0.0
+}
+
+struct FmVoice { a: FmPart, b: FmPart, back: f64 = 0.0, adds: bool = false, last: f64 = 0.0, before: f64 = 0.0, clock: f64 = 0.0 }
+
+/// How fast an envelope moves at a rate from 0 to 15, faster for high notes.
+fn fm_pace(rate: u64, more: u64) -> f64 {
+    if rate == 0 { return 0.0 }
+    let r = std.num.min<u64>(rate * 4 + more, 63)
+    let whole: f64 = 49716.0 / 8192.0
+    for _ in 0..std.num.min<u64>(r / 4, 15) { whole = whole * 2.0 }
+    whole * (1.0 + (r % 4).to_f64() / 4.0)
+}
+
+/// Octave and place in it, as the chip counts them.
+priv fn fm_octave(hertz: f64) -> (u64, u64) {
+    let block: u64 = 0
+    let f = hertz * 1048576.0 / 49716.0
+    while f >= 1023.5 && block < 7 { f = f / 2.0; block += 1 }
+    (block, std.num.min<u64>(f.to_u64(), 1023))
+}
+
+priv fn FmPart.of(tone: u8, level: u8, up: u8, down: u8, wave: u8, hertz: f64) -> FmPart {
+    let times: [f64; 16] = [0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.0, 12.0, 12.0, 15.0, 15.0]
+    let steps: [u64; 16] = [0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64]
+    let (block, n) = fm_octave(hertz)
+    let key = block * 2 + (n >> 9)
+    let more = if tone & 16 != 0 { key } else { key / 4 }
+    // High notes can be softer.
+    let soft = steps[n >> 6] * 4
+    let low = (8 - block) * 32
+    soft = if soft > low { soft - low } else { 0 }
+    let shift: [u32; 4] = [8, 1, 2, 0]
+    let quiet = (level & 63).to_u64() * 4 + (soft >> shift[(level >> 6).to_u64()])
+    let floor = (down >> 4).to_u64()
+    FmPart {
+        times: times[(tone & 15).to_u64()], trembles: tone & 128 != 0, wavers: tone & 64 != 0, stays: tone & 32 != 0
+        wave: wave & 7, level: quiet.to_f32(), floor: if floor == 15 { 496 } else { floor * 16 }
+        rise: fm_pace((up >> 4).to_u64(), more), fall: fm_pace((up & 15).to_u64(), more), release: fm_pace((down & 15).to_u64(), more)
+        at_once: (up >> 4).to_u64() * 4 + more >= 60 && up >> 4 != 0
+    }
+}
+
+/// A note begins. `r` holds the settings as Scream Tracker stores them: for both parts tone, level, rise and fall, floor and release, wave; then how they are joined.
+fn FmVoice.of(r: [u8], hertz: f64) -> FmVoice {
+    let fb = (r[10] >> 1 & 7).to_u32()
+    FmVoice { a: FmPart.of(r[0], r[2], r[4], r[6], r[8], hertz), b: FmPart.of(r[1], r[3], r[5], r[7], r[9], hertz), adds: r[10] & 1 != 0,
+        back: if fb == 0 { 0.0 } else { 3.99 / (1u64 << (9 - fb)).to_f64() } }
+}
+
+/// The key goes up.
+fn FmVoice.release(mut v: FmVoice) { v.a.stage = 3; v.b.stage = 3 }
+
+fn FmVoice.over(v: FmVoice) -> bool { v.b.stage == 3 && v.b.quiet >= 511 && (!v.adds || v.a.quiet >= 511) }
+
+@inline
+priv fn FmPart.next(mut p: FmPart, t: FmTables, turn: f64, step: f64, rate: f64, shake: f32, waver: f64, quieter: f32) -> f32 {
+    // How loud it is now.
+    if p.stage == 0 {
+        if p.at_once { p.quiet = 0 } else {
+            p.owed += p.rise / rate
+            while p.owed >= 1.0 { p.owed -= 1.0; p.quiet -= std.num.min<u64>(p.quiet, p.quiet / 8 + 1) }
+        }
+        if p.quiet == 0 { p.stage = 1; p.owed = 0.0 }
+    } else {
+        let pace = if p.stage == 1 { p.fall } else if p.stage == 3 || !p.stays { p.release } else { 0.0 }
+        p.owed += pace / rate
+        while p.owed >= 1.0 { p.owed -= 1.0; if p.quiet < 511 { p.quiet += 1 } }
+        if p.stage == 1 && p.quiet >= p.floor { p.stage = 2 }
+    }
+    p.phase += step * p.times * (if p.wavers { waver } else { 1.0 })
+    if p.phase >= 1.0 { p.phase -= std.f64.floor(p.phase) }
+    let q = p.quiet.to_f32() + p.level + quieter + (if p.trembles { shake } else { 0.0 })
+    if q >= 511.0 { return 0.0 }
+    let x = p.phase + turn
+    x = x - std.f64.floor(x)
+    let i = (x * 1024.0).to_u64() & 1023
+    let s: f32 = match p.wave {
+        0 => t.sine[i]
+        1 => if i < 512 { t.sine[i] } else { 0.0 }
+        2 => std.f32.abs(t.sine[i])
+        3 => if i & 256 == 0 { std.f32.abs(t.sine[i]) } else { 0.0 }
+        4 => if i < 512 { t.sine[i * 2] } else { 0.0 }
+        5 => if i < 512 { std.f32.abs(t.sine[i * 2]) } else { 0.0 }
+        6 => if i < 512 { 1.0 } else { -1.0 }
+        _ => if i < 512 { t.loud[std.num.min<u64>(i, 511)] } else { -t.loud[std.num.min<u64>(1023 - i, 511)] }
+    }
+    s * t.loud[q.to_u64()]
+}
+
+/// The next sample. `quieter` lowers what is heard, in steps of 3/16 dB.
+fn FmVoice.next(mut v: FmVoice, t: FmTables, hertz: f64, rate: f64, quieter: f32) -> f32 {
+    v.clock += 1.0 / rate
+    // The card's own slow trembles: a decibel at 3.7 Hz, seven hundredths of a note at 6.1 Hz.
+    let s = v.clock * 3.7
+    s = s - std.f64.floor(s)
+    let shake = ((if s < 0.5 { s } else { 1.0 - s }) * 2.0 * 5.3).to_f32()
+    let w = v.clock * 6.07
+    w = w - std.f64.floor(w)
+    let waver = 1.0 + (if w < 0.25 { w * 4.0 } else if w < 0.75 { 2.0 - w * 4.0 } else { w * 4.0 - 4.0 }) * 0.004
+    let step = hertz / rate
+    let a = v.a.next(t, (v.last + v.before) * v.back, step, rate, shake, waver, if v.adds { quieter } else { 0.0 })
+    v.before = v.last; v.last = a.to_f64()
+    if v.adds { let b = v.b.next(t, 0.0, step, rate, shake, waver, quieter); return a + b }
+    v.b.next(t, a.to_f64() * 3.99, step, rate, shake, waver, quieter)
+}
